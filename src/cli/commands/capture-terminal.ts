@@ -324,6 +324,11 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
   }
 }
 
+/** tmux expands `#` and `%` in a pipe-pane command (formats and strftime), so each is doubled to reach the shell as written. */
+function tmuxFormat(text: string): string {
+  return text.replace(/#/g, '##').replace(/%/g, '%%');
+}
+
 /**
  * Writes the pane stream to `terminal-raw.ansi`: sanitized, or as captured when masking is off. Returns true when the stream
  * reached RAW_LIMIT_BYTES, so the evidence is known to be cut short.
@@ -414,7 +419,7 @@ async function runInPrivatePane(
       '-o',
       '-t',
       RUN_TARGET,
-      `head -c ${RAW_LIMIT_BYTES} >> ${quoteShellArg(streamFile)}; : > ${quoteShellArg(doneFile)}`,
+      `head -c ${RAW_LIMIT_BYTES} >> ${tmuxFormat(quoteShellArg(streamFile))}; : > ${tmuxFormat(quoteShellArg(doneFile))}`,
     ]);
     piping = true;
     tmux(['respawn-pane', '-k', '-t', RUN_TARGET, settings.command]);

@@ -74,6 +74,8 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
       '  *display-message*) echo "120 40" ;;',
       '  *"head -c"*)',
       '    for last; do :; done',
+      // tmux expands ## and %% in a pipe-pane command to # and %, as it does before the shell reads the command
+      `    last=$(printf '%s' "$last" | sed -e 's/##/#/g' -e 's/%%/%/g')`,
       `    ls -l "$(printf '%s' "$last" | sed -n "s/.*>> '\\([^']*\\)'.*/\\1/p")" >> '${modeLog}'`,
       `    ${copy}`,
       '    ;;',
@@ -152,6 +154,24 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(existsSync(target ?? '')).toBe(false);
     expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ raw_truncated: false });
+  });
+
+  it('escapes # and % in the pipe-pane path, so tmux expands them back to the private file', async () => {
+    const { out, log } = installTools('ready\n', 'hi\n');
+    const base = join(tempDir(), 'tmp#1%x');
+    mkdirSync(base);
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = base;
+    try {
+      expect(await captureTerminalCommand({ run: 'echo hi', dwellMs: 0, browser: false, out })).toBe(0);
+    } finally {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+
+    const pipe = tmuxCalls(log).find((call) => subcommandOf(call) === 'pipe-pane' && call.includes(' -o '));
+    expect(pipe).toContain('tmp##1%%x');
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
   });
 
   it('keeps the command out of metadata.json and writes the source label', async () => {
