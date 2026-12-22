@@ -3,8 +3,9 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
 import type { AcpAgentSpec } from './config.js';
-import { adapterEnv } from './client.js';
+import { adapterEnv, adapterStartDir } from './client.js';
 import { listSessions, saveSession, socketPathFor, touch, type SessionRecord } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 
@@ -20,6 +21,7 @@ const REAP_ESCALATION_MS = 2000;
 export function probeAdapter(spec: AcpAgentSpec): Promise<string> {
   return new Promise((resolve) => {
     const child = spawn(spec.command, [...spec.args, '--version'], {
+      cwd: adapterStartDir(spec, undefined, homedir()),
       env: adapterEnv(spec.envAllow),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

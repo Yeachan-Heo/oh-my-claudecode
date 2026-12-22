@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -146,6 +146,46 @@ describe('provider keys reach only the built-in adapter (through runAcpTurn)', (
       origin: 'default',
     };
     expect(await keysFor('codex', spec, project.cwd, project.log, turnEnv(true))).toEqual({});
+  });
+
+  it('gives each built-in adapter the origin default, which the key and start directory rules depend on', () => {
+    const config = loadAcpConfig(projectWithAlias([]).cwd);
+    for (const alias of ['claude', 'codex', 'gemini', 'opencode']) {
+      expect(resolveAgentSpec(config, alias).origin).toBe('default');
+    }
+  });
+
+  it('does not pass a provider key variable that envAllow names, even one set in the caller environment', async () => {
+    const project = projectWithAlias(['--log-keys']);
+    const config = {
+      acp: { agents: { codex: { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log], envAllow: ['OPENAI_API_KEY'] } } },
+    };
+    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
+    const spec = resolveAgentSpec(loadAcpConfig(project.cwd), 'codex');
+    expect(await keysFor('codex', spec, project.cwd, project.log, { ...turnEnv(false), OPENAI_API_KEY: 'sk-shell' })).toEqual({});
+  });
+
+  it('starts a built-in adapter in the home directory, not in the project, and sends the session directory over the protocol', async () => {
+    const project = projectWithAlias(['--log-keys']);
+    const spec: AcpAgentSpec = {
+      command: process.execPath,
+      args: [STUB, '--log-keys', '--log', project.log],
+      envAllow: [],
+      origin: 'default',
+    };
+    await keysFor('codex', spec, project.cwd, project.log, turnEnv(false));
+    const lines = readFileSync(project.log, 'utf8').split('\n');
+    expect(lines).toContain(`cwd ${realpathSync(home)}`);
+    expect(lines).toContain(`session cwd ${project.cwd}`);
+  });
+
+  it('starts a project command in the project directory', async () => {
+    const project = projectWithAlias(['--log-keys']);
+    const config = { acp: { agents: { codex: { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log] } } } };
+    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
+    const spec = resolveAgentSpec(loadAcpConfig(project.cwd), 'codex');
+    await keysFor('codex', spec, project.cwd, project.log, turnEnv(false));
+    expect(readFileSync(project.log, 'utf8').split('\n')).toContain(`cwd ${realpathSync(project.cwd)}`);
   });
 });
 

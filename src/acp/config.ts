@@ -17,9 +17,9 @@ export interface AcpAgentSpec {
   envAllow: string[];
   /**
    * Where the spec came from. Only a built-in adapter ('default') may receive a provider key from the secrets store; a spec read from
-   * the project's config ('project') never does, and a spec without an origin receives none either.
+   * the project's config ('project') never does.
    */
-  origin?: 'default' | 'project';
+  origin: 'default' | 'project';
 }
 
 export type PermissionPolicyName = 'approve-reads' | 'deny' | 'approve-all' | 'ask';

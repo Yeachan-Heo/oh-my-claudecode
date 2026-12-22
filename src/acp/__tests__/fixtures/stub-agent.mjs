@@ -26,6 +26,7 @@ const record = (line) => {
 };
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 record(`pid ${process.pid}`);
+record(`cwd ${process.cwd()}`);
 if (args.includes('--log-keys')) {
   record(`keys ${JSON.stringify(Object.entries(process.env).filter(([name]) => name.endsWith('_API_KEY')))}`);
 }
@@ -101,6 +102,7 @@ function handleRequest(message) {
       reply({ protocolVersion: proto, agentCapabilities: capabilities });
       return;
     case 'session/new':
+      record(`session cwd ${params.cwd}`);
       reply({ sessionId: 'agent-s1' });
       return;
     case 'session/load':
