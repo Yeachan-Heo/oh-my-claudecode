@@ -172,6 +172,7 @@ export async function readSessions({ since = 0, root = null, includeSubagents = 
 // keeps the history written under the earlier id. With a marker in the repository's root, the verification ledger is written under the
 // workspace id in that same `.omc`, next to the trails of any repository nested under the root. So the directories read are those named after
 // this repository (the name stays when the origin changes), and the workspace directory is returned as `register`, read through `ownLedgerRows`.
+// The legacy `<omc root>/state` is read there too: no other repository writes it, so it is this repository's history from before the marker.
 export async function stateDirsOf(root) {
   const omcRoot = await resolveOmcStateRoot(root);
   const id = repositoryIdentifierOf(root);
@@ -183,7 +184,7 @@ export async function stateDirsOf(root) {
     const name = id.replace(/-[0-9a-f]{16}$/, '');
     const registerId = workspaceIdentifier(workspace);
     const dirs = subdirsOf(omcRoot).filter((dir) => dir !== registerId && dir.startsWith(`${name}-`) && /^[0-9a-f]{16}$/.test(dir.slice(name.length + 1)));
-    return { dirs: dirs.map((dir) => join(omcRoot, dir, 'state')), register: join(omcRoot, registerId, 'state') };
+    return { dirs: [join(omcRoot, 'state'), ...dirs.map((dir) => join(omcRoot, dir, 'state'))], register: join(omcRoot, registerId, 'state') };
   }
   if (ownRoot) return { dirs: [join(omcRoot, 'state'), ...subdirsOf(omcRoot).map((dir) => join(omcRoot, dir, 'state'))], register: null };
   return { dirs: [join(omcRoot, 'state'), own], register: null };
