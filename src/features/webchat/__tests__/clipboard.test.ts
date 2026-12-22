@@ -30,6 +30,24 @@ describe.skipIf(process.platform !== 'win32')('clipboard on Windows', () => {
   }, 60_000);
 });
 
+describe.skipIf(process.platform === 'win32')('copy without a clipboard tool and without a terminal', () => {
+  it('refuses instead of writing an OSC 52 sequence that reaches nothing', () => {
+    const empty = mkdtempSync(join(tmpdir(), 'omc-clipboard-none-'));
+    const previousPath = process.env.PATH;
+    const stdout = process.stdout as { isTTY?: boolean };
+    const wasTerminal = stdout.isTTY;
+    process.env.PATH = empty;
+    stdout.isTTY = false;
+    try {
+      expect(() => copyClipboardText('text', empty, {})).toThrow(/OMC_WEBCHAT_COPY_CMD/);
+    } finally {
+      process.env.PATH = previousPath;
+      stdout.isTTY = wasTerminal;
+      rmSync(empty, { recursive: true, force: true });
+    }
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('copy with a clipboard tool that forks into the background', () => {
   let dir: string;
   let previousPath: string | undefined;
