@@ -4,7 +4,13 @@
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { readStoredReview, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
+import {
+  readStoredReview,
+  reviewVerdict,
+  type ReviewVerdict,
+  type StoredFinding,
+  type StoredReview,
+} from '../../tools/review-findings-tools.js';
 import { approachNote, approachRoundsSetting } from './approach.js';
 import { classifyNavDiff, navGlobsSetting, type ReviewProfile } from './docs-nav.js';
 import { decideFloor, partitionFindings, type DeferredFinding, type FloorKind, type FloorOption, type ReviewFloor } from './floor.js';
@@ -33,7 +39,7 @@ export interface RecordResult {
   deferred: DeferredFinding[];
   /** The advisory paragraph of the approach signal. It is not a finding and does not change the verdict. */
   approachNote?: string;
-  /** The verdict of the saved review. It is copied, never changed here. */
+  /** The verdict of this round, counted from publish alone. The saved review keeps its own verdict. */
   verdict: ReviewVerdict;
 }
 
@@ -47,13 +53,23 @@ function findingKey(finding: StoredFinding): string {
   return `id:${finding.id}|${finding.severity}|${finding.file}|${digest}`;
 }
 
+/**
+ * The identity of a saved review for the rounds: the head it covers and its findings. The fields that change after the review
+ * is saved (updatedAt, reportPath) and the outcomes of a call after fixes are left out. Saving the same review again keeps its
+ * fingerprint; a review of a new head, or with other findings, has a new one.
+ */
+export function reviewFingerprint(review: StoredReview): string {
+  const findings = review.findings.map((finding) => ({ ...finding, outcome: undefined, outcomeNote: undefined }));
+  return createHash('sha256').update(JSON.stringify({ head: review.head ?? null, findings })).digest('hex');
+}
+
 /** Numbers the next round of the pull request, decides its floor, and records what it carried. */
 export function recordRound(options: RecordOptions): RecordResult {
   const review = readStoredReview(options.artifactFile);
-  const artifact = createHash('sha256').update(readFileSync(options.artifactFile)).digest('hex');
+  const fingerprint = reviewFingerprint(review);
   return withRoundsLock(options.pr, options.cwd, () => {
     const previous: RoundsState = readRoundsState(options.pr, options.cwd);
-    const earlier = previous.rounds.find((record) => record.artifact === artifact);
+    const earlier = previous.rounds.find((record) => record.fingerprint === fingerprint);
     if (earlier !== undefined) throw new Error(`this review is already recorded as round ${earlier.round}`);
     const round = previous.round + 1;
     const keys = review.findings.map(findingKey);
@@ -68,6 +84,7 @@ export function recordRound(options: RecordOptions): RecordResult {
       previous: previous.rounds.at(-1),
     });
     const { publish, deferred } = partitionFindings(review.findings, decision.floor);
+    const verdict = reviewVerdict(publish, review.profile);
     const src0 = round === 1 ? options.srcLines : previous.src0;
     const note = approachNote({
       verdict: review.verdict,
@@ -82,7 +99,7 @@ export function recordRound(options: RecordOptions): RecordResult {
       pr: options.pr,
       round,
       seenKeys: [...new Set([...previous.seenKeys, ...keys])],
-      rounds: [...previous.rounds, { round, fresh, floor: decision.floor, artifact }],
+      rounds: [...previous.rounds, { round, fresh, floor: decision.floor, fingerprint, verdict, publish, deferred }],
       flatRounds: decision.flatRounds,
       latched: decision.latched,
       ...(src0 === undefined ? {} : { src0 }),
@@ -97,7 +114,7 @@ export function recordRound(options: RecordOptions): RecordResult {
       publish,
       deferred,
       ...(note === undefined ? {} : { approachNote: note }),
-      verdict: review.verdict,
+      verdict,
     };
   });
 }

@@ -8,14 +8,21 @@ import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import type { ReviewFloor } from './floor.js';
+import { storedFindingSchema, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
+import type { DeferredFinding, ReviewFloor } from './floor.js';
 
 export interface RoundRecord {
   round: number;
   fresh: number;
   floor: ReviewFloor;
-  /** The SHA-256 of the saved review this round recorded; a review recorded again is refused. */
-  artifact?: string;
+  /** The fingerprint of the saved review this round recorded (see reviewFingerprint); a review with the same one is refused. */
+  fingerprint: string;
+  /** The verdict of this round, counted from publish alone. */
+  verdict: ReviewVerdict;
+  /** The findings this round publishes. */
+  publish: StoredFinding[];
+  /** The findings this round defers, with the axes they carry. */
+  deferred: DeferredFinding[];
 }
 
 export interface RoundsState {
@@ -43,7 +50,10 @@ const stateSchema = z.object({
       round: z.number().int().min(1),
       fresh: z.number().int().min(0),
       floor: z.enum(['suggestion', 'critical']),
-      artifact: z.string().optional(),
+      fingerprint: z.string(),
+      verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
+      publish: z.array(storedFindingSchema),
+      deferred: z.array(storedFindingSchema.extend({ tags: z.array(z.string()) })),
     }),
   ),
   flatRounds: z.number().int().min(0),

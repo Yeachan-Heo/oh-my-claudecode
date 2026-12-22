@@ -4,10 +4,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { reviewCommand } from '../../../cli/commands/review.js';
-import type { StoredFinding, ReviewVerdict } from '../../../tools/review-findings-tools.js';
+import { z } from 'zod';
+import { reportFindingsTool, reviewFilePath, type ReviewVerdict, type StoredFinding } from '../../../tools/review-findings-tools.js';
+import { submitReview, type GhRunner } from '../../review-plan/submit.js';
 import { approachNote } from '../approach.js';
 import { classifyNavDiff, navGlobsSetting } from '../docs-nav.js';
 import { readRoundsState, recordRound, roundsStatePath, type RecordResult } from '../index.js';
@@ -17,14 +19,17 @@ const SAVED = {
   USERPROFILE: process.env.USERPROFILE,
   CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID,
 };
-const ENV_KEYS = ['OMC_REVIEW_ROUNDS', 'OMC_REVIEW_APPROACH_ROUNDS', 'OMC_REVIEW_NAV_GLOBS'] as const;
+const ENV_KEYS = ['OMC_REVIEW_ROUNDS', 'OMC_REVIEW_APPROACH_ROUNDS', 'OMC_REVIEW_NAV_GLOBS', 'OMC_ENABLE_REVIEW_SUBMIT'] as const;
+const ORIGINAL_CWD = process.cwd();
 
 let base: string;
 let artifact: string;
 let artifactWrites = 0;
 
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), 'review-rounds-'));
+  // The project directory holds the OMC state of the test, so it lives under the home directory.
+  base = mkdtempSync(join(homedir(), 'review-rounds-'));
+  process.chdir(base);
   // The state lives under the omc root of this directory; HOME points there so no real state is touched.
   process.env.HOME = base;
   process.env.USERPROFILE = base;
@@ -36,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   process.exitCode = 0;
+  process.chdir(ORIGINAL_CWD);
   rmSync(base, { recursive: true, force: true });
   for (const key of ENV_KEYS) delete process.env[key];
   if (SAVED.HOME === undefined) delete process.env.HOME;
@@ -68,13 +74,15 @@ function batch(round: number, severities: Severity[]): StoredFinding[] {
 }
 
 function writeArtifact(findings: StoredFinding[], verdict: ReviewVerdict = 'COMMENT'): void {
+  const write = ++artifactWrites;
   writeFileSync(
     artifact,
     JSON.stringify({
       schemaVersion: 1,
       reviewId: 'sess-1',
-      // Each write has its own time, so two saved reviews with the same findings are different artifacts.
-      updatedAt: new Date(Date.parse('2026-12-18T00:00:00.000Z') + ++artifactWrites * 1000).toISOString(),
+      // Each write has its own time and its own head, so a review written again is a new round unless a test writes the same one.
+      updatedAt: new Date(Date.parse('2026-12-18T00:00:00.000Z') + write * 1000).toISOString(),
+      head: write.toString(16).padStart(40, '0'),
       verdict,
       openQuestions: [],
       findings,
@@ -196,7 +204,15 @@ describe('review rounds: the round state and the severity floor', () => {
     mkdirSync(dirname(roundsStatePath(80, base)), { recursive: true });
     writeFileSync(
       roundsStatePath(80, base),
-      JSON.stringify({ schemaVersion: 1, pr: 80, round: 1, seenKeys: [], rounds: [{ round: 1, fresh: 4, floor: 'suggestion' }], flatRounds: 9999, latched: false }),
+      JSON.stringify({
+        schemaVersion: 1,
+        pr: 80,
+        round: 1,
+        seenKeys: [],
+        rounds: [{ round: 1, fresh: 4, floor: 'suggestion', fingerprint: 'x', verdict: 'APPROVE', publish: [], deferred: [] }],
+        flatRounds: 9999,
+        latched: false,
+      }),
     );
 
     expect(readRoundsState(80, base).flatRounds).toBe(1);
@@ -263,6 +279,140 @@ describe('review rounds: the round state and the severity floor, regressions', (
     expect(log.mock.calls).toEqual([['disabled'], ['disabled'], ['disabled'], ['disabled']]);
     expect(process.exitCode ?? 0).toBe(0);
     expect(existsSync(roundsStatePath(77, base))).toBe(false);
+  });
+});
+
+describe('review rounds: report_findings, record, save-artifact and submit', () => {
+  const PR = 5977;
+  const HEAD_A = 'a'.repeat(40);
+  const HEAD_B = 'b'.repeat(40);
+  const RECORD = ['rounds', 'record', '--pr', String(PR), '--artifact', 'sess-1', '--src-lines', '10'];
+  const HIGH = { id: 'F1', severity: 'HIGH', confidence: 'HIGH', file: 'src/a.ts', line: 3, summary: 'Crash on empty input.', failureScenario: 'The parser throws.' };
+  const last = (log: { mock: { calls: unknown[][] } }): string => String(log.mock.calls.at(-1)?.[0]);
+
+  beforeEach(() => {
+    process.env.OMC_REVIEW_ROUNDS = '1';
+    process.env.OMC_ENABLE_REVIEW_SUBMIT = '1';
+  });
+
+  /** report_findings as the agent calls it; the reply text names the verdict. */
+  async function report(args: Record<string, unknown>): Promise<string> {
+    const reply = await reportFindingsTool.handler(args);
+    expect(reply.isError).toBeUndefined();
+    return reply.content[0].text;
+  }
+
+  function writeReportFile(): void {
+    writeFileSync(join(base, 'report.md'), '# Review\n');
+  }
+
+  /** A fake gh for submitReview: the pull request is at HEAD_A with no earlier review. Every call is recorded. */
+  function fakeGh(calls: Array<{ args: string[]; input?: string }>): GhRunner {
+    return (args, input) => {
+      calls.push({ args, input });
+      const key = args.join(' ');
+      const body =
+        key.includes('--method POST') ? { id: 9 } : key === 'api user' ? { login: 'omc-bot' } : key.includes('/reviews?') ? [] : { head: { sha: HEAD_A } };
+      return { status: 0, stdout: JSON.stringify(body), stderr: '' };
+    };
+  }
+
+  function submitSavedReview(calls: Array<{ args: string[]; input?: string }>) {
+    writeFileSync(join(base, 'plan.json'), JSON.stringify({ head: HEAD_A, uncovered: [] }));
+    return submitReview({
+      repo: 'o/r',
+      pr: PR,
+      artifactFile: reviewFilePath('sess-1', base),
+      planFile: join(base, 'plan.json'),
+      cwd: base,
+      round: 1,
+      dryRun: false,
+      gh: fakeGh(calls),
+      warn: () => undefined,
+    });
+  }
+
+  it('a review saved again keeps its round, and a review of a new head starts one', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    writeReportFile();
+
+    await report({ head: HEAD_A, findings: [HIGH] });
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { round: number }).round).toBe(1);
+
+    await report({ head: HEAD_A, findings: [{ ...HIGH, outcome: 'fixed' }] });
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect(error).toHaveBeenLastCalledWith('this review is already recorded as round 1');
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+
+    log.mockClear();
+    await reviewCommand(['rounds', 'status', '--pr', String(PR), '--json'], base);
+    expect((JSON.parse(last(log)) as { round: number }).round).toBe(1);
+
+    await report({ head: HEAD_B, findings: [HIGH] });
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { round: number }).round).toBe(2);
+  });
+
+  it('a clean docs-nav review is COMMENT through record and submit, never APPROVE', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    writeReportFile();
+
+    expect(await report({ head: HEAD_A, profile: 'docs-nav', findings: [] })).toContain('verdict COMMENT');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { verdict: string }).verdict).toBe('COMMENT');
+
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    expect(submitSavedReview(calls).event).toBe('COMMENT');
+    const post = calls.find((call) => call.args.includes('POST'));
+    expect(JSON.parse(post?.input ?? '{}')).toMatchObject({ event: 'COMMENT', commit_id: HEAD_A });
+  });
+
+  it('a fails-closed new-surface finding deferred at the critical floor leaves the round unblocked, and submit publishes the round verdict', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    writeReportFile();
+    const deferred = {
+      id: 'D1',
+      severity: 'CRITICAL',
+      confidence: 'HIGH',
+      direction: 'fails-closed',
+      baseline: 'new-surface',
+      file: 'src/b.ts',
+      summary: 'Refuses valid input.',
+      failureScenario: 'Valid input is rejected.',
+    };
+
+    expect(await report({ head: HEAD_A, findings: [deferred] })).toContain('verdict REQUEST CHANGES');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand([...RECORD, '--severity-floor', 'critical'], base);
+    const round = JSON.parse(last(log)) as { publish: unknown[]; deferred: Array<{ id: string; tags: string[] }>; verdict: string };
+    expect(round.publish).toEqual([]);
+    expect(round.deferred.map((item) => item.id)).toEqual(['D1']);
+    expect(round.deferred[0].tags).toEqual(['fails-closed', 'new-surface']);
+    expect(round.verdict).toBe('APPROVE');
+
+    log.mockClear();
+    await reviewCommand(['rounds', 'status', '--pr', String(PR), '--json'], base);
+    const status = JSON.parse(last(log)) as { rounds: Array<{ verdict: string; publish: unknown[]; deferred: Array<{ id: string }> }> };
+    expect(status.rounds[0]).toMatchObject({ verdict: 'APPROVE', publish: [] });
+    expect(status.rounds[0].deferred[0].id).toBe('D1');
+
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    expect(submitSavedReview(calls).event).toBe('APPROVE');
+    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'APPROVE' });
+  });
+
+  it('the direction and baseline fields say what their values mean', () => {
+    const item = z.object(reportFindingsTool.schema).shape.findings.element.shape;
+
+    expect(item.direction.description).toContain('certifies-falsely: the code reports a success that is not true');
+    expect(item.direction.description).toContain('fails-closed: the code refuses or stops where it should go on');
+    expect(item.baseline.description).toContain('regression: behavior that worked before now breaks');
+    expect(item.baseline.description).toContain('new-surface: behavior with no prior version is added');
   });
 });
 

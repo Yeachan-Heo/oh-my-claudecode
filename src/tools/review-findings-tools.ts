@@ -29,12 +29,17 @@ export const REVIEW_LEVELS = ['low', 'medium', 'high'] as const;
 export const REVIEW_DIRECTIONS = ['certifies-falsely', 'fails-closed'] as const;
 /** The baseline axis: regression breaks behavior that worked before; new-surface adds behavior that had no prior version. */
 export const REVIEW_BASELINES = ['regression', 'new-surface'] as const;
+/** The review profile: docs-nav for a change that only relabels or re-displays a navigation file, full for any other change. */
+export const REVIEW_PROFILES = ['docs-nav', 'full'] as const;
+/** A pull request head: the full commit SHA in lowercase hex. */
+const HEAD_SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 
 export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
 export type ReviewConfidence = (typeof REVIEW_CONFIDENCES)[number];
 export type ReviewOutcome = (typeof REVIEW_OUTCOMES)[number];
 export type ReviewDirection = (typeof REVIEW_DIRECTIONS)[number];
 export type ReviewBaseline = (typeof REVIEW_BASELINES)[number];
+export type ReviewProfile = (typeof REVIEW_PROFILES)[number];
 
 const findingSchema = z.object({
   id: z.string().max(64).optional(),
@@ -43,8 +48,18 @@ const findingSchema = z.object({
     .enum(REVIEW_CONFIDENCES)
     .optional()
     .describe('Required for CRITICAL and HIGH. HIGH: verified; LOW: needs confirmation.'),
-  direction: z.enum(REVIEW_DIRECTIONS).optional().describe('Optional axis for CRITICAL and HIGH, only when the evidence settles it.'),
-  baseline: z.enum(REVIEW_BASELINES).optional().describe('Optional axis for CRITICAL and HIGH, only when the evidence settles it.'),
+  direction: z
+    .enum(REVIEW_DIRECTIONS)
+    .optional()
+    .describe(
+      'Optional axis for CRITICAL and HIGH, only when the evidence settles it. certifies-falsely: the code reports a success that is not true. fails-closed: the code refuses or stops where it should go on.',
+    ),
+  baseline: z
+    .enum(REVIEW_BASELINES)
+    .optional()
+    .describe(
+      'Optional axis for CRITICAL and HIGH, only when the evidence settles it. regression: behavior that worked before now breaks. new-surface: behavior with no prior version is added.',
+    ),
   source: z.enum(REVIEW_SOURCES).optional(),
   file: z.string().max(4096).describe('Repo-relative path of the finding.'),
   line: z.number().int().min(1).optional(),
@@ -68,6 +83,19 @@ function reportFindingsShape(roundsOn: boolean) {
   return {
     level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
     session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
+    ...(roundsOn
+      ? {
+          head: z
+            .string()
+            .regex(HEAD_SHA_PATTERN)
+            .optional()
+            .describe('The head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
+          profile: z
+            .enum(REVIEW_PROFILES)
+            .optional()
+            .describe('docs-nav when the diff only relabels one navigation file (rounds classify prints it); full for any other change. A clean docs-nav review is COMMENT, never APPROVE.'),
+        }
+      : {}),
     findings: z
       .array(roundsOn ? findingSchema : findingSchemaWithoutAxes)
       .describe('The complete list. An empty array means nothing was found.'),
@@ -97,6 +125,10 @@ export interface StoredReview {
   schemaVersion: typeof REVIEW_SCHEMA_VERSION;
   reviewId: string;
   level?: (typeof REVIEW_LEVELS)[number];
+  /** The head commit SHA the review covers, when the review carries one (OMC_REVIEW_ROUNDS=1). */
+  head?: string;
+  /** The review profile, when the review carries one (OMC_REVIEW_ROUNDS=1). */
+  profile?: ReviewProfile;
   updatedAt: string;
   verdict: ReviewVerdict;
   openQuestions: StoredFinding[];
@@ -105,7 +137,7 @@ export interface StoredReview {
   reportPath?: string;
 }
 
-const storedFindingSchema = z.object({
+export const storedFindingSchema = z.object({
   id: z.string().optional(),
   severity: z.enum(REVIEW_SEVERITIES),
   confidence: z.enum(REVIEW_CONFIDENCES).optional(),
@@ -130,6 +162,8 @@ const storedReviewSchema = z.object({
   verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
   openQuestions: z.array(storedFindingSchema),
   findings: z.array(storedFindingSchema),
+  head: z.string().regex(HEAD_SHA_PATTERN).optional(),
+  profile: z.enum(REVIEW_PROFILES).optional(),
   reportPath: z.string().optional(),
 });
 
@@ -256,11 +290,12 @@ export const isBlockingFinding = (finding: StoredFinding): boolean =>
 
 /**
  * The verdict of a review. REQUEST CHANGES: a blocking finding. COMMENT: no blocking finding, but at least one MEDIUM or LOW
- * finding. APPROVE: neither. A CRITICAL or HIGH finding at LOW confidence does not gate.
+ * finding, or the docs-nav profile, whose clean result is never APPROVE. APPROVE: neither. A CRITICAL or HIGH finding at LOW
+ * confidence does not gate.
  */
-export function reviewVerdict(findings: readonly StoredFinding[]): ReviewVerdict {
+export function reviewVerdict(findings: readonly StoredFinding[], profile?: ReviewProfile): ReviewVerdict {
   if (findings.some(isBlockingFinding)) return 'REQUEST CHANGES';
-  if (findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW')) return 'COMMENT';
+  if (profile === 'docs-nav' || findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW')) return 'COMMENT';
   return 'APPROVE';
 }
 
@@ -309,8 +344,10 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
     ...(parsed.data.level ? { level: parsed.data.level } : {}),
+    ...(parsed.data.head ? { head: parsed.data.head } : {}),
+    ...(parsed.data.profile ? { profile: parsed.data.profile } : {}),
     updatedAt: new Date().toISOString(),
-    verdict: reviewVerdict(findings),
+    verdict: reviewVerdict(findings, parsed.data.profile),
     openQuestions: openQuestionsOf(findings),
     findings,
   };

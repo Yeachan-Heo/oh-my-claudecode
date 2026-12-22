@@ -1,6 +1,6 @@
 /**
  * `omc review submit`: publishes the saved review of a pull request and dismisses the account's own superseded
- * CHANGES_REQUESTED reviews. The event is the verdict stored in the review artifact, never a flag of the caller.
+ * CHANGES_REQUESTED reviews. The event is the verdict of the review round that recorded the review while the rounds are on, else the verdict stored in the review artifact; never a flag of the caller.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). Dismissals run only when the posted event is COMMENT and the plan proves coverage for the
@@ -12,7 +12,9 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { readStoredReview, type ReviewVerdict } from '../../tools/review-findings-tools.js';
+import { readStoredReview, type ReviewVerdict, type StoredReview } from '../../tools/review-findings-tools.js';
+import { readRoundsState, reviewFingerprint } from '../review-rounds/index.js';
+import { roundsEnabled } from '../review-rounds/switch.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 const REVIEWS_PAGE_SIZE = 100;
@@ -296,6 +298,16 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 }
 
 /**
+ * The verdict to publish: the verdict of the round that recorded this review, while the rounds are on and the review still has
+ * the fingerprint of that round. Otherwise the verdict stored with the review.
+ */
+function publishedVerdict(review: StoredReview, pr: number, cwd: string): ReviewVerdict {
+  if (!roundsEnabled()) return review.verdict;
+  const fingerprint = reviewFingerprint(review);
+  return readRoundsState(pr, cwd).rounds.find((round) => round.fingerprint === fingerprint)?.verdict ?? review.verdict;
+}
+
+/**
  * Publishes the saved review and, when the event is COMMENT and the plan proves coverage, dismisses the superseded
  * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check.
  */
@@ -310,16 +322,14 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   const gh = options.gh ?? defaultGhRunner;
   const warn = options.warn ?? ((message: string) => console.error(message));
   const saved = readStoredReview(options.artifactFile);
-  const event = EVENT_BY_VERDICT[saved.verdict];
+  const event = EVENT_BY_VERDICT[publishedVerdict(saved, options.pr, options.cwd ?? process.cwd())];
   const report = readReport(saved.reportPath, options.cwd ?? process.cwd());
   const plan = readPlan(options.planFile);
   const pullPath = `repos/${options.repo}/pulls/${options.pr}`;
   const headSha = ghJson(gh, ['api', pullPath], pullSchema).head.sha;
 
   const coverage: SubmitResult['coverage'] = plan.head === headSha && plan.uncovered.length === 0 ? 'proven' : 'unproven';
-  // OMC has no step that lowers a verdict after it is stored, so the stored verdict is the pre-downgrade base event.
-  const baseEvent = saved.verdict;
-  const dismissalsEligible = event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
+  const dismissalsEligible = event === 'COMMENT' && coverage === 'proven';
 
   let reviewId: number | undefined;
   if (!options.dryRun) {
