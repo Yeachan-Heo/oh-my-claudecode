@@ -17,10 +17,6 @@ const POLL_MS = 5_000;
 const WAKE_GAP_MS = 60_000;
 const SUMMARY_BYTES = 600;
 
-async function importDist(name) {
-  return import(pathToFileURL(join(HERE, '..', 'dist', 'features', 'pr-watch', name)).href);
-}
-
 function readWaiter(file) {
   if (!existsSync(file)) return undefined;
   try {
@@ -59,8 +55,8 @@ async function run() {
   }
   const sessionId = String(data.session_id || data.sessionId || '');
   const cwd = data.cwd || process.cwd();
-  const store = await importDist('store.js');
-  const daemon = await importDist('daemon.js');
+  const store = await import(pathToFileURL(join(HERE, '..', 'dist', 'features', 'pr-watch', 'store.js')).href);
+  const daemon = await import(pathToFileURL(join(HERE, '..', 'dist', 'features', 'pr-watch', 'daemon.js')).href);
   const root = store.prWatchRoot();
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const waiterFile = join(root, `waiter-${sessionId.replace(/[^A-Za-z0-9_-]/g, '_') || 'none'}.json`);
