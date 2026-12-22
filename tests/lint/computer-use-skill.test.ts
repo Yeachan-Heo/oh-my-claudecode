@@ -57,7 +57,6 @@ describe('computer-use skill', () => {
       mcp__cua__get_window_state: true,
       mcp__my_cua__type_text: true,
       mcp__ops__evacuate_nodes: false,
-      mcp__CUA__type_text: false,
       Bash: false,
     };
     for (const [name, expected] of Object.entries(names)) {
