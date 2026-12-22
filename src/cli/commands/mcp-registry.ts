@@ -163,7 +163,6 @@ function describeConfig(
   values: Record<string, InputValue>,
   sensitiveKeys: ReadonlySet<string>,
 ): SmitheryServerConfig {
-  if ('url' in config) return config;
   const shown = Object.fromEntries(
     Object.entries(values).map(([key, value]) => [key, sensitiveKeys.has(key) ? '<redacted>' : value]),
   );
