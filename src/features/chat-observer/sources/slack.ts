@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ChatEvent, ChatSource } from '../types.js';
-import type { ChatWindow } from '../windows.js';
+import { windowKey, type ChatWindow } from '../windows.js';
 
 /**
  * Public Slack channels through an internal app's bot token. The app is invited to each channel by hand; the observer
@@ -350,15 +350,20 @@ export class SlackSource implements ChatSource {
   private readonly abort = new AbortController();
   private readonly read: SlackProgress;
   private readonly stored: SlackProgress;
+  /** Per chat or thread: the timestamps of messages delivered but not yet stored. */
+  private readonly pending = new Map<string, Set<number>>();
+  /** Per chat or thread: the newest timestamp of a stored message. */
+  private readonly storedHigh = new Map<string, number>();
 
   constructor(private readonly options: SlackSourceOptions) {
     this.read = structuredClone(options.progress);
     this.stored = structuredClone(options.progress);
   }
 
-  async start(onEvent: (event: ChatEvent) => void): Promise<void> {
+  async start(onEvent: (event: ChatEvent) => void, onCaughtUp?: () => void): Promise<void> {
     const fetchImpl = this.options.fetch ?? defaultSlackFetch;
     let channels = [...this.options.channels];
+    let historyRead = false;
     while (!this.stopped && channels.length > 0) {
       for (const channel of [...channels]) {
         if (this.stopped) return;
@@ -371,7 +376,7 @@ export class SlackSource implements ChatSource {
             windowStart: this.options.windowStart,
             fetch: this.options.fetch,
             progress: this.read,
-            deliver: onEvent,
+            deliver: this.track(onEvent),
             log: this.options.log,
           });
         } catch (error) {
@@ -394,19 +399,46 @@ export class SlackSource implements ChatSource {
           }
         }
       }
+      // The first pass has read every channel's history: what comes after is live.
+      if (!historyRead) {
+        historyRead = true;
+        onCaughtUp?.();
+      }
       if (!this.stopped) await this.sleep(this.options.pollMs);
     }
   }
 
-  /** Moves the stored progress past the messages of a window the observer stored, and saves it. */
+  /**
+   * Moves the stored progress for a window the observer stored, and saves it. A message counts as read only when its
+   * window is stored: while an earlier message of the same chat or thread is unstored (its write failed, or the window
+   * was dropped), the progress stays just below it, so a restart reads it again.
+   */
   markStored(window: ChatWindow): void {
-    const progress = progressOf(this.stored, window.chatId);
+    const key = windowKey(window);
+    const pending = this.pending.get(key) ?? new Set<number>();
     for (const line of window.lines) {
       if (line.kind !== 'message') continue;
-      if (window.thread === undefined) progress.top = Math.max(progress.top ?? line.ts, line.ts);
-      else progress.threads[window.thread] = Math.max(progress.threads[window.thread] ?? line.ts, line.ts);
+      pending.delete(line.ts);
+      this.storedHigh.set(key, Math.max(this.storedHigh.get(key) ?? line.ts, line.ts));
+    }
+    const reached = pending.size > 0 ? Math.min(...pending) - 1 : this.storedHigh.get(key);
+    if (reached !== undefined) {
+      const progress = progressOf(this.stored, window.chatId);
+      if (window.thread === undefined) progress.top = Math.max(progress.top ?? reached, reached);
+      else progress.threads[window.thread] = Math.max(progress.threads[window.thread] ?? reached, reached);
     }
     this.options.saveProgress(structuredClone(this.stored));
+  }
+
+  /** Records each delivered message as read but not yet stored, then passes the event on. */
+  private track(onEvent: (event: ChatEvent) => void): (event: ChatEvent) => void {
+    return event => {
+      const key = windowKey(event);
+      const pending = this.pending.get(key) ?? new Set<number>();
+      pending.add(event.ts);
+      this.pending.set(key, pending);
+      onEvent(event);
+    };
   }
 
   async stop(): Promise<void> {

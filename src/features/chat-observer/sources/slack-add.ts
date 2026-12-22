@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { checkSlackSource, SlackError, type SlackChannel, type SlackFetch, type SlackProgress } from './slack.js';
 
@@ -50,13 +50,20 @@ export function readSlackProgress(file: string, name: string, addedAt: string): 
   return record && record.addedAt === addedAt ? record.channels : {};
 }
 
+/** Writes through a temporary file and a rename: a crash leaves the old file or the new one, never a cut one. */
+function writeFileAtomic(file: string, content: string): void {
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, content, { mode: 0o600 });
+  renameSync(temp, file);
+}
+
 export function writeSlackProgress(file: string, name: string, addedAt: string, progress: SlackProgress): void {
   const sources: NonNullable<SlackProgressFile['sources']> = existsSync(file)
     ? (JSON.parse(readFileSync(file, 'utf8')) as SlackProgressFile).sources ?? {}
     : {};
   sources[name] = { addedAt, channels: progress };
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify({ sources }, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomic(file, `${JSON.stringify({ sources }, null, 2)}\n`);
 }
 
 export interface SlackAddInput {
