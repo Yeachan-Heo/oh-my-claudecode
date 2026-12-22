@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -91,10 +93,13 @@ function writeFakeProvider(dir: string, provider: string): string {
     "  else if (mode === 'go-nosource') lines.push('VERDICT: GO');",
     "  else if (mode === 'go-high-colon') lines.push('VERDICT: GO', 'CONCERN 1: HIGH: a claim', 'SOURCE: src/a.txt:1');",
     "  else if (mode === 'go-unweighted') lines.push('VERDICT: GO', 'CONCERN 1: a claim without a weight', 'SOURCE: src/a.txt:1');",
+    "  else if (mode === 'go-source') lines.push('VERDICT: GO', 'SOURCE: ' + env.FAKE_SOURCE);",
+    "  else if (mode === 'go-exit1') lines.push('VERDICT: GO', 'SOURCE: src/a.txt:1');",
     "  else lines.push('VERDICT: GO', 'SOURCE: src/a.txt:1');",
     "  lines.push('SUMMARY: reviewed');",
     '}',
     "process.stdout.write(lines.join('\\n') + '\\n');",
+    "if (mode === 'go-exit1') process.exitCode = 1;",
     "process.stderr.write('fake stderr 1\\nfake stderr 2\\nfake stderr 3\\n');",
     '',
   ].join('\n'), 'utf8');
@@ -129,6 +134,14 @@ function writeDispositions(root: string): string {
   const path = join(mkdtempSync(join(tmpdir(), 'omc-extragoal-disp-')), 'dispositions.json');
   writeFileSync(path, JSON.stringify(entries), 'utf8');
   return path;
+}
+
+// The one round-state file of the repository under test. Its directory is the one the gate keeps (getOmcRoot, state/extragoal).
+function stateFile(root: string): string {
+  const dir = join(getOmcRoot(root), 'state', 'extragoal');
+  const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((name) => name.endsWith('.json'));
+  if (files.length !== 1) throw new Error(`expected one round-state file, found ${files.length}`);
+  return join(dir, files[0]);
 }
 
 function review(root: string, binDir: string, extraArgs: string[] = [], env: Record<string, string> = {}): CliResult {
@@ -475,6 +488,85 @@ describe('omc extragoal review', () => {
       expect(result.status).toBe(11);
       expect(result.stderr).toMatch(/provider codex produced no answer \(exit status 1\)/);
       expect(result.stderr).toContain('fake auth error: not logged in');
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('does not approve when the provider exits non-zero after writing a GO answer', () => {
+    withRepo((root, binDir) => {
+      const result = review(root, binDir, [], { FAKE_MODE: 'go-exit1' });
+      expect(result.status).toBe(11);
+      expect(result.stderr).toMatch(/provider codex produced no answer \(exit status 1\)/);
+      expect(readState(root).round).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('approves a branch whose only change is a mode change, citing the header line of the file', () => {
+    withRepo((root, binDir) => {
+      git(root, 'checkout', '-q', '-b', 'mode-only', 'main');
+      chmodSync(join(root, 'README.md'), 0o755);
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'make the readme executable');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go-source', FAKE_SOURCE: 'README.md:1' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('approves a branch whose only change deletes a file, citing a line of the deleted content', () => {
+    withRepo((root, binDir) => {
+      git(root, 'checkout', '-q', '-b', 'delete-only', 'main');
+      git(root, 'rm', '-q', 'README.md');
+      git(root, 'commit', '-q', '-m', 'delete the readme');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go-source', FAKE_SOURCE: 'README.md:1' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('approves a branch whose only new file is empty, citing its header line', () => {
+    withRepo((root, binDir) => {
+      git(root, 'checkout', '-q', '-b', 'empty-only', 'main');
+      writeRepoFile(root, 'empty.txt', '');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'add an empty file');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go-source', FAKE_SOURCE: 'empty.txt:1' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('shows a file named like a section suffix under its own name, and approves a citation to it', () => {
+    withRepo((root, binDir) => {
+      git(root, 'checkout', '-q', '-b', 'suffix-name', 'main');
+      writeRepoFile(root, 'notes (deleted)', 'alpha\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'add notes');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go-source', FAKE_SOURCE: 'notes (deleted):1' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses a round state that is not valid JSON with exit 2, and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      expect(review(root, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      writeFileSync(stateFile(root), '{"round": 1, "rounds": [', 'utf8');
+      const promptCopy = join(scratch, 'prompt-corrupt.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/round state unreadable/);
+      expect(existsSync(promptCopy)).toBe(false);
+      expect(runCli(root, ['extragoal', 'status']).status).toBe(2);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses a review while another review of the branch holds the state lock, and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      expect(review(root, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      const lock = acquireFileLockSync(lockPathFor(stateFile(root)));
+      if (!lock) throw new Error('the test could not take the state lock');
+      try {
+        const promptCopy = join(scratch, 'prompt-locked.txt');
+        const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
+        expect(result.status).toBe(2);
+        expect(result.stderr).toMatch(/another review of this branch/);
+        expect(existsSync(promptCopy)).toBe(false);
+        expect(readState(root).round).toBe(1);
+      } finally {
+        releaseFileLockSync(lock);
+      }
     });
   }, REVIEW_TIMEOUT_MS);
 
