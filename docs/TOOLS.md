@@ -1396,7 +1396,7 @@ The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when 
 
 ## Test Report
 
-Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `.omc/test-reports/`; queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
+Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `test-reports` under the OMC state root: the `.omc/` of the project, or `$OMC_STATE_DIR/<project>` when `OMC_STATE_DIR` is set. Queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
 
 ### Tools
 
