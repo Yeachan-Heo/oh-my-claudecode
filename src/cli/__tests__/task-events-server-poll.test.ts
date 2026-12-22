@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -87,9 +87,15 @@ describe('omc tasks events serve: a backlog', () => {
     const processEnv = { ...env(), OMC_TASK_LIST_LOG_DIR: join(TMP, 'backlog-logs'), OMC_TASK_JOURNAL_RETAIN_ROWS: '0' };
     const N = 1200;
     const body = 'x'.repeat(1000);
+    // The records of 1200 list changes, written as appendJournal writes them: one file per number, then the head in journal/seq.
+    const journal = join(TMP, 'backlog-logs', 'journal');
+    mkdirSync(journal, { recursive: true });
+    const ts = new Date().toISOString();
     for (let n = 1; n <= N; n += 1) {
-      L.recordListCall({ session_id: 'backlog-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: `${body} ${n}`, status: 'pending' }] }, tool_use_id: `backlog-${n}` }, processEnv);
+      const items = [{ content: `${body} ${n}`, status: 'pending' }];
+      writeFileSync(join(journal, `${String(n).padStart(12, '0')}.json`), JSON.stringify({ v: 1, seq: n, ts, session_id: 'backlog-session', agent: 'main', op: 'replace', tool: LIST_TOOL, items }));
     }
+    writeFileSync(join(journal, 'seq'), String(N));
     const backlog = await startTaskEventsServer({ env: processEnv, port: 0 });
     try {
       // the lstat of a record is its read: one per record the server reads from the journal
