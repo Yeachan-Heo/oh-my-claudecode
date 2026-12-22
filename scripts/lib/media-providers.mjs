@@ -1,7 +1,8 @@
 // Providers of the background media tools. An adapter has the interface { available, start, poll, download, cancel? }:
 // start sends the request and returns a handle, poll reports 'running', 'done' or 'failed', download returns where the
 // output is (a URL to fetch or a local file), and cancel stops a running request (it may throw; the worker records that).
-// Every call gets the attempt's `deadline`, so no request outlives it. Two adapters are built in: fal (the public
+// Every request has its own window (REQUEST_TIMEOUT_MS), independent of the attempt's deadline: the worker decides a timeout
+// after each reply, so a reply that arrives late is still used. Two adapters are built in: fal (the public
 // queue protocol: POST <base>/<model>, then status_url and response_url) and command (a configured executable that gets the
 // request as JSON on stdin and prints {"path": "<absolute file>"} on stdout). Neither runs through a shell.
 
@@ -21,6 +22,8 @@ export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const RESULT_GRACE_MS = 60_000;
 // A cancel is sent after the attempt's deadline, so it has its own budget.
 const CANCEL_TIMEOUT_MS = 30_000;
+// One request to a provider (a start, a poll, the JSON of a reply) gets this window. It is not cut to the attempt's remaining time.
+const REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command'];
 
@@ -133,11 +136,6 @@ function falKeyOf(env) {
   return (env.FAL_KEY ?? '').trim();
 }
 
-/** The time one request may take: what is left until the deadline of its attempt, never less than 1 ms. */
-function requestTimeoutMs(deadline) {
-  return Math.max(1, deadline - Date.now());
-}
-
 /** An error a retry may recover from: a network failure, a timed-out request, HTTP 429 or 5xx. Only a poll or a download is retried. */
 function transientError(message) {
   return Object.assign(new Error(message), { transient: true });
@@ -150,7 +148,7 @@ function httpError(what, response, text) {
 }
 
 /** One request to fal answered with a 2xx response. A network failure, a timeout or a non-2xx reply throws. */
-async function falFetch(url, key, { method = 'GET', body, timeoutMs }) {
+async function falFetch(url, key, { method = 'GET', body, timeoutMs = REQUEST_TIMEOUT_MS }) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
   let response;
   try {
@@ -188,13 +186,12 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env, deadline }) {
+  async start({ kind, prompt, config, env }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
     const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
       method: 'POST',
       body: JSON.stringify({ prompt }),
-      timeoutMs: requestTimeoutMs(deadline),
     });
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
       throw new Error('fal reply has no status_url or response_url');
@@ -205,14 +202,14 @@ const falAdapter = {
       cancelUrl: typeof reply.cancel_url === 'string' ? reply.cancel_url : null,
     };
   },
-  async poll(handle, { env, deadline }) {
-    const reply = await falJson(handle.statusUrl, falKeyOf(env), { timeoutMs: requestTimeoutMs(deadline) });
+  async poll(handle, { env }) {
+    const reply = await falJson(handle.statusUrl, falKeyOf(env), {});
     if (reply.status === 'COMPLETED') return { state: 'done' };
     if (reply.status === 'IN_QUEUE' || reply.status === 'IN_PROGRESS') return { state: 'running' };
     return { state: 'failed', error: `fal status ${String(reply.status)}` };
   },
-  async download(handle, { env, kind, deadline }) {
-    const output = await falJson(handle.responseUrl, falKeyOf(env), { timeoutMs: requestTimeoutMs(deadline) });
+  async download(handle, { env, kind }) {
+    const output = await falJson(handle.responseUrl, falKeyOf(env), {});
     const url = kind === 'video' ? output?.video?.url : (output?.audio?.url ?? output?.audio_file?.url);
     if (typeof url !== 'string' || !isAllowedMediaUrl(url)) throw new Error('fal output has no media URL');
     return { url };
@@ -328,7 +325,7 @@ export async function saveDownload(download, destBase, maxBytes, deadline = Date
     if (!isAllowedMediaUrl(download.url)) throw new Error('The output URL is not allowed.');
     let response;
     try {
-      response = await fetch(download.url, { signal: AbortSignal.timeout(requestTimeoutMs(deadline)) });
+      response = await fetch(download.url, { signal: AbortSignal.timeout(Math.max(1, Math.ceil(deadline - Date.now()))) });
     } catch (error) {
       throw transientError(`download failed (${error?.cause?.code ?? error?.name ?? 'network error'})`);
     }
