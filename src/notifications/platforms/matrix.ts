@@ -3,7 +3,7 @@
  * messages. Settings come from the environment: OMC_MATRIX_HOMESERVER_URL, OMC_MATRIX_TOKEN (access token),
  * OMC_MATRIX_ROOM_ID (room that receives notifications), OMC_MATRIX_E2EE_MODE (off, optional or required).
  * Only "off" has an encrypted-room path in this build: "required" refuses to run, "optional" runs unencrypted with a warning.
- * In rooms the bot answers only when mentioned; direct messages always count. A thumbs up or down on an approval
+ * In rooms the bot answers only when mentioned or when replied to one of its notifications; direct messages always count. A thumbs up or down on an approval
  * notification is an approval decision. The sync position is stored, so a restart resumes from it.
  */
 
@@ -281,6 +281,7 @@ function inboundOf(
   direct: boolean,
   selfId: string,
   isApprovalTarget: (eventId: string) => boolean,
+  isNotificationReply: (eventId: string) => boolean,
 ): InboundMessage | undefined {
   if (typeof event.event_id !== "string" || typeof event.sender !== "string" || event.sender === selfId) return undefined;
   const content = event.content ?? {};
@@ -299,7 +300,9 @@ function inboundOf(
   if (relates?.rel_type === "m.replace") return undefined;
   const replyTo = relates?.["m.in_reply_to"]?.event_id;
   const body = typeof replyTo === "string" ? withoutReplyFallback(content.body) : content.body;
-  if (!direct && !mentions(body, content, selfId)) return undefined;
+  // A reply to a notification this adapter sent is addressed to the bot, even when the client adds no mention.
+  const answersNotification = typeof replyTo === "string" && isNotificationReply(replyTo);
+  if (!direct && !answersNotification && !mentions(body, content, selfId)) return undefined;
   // Every message taken here is addressed to the bot: a direct message or one that names it.
   return {
     ...base,
@@ -317,6 +320,8 @@ export interface MatrixInboundOptions {
   syncStore: MatrixSyncStore;
   /** True for the id of a message that is an approval notification; reactions on other messages are dropped. */
   isApprovalTarget: (eventId: string) => boolean;
+  /** True for the id of a message this adapter sent as a notification; a reply to one counts as addressed to the bot. */
+  isNotificationReply?: (eventId: string) => boolean;
   fetchImpl?: typeof fetch;
   /** Waits between retries; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -329,6 +334,7 @@ export interface MatrixInboundOptions {
  */
 export async function runMatrixInbound(options: MatrixInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log, syncStore, isApprovalTarget } = options;
+  const isNotificationReply = options.isNotificationReply ?? (() => false);
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? delay;
   const check = matrixEncryptionCheck(settings);
@@ -414,7 +420,7 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
         const events = room?.timeline?.events;
         if (!Array.isArray(events)) continue;
         for (const event of events as MatrixEvent[]) {
-          const message = inboundOf(event, roomId, directRooms.has(roomId), selfId, isApprovalTarget);
+          const message = inboundOf(event, roomId, directRooms.has(roomId), selfId, isApprovalTarget, isNotificationReply);
           if (message) onMessage(message);
         }
       }
@@ -437,6 +443,7 @@ export const matrixAdapter: PlatformAdapter = {
       log,
       syncStore: fileSyncStore(),
       isApprovalTarget: (eventId) => lookupByMessageId("matrix", eventId)?.approvalRef !== undefined,
+      isNotificationReply: (eventId) => Boolean(lookupByMessageId("matrix", eventId)),
     });
   },
 };

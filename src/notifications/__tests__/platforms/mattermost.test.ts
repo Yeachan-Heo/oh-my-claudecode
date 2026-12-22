@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   mattermostReconnectDelayMs,
   mattermostSettings,
@@ -9,7 +12,7 @@ import {
 } from "../../platforms/mattermost.js";
 import { platformAdapter } from "../../platforms/registry.js";
 import { decideAdapterMessage } from "../../platforms/inbound.js";
-import type { SessionMapping } from "../../session-registry.js";
+import { registerMessage, type SessionMapping } from "../../session-registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
@@ -167,6 +170,56 @@ function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchIm
   });
   return { controller, received, logs, delays, sockets, done };
 }
+
+describe("mattermost adapter as the daemon starts it", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(homedir(), ".omc-mattermost-test-"));
+    vi.stubEnv("OMC_HOME", root);
+    vi.stubEnv("OMC_TEST_REGISTRY_DIR", root);
+    vi.stubEnv("OMC_MATTERMOST_URL", SERVER);
+    vi.stubEnv("OMC_MATTERMOST_TOKEN", TOKEN);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("answers a reply to a registered Mattermost notification without a mention, and not one to another platform's message", async () => {
+    const registration = { sessionId: "s1", tmuxPaneId: "", tmuxSessionName: "", event: "session-idle" as const, createdAt: new Date().toISOString() };
+    expect(registerMessage({ ...registration, platform: "mattermost", messageId: "n1" })).toBe(true);
+    expect(registerMessage({ ...registration, platform: "matrix", messageId: "m1" })).toBe(true);
+
+    const sockets: FakeSocket[] = [];
+    vi.stubGlobal("fetch", fakeFetch());
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeSocket {
+        constructor(url: string) {
+          super(url);
+          sockets.push(this);
+        }
+      },
+    );
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    const done = platformAdapter("mattermost")?.startInbound?.((message) => received.push(message), controller.signal, () => {});
+    await waitFor(() => sockets.length === 1);
+    connect(sockets[0]);
+    sockets[0].emit("message", { data: postedEvent({ id: "p20", message: "yes", rootId: "n1" }) });
+    sockets[0].emit("message", { data: postedEvent({ id: "p21", message: "no", rootId: "m1" }) });
+    sockets[0].emit("message", { data: postedEvent({ id: "p22", message: "@hermes again", rootId: "m1" }) });
+    await waitFor(() => received.length === 2);
+    controller.abort();
+    await done;
+
+    expect(received.map((message) => message.messageId)).toEqual(["p20", "p22"]);
+    expect(received[0]).toMatchObject({ chat: CHANNEL, text: "yes", replyTo: "n1", replyToBot: false });
+  });
+});
 
 describe("mattermost publish", () => {
   it("posts the message to the notification channel with the bearer token", async () => {

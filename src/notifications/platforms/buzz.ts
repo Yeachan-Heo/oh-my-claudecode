@@ -319,7 +319,9 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
     const channels = [...new Set([...(settings.homeChannel ? [settings.homeChannel] : []), ...settings.channels, ...directMessages])];
     for (const channel of channels) {
       if (signal.aborted) return;
-      const since = (cursors.get(channel) ?? startedAt) - CURSOR_OVERLAP_S;
+      const cursor = cursors.get(channel);
+      // The overlap is taken from a stored cursor only: before the first event the window starts at the daemon's start.
+      const since = cursor === undefined ? startedAt : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
       const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(FETCH_LIMIT), "--since", String(since)], env);
       if (result.code !== 0) {
         log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);

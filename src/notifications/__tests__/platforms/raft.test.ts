@@ -88,6 +88,7 @@ describe("Raft wake endpoint", () => {
       sender: "Raft Bridge",
       messageId: "evt-1",
       text: RAFT_WAKE_NOTICE,
+      replyToBot: true,
     });
     expect(RAFT_WAKE_NOTICE).toBe("Raft: nowe wiadomości, uruchom raft message check");
   });

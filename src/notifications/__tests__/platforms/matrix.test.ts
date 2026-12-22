@@ -109,6 +109,7 @@ async function drive(
   options: {
     settings?: MatrixSettings;
     isApprovalTarget?: (eventId: string) => boolean;
+    isNotificationReply?: (eventId: string) => boolean;
     sleep?: () => Promise<void>;
     /** Content of the m.direct account data; omit to answer 404, as a server does when there is none. */
     directAccount?: Record<string, string[]>;
@@ -139,6 +140,7 @@ async function drive(
     sleep: options.sleep ?? (async () => {}),
     syncStore: store,
     isApprovalTarget: options.isApprovalTarget ?? (() => false),
+    isNotificationReply: options.isNotificationReply,
     onMessage: (message) => received.push(message),
   });
   return { received, logs, fetchImpl };
@@ -351,6 +353,20 @@ describe("matrix inbound", () => {
     );
     const { received } = await drive([body], store);
     expect(received).toEqual([expect.objectContaining({ messageId: "$q", replyTo: "$notice" })]);
+  });
+
+  it("takes a reply to a registered notification in a shared room as addressed to the bot, without a mention", async () => {
+    const reply = { "m.relates_to": { "m.in_reply_to": { event_id: "$notice" } } };
+    const events = [
+      roomMessage("$answer", ALICE, "> <@omc:matrix.example> build finished\n\napprove", reply),
+      roomMessage("$stray", ALICE, "approve", { "m.relates_to": { "m.in_reply_to": { event_id: "$unknown" } } }),
+    ];
+    const { received } = await drive([syncBody("s1", { [ROOM]: events })], memoryStore("s0"), {
+      isNotificationReply: (id) => id === "$notice",
+    });
+    expect(received).toEqual([
+      { platform: "matrix", chat: ROOM, senderId: ALICE, sender: ALICE, messageId: "$answer", text: "approve", replyToBot: true, replyTo: "$notice" },
+    ]);
   });
 
   it("keeps the reply text without the reply fallback, so a decision in a quoted reply still counts", async () => {
