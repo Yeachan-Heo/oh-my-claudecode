@@ -123,15 +123,29 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   const account = sessionAccount(readState(accountsDir), session, now).account;
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
   let next = null;
+  let profile = null;
   if (profileName) {
     try {
-      const profile = loadProfile(env, { name: profileName }).profile;
-      // The account that hit the limit is benched before the pick: no gateway benches it here, so the pick would return it.
-      if (account !== null) accounts.markFailure(profile, env, { session, account, reason: 'rate_limit', resetAt: now + NOTICE_BENCH_MS, now });
+      profile = loadProfile(env, { name: profileName }).profile;
+    } catch {
+      // no usable pool for this profile: the notice names no account
+    }
+  }
+  if (profile !== null) {
+    // The account that hit the limit is benched before the pick: no gateway benches it here, so the pick would return it. A bench that does not land
+    // (a lock or a state write that fails) must not stop the pick, which avoids that account anyway.
+    if (account !== null) {
+      try {
+        accounts.markFailure(profile, env, { session, account, reason: 'rate_limit', resetAt: now + NOTICE_BENCH_MS, now });
+      } catch {
+        // the pick below still avoids the account
+      }
+    }
+    try {
       const pick = accounts.next(profile, env, { session, avoid: account === null ? [] : [account], now });
       if (pick.ok) next = pick.account;
     } catch {
-      // no usable pool for this profile: the notice names no account
+      // the notice names no account
     }
   }
   const row = {

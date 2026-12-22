@@ -478,10 +478,10 @@ function next(profile, env, { session = null, model = null, avoid = [], now = Da
 }
 
 // Writes one bench of an account (or of one of its models) and returns its journal rows. While a bench with the same
-// reason still stands, nothing is written: the first reset holds until it ends.
+// reason still stands, or a bench of the account that ends later does, nothing is written: the first reset holds until it ends.
 function benchAccount(state, at, { session, account, model, reason, until, source }) {
   const holder = model === null ? own(state.bench.accounts, account) : own(own(state.bench.models, account), model);
-  if (holder && holder.until > at && holder.reason === reason) return [];
+  if (holder && holder.until > at && (holder.reason === reason || holder.until >= until)) return [];
   const bench = { until, reason, reset: until };
   if (model === null) {
     state.bench.accounts[account] = bench;

@@ -70,6 +70,18 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(result.message).toContain('accountPool.transport');
   });
 
+  it('accountPool.transport process takes only oauth-token accounts: an api-key account is a bad_field error with exit 2', () => {
+    const dir = join(tmp.dir, 'process-apikey');
+    const k = fakeKeyFile(join(dir, 'k'));
+    const { file, env } = writeAccounts(join(dir, 'cfg'), [account('a', { file: k }, { type: 'api-key' })]);
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, transport: 'process' };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('oauth-token');
+  });
+
   it('a duplicate account id is a bad_field error with exit 2 that names the field', () => {
     const dir = join(tmp.dir, 'dup');
     const k = fakeKeyFile(join(dir, 'k'));

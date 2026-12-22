@@ -343,6 +343,23 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
     });
 
+    it('writes no notice for a pool worker (OMC_ACCOUNTS_WORKER_ID): the wrapper resumes it, and the terminal sequence has no command', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNTS_WORKER_ID: 'worker-1' });
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('keeps a longer bench of another reason when the limit benches the same account', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'auth_rejected', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const state = JSON.parse(readFileSync(join(p.accounts, 'state.json'), 'utf8'));
+      expect(state.bench.accounts.main.reason).toBe('auth_rejected');
+    });
+
     it('removes the notice when the session ends a turn', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
