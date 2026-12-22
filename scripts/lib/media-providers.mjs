@@ -183,6 +183,8 @@ async function falRequest(url, key, body, signal) {
   try {
     response = await fetch(url, {
       method: body === undefined ? 'GET' : 'POST',
+      // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
+      redirect: body === undefined ? 'follow' : 'manual',
       headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body,
       signal: requestSignal(signal),
@@ -243,6 +245,8 @@ async function gatewayRequest(base, method, path, body, signal) {
   try {
     response = await fetch(`${base}/${path}`, {
       method,
+      // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
+      redirect: method === 'POST' ? 'manual' : 'follow',
       headers: body === undefined ? {} : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: requestSignal(signal),

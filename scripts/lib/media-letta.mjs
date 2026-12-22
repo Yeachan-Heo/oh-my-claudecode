@@ -40,6 +40,8 @@ async function lettaRequest(settings, method, path, body, signal) {
   try {
     response = await fetch(lettaUrl(settings, path), {
       method,
+      // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
+      redirect: method === 'POST' ? 'manual' : 'follow',
       headers: {
         authorization: `Bearer ${settings.apiKey}`,
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),

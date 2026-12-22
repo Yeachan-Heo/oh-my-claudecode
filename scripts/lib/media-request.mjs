@@ -28,7 +28,8 @@ export function transportFailure(message, error) {
 
 /**
  * A reply whose status is not 2xx. A 429 is refused for now and may be sent again after the Retry-After in seconds (an HTTP
- * date is ignored). A 5xx may have created the job, so the job ends here. Any other 4xx is a refusal: nothing was created.
+ * date is ignored). A 3xx answers a POST that does not follow redirects (redirect: 'manual'), and a 5xx may have created the
+ * job: both end the job here. Any other 4xx is a refusal: nothing was created.
  * The message carries the status only.
  */
 export function statusFailure(message, response) {
@@ -36,7 +37,7 @@ export function statusFailure(message, response) {
   return Object.assign(new Error(message), {
     status: response.status,
     retryable: response.status === 429,
-    paid: response.status >= 500,
+    paid: response.status >= 300,
     retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
   });
 }

@@ -458,6 +458,18 @@ describe('letta video provider of video_generate', () => {
     expect(error).toMatchObject({ status: 500, paid: true, retryable: false });
   });
 
+  it('marks a 303 on the start as paid and sends the POST without following the redirect', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply(models));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 303, headers: { location: `${BASE}/v1/videos/vid1` } }));
+
+    const error = await lettaVideoAdapter
+      .start({ kind: 'video', prompt: 'a fox', params: { duration: 6 }, config, env: env() })
+      .catch((caught) => caught);
+
+    expect(error).toMatchObject({ status: 303, paid: true, retryable: false });
+    expect(fetchMock.mock.calls[1][1].redirect).toBe('manual');
+  });
+
   it('is chosen only by OMC_VIDEO_PROVIDER=letta and never for music', () => {
     expect(providerChain('video', config, env(), undefined)[0]).toBe('letta');
     expect(providerChain('video', config, { LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY }, undefined)).not.toContain('letta');

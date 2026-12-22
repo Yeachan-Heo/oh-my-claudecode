@@ -411,8 +411,24 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
   });
 });
 
-/** A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`. */
-async function falQueueServer(options: { startStatus?: number; statuses?: string[]; fileBytes?: Buffer }): Promise<string> {
+/** A start request that breaks after the provider took it: the connection is cut, a 200 is not JSON, or a 200 has no job id. */
+type BrokenStart = 'torn' | 'not-json' | 'no-id';
+
+function brokenStart(res: ServerResponse, kind: BrokenStart): void {
+  if (kind === 'torn') res.destroy();
+  else res.end(kind === 'not-json' ? 'not json' : '{}');
+}
+
+/**
+ * A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`.
+ * A `startStatus` reply carries a Location that answers 404, so a redirect that is followed is visible.
+ */
+async function falQueueServer(options: {
+  startStatus?: number;
+  startReply?: BrokenStart;
+  statuses?: string[];
+  fileBytes?: Buffer;
+}): Promise<string> {
   const ref = { base: '' };
   const statuses = options.statuses ?? ['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED'];
   const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 1);
@@ -421,7 +437,11 @@ async function falQueueServer(options: { startStatus?: number; statuses?: string
     res.setHeader('content-type', 'application/json');
     if (req.method === 'POST' && req.url === '/fal-ai/t') {
       if (options.startStatus) {
-        res.writeHead(options.startStatus).end('{}');
+        res.writeHead(options.startStatus, { location: `${ref.base}/missing` }).end('{}');
+        return;
+      }
+      if (options.startReply) {
+        brokenStart(res, options.startReply);
         return;
       }
       res.end(JSON.stringify({ status_url: `${ref.base}/s`, response_url: `${ref.base}/r` }));
@@ -540,6 +560,35 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     ]);
   });
 
+  it.each(['torn', 'not-json', 'no-id'] as const)(
+    'a fal start that breaks after it was sent (%s) ends the job: the command provider is not started',
+    async (startReply) => {
+      const base = await falQueueServer({ startReply });
+      const configDir = configDirWith({
+        media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command: writeCommandProvider() } } },
+      });
+      const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
+
+      await runWorker(job.id, configDir);
+
+      expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
+      expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'fal', status: 'failed', error: 'provider_error' }]);
+    },
+  );
+
+  it('a fal start answered with 303 ends the job: the redirect is not followed and the command provider is not started', async () => {
+    const base = await falQueueServer({ startStatus: 303 });
+    const configDir = configDirWith({
+      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command: writeCommandProvider() } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'fal', status: 'failed', error: 'provider_error' }]);
+  });
+
   it('an output of 17 MiB with the 16 MiB limit fails with too_large and leaves no file', async () => {
     const base = await falQueueServer({ fileBytes: Buffer.alloc(17 * MIB, 3) });
     const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
@@ -577,11 +626,14 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
 });
 
 /**
- * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`), GET videos/v1 answers
+ * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`, with a Location that answers
+ * 404, or the broken reply of `startReply`), GET videos/v1 answers
  * `pollStatus` with the URL of the file, and DELETE videos/v1 answers 204. It records each request as "METHOD path" and
  * the body of each start request.
  */
-async function gatewayServer(options: { startStatus?: number; pollStatus?: string; fileBytes?: Buffer } = {}) {
+async function gatewayServer(
+  options: { startStatus?: number; startReply?: BrokenStart; pollStatus?: string; fileBytes?: Buffer } = {},
+) {
   const ref = { base: '' };
   const requests: string[] = [];
   const bodies: Array<Record<string, unknown>> = [];
@@ -594,7 +646,11 @@ async function gatewayServer(options: { startStatus?: number; pollStatus?: strin
       if (req.method === 'POST' && req.url === '/videos/generations') {
         bodies.push(JSON.parse(raw));
         if (options.startStatus) {
-          res.writeHead(options.startStatus).end('{}');
+          res.writeHead(options.startStatus, { location: `${ref.base}/videos/missing` }).end('{}');
+          return;
+        }
+        if (options.startReply) {
+          brokenStart(res, options.startReply);
           return;
         }
         res.setHeader('content-type', 'application/json');
@@ -698,6 +754,37 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     expect(refused.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
     expect(readJob(omcRoot, rejected.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
     expect(readJob(omcRoot, rejected.id)?.attempts).toHaveLength(2);
+  });
+
+  it.each(['torn', 'not-json', 'no-id'] as const)(
+    'a gateway start that breaks after it was sent (%s) ends the job: the command provider is not started',
+    async (startReply) => {
+      const gateway = await gatewayServer({ startReply });
+      const configDir = configDirWith({
+        media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
+      });
+      const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
+
+      await runWorker(job.id, configDir);
+
+      expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+      expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
+      expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'provider_error' }]);
+    },
+  );
+
+  it('a gateway start answered with 303 ends the job: the redirect is not followed and the command provider is not started', async () => {
+    const gateway = await gatewayServer({ startStatus: 303 });
+    const configDir = configDirWith({
+      media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(gateway.requests).toEqual(['POST /videos/generations']);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'provider_error' }]);
   });
 
   it('SIGTERM cancels the running request with DELETE, and the job fails with cancelled', async () => {
