@@ -1,19 +1,61 @@
 // Files of the owner-goals store under .omc/owner-goals/ of the project: the git common root of the working directory (the main checkout for
-// a worktree, so worktrees of one repo share the store), or the working directory itself outside git.
+// a worktree, so worktrees of one repo share the store), the working tree of a submodule, or the working directory itself outside git.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 
-// The git common root of a working directory: the main checkout for a worktree, the repository itself otherwise. Null outside git.
-export function projectRootOf(cwd) {
-  if (!cwd) return null;
-  const result = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], { encoding: 'utf-8' });
-  if (result.status !== 0) return null;
-  const common = resolve(cwd, result.stdout.trim());
-  return realpathSync(basename(common) === '.git' ? dirname(common) : common);
+const STORE_EXCLUDE = '/.omc/owner-goals/';
+
+function gitIn(dir, args) {
+  const result = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf-8' });
+  return result.status === 0 ? result.stdout.trim() : null;
 }
 
-export const storeDir = (cwd = process.cwd()) => resolve(projectRootOf(cwd) ?? cwd, '.omc', 'owner-goals');
+// The nearest directory that exists, from cwd upwards: a removed worktree still belongs to the repository its folder sat in.
+function existingDirOf(cwd) {
+  let dir = resolve(cwd);
+  while (!existsSync(dir)) {
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return dir;
+}
+
+// The git root of a working directory: the main checkout for a worktree, the working tree of a submodule (its git directory is not named
+// .git), the repository itself otherwise. Null outside git.
+export function projectRootOf(cwd) {
+  if (!cwd) return null;
+  const dir = existingDirOf(cwd);
+  if (dir === null) return null;
+  const common = gitIn(dir, ['rev-parse', '--git-common-dir']);
+  if (common === null) return null;
+  const commonDir = resolve(dir, common);
+  if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
+  const top = gitIn(dir, ['rev-parse', '--show-toplevel']);
+  return top === null ? null : realpathSync(top);
+}
+
+// The project root the store belongs to: the git root, or the working directory itself outside git.
+export const rootOf = (cwd = process.cwd()) => projectRootOf(cwd) ?? resolve(cwd);
+
+// Adds the store to the local exclude file of the checkout once, so git never tracks quotes or titles. Outside git there is no such file.
+function keepOutOfGit(root) {
+  const exclude = gitIn(root, ['rev-parse', '--git-path', 'info/exclude']);
+  if (exclude === null) return;
+  const file = resolve(root, exclude);
+  if (existsSync(file) && readFileSync(file, 'utf-8').split('\n').some((line) => line.trim() === STORE_EXCLUDE)) return;
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, `\n${STORE_EXCLUDE}\n`);
+}
+
+// The store folder of a working directory. Every caller reads or writes the store through this function, so the folder is kept out of git
+// on each access, including the first one.
+export function storeDir(cwd = process.cwd()) {
+  const root = rootOf(cwd);
+  keepOutOfGit(root);
+  return resolve(root, '.omc', 'owner-goals');
+}
 
 // Writes through a temporary file, so a reader never sees half of a file.
 export function writeAtomic(file, text) {

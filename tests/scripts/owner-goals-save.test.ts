@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { storeDir as storeDirOf } from '../../skills/owner-goals/scripts/lib/store.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const SAVE = join(REPO, 'skills', 'owner-goals', 'scripts', 'save-goals.mjs');
@@ -54,10 +55,17 @@ function writeGoals(name: string, goals: unknown): string {
   return file;
 }
 
-function runSave(args: string[], allowFailure = false): { status: number; stdout: string } {
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-c', 'protocol.file.allow=always', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], {
+    cwd,
+    encoding: 'utf-8',
+  });
+}
+
+function runSave(args: string[], allowFailure = false, cwd = project): { status: number; stdout: string } {
   try {
     const stdout = execFileSync(process.execPath, [SAVE, ...args], {
-      cwd: project,
+      cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -91,6 +99,73 @@ function readStore(): Store {
 function activeCount(store: Store): number {
   return [...store.focus_areas, ...store.asks, ...store.rules].filter((position) => position.status === 'active').length;
 }
+
+describe('owner-goals save-goals: store location', () => {
+  it('prints the project root and the store folder with no arguments, and writes nothing', () => {
+    const out = JSON.parse(runSave([]).stdout) as { root: string; store: string };
+
+    expect(out).toEqual({ root: realpathSync(project), store: join(realpathSync(project), '.omc', 'owner-goals') });
+    expect(existsSync(storeDir())).toBe(false);
+  });
+
+  it('keeps the store out of git in a checkout, with one exclude entry however often it is used', () => {
+    git(project, ['init', '-q']);
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+
+    runSave(['--goals', goals, '--prompts', prompts]);
+    runSave(['--goals', goals, '--prompts', prompts]);
+
+    expect(git(project, ['status', '--porcelain', '--untracked-files=all'])).toBe('');
+    const exclude = readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8');
+    expect(exclude.split('\n').filter((line) => line.trim() === '/.omc/owner-goals/')).toHaveLength(1);
+  });
+
+  it('shares one store between a worktree and its main checkout', () => {
+    git(project, ['init', '-q']);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = join(root, 'worktree');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+
+    runSave(['--goals', goals, '--prompts', prompts], false, worktree);
+
+    expect(existsSync(storeFile())).toBe(true);
+    expect(existsSync(join(worktree, '.omc'))).toBe(false);
+  });
+
+  it('finds the project of a removed worktree, so the store stays with the repository', () => {
+    git(project, ['init', '-q']);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = join(project, 'removed-worktree');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+    rmSync(worktree, { recursive: true, force: true });
+
+    expect(storeDirOf(worktree)).toBe(join(realpathSync(project), '.omc', 'owner-goals'));
+  });
+
+  it('stores a submodule in its own working tree, not inside the superproject git directory', () => {
+    const library = join(root, 'library');
+    mkdirSync(library);
+    git(library, ['init', '-q']);
+    git(library, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    git(project, ['init', '-q']);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    git(project, ['submodule', '-q', 'add', library, 'lib']);
+    const submodule = join(project, 'lib');
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+
+    runSave(['--goals', goals, '--prompts', prompts], false, submodule);
+
+    expect(existsSync(join(submodule, '.omc', 'owner-goals', 'owner-goals.json'))).toBe(true);
+  });
+
+  it('runs the Windows executable search hardening at the entry point', () => {
+    const source = readFileSync(SAVE, 'utf-8');
+
+    expect(source).toContain("import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';");
+    expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
+  });
+});
 
 describe('owner-goals save-goals: quote coverage', () => {
   it('keeps the covered positions, drops the uncovered quote and the position left without quotes, and stores the map', () => {

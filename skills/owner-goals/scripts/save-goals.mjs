@@ -3,13 +3,17 @@
 // is covered when the prompt of its minute (the `at` of the quote, the header of owner-prompts.md) contains it. Uncovered quotes are
 // dropped; a position left without its quotes is dropped; a write that would leave nothing is refused. An update that brings a new uncovered
 // quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
+// With no arguments it prints the project root and the store folder, and writes nothing.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, copyFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { normalizeText } from './lib/owner-prompts.mjs';
-import { readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
+import { readJsonIfExists, rootOf, storeDir, writeAtomic } from './lib/store.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const KINDS = ['focus_areas', 'asks', 'rules'];
 const MAXIMUM_QUOTE_CHARACTERS = 240;
@@ -145,6 +149,7 @@ function parseOptions(argv) {
 }
 
 export function main(argv, root = process.cwd()) {
+  if (argv.length === 0) return { root: rootOf(root), store: storeDir(root) };
   const values = parseOptions(argv);
   const store = storeDir(root);
   mkdirSync(store, { recursive: true });
