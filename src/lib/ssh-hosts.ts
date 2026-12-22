@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, statSync } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -30,6 +30,7 @@ const ADDRESS_MESSAGE =
 const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
+const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
@@ -255,4 +256,52 @@ export function loadSshHosts(): SshHost[] {
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
   return [...hosts.values()];
+}
+
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */
+export function onSshHostsChanged(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+/** Calls every listener. A listener that throws is reported and does not stop the others or the caller. */
+export function notifySshHostsChanged(): void {
+  for (const listener of changeListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error(`ssh host registry listener failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/**
+ * Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process
+ * alive. Returns the function that stops watching.
+ */
+export function watchSshHostFiles(): () => void {
+  const paths = [userSshHostsPath()];
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) paths.push(projectPath);
+  const watches = paths.map((path) => {
+    const listener = (curr: Stats, prev: Stats): void => {
+      if (
+        curr.mtimeMs !== prev.mtimeMs ||
+        curr.ctimeMs !== prev.ctimeMs ||
+        curr.ino !== prev.ino ||
+        curr.size !== prev.size
+      ) {
+        notifySshHostsChanged();
+      }
+    };
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, listener);
+    return { path, listener };
+  });
+  return () => {
+    for (const { path, listener } of watches) unwatchFile(path, listener);
+  };
 }
