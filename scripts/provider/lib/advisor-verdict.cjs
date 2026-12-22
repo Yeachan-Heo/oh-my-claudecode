@@ -2,7 +2,7 @@
 // Verdict, a three-state parser and a file:line citation validator for the advisor (provider-advisor.cjs).
 // Answer format of the advisor (input switch OMC_PROVIDER_ADVISOR_INPUT=1 with OMC_PROVIDER_ADVISOR_PROTOCOL):
 //   first non-empty line  TOKEN: <token>             (random token from the input; proof of reading; missing = a failed consultation, not advice)
-//   a line                VERDICT: <value>           (closed dictionary per profile)
+//   a line                VERDICT: <value>           (closed dictionary per profile; exactly one line)
 //   lines                 CONCERN 1: ... CONCERN n: ... (plan only, 1..5)
 //   lines                 SOURCE: <file>:<line>      (evidence; file relative to the worktree, line from the ranges shown in the input)
 //   lines                 ACCEPTANCE CRITERIA: ...   (plan only; the journal keeps only the number of characters, no text)
@@ -86,7 +86,9 @@ function parse(text, { protocol, token } = {}) {
   const mTok = /^TOKEN:\s*(\S+)\s*$/.exec(first);
   if (!mTok) return none(ANNOUNCEMENT_PATTERN.test(first) || raw.length < ANNOUNCEMENT_THRESHOLD ? 'announcement' : 'no-control-line');
   if (mTok[1] !== token) return none('wrong-token');
-  const verdictRow = lines.find((l) => /^VERDICT:/.test(l));
+  const verdictRows = lines.filter((l) => /^VERDICT:/.test(l));
+  if (verdictRows.length > 1) return none('multiple-verdicts');
+  const verdictRow = verdictRows[0];
   if (!verdictRow) return none(ADVISOR_STATUSES.NO_VERDICT);
   const verdict = verdictRow.slice('VERDICT:'.length).trim();
   const dictionary = VERDICTS[protocol] || [];
@@ -111,7 +113,7 @@ function parse(text, { protocol, token } = {}) {
     const i = lines.findIndex((l) => /^ACCEPTANCE CRITERIA:/.test(l));
     if (i >= 0) {
       const j = lines.findIndex((l, k) => k > i && /^SUMMARY:/.test(l));
-      criteria = lines.slice(i + 1, j < 0 ? lines.length : j).join('\n').trim() || null;
+      criteria = [lines[i].slice('ACCEPTANCE CRITERIA:'.length), ...lines.slice(i + 1, j < 0 ? lines.length : j)].join('\n').trim() || null;
     }
   }
   return { state: 'ok', reason: null, verdict, controlLine: true, concerns, citations, summary: summaryRow.slice('SUMMARY:'.length).trim(), criteria, text: raw };
@@ -160,7 +162,7 @@ function capAdvice(text, cap) {
 // no advice in the final profile; 0 = advice delivered (the advisory mode is always 0, fail-open). A STOP verdict in
 // the final gate has its own status `stop` (exit code 3: the gate failed, advice delivered); a STOP without a valid
 // SOURCE citation gets a warning (the item needs a STOP with citations). In the final profile an unknown state
-// (stale === null) counts as STALE (exit code 3): the fail-closed gate does not pass on unknown data.
+// (stale null or missing) counts as STALE (exit code 3): the fail-closed gate passes only with stale === false.
 // stale: true/false from the comparison of the diff hash and HEAD (advisor script), null = unknown state.
 function decide({ protocol, parsed, validation, stale }) {
   if (!parsed || parsed.state !== 'ok') {
@@ -174,7 +176,7 @@ function decide({ protocol, parsed, validation, stale }) {
   }
   if (protocol === 'final' && parsed.verdict === 'GO') {
     if (stale === true) return { status: ADVISOR_STATUSES.STALE, code: 3, advisory: false, warning: 'STATE: STALE, the files of the diff changed since the input; GO does not pass the final gate' };
-    if (stale === null) return { status: ADVISOR_STATUSES.STALE, code: 3, advisory: false, warning: 'STATE: the diff cannot be compared (git unavailable or no worktree); the final gate is fail-closed: not passed' };
+    if (stale !== false) return { status: ADVISOR_STATUSES.STALE, code: 3, advisory: false, warning: 'STATE: the diff cannot be compared (git unavailable or no worktree); the final gate is fail-closed: not passed' };
     if (validation.valid.length < 1 || validation.invalid.length > 0) return { status: ADVISOR_STATUSES.INVALID_CITATIONS, code: 3, advisory: false, warning: 'GATE: GO without a valid SOURCE citation or with an invalid citation does not pass the final gate' };
     return { status: ADVISOR_STATUSES.OK, code: 0, advisory: false, warning: null };
   }
