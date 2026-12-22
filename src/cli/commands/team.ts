@@ -863,12 +863,15 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // starts (team.roleRouting can send a worker to another CLI). The reservation is alive from its admission and is released when
   // the start fails or when the team is shut down (shutdownTeamV2).
   const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-  // Same state root as the shutdown (below) and the hook: a start from a subdirectory reserves at the repo root.
+  // The reservation lives in the pool of the repo root (the hook reads it there, as in the shutdown below), and it is keyed by the
+  // team's own state root: the directory the team state is written under. Another directory never releases it.
   const stateRoot = getOmcRoot(replanStateAnchor(cwd));
+  const launchStateRoot = getOmcRoot(cwd);
   const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
     teamName: launchTeamName,
+    teamStateRoot: launchStateRoot,
   });
   if (!spend.ok) throw new Error(spend.reason);
   for (const warning of spend.warnings) console.error(warning);
@@ -887,7 +890,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
     });
   } catch (error) {
-    await releaseTeamStartOf(stateRoot, launchTeamName);
+    await releaseTeamStartOf(stateRoot, { teamStateRoot: launchStateRoot, teamName: launchTeamName });
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
@@ -1028,7 +1031,8 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   if (!config) {
     // With the state gone, no shutdown is left to release the team's spend reservation.
     const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), teamName);
+    // The team state is not under this directory: only the reservation of the state root of this directory is released.
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: getOmcRoot(cwd), teamName });
     console.log(`No team state found for ${teamName}`);
     return;
   }

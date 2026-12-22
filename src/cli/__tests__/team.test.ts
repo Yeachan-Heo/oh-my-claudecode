@@ -77,7 +77,7 @@ describe('team cli', () => {
     for (const projectDir of projectDirs.splice(0)) rmSync(projectDir, { recursive: true, force: true });
   });
 
-  it('reserves a start from a subdirectory at the repo root and releases it from the root', async () => {
+  it('reserves a start from a subdirectory at the repo root and releases it only from that subdirectory', async () => {
     const { teamCommand } = await import('../commands/team.js');
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -103,9 +103,52 @@ describe('team cli', () => {
     expect(teamName).not.toBe('');
     expect(await reservedTokensAt(getOmcRoot(root))).toBeGreaterThan(0);
 
+    // The team state is under the subdirectory: a shutdown from the repo root does not reach the team, so its reservation stays.
     process.chdir(root);
     await teamCommand(['shutdown', teamName]);
+    expect(await reservedTokensAt(getOmcRoot(root))).toBeGreaterThan(0);
+
+    process.chdir(subdir);
+    await teamCommand(['shutdown', teamName]);
     expect(await reservedTokensAt(getOmcRoot(root))).toBe(0);
+  });
+
+  it('keeps apart the reservations of two teams of one name started in two directories', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const root = makeHomeProject('omc-team-spend-same-name-');
+    const appDir = join(root, 'packages', 'app');
+    const libDir = join(root, 'packages', 'lib');
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(libDir, { recursive: true });
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 1 },
+      startupFailures: [],
+    }));
+    previousCwd = process.cwd();
+
+    process.chdir(appDir);
+    await teamCommand(['1:claude', 'add a logging line']);
+    const oneTeam = await reservedTokensAt(getOmcRoot(root));
+    process.chdir(libDir);
+    await teamCommand(['1:claude', 'add a logging line']);
+    const teamNames = mocks.startTeamV2.mock.calls.map((call) => (call[0] as { teamName: string }).teamName);
+    expect(teamNames).toHaveLength(2);
+    expect(teamNames[1]).toBe(teamNames[0]);
+    expect(oneTeam).toBeGreaterThan(0);
+    expect(await reservedTokensAt(getOmcRoot(root))).toBe(oneTeam * 2);
+
+    process.chdir(appDir);
+    await teamCommand(['shutdown', teamNames[0]]);
+    expect(await reservedTokensAt(getOmcRoot(root))).toBe(oneTeam);
   });
 
   it('team shutdown handles nonexistent team gracefully and exits 0', async () => {

@@ -71,8 +71,8 @@ export interface TeamStartAdmission {
 
 interface SpendLaunchModule {
   spendStatusOf(options: { stateRoot: string; env?: NodeJS.ProcessEnv; nowMs?: number }): SpendCeilingStatus | null;
-  admitTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; agentTypes: string[]; teamName: string; nowMs?: number }): TeamStartAdmission;
-  releaseTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; teamName: string }): boolean;
+  admitTeamStart(options: { stateRoot: string; teamStateRoot: string; env?: NodeJS.ProcessEnv; agentTypes: string[]; teamName: string; nowMs?: number }): TeamStartAdmission;
+  releaseTeamStart(options: { stateRoot: string; teamStateRoot: string; env?: NodeJS.ProcessEnv; teamName: string }): boolean;
 }
 
 interface BudgetPlanModule {
@@ -137,12 +137,18 @@ export async function spendCeilingStatusOf(stateRoot: string, nowMs?: number): P
   return (await spendLaunch()).spendStatusOf({ stateRoot, env: process.env, nowMs });
 }
 
-/** Admits a team start against the spend ceiling (its workers reserve launch bounds in the agent pool). */
-export async function admitTeamStartOf(stateRoot: string, input: { agentTypes: string[]; teamName: string }): Promise<TeamStartAdmission> {
+/**
+ * Admits a team start against the spend ceiling (its workers reserve launch bounds in the agent pool under stateRoot). The
+ * reservation belongs to the team's own state root (teamStateRoot), so the same team name elsewhere does not share it.
+ */
+export async function admitTeamStartOf(
+  stateRoot: string,
+  input: { agentTypes: string[]; teamName: string; teamStateRoot: string },
+): Promise<TeamStartAdmission> {
   return (await spendLaunch()).admitTeamStart({ stateRoot, env: process.env, ...input });
 }
 
-/** Releases a team's reservation at its shutdown, or when its start failed. */
-export async function releaseTeamStartOf(stateRoot: string, teamName: string): Promise<void> {
-  (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, teamName });
+/** Releases a team's reservation at its shutdown, or when its start failed. Only the reservation of teamStateRoot is released. */
+export async function releaseTeamStartOf(stateRoot: string, input: { teamStateRoot: string; teamName: string }): Promise<void> {
+  (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, ...input });
 }

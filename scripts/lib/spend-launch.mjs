@@ -20,9 +20,13 @@ const MEASURED_AGENT_TYPES = new Set(['claude']);
 
 const refusal = (code, reason) => ({ ok: false, code, reason });
 
-/** Pool token of the reservation of one team: the same token admits, commits and releases it. */
-export function teamSpendToken(teamName) {
-  return `team:${teamName}`;
+/**
+ * Pool token of the reservation of one team: the same token admits, commits and releases it. It names the state root of the
+ * team (getOmcRoot of the directory it was started from), so a team of the same name in another state root holds its own
+ * reservation, and a release from another directory does not touch it.
+ */
+export function teamSpendToken(teamStateRoot, teamName) {
+  return `team:${JSON.stringify([teamStateRoot, teamName])}`;
 }
 
 function reservedTokensOf(pool, unit) {
@@ -37,7 +41,7 @@ function reservedTokensOf(pool, unit) {
  * Returns {ok: true, warnings}, or {ok: false, code, reason}. The reservation is alive from here on: release it with
  * releaseTeamStart when the start fails, and at the team's shutdown (shutdownTeamV2).
  */
-export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamName = 'team', nowMs = Date.now() }) {
+export function admitTeamStart({ stateRoot, teamStateRoot, env = process.env, agentTypes, teamName = 'team', nowMs = Date.now() }) {
   const invalid = invalidCeilingsOf(env);
   if (invalid.length > 0 && spendMode(env) === 'hard') {
     return refusal('spend_ceiling_invalid', spendReason('spend_ceiling_invalid', { name: invalid[0] }));
@@ -52,7 +56,7 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
   }
   const workers = agentTypes.length;
   const measured = measureSpend({ stateRoot, policy, env, nowMs });
-  const token = teamSpendToken(teamName);
+  const token = teamSpendToken(teamStateRoot, teamName);
   const dir = poolDir(env, join(stateRoot, 'state'));
   let result;
   try {
@@ -80,7 +84,7 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
   // Alive at once: a pending reservation expires after 2 minutes, and a start can run longer. A commit that cannot be made
   // refuses the start, since the team would run without its bound.
   if (!commitAgent(dir, token, nowMs, { agentType: 'team', label: teamName, agentId: token })) {
-    releaseTeamStart({ stateRoot, env, teamName });
+    releaseTeamStart({ stateRoot, teamStateRoot, env, teamName });
     return refusal('spend_pool_lock_busy', spendReason('spend_pool_lock_busy'));
   }
   const warnings = [...invalidWarnings];
@@ -90,9 +94,9 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
 }
 
 /** Releases the reservation of a team at its shutdown, or when its start failed. False when there is none. */
-export function releaseTeamStart({ stateRoot, env = process.env, teamName }) {
+export function releaseTeamStart({ stateRoot, teamStateRoot, env = process.env, teamName }) {
   try {
-    return releaseAgentByToolUseId(poolDir(env, join(stateRoot, 'state')), teamSpendToken(teamName));
+    return releaseAgentByToolUseId(poolDir(env, join(stateRoot, 'state')), teamSpendToken(teamStateRoot, teamName));
   } catch {
     return false;
   }

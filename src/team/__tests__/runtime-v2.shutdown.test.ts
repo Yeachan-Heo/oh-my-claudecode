@@ -321,10 +321,72 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
 
     async function reserveTeamSpend(teamName: string): Promise<void> {
       const { admitTeamStartOf } = await import('../../features/usage-ledger/index.js');
-      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName });
+      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: getOmcRoot(repoDir) });
       expect(admission.ok).toBe(true);
       expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
     }
+
+    /** Admits a start of a team whose state lives under teamCwd; the reservation is held in the pool of repoDir. */
+    async function admitTeamSpendOf(teamName: string, teamCwd: string): Promise<void> {
+      const { admitTeamStartOf } = await import('../../features/usage-ledger/index.js');
+      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: getOmcRoot(teamCwd) });
+      expect(admission.ok).toBe(true);
+    }
+
+    /** A team whose state lives under teamCwd, with the config a cleaned shutdown needs. */
+    async function createTeamFixtureAt(teamName: string, teamCwd: string): Promise<void> {
+      await reserveFixtureInstance(teamName, teamCwd);
+      const teamRoot = fixtureTeamRoot(teamCwd, teamName);
+      mkdirSync(teamRoot, { recursive: true });
+      writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+        name: teamName,
+        instance_id: TEAM_INSTANCE_ID,
+        tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+        task: 'demo',
+        agent_type: 'claude',
+        worker_launch_mode: 'interactive',
+        worker_count: 0,
+        max_workers: 20,
+        workers: [],
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        leader_pane_id: null,
+        hud_pane_id: null,
+        resize_hook_name: null,
+        resize_hook_target: null,
+        next_task_id: 1,
+      }, null, 2), 'utf-8');
+    }
+
+    it('releases the reservation of a team started from a subdirectory when that subdirectory shuts it down', async () => {
+      const subdir = join(repoDir, 'packages', 'app');
+      mkdirSync(subdir, { recursive: true });
+      await createTeamFixtureAt('shutdown-spend-subdir', subdir);
+      await admitTeamSpendOf('shutdown-spend-subdir', subdir);
+      expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
+
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      await expect(shutdownTeamV2('shutdown-spend-subdir', subdir, { timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+
+      expect(reservedTeamSpendFiles(repoDir)).toEqual([]);
+    });
+
+    it('keeps apart the reservations of two teams of one name in two state roots', async () => {
+      const appDir = join(repoDir, 'packages', 'app');
+      const libDir = join(repoDir, 'packages', 'lib');
+      mkdirSync(appDir, { recursive: true });
+      mkdirSync(libDir, { recursive: true });
+      await createTeamFixtureAt('shutdown-spend-same-name', appDir);
+      await createTeamFixtureAt('shutdown-spend-same-name', libDir);
+      await admitTeamSpendOf('shutdown-spend-same-name', appDir);
+      await admitTeamSpendOf('shutdown-spend-same-name', libDir);
+      expect(reservedTeamSpendFiles(repoDir)).toHaveLength(2);
+
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      await expect(shutdownTeamV2('shutdown-spend-same-name', appDir, { timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+
+      expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
+    });
 
     it('releases the team spend reservation when shutdown cleans the team', async () => {
       const teamName = 'shutdown-spend-cleaned';
