@@ -24,6 +24,12 @@ describe('streamdeck-cmux skill', () => {
     expect(invariants).not.toMatch(/^12\. /m);
   });
 
+  it('describes shift+tab as the permission mode switch and never as a thinking control', () => {
+    expect(SKILL).not.toContain('Think level');
+    expect(SKILL).toMatch(/shift\+tab[^\n]*permission mode/);
+    expect(SKILL).toMatch(/shift\+tab[^\n]*only when the operator asks/);
+  });
+
   it('drives the panel through omc deck status and omc deck reply, not an SDK socket', () => {
     expect(SKILL).toContain('omc deck status');
     expect(SKILL).toContain('omc deck reply');
@@ -44,6 +50,11 @@ describe('streamdeck-cmux skill', () => {
   it('names the reachable field and the operator reply rule', () => {
     expect(SKILL).toContain('reachable');
     expect(SKILL).toContain('shift+tab');
+  });
+
+  it('records the cmux key names the panel sends as not verified on a live cmux', () => {
+    expect(DOC).toContain('https://cmux.com/docs/api');
+    expect(DOC).toContain('not verified on a live cmux');
   });
 
   it('points at docs/STREAMDECK.md for the scope, the reply checks and the probe result', () => {

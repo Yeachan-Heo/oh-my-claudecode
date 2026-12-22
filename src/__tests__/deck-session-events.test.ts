@@ -171,6 +171,31 @@ describe('session-events deck entry (cleanup in the existing hooks)', () => {
     expect(existsSync(entryPath())).toBe(true);
   });
 
+  it('a finished Bash call with other input keeps a pending Bash permission that has no tool_use_id', () => {
+    enableDeck(true);
+    runHook('session-events.mjs', ['deck'], permissionPayload, cmuxEnv);
+    expect(JSON.parse(readFileSync(entryPath(), 'utf8')).tool_input_digest).toEqual(expect.any(String));
+    runHook('post-tool-verifier.mjs', [], {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'ls' },
+      tool_response: { stdout: 'a', stderr: '', interrupted: false, isImage: false },
+    });
+    expect(JSON.parse(readFileSync(entryPath(), 'utf8')).tool_name).toBe('Bash');
+  });
+
+  it('the finished Bash call with the input of the pending permission removes it when neither side has a tool_use_id', () => {
+    enableDeck(true);
+    runHook('session-events.mjs', ['deck'], permissionPayload, cmuxEnv);
+    runHook('post-tool-verifier.mjs', [], {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm publish' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
   it('PostToolUseFailure removes the entry of the failed tool', () => {
     enableDeck(true);
     writeEntry('permission', { tool_name: 'Bash', tool_use_id: 'toolu_3' });

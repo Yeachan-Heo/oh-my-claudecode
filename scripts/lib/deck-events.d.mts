@@ -14,6 +14,8 @@ export interface DeckEntry {
   cmux: Record<string, string>;
   host_pid: number;
   created_at: string;
+  tool_input_digest?: string | null;
+  answered_at?: string;
 }
 
 /** deck.enabled in .omc-config.json; off when unset or unreadable. */
@@ -40,6 +42,7 @@ export function writeDeckEntry(input: {
   kind: DeckKind;
   toolName?: string | null;
   toolUseId?: string | null;
+  toolInput?: unknown;
   question?: string | null;
   env?: NodeJS.ProcessEnv;
 }): DeckEntry | null;
@@ -48,7 +51,10 @@ export function writeDeckEntry(input: {
  * Removes the entry of a session. Without `tool` it always removes it; with `tool` only when that finished tool run
  * answers the entry. True when a file was removed.
  */
-export function clearDeckEntry(sessionId: string, tool?: { toolUseId?: string | null; toolName?: string | null } | null): boolean;
+export function clearDeckEntry(
+  sessionId: string,
+  tool?: { toolUseId?: string | null; toolName?: string | null; toolInput?: unknown } | null,
+): boolean;
 
 export interface DeckClaim {
   path: string;
@@ -59,8 +65,10 @@ export interface DeckClaim {
 export function claimDeckEntry(sessionId: string): DeckClaim | null;
 export function releaseDeckEntry(claim: DeckClaim): void;
 export function consumeDeckEntry(claim: DeckClaim): void;
+/** Marks a claimed question as answered and puts it back; the next reply refuses it while the host still waits. */
+export function answerDeckEntry(claim: DeckClaim): void;
 
 /** The pending action a hook event names, or null for any other event. */
 export function deckEventForHook(
   data: Record<string, unknown> | null | undefined,
-): { kind: 'permission' | 'idle'; toolName: string | null; toolUseId: string | null } | null;
+): { kind: 'permission' | 'idle'; toolName: string | null; toolUseId: string | null; toolInput: unknown } | null;

@@ -423,7 +423,7 @@ async function main() {
     const data = JSON.parse(input);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
-    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null });
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
     await runAgentPool(data);
 

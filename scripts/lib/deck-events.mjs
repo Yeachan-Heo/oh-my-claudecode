@@ -10,7 +10,7 @@
  * entry goes through the secret mask (maskSecrets). The host PID comes from resolveHostPid.
  */
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -69,7 +69,9 @@ export function isDeckEntry(value) {
     typeof value.session_id === 'string' &&
     typeof value.created_at === 'string' &&
     (value.tool_name === null || value.tool_name === undefined || typeof value.tool_name === 'string') &&
-    (value.question === null || value.question === undefined || typeof value.question === 'string')
+    (value.question === null || value.question === undefined || typeof value.question === 'string') &&
+    (value.tool_input_digest === null || value.tool_input_digest === undefined || typeof value.tool_input_digest === 'string') &&
+    (value.answered_at === undefined || typeof value.answered_at === 'string')
   );
 }
 
@@ -79,10 +81,33 @@ export function deckMatchText(text) {
 }
 
 /**
- * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off or
- * the session id is not safe. `toolUseId` is the id of the tool call that waits, when the host passes one.
+ * Digest of a tool input with its keys sorted, so one call gives the same digest in its PermissionRequest and in its PostToolUse.
+ * Only the digest is stored: the input itself can hold secrets. Null when there is no input.
  */
-export function writeDeckEntry({ sessionId, kind, toolName = null, toolUseId = null, question = null, env = process.env }) {
+function deckInputDigest(toolInput) {
+  if (toolInput === undefined || toolInput === null) return null;
+  const stable = JSON.stringify(toolInput, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+      : value,
+  );
+  return createHash('sha256').update(String(stable)).digest('hex');
+}
+
+/**
+ * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off or
+ * the session id is not safe. `toolUseId` is the id of the tool call that waits, when the host passes one. `toolInput` is
+ * the input of that call: only its digest is kept.
+ */
+export function writeDeckEntry({
+  sessionId,
+  kind,
+  toolName = null,
+  toolUseId = null,
+  toolInput = null,
+  question = null,
+  env = process.env,
+}) {
   if (!deckEnabled()) return null;
   const path = deckEntryPath(sessionId);
   if (!path || !DECK_KINDS.includes(kind)) return null;
@@ -92,6 +117,7 @@ export function writeDeckEntry({ sessionId, kind, toolName = null, toolUseId = n
     session_id: sessionId,
     tool_name: toolName,
     tool_use_id: typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : null,
+    tool_input_digest: deckInputDigest(toolInput),
     question: typeof question === 'string' && question !== '' ? maskSecrets(question).slice(0, QUESTION_MAX_CHARS) : null,
     cmux: cmuxVariables(env),
     host_pid: resolveHostPid(env),
@@ -104,18 +130,20 @@ export function writeDeckEntry({ sessionId, kind, toolName = null, toolUseId = n
 }
 
 /**
- * Whether a finished tool run answers the pending action of an entry. A tool_use_id decides when both sides carry one;
- * otherwise the tool name does. An idle entry is answered by no tool run.
+ * Whether a finished tool run answers the pending action of an entry. A tool_use_id decides when both sides carry one.
+ * Otherwise the tool name must match, and when the entry holds a digest of its tool input, the input must match too: a
+ * parallel call of the same tool with other input leaves the entry in place. An idle entry is answered by no tool run.
  */
 function toolAnswersEntry(entry, tool) {
   if (entry.kind === 'idle') return false;
   if (tool.toolUseId && entry.tool_use_id) return tool.toolUseId === entry.tool_use_id;
-  return Boolean(tool.toolName) && tool.toolName === entry.tool_name;
+  if (!tool.toolName || tool.toolName !== entry.tool_name) return false;
+  return !entry.tool_input_digest || tool.toolInputDigest === entry.tool_input_digest;
 }
 
 /**
  * Removes the entry of a session. Without `tool` (a turn-level event: prompt submitted, turn ended, session ended) it always
- * removes the entry. With `tool` ({ toolUseId, toolName } of a finished tool run) it removes the entry only when that run
+ * removes the entry. With `tool` ({ toolUseId, toolName, toolInput } of a finished tool run) it removes the entry only when that run
  * answers it, so a parallel tool call cannot clear another pending prompt. Returns true when a file was removed. Never throws.
  */
 export function clearDeckEntry(sessionId, tool = null) {
@@ -124,7 +152,12 @@ export function clearDeckEntry(sessionId, tool = null) {
     if (!path || !existsSync(path)) return false;
     if (tool) {
       const entry = JSON.parse(readFileSync(path, 'utf8'));
-      if (!toolAnswersEntry(entry, tool)) return false;
+      const answered = toolAnswersEntry(entry, {
+        toolUseId: tool.toolUseId,
+        toolName: tool.toolName,
+        toolInputDigest: deckInputDigest(tool.toolInput),
+      });
+      if (!answered) return false;
     }
     unlinkSync(path);
     return true;
@@ -165,6 +198,21 @@ export function releaseDeckEntry(claim) {
   consumeDeckEntry(claim);
 }
 
+/**
+ * Marks a claimed question as answered by a key and puts it back. The next reply refuses it while the host still waits, and
+ * the hooks remove it when the call ends. When the mark cannot be written the claim is removed, so no second key follows.
+ */
+export function answerDeckEntry(claim) {
+  try {
+    atomicWriteFileSync(claim.claimPath, `${JSON.stringify({ ...claim.entry, answered_at: new Date().toISOString() }, null, 2)}\n`);
+    chmodSync(claim.claimPath, 0o600);
+  } catch {
+    consumeDeckEntry(claim);
+    return;
+  }
+  releaseDeckEntry(claim);
+}
+
 /** Removes a claimed entry: its action was answered, or the host shows it is no longer waiting. */
 export function consumeDeckEntry(claim) {
   try {
@@ -182,10 +230,11 @@ export function deckEventForHook(data) {
       kind: 'permission',
       toolName: typeof data.tool_name === 'string' ? data.tool_name : null,
       toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : null,
+      toolInput: data.tool_input ?? null,
     };
   }
   if (data?.hook_event_name === 'Notification' && (data.notification_type === undefined || data.notification_type === 'idle_prompt')) {
-    return { kind: 'idle', toolName: null, toolUseId: null };
+    return { kind: 'idle', toolName: null, toolUseId: null, toolInput: null };
   }
   return null;
 }

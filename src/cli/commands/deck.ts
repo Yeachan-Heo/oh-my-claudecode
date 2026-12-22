@@ -5,6 +5,7 @@
 
 import { existsSync, readdirSync } from 'node:fs';
 import {
+  answerDeckEntry,
   claimDeckEntry,
   clearDeckEntry,
   consumeDeckEntry,
@@ -174,8 +175,8 @@ function errorText(error: unknown): string {
 
 interface ReplyOutcome {
   result: DeckReplyResult;
-  /** True when the claimed entry is answered or stale and is removed. Otherwise it goes back to its file. */
-  removeEntry: boolean;
+  /** 'remove': the entry is answered or stale and goes. 'answered': a question got its key and stays, marked. 'keep': it goes back to its file. */
+  finish: 'keep' | 'remove' | 'answered';
 }
 
 /** The five checks and the send, for an entry this reply has claimed. */
@@ -185,7 +186,7 @@ async function checkAndSend(
   options: { id: string; key: string },
   env: NodeJS.ProcessEnv,
 ): Promise<ReplyOutcome> {
-  const kept = (message: string): ReplyOutcome => ({ result: { exitCode: EXIT_REFUSED, message }, removeEntry: false });
+  const kept = (message: string): ReplyOutcome => ({ result: { exitCode: EXIT_REFUSED, message }, finish: 'keep' });
 
   // 1. The id names the action the operator saw.
   if (entry.id !== options.id) return kept(`the pending action of ${session} has another id; read deck status again`);
@@ -207,35 +208,42 @@ async function checkAndSend(
   if (hostState === 'stale') {
     return {
       result: { exitCode: EXIT_REFUSED, message: `the host does not show session ${session} waiting for ${entry.kind}: the entry was removed` },
-      removeEntry: true,
+      finish: 'remove',
     };
   }
   if (hostState === 'mismatch') {
     return kept(`the host of session ${session} waits for something other than ${entry.kind}: nothing was sent`);
   }
 
+  // A question that already got its key waits for the host to move on: a second key would answer the next question.
+  if (entry.answered_at) return kept(`a key was already sent for the question of session ${session}: nothing was sent`);
+
   // 5. The screen of the surface shows this session's action.
   let screen: string;
   try {
     screen = await cmuxCaptureSurface(surface, workspace);
   } catch (error) {
-    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, removeEntry: false };
-    return { result: { exitCode: EXIT_ERROR, message: `cmux read-screen failed: ${errorText(error)}` }, removeEntry: false };
+    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, finish: 'keep' };
+    return { result: { exitCode: EXIT_ERROR, message: `cmux read-screen failed: ${errorText(error)}` }, finish: 'keep' };
   }
   if (!screenShowsAction(entry, screen)) return kept('the surface does not show this pending action: nothing was sent');
 
   try {
     await cmuxSendSurfaceKey(surface, options.key, workspace);
   } catch (error) {
-    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, removeEntry: false };
-    return { result: { exitCode: EXIT_ERROR, message: `cmux send-key failed: ${errorText(error)}` }, removeEntry: false };
+    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, finish: 'keep' };
+    return { result: { exitCode: EXIT_ERROR, message: `cmux send-key failed: ${errorText(error)}` }, finish: 'keep' };
   }
-  return { result: { exitCode: 0, message: `sent ${options.key} to session ${session}` }, removeEntry: true };
+  return {
+    result: { exitCode: 0, message: `sent ${options.key} to session ${session}` },
+    finish: entry.kind === 'question' ? 'answered' : 'remove',
+  };
 }
 
 /**
  * Sends one key to the cmux surface of a pending action, after five checks. Every refusal is exit code 2 and sends no key.
- * A refusal at check 4 for a stale entry removes the entry. A successful send removes the entry it answered. A missing
+ * A refusal at check 4 for a stale entry removes the entry. A successful send removes the entry it answered, except a
+ * question, which is marked answered. A coordinator session is refused before the checks. A missing
  * cmux binary is exit code 1. The entry is claimed before the checks, so a reply that runs at the same time finds no entry
  * and sends nothing; every other outcome returns the entry to its file.
  */
@@ -261,8 +269,18 @@ export async function deckReply(
     return { exitCode: EXIT_REFUSED, message: `no pending action for session ${session}` };
   }
 
+  const coordinator = coordinatorActionFor(claim.entry, safeRegistry());
+  if (coordinator !== null) {
+    releaseDeckEntry(claim);
+    return {
+      exitCode: EXIT_REFUSED,
+      message: `session ${session} is a coordinator session: answer it with ${coordinator} of the coordinator, not omc deck reply: nothing was sent`,
+    };
+  }
+
   const outcome = await checkAndSend(session, claim.entry, options, env);
-  if (outcome.removeEntry) consumeDeckEntry(claim);
+  if (outcome.finish === 'remove') consumeDeckEntry(claim);
+  else if (outcome.finish === 'answered') answerDeckEntry(claim);
   else releaseDeckEntry(claim);
   return outcome.result;
 }

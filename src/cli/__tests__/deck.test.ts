@@ -301,6 +301,38 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toHaveLength(1);
   });
 
+  it('keeps a question entry marked answered after a key, and refuses a second key while the host still waits', async () => {
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Which branch?\n  1. main';
+    expect((await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv())).exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(entryFile(), 'utf8')).answered_at).toEqual(expect.any(String));
+    const second = await deckReply(SESSION, { id: 'evt-42', key: '2' }, replyEnv());
+    expect(second.exitCode).toBe(2);
+    expect(sendCalls()).toHaveLength(1);
+    expect(existsSync(entryFile())).toBe(true);
+  });
+
+  it('removes an answered question entry when the host has moved on to busy', async () => {
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?', answered_at: '2026-12-22T10:00:00.000Z' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'busy' }]);
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '2' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(sendCalls()).toEqual([]);
+    expect(existsSync(entryFile())).toBe(false);
+  });
+
+  it('refuses a permission of a registered coordinator session with exit 2, no cmux call and the entry kept', async () => {
+    mkdirSync(join(root, 'omc', 'state', 'coordinator'), { recursive: true });
+    writeFileSync(join(root, 'omc', 'state', 'coordinator', 'sessions.json'), JSON.stringify({ version: 1, sessions: [{ key: 'k1', sessionId: SESSION }] }));
+    writeEntry();
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(result.message).toContain('coordinator session');
+    expect(cmuxCalls()).toEqual([]);
+    expect(existsSync(entryFile())).toBe(true);
+  });
+
   it('refuses an unknown key with exit 2 and no cmux call', async () => {
     writeEntry();
     const result = await deckReply(SESSION, { id: 'evt-42', key: 'ctrl+c' }, replyEnv());
