@@ -468,7 +468,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         else console.log(result.done ? 'ultragoal: all goals complete' : 'ultragoal: no pending goals (use --retry-failed to retry failed goals)');
         return;
       }
-      const instruction = buildClaudeGoalInstruction(result.goal, result.plan, replanHintsBlock(cwd));
+      const instruction = buildClaudeGoalInstruction(result.goal, result.plan, replanHintsBlock(cwd, planId));
       if (json) printJson({ ok: true, resumed: result.resumed, goal: result.goal, instruction });
       else console.log(instruction);
       return;

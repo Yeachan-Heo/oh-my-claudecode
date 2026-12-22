@@ -1,3 +1,5 @@
+import { getOmcRoot } from '../lib/worktree-paths.js';
+import { resolveActivePlanId } from '../ultragoal/artifacts.js';
 import {
   addReplanHint,
   editReplanHint,
@@ -10,13 +12,14 @@ import {
 import { replanThresholds } from '../features/replan-hints/config.js';
 
 export const HINT_HELP = `Usage: omc hint <add|list|retire|edit> [options]
-  omc hint add --kind prefer|avoid --summary <text> --source-ref <ref> [--source-ref <ref> ...] [--strength low|medium|high] [--topic <text>] [--expires-after-days <n>] [--json]
+  omc hint add --kind prefer|avoid --summary <text> --source-ref <ref> [--source-ref <ref> ...] [--strength low|medium|high] [--expires-after-days <n>] [--json]
   omc hint list [--json]
-  omc hint edit <id> [--summary <text>] [--strength low|medium|high] [--topic <text>] [--expires-after-days <n>] [--json]
+  omc hint edit <id> [--summary <text>] [--strength low|medium|high] [--expires-after-days <n>] [--json]
   omc hint retire <id>
 
-A hint reorders replanning candidates; it never overrides a gate, claim, or scope. Hints derived from human_reward
+A hint is advisory: it never overrides a gate, claim, or scope. Hints derived from human_reward
 rows (omc ultragoal reward apply) are read-only: retire one and add a manual hint to change it.
+Derived hints come from the plan that omc ultragoal uses by default, or from the legacy ledger when there is no plan.
 OMC_REPLAN_HINTS=1 adds up to three active hints to ralplan starts and ultragoal handoffs.
 `;
 
@@ -62,13 +65,14 @@ export async function hintCommand(args: string[], cwd: string = process.cwd()): 
     return;
   }
 
+  const omcRoot = getOmcRoot(cwd);
+
   if (command === 'add') {
     const expires = readValue(rest, '--expires-after-days');
-    const hint = addReplanHint(cwd, {
+    const hint = addReplanHint(omcRoot, {
       hint_kind: readValue(rest, '--kind') ?? '',
       summary: readValue(rest, '--summary') ?? '',
       strength: readValue(rest, '--strength'),
-      topic: readValue(rest, '--topic'),
       source_refs: readRepeated(rest, '--source-ref'),
       expires_after_days: expires === undefined ? undefined : Number(expires),
     }, now);
@@ -78,7 +82,8 @@ export async function hintCommand(args: string[], cwd: string = process.cwd()): 
   }
 
   if (command === 'list') {
-    const hints = listReplanHints(cwd, { now, thresholds });
+    const planId = await resolveActivePlanId(cwd);
+    const hints = listReplanHints(omcRoot, { now, thresholds, planId });
     if (json) printJson(hints);
     else if (hints.length === 0) console.log('no active replan hints');
     else for (const hint of hints) console.log(printHint(hint));
@@ -88,21 +93,20 @@ export async function hintCommand(args: string[], cwd: string = process.cwd()): 
   if (command === 'retire' || command === 'edit') {
     const id = rest[0];
     if (!id || id.startsWith('--')) throw new ReplanHintError('invalid_input', `Missing hint id for omc hint ${command}.`);
+    const planId = await resolveActivePlanId(cwd);
     if (command === 'retire') {
-      retireReplanHint(cwd, id, { now, thresholds });
+      retireReplanHint(omcRoot, id, { now, thresholds, planId });
       console.log(`hint retired: ${id}`);
       return;
     }
     const patch: ReplanHintPatch = {};
     const summary = readValue(rest, '--summary');
     const strength = readValue(rest, '--strength');
-    const topic = readValue(rest, '--topic');
     const expires = readValue(rest, '--expires-after-days');
     if (summary !== undefined) patch.summary = summary;
     if (strength !== undefined) patch.strength = strength;
-    if (topic !== undefined) patch.topic = topic;
     if (expires !== undefined) patch.expires_after_days = Number(expires);
-    const hint = editReplanHint(cwd, id, patch, { now, thresholds });
+    const hint = editReplanHint(omcRoot, id, patch, { now, thresholds, planId });
     if (json) printJson(hint);
     else console.log(`hint edited: ${printHint(hint)}`);
     return;

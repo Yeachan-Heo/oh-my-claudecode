@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { addReplanHint } from '../../scripts/lib/replan-hints.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -50,11 +51,10 @@ function repoWithHint(): string {
   const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-repo-'));
   execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
   // The hook reads hints at the current time, so the hint is created now, not at a fixed date.
-  addReplanHint(cwd, {
+  addReplanHint(getOmcRoot(cwd), {
     hint_kind: 'prefer',
     summary: 'Prefer bounded work that produces validated outcome evidence.',
     strength: 'medium',
-    topic: 'outcome evidence',
     source_refs: ['decision:abc123'],
   });
   return cwd;
@@ -102,19 +102,17 @@ describe('keyword-detector replan hints', () => {
     try {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
       for (let i = 0; i < 20; i += 1) {
-        addReplanHint(cwd, {
+        addReplanHint(getOmcRoot(cwd), {
           hint_kind: 'prefer',
           summary: `Filler hint ${String(i).padStart(2, '0')} `.padEnd(200, 'x'),
           strength: 'low',
-          topic: 'outcome evidence',
           source_refs: [`decision:filler-${i}`],
         });
       }
-      addReplanHint(cwd, {
+      addReplanHint(getOmcRoot(cwd), {
         hint_kind: 'prefer',
         summary: 'Strongest hint: keep the evidence bounded.',
         strength: 'high',
-        topic: 'outcome evidence',
         source_refs: ['decision:strongest'],
       });
 
@@ -132,8 +130,9 @@ describe('keyword-detector replan hints', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-bad-store-'));
     try {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
-      mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
-      writeFileSync(join(cwd, '.omc', 'state', 'replan-hints.json'), '{"hints": [');
+      const omcRoot = getOmcRoot(cwd);
+      mkdirSync(join(omcRoot, 'state'), { recursive: true });
+      writeFileSync(join(omcRoot, 'state', 'replan-hints.json'), '{"hints": [');
 
       const context = runDetector('/ralplan zaplanuj X', cwd, { OMC_REPLAN_HINTS: '1' });
 

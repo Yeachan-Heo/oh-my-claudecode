@@ -130,13 +130,13 @@ describe('omc dream dry-run', () => {
     expect(preview.proposals.filter((proposal) => proposal.classification === 'dreaming_refactor_warning')).toEqual([]);
   });
 
-  it('reports a memory consolidation when the same blocker text is in two goal_blocked rows', () => {
+  it('reports a memory consolidation when the same blocker text is in two goal_user_blocked rows', () => {
     mkdirSync(join(omcDir(), 'ultragoal'), { recursive: true });
     writeFileSync(
       join(omcDir(), 'ultragoal', 'ledger.jsonl'),
       [
-        { event: 'goal_blocked', goalId: 'g1', evidence: 'waiting for the  API key' },
-        { event: 'goal_blocked', goalId: 'g2', evidence: 'waiting for the API key' },
+        { event: 'goal_user_blocked', goalId: 'g1', status: 'in_progress', evidence: 'waiting for the  API key' },
+        { event: 'goal_user_blocked', goalId: 'g2', status: 'in_progress', evidence: 'waiting for the API key' },
         { event: 'goal_completed', goalId: 'g3', evidence: 'waiting for the API key' },
       ]
         .map((row) => JSON.stringify(row))
@@ -147,7 +147,7 @@ describe('omc dream dry-run', () => {
 
     expect(consolidation).toHaveLength(1);
     expect(consolidation[0].text).toContain('waiting for the API key');
-    expect(consolidation[0].evidence).toContain('2 goal_blocked rows');
+    expect(consolidation[0].evidence).toContain('2 blocker rows');
   });
 
   it('does not report a single goal_blocked row as consolidation', () => {
@@ -277,6 +277,19 @@ describe('omc dream submit, promote, reject and defer', () => {
     expect(listWishes(getOmcRoot(repo)).find((record) => record.wish_key === `dream:${id}`)?.status).toBe('dropped');
 
     expect(dreamDecisionCommand('promote', id, { cwd: repo, env: DREAM_AND_WISHES }).code).toBe(1);
+  });
+
+  it('tells the truth when a rejected proposal is submitted again', () => {
+    fourCommitsOnOneFile();
+    const id = refactorId();
+    expect(dreamDecisionCommand('submit', id, { cwd: repo, env: DREAM_AND_WISHES }).code).toBe(0);
+    expect(dreamDecisionCommand('reject', id, { cwd: repo, env: DREAM_AND_WISHES }).code).toBe(0);
+
+    const again = dreamDecisionCommand('submit', id, { cwd: repo, env: DREAM_AND_WISHES });
+
+    expect(again.code).toBe(1);
+    expect(again.stdout).toContain('dropped');
+    expect(listWishes(getOmcRoot(repo)).find((record) => record.wish_key === `dream:${id}`)?.status).toBe('dropped');
   });
 });
 

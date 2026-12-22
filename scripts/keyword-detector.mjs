@@ -204,14 +204,16 @@ function isExplicitRalplanSlashInvocation(prompt) {
 }
 
 // The [REPLAN HINTS] block for a ralplan start, followed by a blank line; empty unless OMC_REPLAN_HINTS=1 and a hint is active.
-function replanHintsBlockFor(directory) {
+function replanHintsBlockFor(omcRoot) {
   if (process.env.OMC_REPLAN_HINTS !== '1') return '';
   try {
     const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
-    const block = replanHintsContext(directory, thresholds);
+    // The hook has no plan id, so the hints come from the legacy decisions file.
+    const block = replanHintsContext(omcRoot, thresholds);
     return block ? `${block}\n\n` : '';
-  } catch {
+  } catch (error) {
     // The block is advisory: an unreadable hint store adds nothing and never stops the start.
+    process.stderr.write(`[OMC] replan hints skipped: ${error.message}\n`);
     return '';
   }
 }
@@ -2576,7 +2578,7 @@ async function main() {
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
-        replanHintsBlockFor(directory) +
+        replanHintsBlockFor(omcRoot) +
         createSkillInvocation('ralplan', prompt, '', directory)
       )));
       return;
@@ -3086,7 +3088,7 @@ async function main() {
 
     const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
     if (resolved.some(m => m.name === 'ralplan')) {
-      const replanBlock = replanHintsBlockFor(directory);
+      const replanBlock = replanHintsBlockFor(omcRoot);
       if (replanBlock) additionalContextParts.push(replanBlock);
     }
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {

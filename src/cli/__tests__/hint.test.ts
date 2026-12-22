@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hintCommand } from '../hint.js';
@@ -9,7 +10,8 @@ describe('omc hint', () => {
   let logs: string[];
 
   beforeEach(() => {
-    cwd = mkdtempSync(join(tmpdir(), 'omc-hint-'));
+    cwd = mkdtempSync(join(homedir(), 'omc-hint-'));
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe', windowsHide: true });
     logs = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       logs.push(args.map(String).join(' '));
@@ -23,14 +25,14 @@ describe('omc hint', () => {
 
   it('refuses add without a --source-ref', async () => {
     await expect(hintCommand([
-      'add', '--kind', 'prefer', '--summary', 'Prefer validated outcome evidence.', '--strength', 'medium', '--topic', 'outcome evidence',
+      'add', '--kind', 'prefer', '--summary', 'Prefer validated outcome evidence.', '--strength', 'medium',
     ], cwd)).rejects.toThrow(/source_refs/);
   });
 
   it('adds, lists, edits and retires a manual hint', async () => {
     await hintCommand([
       'add', '--kind', 'prefer', '--summary', 'Prefer validated outcome evidence.', '--strength', 'medium',
-      '--topic', 'outcome evidence', '--source-ref', 'decision:abc123', '--json',
+      '--source-ref', 'decision:abc123', '--json',
     ], cwd);
     const added = JSON.parse(logs.at(-1) ?? '{}') as { id: string; hint_kind: string; source_refs: string[] };
     expect(added).toMatchObject({ hint_kind: 'prefer', source_refs: ['decision:abc123'] });

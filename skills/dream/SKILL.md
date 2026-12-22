@@ -17,10 +17,10 @@ Look across recent work for what a busy agent would miss, and report it as propo
 
 ## Steps
 
-1. Run `OMC_DREAM=1 omc dream dry-run --limit 20 --json`. If it exits 1 with the off notice, say the lane is off and stop.
+1. Run `omc dream dry-run --limit 20 --json`. The lane runs only when the user has `OMC_DREAM=1` set; this skill does not set it. If it exits 1 with the off notice, say the lane is off and stop.
 2. For each proposal, read the file, plan or wish named in its `evidence` before you judge it. Do not judge from the text alone.
 3. Report in this order: refactor warnings, memory consolidation, archive suggestions, exploration proposals, then other warnings. One line per proposal: its id, what you confirmed, and whether you would keep it.
-4. End with the decisions the user can make. Name the commands and do not run them: `omc dream submit <id>` keeps a proposal as an idea wish (needs `OMC_WISHLIST=1`), then `omc dream promote`, `reject` or `defer <id>` decides it.
+4. End with the decisions the user can make. Name the commands and do not run them: `omc dream submit <id>` keeps a proposal as an idea wish, then `omc dream promote`, `reject` or `defer <id>` decides it. These commands need `OMC_DREAM=1` in the user's environment, and submit, promote, reject and defer also need `OMC_WISHLIST=1`; say so when you name them.
 5. If there are no proposals, say so in one line and stop.
 
 ## Limits
