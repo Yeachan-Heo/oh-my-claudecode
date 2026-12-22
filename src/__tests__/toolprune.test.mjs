@@ -23,6 +23,7 @@ import {
   restoreTools,
   toolPruneMode,
   toolPruneProjectKey,
+  toolPruneRestoreDirs,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
@@ -40,10 +41,10 @@ function repoWithSubdirectory() {
   return { root, repo: realpathSync(repo), sub: join(realpathSync(repo), 'sub') };
 }
 
-describe('tool pruning: one project key and the state under the git root', () => {
+describe('tool pruning: one project key, the rules in the session directory', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
 
-  it('SessionStart in a subdirectory reads the sessions of the repository and writes the state under its root', () => {
+  it('SessionStart in a subdirectory reads the sessions of the repository and writes the rules to that subdirectory', () => {
     const { root, repo, sub } = repoWithSubdirectory();
     try {
       const statsFile = join(root, 'stats.json');
@@ -54,12 +55,47 @@ describe('tool pruning: one project key and the state under the git root', () =>
       const notice = applyToolPruneAtSessionStart(sub, { env: APPLY, statsFile, nowSec: NOW });
 
       expect(notice).not.toBeNull();
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(true);
-      expect(existsSync(join(sub, '.omc'))).toBe(false);
-      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
+      expect(existsSync(join(sub, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(existsSync(join(repo, '.omc'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('restore finds the rules in the session directory and in the project root that earlier versions wrote to', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      expect(applyTools(sub, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(repo, [LSP_RENAME]).ok).toBe(true);
+
+      expect(restoreTools(toolPruneRestoreDirs(sub, {}))).toEqual({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+      expect(existsSync(join(sub, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the rules to the repository the session runs in, not to a workspace root above it', () => {
+    withTempDir((dir) => {
+      const workspace = realpathSync(dir);
+      writeFileSync(join(workspace, '.omc-workspace'), '');
+      const repo = join(workspace, 'repo');
+      mkdirSync(repo);
+      const statsFile = join(workspace, 'stats.json');
+      // The statistics are keyed by the workspace root, as the PostToolUse verifier keys them.
+      writeFileSync(statsFile, JSON.stringify(statsOf([1, 2, 3, 4, 5, 6].map((n) => session(workspace, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)))));
+
+      const notice = applyToolPruneAtSessionStart(repo, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW });
+
+      expect(notice).not.toBeNull();
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(existsSync(join(workspace, '.claude'))).toBe(false);
+      expect(existsSync(join(workspace, '.omc'))).toBe(false);
+    });
   });
 
   it('the PostToolUse verifier records the repository root as the project of a session run from a subdirectory', () => {
@@ -392,7 +428,7 @@ describe('applyTools and restoreTools', () => {
       const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
       expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(restoreTools([repo])).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
