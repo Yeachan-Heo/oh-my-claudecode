@@ -111,10 +111,10 @@ function selectPolicies(available, { all, policies: wanted, categories }) {
   for (const category of categories) {
     if (!known.has(category)) throw new Error(`the pack has no category ${category}`);
   }
-  if (all) return available;
   for (const name of wanted) {
     if (!available.some((policy) => policy.name === name)) throw new Error(`the pack has no policy ${name}`);
   }
+  if (all) return available;
   if (wanted.length === 0 && categories.length === 0) return available.filter((policy) => policy.safeUnattended);
   return available.filter((policy) => wanted.includes(policy.name) || categories.includes(policy.category));
 }
@@ -147,16 +147,61 @@ function dropPackPolicies(name, keep, { cwd, home }) {
   return [...removed];
 }
 
+// The 512-byte blocks of the unpacked tar stream, read before anything is extracted. A sparse member (typeflag S, or a PAX or global
+// header with a sparse or realsize key) declares a size that its stream does not carry, so it is refused here, whatever a tar listing
+// prints and on every platform.
+const TAR_BLOCK = 512;
+const isSparseKey = (key) => /sparse|realsize/i.test(key);
+
+function tarSize(header) {
+  const digits = header.subarray(124, 136).toString('latin1').replace(/\0[\s\S]*$/, '').trim();
+  if (!/^[0-7]+$/.test(digits)) throw new Error('cannot read the tar headers of the archive');
+  return Number.parseInt(digits, 8);
+}
+
+// The keys of a PAX or global header: each record is "<length> <key>=<value>\n", and the length counts the record itself.
+function paxKeys(data) {
+  const keys = [];
+  for (let pos = 0; pos < data.length;) {
+    const space = data.indexOf(0x20, pos);
+    const length = space < 0 ? 0 : Number.parseInt(data.toString('latin1', pos, space), 10);
+    const equals = length > 0 ? data.indexOf(0x3d, space) : -1;
+    if (!(length > 0) || pos + length > data.length || equals < 0 || equals >= pos + length) {
+      throw new Error('cannot read the tar headers of the archive');
+    }
+    keys.push(data.toString('latin1', space + 1, equals));
+    pos += length;
+  }
+  return keys;
+}
+
+function refuseSparseMembers(tar) {
+  for (let offset = 0; offset + TAR_BLOCK <= tar.length;) {
+    const header = tar.subarray(offset, offset + TAR_BLOCK);
+    if (header.every((byte) => byte === 0)) return;
+    const type = String.fromCharCode(header[156]);
+    const size = tarSize(header);
+    const body = offset + TAR_BLOCK;
+    const data = tar.subarray(body, body + size);
+    if (type === 'S' || ((type === 'x' || type === 'g') && paxKeys(data).some(isSparseKey))) {
+      throw new Error('an archive member is a sparse file; an archive may hold regular files and directories only');
+    }
+    offset = body + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+  }
+}
+
 // The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
 // have no '..'. The size cap counts the unpacked tar stream, read from the gzip itself, so it holds whatever the tar listing prints.
 // The names and the types come from two listings in the same order.
 function checkArchive(archive) {
+  let tar;
   try {
-    gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
+    tar = gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
   } catch (error) {
     if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
     throw new Error(`cannot read ${basename(archive)}: ${error instanceof Error ? error.message : String(error)}`);
   }
+  refuseSparseMembers(tar);
   const names = spawnSync('tar', ['-tzf', archive]);
   const entries = spawnSync('tar', ['-tvzf', archive]);
   if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);

@@ -4,7 +4,7 @@ import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { POLICIES, bashPipelines } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { maskSecrets } from "../../../scripts/lib/jev-mask.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
@@ -55,8 +55,8 @@ export function toolPolicyList(ctx: ToolPolicyContext): number {
   // The enabled pack policies, with whether their file is ready: one that is not ready denies its declared tools under enforce mode.
   for (const name of [...config.enabled].filter(isPackPolicyName).sort()) {
     const { state, tools } = packPolicyState(name, homeOf(ctx)) as { state: string; tools: string[] };
-    const ready = state === "ok" ? "ready" : state === "missing" ? "not in its pack manifest" : "file missing or checksum mismatch";
-    out(`on  ${name}  (pack policy; ${tools.join(", ") || "no tools"}; ${ready})`);
+    const ready = state === "ok" ? "checksum ok" : state === "missing" ? "not in its pack manifest" : "file missing or checksum mismatch";
+    out(`on  ${name}  (pack policy; ${tools.map((tool) => printable(tool)).join(", ") || "no tools"}; ${ready})`);
   }
   return 0;
 }
@@ -335,8 +335,9 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
     }
     if (result.decision === "allow") continue;
     hits += 1;
-    // The Jev secret mask: a bearer token, the password in a URL and the -u password are replaced before the command is printed.
-    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${maskSecrets(call.command).slice(0, 200)}`);
+    // Both secret masks run before the command is printed: the Jev mask (a bearer token, the password in a URL, the -u password) and the
+    // catalog's argv mask (a flag or assignment named password, token or secret, with a value after a space).
+    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${maskArgv(maskSecrets(call.command)).slice(0, 200)}`);
   }
   out(`${hits} hit(s) in ${calls.length} Bash call(s)`);
   return 0;

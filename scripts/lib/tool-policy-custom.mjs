@@ -103,7 +103,8 @@ export function listCustomPolicyFiles(cwd, home = homedir()) {
 // as soon as the outcome is known, so a policy that never returns cannot hold the hook.
 export function runPolicySource(source, call, timeoutMs) {
   return new Promise((resolve) => {
-    // The worker's stdout and stderr are its own streams: a policy that prints must not write into the hook's JSON on stdout.
+    // The worker's stdout and stderr are its own streams: console and process.stdout output of a policy does not reach the hook's JSON on
+    // stdout. A write to file descriptor 1 is not covered.
     const worker = new Worker(new URL('./tool-policy-worker.mjs', import.meta.url), { workerData: { ...call, source }, stdout: true, stderr: true });
     worker.stdout.resume();
     worker.stderr.resume();

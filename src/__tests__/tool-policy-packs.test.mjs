@@ -184,6 +184,11 @@ describe('tool policy packs: add', () => {
     expect([...result.enabled].sort()).toEqual(['demo-pack/no-rm-env', 'demo-pack/other']);
   });
 
+  it('refuses an unknown policy name even with --all, and installs nothing', async () => {
+    await expect(addPack({ source, home, cwd: project, env: {}, all: true, policies: ['no-such'] })).rejects.toThrow(/the pack has no policy no-such/);
+    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
+  });
+
   it('--policy replaces the default selection with the named policies', async () => {
     const result = await addPack({ source, home, cwd: project, env: {}, policies: ['other'] });
     expect(result.enabled).toEqual(['demo-pack/other']);
@@ -320,6 +325,37 @@ describe('tool policy packs: add', () => {
       await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/absolute path or has \.\./);
     }
     expect(existsSync(installedDir())).toBe(false);
+  });
+});
+
+// One PAX record, "<length> <key>=<value>\n", where the length counts the record itself.
+function paxRecord(key, value) {
+  const rest = ` ${key}=${value}\n`;
+  let length = rest.length + 1;
+  while (String(length).length + rest.length !== length) length = String(length).length + rest.length;
+  return `${length}${rest}`;
+}
+
+describe('tool policy packs: sparse members', () => {
+  it('refuses a GNU sparse member before extraction, and installs nothing', async () => {
+    const archive = join(tmp, 'sparse.tar.gz');
+    writeFileSync(archive, rawTarGz([
+      { name: 'manifest.json', body: JSON.stringify(PACK) },
+      { name: 'big.bin', type: 'S', body: 'x' },
+    ]));
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/sparse file/);
+    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
+  });
+
+  it('refuses a PAX header with a sparse key before extraction, and installs nothing', async () => {
+    const archive = join(tmp, 'sparse-pax.tar.gz');
+    writeFileSync(archive, rawTarGz([
+      { name: 'manifest.json', body: JSON.stringify(PACK) },
+      { name: 'PaxHeader/big.bin', type: 'x', body: paxRecord('GNU.sparse.realsize', '1099511627776') },
+      { name: 'big.bin', body: 'x' },
+    ]));
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/sparse file/);
+    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
   });
 });
 

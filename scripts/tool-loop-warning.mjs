@@ -12,10 +12,10 @@
  * only: it never blocks (no decision: block, no exit code 2) and never stops
  * a session.
  *
- * Input: the JSON object on stdin (PostToolUse): session_id, transcript_path
- * (never opened), cwd, hook_event_name (must be PostToolUse), tool_name,
+ * Input: the PostToolUse object that post-tool-verifier.mjs passes: session_id, transcript_path
+ * (never opened), cwd, hook_event_name, tool_name,
  * tool_input, tool_response, tool_use_id; agent_id and agent_type in calls
- * made inside a subagent. The only data source is stdin; the only files
+ * made inside a subagent. The only data source is that object; the only files
  * the hook uses are its own state file and journal (no session data,
  * transcripts or disk listings).
  *
@@ -92,17 +92,15 @@
  * session_id, agent_id, kind (repeat, cycle or error), tool, count, period,
  * signature; an error row adds category. Never call or response content.
  *
- * Fail-open: every error (bad JSON, missing fields, state read or write
- * error, journal error) ends the hook with exit code 0 WITHOUT output (never
+ * Fail-open: every error (missing fields, state read or write
+ * error, journal error) gives the caller no warning text (never
  * blocks work), with an error row in the journal when possible (no input
  * content, category only).
  *
- * Warning: stdout only, as JSON
- *   {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "<text>"}}
- * with exit code 0.
+ * Warning: text only, returned by processCall; post-tool-verifier.mjs puts it in its output
  */
 
-import { appendFileSync, mkdirSync, openSync, closeSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -375,7 +373,7 @@ export function recordError(config, category, data) {
   }
 }
 
-// --- warnings (stdout JSON only, never a block) -------------------------------
+// --- warnings (text only, never a block) -------------------------------
 
 export function repeatWarningText(tool, count) {
   return '[loop warning] The same ' + tool + ' call with the same result has repeated ' + count
@@ -387,11 +385,7 @@ export function cycleWarningText(tools, period, repeats) {
     + ' times. Break the cycle and change approach.';
 }
 
-export function warningOutput(text) {
-  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
-}
-
-// --- main ---------------------------------------------------------------------
+// --- one call ---------------------------------------------------------------------
 
 export function processCall(data, config, path) {
   const warnings = [];
@@ -460,29 +454,4 @@ export function processCall(data, config, path) {
   return { warnings, rows };
 }
 
-export async function main(argv, stdin, env = process.env) {
-  let data;
-  try {
-    data = JSON.parse(stdin);
-  } catch {
-    const config = loopWarningConfig(env);
-    if (config.enabled) recordError(config, 'json');
-    return 0;
-  }
-  const config = loopWarningConfig(env);
-  if (!config.enabled) return 0;
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    recordError(config, 'json');
-    return 0;
-  }
-  if (data.hook_event_name !== 'PostToolUse') return 0;
-  try {
-    const { warnings } = processCall(data, config, await resolveStatePath(config, data));
-    if (warnings.length > 0) console.log(warningOutput(warnings.join('\n\n')));
-  } catch {
-    // fail-open: exit 0 without output, an error row in the journal when possible
-    recordError(config, 'other', data);
-  }
-  return 0;
-}
 
