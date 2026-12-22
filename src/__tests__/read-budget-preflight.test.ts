@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -216,6 +217,27 @@ describe('skeletonMayShow: which Read rules stop a skeleton', () => {
   }
   const mayShow = (file: string, cwd: string, extra: Record<string, string> = {}) =>
     skeletonMayShow(file, cwd, configDir(), { ...env, ...extra });
+  // Real git repositories for the work tree cases; every one is removed after its test.
+  const scratch: string[] = [];
+  function scratchDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    scratch.push(dir);
+    return dir;
+  }
+  function git(cwd: string, ...args: string[]): void {
+    execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', '-c', 'protocol.file.allow=always', ...args], { cwd, stdio: 'ignore' });
+  }
+  // A superproject with one submodule `sub`; returns the submodule checkout.
+  function makeSubmodule(): string {
+    const source = scratchDir('omc-skeleton-submodule-src-');
+    git(source, 'init', '-q');
+    git(source, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const superproject = scratchDir('omc-skeleton-super-');
+    git(superproject, 'init', '-q');
+    git(superproject, 'commit', '-q', '--allow-empty', '-m', 'init');
+    git(superproject, 'submodule', 'add', '-q', source, 'sub');
+    return join(superproject, 'sub');
+  }
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-skeleton-rules-'));
@@ -229,6 +251,7 @@ describe('skeletonMayShow: which Read rules stop a skeleton', () => {
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
     if (outside) rmSync(outside, { recursive: true, force: true });
+    for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
   it('gives a skeleton for a file that no rule covers', () => {
@@ -264,10 +287,49 @@ describe('skeletonMayShow: which Read rules stop a skeleton', () => {
     expect(mayShow(join(root, 'link.ts'), root)).toBe(false);
   });
 
+  it('refuses the skeleton when the working directory is a symbolic link from outside the work tree into a subdirectory of it', () => {
+    outside = mkdtempSync(join(tmpdir(), 'omc-skeleton-outside-'));
+    symlinkSync(join(root, 'src'), join(outside, 'link'), 'dir');
+    writeSettings(root, { permissions: { deny: ['Read(src/big.ts)'] } });
+    expect(mayShow(bigFile(), join(outside, 'link'))).toBe(false);
+  });
+
   it('refuses the skeleton when a linked work tree cannot name its main checkout', () => {
     rmSync(join(root, '.git'), { recursive: true, force: true });
     writeFileSync(join(root, '.git'), 'gitdir: /nonexistent-omc-skeleton/.git/worktrees/x\n');
     expect(mayShow(bigFile(), root)).toBe(false);
+  });
+
+  it('gives a skeleton for a file of a submodule that no rule covers, and the rules of the submodule itself still refuse it', () => {
+    const sub = makeSubmodule();
+    mkdirSync(join(sub, 'src'));
+    writeFileSync(join(sub, 'src', 'big.ts'), 'export const d = 4;\n');
+    expect(mayShow(join(sub, 'src', 'big.ts'), sub)).toBe(true);
+    writeSettings(sub, { permissions: { deny: ['Read(src/big.ts)'] } });
+    expect(mayShow(join(sub, 'src', 'big.ts'), sub)).toBe(false);
+  });
+
+  it('refuses the skeleton in a linked work tree of a submodule, whose shared git directory names no main checkout', () => {
+    const sub = makeSubmodule();
+    const linked = join(scratchDir('omc-skeleton-submodule-wt-'), 'wt');
+    git(sub, 'worktree', 'add', '-q', '-b', 'omc-skeleton', linked);
+    mkdirSync(join(linked, 'src'));
+    writeFileSync(join(linked, 'src', 'big.ts'), 'export const e = 5;\n');
+    expect(mayShow(join(linked, 'src', 'big.ts'), linked)).toBe(false);
+  });
+
+  it('refuses the skeleton for a rule of the local settings of the main checkout seen from a linked work tree', () => {
+    const repo = scratchDir('omc-skeleton-main-');
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const linked = join(scratchDir('omc-skeleton-linked-'), 'wt');
+    git(repo, 'worktree', 'add', '-q', '-b', 'omc-skeleton', linked);
+    mkdirSync(join(linked, 'src'));
+    writeFileSync(join(linked, 'src', 'big.ts'), 'export const f = 6;\n');
+    expect(mayShow(join(linked, 'src', 'big.ts'), linked)).toBe(true);
+    mkdirSync(join(repo, '.claude'));
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+    expect(mayShow(join(linked, 'src', 'big.ts'), linked)).toBe(false);
   });
 
   it('counts the project settings of CLAUDE_PROJECT_DIR when it differs from the working directory', () => {

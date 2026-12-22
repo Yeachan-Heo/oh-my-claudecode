@@ -396,21 +396,38 @@ function workTreeRootOf(start) {
   }
 }
 
-// The main checkout of the linked work tree `root`, from git's shared directory (an absolute path ending in .git). Unlike
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing.
+function gitRevParse(root, flag) {
+  const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
+// directory is the .git of its main checkout. A submodule checkout is a main checkout of its own (its git directory is the
+// shared one, under the .git/modules of its superproject), so it has no main checkout to read and gives null. A linked work
+// tree of a submodule names no main checkout this way and throws, as does any other layout git cannot name. Unlike
 // mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
 function mainCheckoutOf(root) {
-  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  const common = r.status === 0 ? String(r.stdout).trim() : '';
-  if (!isAbsolute(common) || basename(common) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout (git rev-parse --git-common-dir failed); make git able to read the work tree`);
-  return dirname(common);
+  const common = gitRevParse(root, '--git-common-dir');
+  const gitDir = gitRevParse(root, '--git-dir');
+  if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
+  const shared = resolve(root, common);
+  if (resolve(root, gitDir) === shared) {
+    if (gitRevParse(root, '--show-superproject-working-tree')) return null;
+    throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
+  }
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
 }
 
 // The project settings files the Read gate of read-budget-preflight.mjs judges, for a session whose directories are `dirs`
 // (the working directory and CLAUDE_PROJECT_DIR). Each directory counts its own files and those of the directories above it,
 // up to the root of its work tree; outside a work tree only the directory itself counts. A linked work tree also brings the
 // local file of its main checkout, whose relative rules count from the checkout and from the work tree. A file is listed once,
-// under the directory it belongs to (the same file reached through two directories is one source). Unlike projectSettingSources,
-// which the provider worker uses unchanged, a linked work tree whose main checkout cannot be named throws.
+// under the directory it belongs to (the same file reached through two directories is one source). A directory counts by its
+// real path (physicalPath), so a symbolic link into a work tree counts from the work tree it lies in. A submodule checkout adds
+// no main checkout file. Unlike projectSettingSources, which the provider worker uses unchanged, a linked work tree whose main
+// checkout cannot be named throws, and so does a linked work tree of a submodule.
 function readGateSettingSources(dirs) {
   const sources = [];
   const seen = new Set();
@@ -421,7 +438,7 @@ function readGateSettingSources(dirs) {
     seen.add(key);
     sources.push({ file, dirs: anchors });
   };
-  for (const start of dirs.map((dir) => resolve(dir))) {
+  for (const start of dirs.map((dir) => physicalPath(dir))) {
     const root = workTreeRootOf(start);
     const chain = [start];
     for (let dir = start; root && dir !== root;) {
@@ -431,7 +448,7 @@ function readGateSettingSources(dirs) {
     for (const dir of chain) for (const name of PROJECT_SETTING_FILES) add(join(dir, '.claude', name), [dir]);
     if (root && statSync(join(root, '.git')).isFile()) {
       const main = mainCheckoutOf(root);
-      add(join(main, '.claude', 'settings.local.json'), [main, root]);
+      if (main) add(join(main, '.claude', 'settings.local.json'), [main, root]);
     }
   }
   return sources;
