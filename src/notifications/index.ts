@@ -33,11 +33,13 @@ export type {
   TemplateVariable,
 } from "./hook-config-types.js";
 
+export type { TelegramDocumentInput } from "./dispatcher.js";
 export {
   dispatchNotifications,
   sendDiscord,
   sendDiscordBot,
   sendTelegram,
+  sendTelegramDocument,
   sendSlack,
   sendSlackBot,
   sendWebhook,
