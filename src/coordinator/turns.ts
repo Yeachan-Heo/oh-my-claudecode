@@ -90,9 +90,15 @@ export function sendPrompt(args: Record<string, unknown>, env: NodeJS.ProcessEnv
     throw new CoordinatorError('session_forked', `the host continued the session as a copy ${String(newId)}; the copy was stopped`);
   }
   if (forked) {
-    // The copy has its own full session id; the hooks of the copy find the session by it.
-    const copy = readHostAgents(starterOf(env), env).find((item) => item.id === newId);
-    const copySessionId = typeof copy?.sessionId === 'string' && copy.sessionId !== '' ? copy.sessionId : null;
+    // The copy has its own full session id; the hooks of the copy find the session by it. The prompt is sent already, so a host
+    // read that fails here leaves the copy without a full id (the next host read of the session fills it in) and fails nothing.
+    let copySessionId: string | null = null;
+    try {
+      const copy = readHostAgents(starterOf(env), env).find((item) => item.id === newId);
+      copySessionId = typeof copy?.sessionId === 'string' && copy.sessionId !== '' ? copy.sessionId : null;
+    } catch {
+      // copySessionId stays null: see above.
+    }
     updateRegistry((entries) => ({
       entries: entries.map((item) => (item.key === entry.key ? { ...item, id: newId, sessionId: copySessionId, forked: true, updatedAt: new Date().toISOString() } : item)),
       value: undefined,

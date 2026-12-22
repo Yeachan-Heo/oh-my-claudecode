@@ -19,7 +19,8 @@ export type ToolPruneQuiet = { ok: true } | { ok: false; message: string };
 
 export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; message: string };
 
-export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string };
+/** A refusal names the directory that refused; removed holds the rules already taken out of the directories before it. */
+export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string; removed: string[] };
 
 /** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];
