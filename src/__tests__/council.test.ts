@@ -5,6 +5,7 @@ import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
+import { dispatch } from '../../scripts/lib/council/runner.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
@@ -144,6 +145,30 @@ describe('council grounding verifier', () => {
     const result = verifyGrounding('It calls `function nieistnieje()` here.', { sources }, { quoteVerify: false });
     expect(result.status).toBe('valid-unverified');
   });
+});
+
+describe('council dispatch limit', () => {
+  it.skipIf(process.platform === 'win32')('ends a seat at its limit even when a child it started keeps stdout open', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-council-kill-'));
+    try {
+      const bin = join(dir, 'codex');
+      writeFileSync(bin, '#!/bin/sh\nsleep 60 &\nexit 0\n', 'utf8');
+      chmodSync(bin, 0o755);
+      const started = Date.now();
+      const result = await dispatch({
+        provider: 'codex',
+        prompt: 'first line\nsecond line',
+        cwd: dir,
+        env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
+        timeoutMs: 300,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain('killed after 300 ms');
+      expect(Date.now() - started).toBeLessThan(15_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('omc council run, wait and status', () => {

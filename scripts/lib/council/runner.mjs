@@ -15,6 +15,8 @@ const DISPATCH_TIMEOUT_MS = 10 * 60 * 1000;
 const DIFF_SHOW_BYTES = 256 * 1024;
 const DIFF_READ_BYTES = 16 * 1024 * 1024;
 const DIFF_TIMEOUT_MS = 10 * 1000;
+// Time a dispatch killed at its limit gets to close its streams before it is reported.
+const KILL_SETTLE_MS = 500;
 const CHAIR_HEADER = 'You are the council chair. Synthesize the revised answers below into one recommendation. Report only positions a seat actually took.';
 const VERDICT_LINE = 'End with one line: VERDICT: APPROVE, VERDICT: COMMENT or VERDICT: REJECT.';
 const CITATION_RULE = 'Quote code only in inline backticks, and only text copied exactly from the Task, the attached context or the diff. Describe any other code in plain prose without backticks.';
@@ -55,8 +57,24 @@ export function runLimited(jobs, { max, providerMax }) {
   });
 }
 
-// One provider CLI call with the read-only argv. Resolves with the outcome; never rejects.
-export function dispatch({ provider, prompt, cwd, env }) {
+// Kills the seat and every process it started: on POSIX the seat leads its own process group; on Windows taskkill /T ends
+// the tree. Same pattern as killProcessTree in formatter.mjs.
+function killProcessTree(child, signal) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try { child.kill(signal); } catch { /* already gone */ }
+  }
+}
+
+// One provider CLI call with the read-only argv. Resolves with the outcome; never rejects. A dispatch that runs past
+// timeoutMs is killed with its process tree and resolves as failed, even when a child it started keeps stdout open.
+export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIMEOUT_MS }) {
   return new Promise((resolve) => {
     const pipe = shouldPipePromptViaStdin(provider, prompt);
     const args = buildProviderArgs(provider, prompt, { pipePromptViaStdin: pipe, readOnly: true });
@@ -64,6 +82,17 @@ export function dispatch({ provider, prompt, cwd, env }) {
     let stdout = '';
     let stderr = '';
     let child;
+    let timer = null;
+    let bound = null;
+    let timedOut = false;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(bound);
+      resolve({ ...result, ms: Date.now() - started });
+    };
     try {
       // On Windows the npm shims (codex.cmd, gemini.cmd, claude.cmd) start only through cmd.exe. Every seat prompt is
       // multi-line, so shouldPipePromptViaStdin sends it over stdin and no prompt text reaches the shell.
@@ -73,25 +102,27 @@ export function dispatch({ provider, prompt, cwd, env }) {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: process.platform === 'win32',
+        // POSIX: the seat leads its own process group, so the limit can end every process it started.
+        detached: process.platform !== 'win32',
       });
     } catch (error) {
-      resolve({ ok: false, stdout, stderr: String(error.message), ms: 0 });
+      finish({ ok: false, stdout, stderr: String(error.message) });
       return;
     }
-    const timer = setTimeout(() => child.kill('SIGKILL'), DISPATCH_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      timedOut = true;
+      stderr += `\n[council] killed after ${timeoutMs} ms`;
+      killProcessTree(child, 'SIGKILL');
+      // A child that keeps stdout open delays close: the dispatch ends after a short bound.
+      bound = setTimeout(() => finish({ ok: false, stdout, stderr }), KILL_SETTLE_MS);
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.stdin.on('error', () => {});
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      resolve({ ok: false, stdout, stderr: stderr + error.message, ms: Date.now() - started });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ ok: code === 0, stdout, stderr, ms: Date.now() - started });
-    });
+    child.on('error', (error) => finish({ ok: false, stdout, stderr: stderr + error.message }));
+    child.on('close', (code) => finish({ ok: !timedOut && code === 0, stdout, stderr }));
     child.stdin.end(pipe ? prompt : '');
   });
 }

@@ -34,7 +34,7 @@ Every seat and the chair receive the attached context files and the working-tree
 
 A failed dispatch never stops the round. The round continues with the seats that answered.
 
-Each dispatch has a 10 minute limit; the process is killed after it.
+Each dispatch has a 10 minute limit. At the limit the seat's process tree is killed, and the dispatch counts as failed even when a child it started keeps stdout open.
 
 ## Run directory
 
