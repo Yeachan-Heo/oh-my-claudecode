@@ -1450,6 +1450,34 @@ artifact_delete(id="demo")
 
 ---
 
+## IP Lookup
+
+Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
+
+### Tool
+
+#### `ip_lookup`
+
+Looks up up to 200 IP addresses. For each address it returns `found` with `city`, `region`, `country` and `countryCode` when the database has them, `not-found` (with `reason: "private"` for private, loopback, link-local, shared, multicast and reserved addresses), or `error` for a value that is not an IP address. Every answer carries the `attribution` text and link of the database.
+
+```
+ip_lookup(ips=["203.0.113.7", "198.51.100.1"])
+```
+
+### Database
+
+With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never downloaded or refreshed. Without it, the first lookup downloads the monthly DB-IP City Lite release to the `geoip` directory of the OMC config root. The URL template in `OMC_GEOIP_DB_URL` is tried for the current UTC month, then the previous one. A copy older than 30 days is refreshed on a lookup; when the refresh fails, the cached copy keeps answering. A download that is not an MMDB file is rejected and the cached copy stays. The database reader is released a minute after the last lookup and reopened on the next one. A lookup returns `isError` with `unavailable` when no database can be used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GEOIP_DB` | (unset) | Path to an MMDB database you provide. Used as it is: no download, no refresh. |
+| `OMC_GEOIP_DB_URL` | `https://download.db-ip.com/free/dbip-city-lite-{yyyy}-{mm}.mmdb.gz` | Download URL template; `{yyyy}` and `{mm}` are the UTC year and month. Gzip and plain files are both accepted. |
+| `OMC_GEOIP_DOWNLOAD` | (unset) | Set to `0` to turn downloads off. |
+| `OMC_GEOIP_ATTRIBUTION_TEXT` | `IP Geolocation by DB-IP` | Attribution text returned with every answer. |
+| `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
+
+The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
+
 ## Conflict
 
 Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
@@ -1649,6 +1677,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |

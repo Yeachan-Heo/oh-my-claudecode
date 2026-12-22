@@ -1414,15 +1414,15 @@
       "class": "public"
     },
     {
-      "name": "OMC_WIKI_HISTORY",
-      "class": "public"
-    },
-    {
       "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
     {
       "name": "OMC_WIKI_CLAIMS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
       "class": "public"
     },
     {
