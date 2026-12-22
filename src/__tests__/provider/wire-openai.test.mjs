@@ -785,6 +785,36 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 20000);
 
+  it('without a pool, a final 503 answer reaches the client in the Anthropic envelope, with its retry-after', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 503, { error: { message: 'overloaded' } }, { 'retry-after': '1' }));
+    const c = newCase('final-503');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(503);
+      expect(reply.json().type).toBe('error');
+      expect(reply.json().error.message).toBe('overloaded');
+      expect(reply.headers['retry-after']).toBe('1');
+    } finally {
+      await c.stop();
+    }
+  }, 30000);
+
+  it('without a pool, a final 429 answer reaches the client in the Anthropic envelope, with its retry-after', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 429, { error: { message: 'slow down' } }, { 'retry-after': '1' }));
+    const c = newCase('final-429');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(429);
+      expect(reply.json().type).toBe('error');
+      expect(reply.json().error.message).toBe('slow down');
+      expect(reply.headers['retry-after']).toBe('1');
+    } finally {
+      await c.stop();
+    }
+  }, 30000);
+
   it('a gzip-encoded stream of a translated request is refused with 502 instead of being read as text', async () => {
     const fake = await fakeProvider((rec, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
