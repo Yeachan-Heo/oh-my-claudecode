@@ -75,6 +75,22 @@ describe('omc docs export', () => {
     expect(existsSync(join(cwd, 'a.pptx'))).toBe(true);
   });
 
+  it('writes beside the input with a generated filename when --out is omitted', async () => {
+    const sourceDir = join(work, 'source');
+    mkdirSync(sourceDir);
+    const input = join(sourceDir, 'guide.md');
+    writeFileSync(input, '# Guide\n\nBody.\n');
+
+    const code = await docsExportCommand(input, { to: 'pptx' });
+
+    expect(code).toBe(0);
+    const output = join(sourceDir, 'guide.pptx');
+    expect(recordedArgs()).toEqual([input, '-o', output]);
+    expect(existsSync(output)).toBe(true);
+    expect(existsSync(join(cwd, 'guide.pptx'))).toBe(false);
+    expect(readFileSync(input, 'utf8')).toBe('# Guide\n\nBody.\n');
+  });
+
   it('exits 2 and names typst and xelatex for pdf when neither engine is on PATH', async () => {
     const code = await docsExportCommand('a.md', { to: 'pdf', out: 'a.pdf' });
 
