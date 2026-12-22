@@ -42,7 +42,7 @@ describe('the masking literals', () => {
 
   it('holds the JSON-escaped form of a value with a quote, as a tool response carries it', () => {
     const quoted = { name: 'Q_KEY', kind: 'env', value: 'pa"ss-value', allowedHosts: [], updatedAt: '' };
-    expect(secretMaskLiterals([quoted])).toContain('pa\"ss-value');
+    expect(secretMaskLiterals([quoted])).toContain('pa\\"ss-value');
   });
 
   it('replaces in one pass, so a short literal inside an inserted mask does not corrupt it', () => {
@@ -58,6 +58,28 @@ describe('the masking literals', () => {
     expect(secretMaskLiterals([short])).toEqual([]);
   });
 });
+
+// Writes the record of a structured agent result, where the PostToolUse hook reads it.
+async function writeYieldRecord(sessionId: string, agentId: string, data: unknown): Promise<void> {
+  // The hook runs with HOME set to home, and the root of a directory outside a repository is under the HOME of the process.
+  // This process has its own HOME, so the root is resolved with HOME and USERPROFILE set to home, as the hook sees them.
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  let omcRoot: string;
+  try {
+    omcRoot = await resolveOmcStateRoot(home);
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const file = yieldRecordFile(omcRoot, sessionId, agentId);
+  if (file === undefined) throw new Error('the yield record path is not safe');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ schema: YIELD_RECORD_SCHEMA, session_id: sessionId, agent_id: agentId, declaration: null, terminal: { data }, sections: {}, items: {}, schema_failures: 0, schema_overridden: false }));
+}
 
 describe('PostToolUse with secrets stored', () => {
   function postHook(toolResponse: unknown, enable: boolean, payload: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}): Record<string, unknown> {
@@ -102,31 +124,56 @@ describe('PostToolUse with secrets stored', () => {
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 
+  it('masks a value with a quote in an object response, where the hook reads the JSON form of the value', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'QUOTE_KEY', kind: 'env', value: 'pa"ss-value', allowedHosts: [] });
+    const out = postHook({ stdout: 'pa"ss-value', stderr: '', interrupted: false }, true, { tool_name: 'TaskOutput', tool_input: { task_id: 't2' } });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('[REDACTED]');
+    expect(JSON.stringify(out)).not.toContain('ss-value');
+  });
+
   it('masks a stored value in the structured result of an agent, and keeps the rest of the result', async () => {
-    // The hook runs with HOME set to home, and the root of a directory outside a repository is under the HOME of the process.
-    // This process has its own HOME, so the root is resolved with HOME and USERPROFILE set to home, as the hook sees them.
-    const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
-    process.env.HOME = home;
-    process.env.USERPROFILE = home;
-    let omcRoot: string;
-    try {
-      omcRoot = await resolveOmcStateRoot(home);
-    } finally {
-      for (const [key, value] of Object.entries(savedEnv)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-    const file = yieldRecordFile(omcRoot, 'sess-yield', 'agent-yield-1');
-    if (file === undefined) throw new Error('the yield record path is not safe');
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ schema: YIELD_RECORD_SCHEMA, session_id: 'sess-yield', agent_id: 'agent-yield-1', declaration: null, terminal: { data: { token: VALUE, note: 'kept' } }, sections: {}, items: {}, schema_failures: 0, schema_overridden: false }));
+    await writeYieldRecord('sess-yield', 'agent-yield-1', { token: VALUE, note: 'kept' });
     const out = postHook({ agentId: 'agent-yield-1' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield' }, { OMC_AGENT_YIELD: '1' });
     const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
     expect(context).toContain('Structured result of agent agent-yield-1');
     expect(context).toContain('[REDACTED]');
     expect(context).toContain('kept');
     expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a value that the 4 KB cut of the structured result would split, before the cut', async () => {
+    // The JSON text is {"token":"<4080 a>sk-mask-value/+=42"}: the value starts at byte 4090, so the 4096-byte cut would keep
+    // its first six bytes unless the value is masked first.
+    await writeYieldRecord('sess-yield-cut', 'agent-yield-cut', { token: `${'a'.repeat(4080)}${VALUE}` });
+    const out = postHook({ agentId: 'agent-yield-cut' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-cut' }, { OMC_AGENT_YIELD: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-cut');
+    expect(context).not.toContain('sk-mas');
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a stored value in the reply of the task list tool, which the model reads in place of its output', () => {
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: `deploy with ${VALUE}`, status: 'pending' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
+    expect(JSON.stringify(out)).toContain('[REDACTED]');
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a stored value in a NEED question before the question is cut to the reminder size', () => {
+    // The reminder keeps 240 bytes of the question: the value starts at byte 230, so a cut before masking would keep its first bytes.
+    const question = `${'x'.repeat(230)}${VALUE}`;
+    const out = postHook({ agentId: 'agent-need-1', content: [{ type: 'text', text: `NEED: ${question} | yes | no` }] }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' } }, { OMC_SUBAGENT_QUESTIONS: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('needs a decision');
+    expect(context).not.toContain('sk-mask');
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('says in the output when the secret store cannot be read, and so that nothing is masked', () => {
+    writeFileSync(join(home, 'omc', 'secrets', 'store.json'), 'not json');
+    const out = postHook({ stdout: 'plain output' }, true);
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('[SECRETS] the secret store cannot be read: stored values are not masked in this output');
   });
 
   it('leaves the result as it is while the secrets group is off and the redaction switch is off', () => {

@@ -1234,7 +1234,7 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 // also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
-async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity, literals = []) {
   // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
   // rest of the hook's output, the masked tool output above all.
   try {
@@ -1261,7 +1261,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
     };
     const foreground = foregroundNeed(toolName, toolInput, rawResponse);
     if (!inSubagent && foreground) {
-      const reminder = needReminder(foreground);
+      const reminder = needReminder(foreground, literals);
       // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
       if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
         pushReminder(reminder);
@@ -1271,7 +1271,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       const remaining = maxChars === Infinity
         ? Infinity
         : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
-      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
+      for (const need of takeSubagentNeeds(sessionDir, remaining, literals)) reminders.push(needReminder(need, literals));
     }
     return reminders.join(' | ');
   } catch {
@@ -1292,17 +1292,18 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * once the text is part of the message.
  */
 // The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
-// be read gives none: no value can be known from it.
+// be read gives none, and the notice says so: the output then is not masked, and the model is told that.
+const SECRET_STORE_UNREADABLE_NOTICE = '[SECRETS] the secret store cannot be read: stored values are not masked in this output. Repair the store file (secrets/store.json).';
 async function loadSecretLiterals() {
-  if (!process.env.OMC_ENABLE_TOOLS) return [];
+  if (!process.env.OMC_ENABLE_TOOLS) return { literals: [], notice: '' };
   try {
     const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
-    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return { literals: [], notice: '' };
     const store = await import('./lib/secret-store.mjs');
     const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
-    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+    return { literals: secretMaskLiterals(store.loadEntries(store.secretsDir())), notice: '' };
   } catch {
-    return [];
+    return { literals: [], notice: SECRET_STORE_UNREADABLE_NOTICE };
   }
 }
 
@@ -1430,7 +1431,7 @@ async function main() {
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
     // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
     // is no longer a literal. The analysis and the messages read only this masked text.
-    const secretLiterals = await loadSecretLiterals();
+    const { literals: secretLiterals, notice: secretNotice } = await loadSecretLiterals();
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
@@ -1458,11 +1459,14 @@ async function main() {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
-          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          // The list keeps the call with the stored literals masked first: its own rules would turn a literal into a masked token (sk-***)
+          // before the reply could find it.
+          const listInput = maskStoredSecretsIn(toolInput, secretLiterals);
+          listRecord = lib.recordListCall({ ...data, tool_input: listInput }, await lib.hookEnv(data));
           if (lib.LIST_TOOL_RE.test(toolName)) {
             // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
             // and was not saved keeps the host's output.
-            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], listInput) : null;
             const listText = listRecord ? lib.renderList(listRecord) : null;
             const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
             // The reply replaces the output the model reads, so it is masked with the stored secret literals as the rest of the output is.
@@ -1617,8 +1621,9 @@ async function main() {
       data,
       combineMessages(
         baseMessage,
+        secretNotice,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
-          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
       { contentRules, literals: secretLiterals },

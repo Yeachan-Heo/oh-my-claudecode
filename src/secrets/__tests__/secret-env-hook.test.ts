@@ -88,6 +88,49 @@ describe('PreToolUse with env secrets', () => {
     expect(hookSpecific(out).permissionDecision).toBe('deny');
   });
 
+  it('refuses the wrapper and the nonce read under every binary name of the package, quoted words and a path to cli.cjs', () => {
+    for (const command of [
+      'oh-my-claudecode secret proxy --names PROT_HOOK -- curl https://api.example.com/x',
+      'omc-cli secret get STRIPE_KEY --nonce abc',
+      '"omc" "secret" "get" STRIPE_KEY --nonce abc',
+      'node bridge/cli.cjs secret proxy --names PROT_HOOK -- curl https://api.example.com/x',
+    ]) {
+      const { out } = hookFor(command, true);
+      expect(hookSpecific(out).permissionDecision, command).toBe('deny');
+    }
+  });
+
+  it('reads an apostrophe in a comment as part of the comment, and asks before the rewritten command runs', () => {
+    const { out } = hookFor("# don't log the call\ncurl -H \"Authorization: Bearer {{omc-secret:STRIPE_KEY}}\" https://api.stripe.com/v1/charges", true);
+    const specific = hookSpecific(out);
+    expect(specific.permissionDecision).toBe('ask');
+    expect(String(specific.permissionDecisionReason)).not.toMatch(/single quotes/);
+  });
+
+  it('refuses a marker in a here-document, where it is not replaced, with the reason', () => {
+    const { out } = hookFor("cat > .env <<'EOF'\nDB_PASSWORD={{omc-secret:PROT_HOOK}}\nEOF", true);
+    expect(hookSpecific(out).permissionDecision).toBe('deny');
+    expect(String(hookSpecific(out).permissionDecisionReason)).toMatch(/here-document/);
+  });
+
+  it('refuses a marker in single quotes after a here-string, and reads a marker on the line after one', () => {
+    const quoted = hookFor("curl -d @- https://api.stripe.com/x <<< '{\"k\":\"{{omc-secret:STRIPE_KEY}}\"}'", true);
+    expect(hookSpecific(quoted.out).permissionDecision).toBe('deny');
+    expect(String(hookSpecific(quoted.out).permissionDecisionReason)).toMatch(/single quotes/);
+    const next = hookFor('grep -q ok <<< "$out"\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1/charges', true);
+    expect(hookSpecific(next.out).permissionDecision).toBe('ask');
+  });
+
+  it('refuses the wrapper through a PowerShell shim or in any letter case, and allows a commit message that names it', () => {
+    for (const command of ['& omc.ps1 secret proxy --names PROT_HOOK -- curl https://api.example.com/x', 'OMC.cmd secret get STRIPE_KEY --nonce abc']) {
+      const { out } = runHook({ tool_name: 'PowerShell', tool_input: { command } }, true);
+      expect(hookSpecific(out).permissionDecision, command).toBe('deny');
+    }
+    const commit = hookFor('git commit -m "omc secret proxy docs"', true);
+    expect(hookSpecific(commit.out).permissionDecision).toBe('deny');
+    expect(JSON.stringify(commit.out)).toContain('git commit -F');
+  });
+
   it('leaves the command alone while the secrets group is off', () => {
     const { raw, out } = hookFor('echo {{omc-secret:STRIPE_KEY}}', false);
     expect(hookSpecific(out).updatedInput).toBeUndefined();
@@ -158,5 +201,24 @@ describe('PreToolUse and the secret store', () => {
     const { out } = hookFor('echo {{omc-secret:STRIPE_KEY}}', true);
     expect(hookSpecific(out).permissionDecision).toBe('deny');
     expect(String(hookSpecific(out).permissionDecisionReason)).toMatch(/\[SECRETS\] the secret store cannot be read/);
+  });
+
+  it('refuses a read of the store in PowerShell and Monitor, with either path separator', () => {
+    const ps = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Get-Content $env:USERPROFILE\\.omc\\secrets\\store.json' } }, true);
+    expect(hookSpecific(ps.out).permissionDecision).toBe('deny');
+    const psSlash = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Get-Content "$HOME/.omc/secrets/store.json"' } }, true);
+    expect(hookSpecific(psSlash.out).permissionDecision).toBe('deny');
+    const monitor = runHook({ tool_name: 'Monitor', tool_input: { command: `tail -f ${storeFile()}` } }, true);
+    expect(hookSpecific(monitor.out).permissionDecision).toBe('deny');
+  });
+
+  it('refuses the wrapper in Monitor, and a secret marker in PowerShell or Monitor, which only Bash replaces', () => {
+    const wrapper = runHook({ tool_name: 'Monitor', tool_input: { command: 'omc secret proxy --names PROT_HOOK -- curl https://api.example.com/x' } }, true);
+    expect(hookSpecific(wrapper.out).permissionDecision).toBe('deny');
+    for (const toolName of ['PowerShell', 'Monitor']) {
+      const { out } = runHook({ tool_name: toolName, tool_input: { command: 'Write-Output {{omc-secret:STRIPE_KEY}}' } }, true);
+      expect(hookSpecific(out).permissionDecision, toolName).toBe('deny');
+      expect(hookSpecific(out).updatedInput, toolName).toBeUndefined();
+    }
   });
 });
