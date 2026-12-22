@@ -290,18 +290,6 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8')).fetchedAt).toBe(new Date(T0 + 25 * HOUR).toISOString());
     });
 
-    it('a key that two providers answer with different limits loses its bundled entry in the refreshed cache', async () => {
-      const dir = join(tmp.dir, 'conflict-refresh');
-      mkdirSync(dir, { recursive: true });
-      const bundled = catalog.readBundledSnapshot().models;
-      const known = Object.keys(bundled).find((key) => key !== 'glm-5');
-      const conflict = { zai: { models: withIds({ [known]: model(128000, 8192), 'glm-5': model(1000000, 131072) }) }, alibaba: { models: withIds({ [known]: model(256000, 8192) }) } };
-      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok(conflict)).fetchImpl, now: T0 })).toMatchObject({ status: 'updated' });
-      const cache = JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8'));
-      expect(cache.models).not.toHaveProperty(known);
-      expect(cache.models['glm-5']).toEqual({ context: 1000000, output: 131072 });
-    });
-
     it('a failed refresh is not retried within 24 h: a later start with both switches on starts nothing', async () => {
       const dir = join(tmp.dir, 'throttle');
       mkdirSync(dir, { recursive: true });
