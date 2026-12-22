@@ -211,38 +211,41 @@ async function run(ctx, { planFile, expect, dryRun }) {
   if (dryRun) return [...preview, 'nothing was sent'];
   if (expect === undefined) throw new BatchError(EXIT.CONFIG, 'run needs --expect <digest> from run --dry-run; nothing was sent');
   if (expect !== digest) throw new BatchError(EXIT.CONFIG, 'the plan, a source or the settings changed since the preview; nothing was sent');
-  refuseOwned(ctx, assembled);
-
-  const apiKey = apiKeyOf(ctx);
   ledger.ensurePrivateDir(ctx.store);
-  const id = newTaskId(ctx.store);
-  const dir = ledger.taskDir(ctx.store, id);
-  ledger.ensurePrivateDir(dir);
-  const task = {
-    id,
-    createdAt: now(),
-    root: realRoot,
-    wire: ctx.wire.name,
-    baseUrl: ctx.baseUrl,
-    keyPin: keyPinOf(apiKey),
-    model: planDef.model,
-    maxOutputTokens: planDef.maxOutputTokens,
-    maxCostUsd: planDef.maxCostUsd,
-    system: planDef.system,
-    items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
-    attempts: [],
-  };
-  return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst);
+  // The ownership check, the task record and the submission run under the store lock. A second run of the same plan that starts
+  // meanwhile is refused as busy, instead of seeing no task yet and paying for the same targets again.
+  return ledger.withDirLock(ctx.store, async () => {
+    refuseOwned(ctx, assembled);
+    const apiKey = apiKeyOf(ctx);
+    const id = newTaskId(ctx.store);
+    const dir = ledger.taskDir(ctx.store, id);
+    ledger.ensurePrivateDir(dir);
+    const task = {
+      id,
+      createdAt: now(),
+      root: realRoot,
+      wire: ctx.wire.name,
+      baseUrl: ctx.baseUrl,
+      keyPin: keyPinOf(apiKey),
+      model: planDef.model,
+      maxOutputTokens: planDef.maxOutputTokens,
+      maxCostUsd: planDef.maxCostUsd,
+      system: planDef.system,
+      items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
+      attempts: [],
+    };
+    return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst);
+  });
 }
 
 // Looks for the batch of an unknown submission among the provider's batches created in the window around the intent.
 // Adopts it only when exactly one candidate matches; otherwise holds the items. Returns true when adopted.
-async function reconcile(ctx, task, attempt, apiKey, lines) {
+async function reconcile(ctx, task, attempt, apiKey, lines, deadline) {
   const at = Date.parse(attempt.intentAt);
   // A wire that matches on its input file adopts only the batch built on the file the attempt uploaded. Without that file id nothing can be matched.
   const byInput = ctx.wire.matchOnInput === true;
   // The list is read back to the start of the window only: newer batches come first and older ones are not needed.
-  const listed = byInput && attempt.inputRef === null ? [] : await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey, notBefore: at - RECONCILE_BEFORE_MS });
+  const listed = byInput && attempt.inputRef === null ? [] : await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey, notBefore: at - RECONCILE_BEFORE_MS, deadline });
   // The list carries no custom_ids, so a batch of the same size from another run or tool cannot be told apart by content.
   const inWindow = listed.filter((batch) => {
     const created = Date.parse(batch.createdAt);
@@ -286,8 +289,8 @@ async function reconcile(ctx, task, attempt, apiKey, lines) {
 // A held submission names its batch: the user checked the provider console and gives the id. The batch must exist and have been
 // created inside the window of the attempt, the window reconcile searches. It then becomes the submission and its held items
 // return to pending, so the normal collect reads and delivers its answers. Nothing is written for a refused batch.
-async function adoptHeld(ctx, task, attempt, apiKey, remoteId, lines) {
-  const batch = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId });
+async function adoptHeld(ctx, task, attempt, apiKey, remoteId, lines, deadline) {
+  const batch = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId, deadline });
   const at = Date.parse(attempt.intentAt);
   const created = Date.parse(batch.createdAt);
   if (!(created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS)) {
@@ -460,7 +463,8 @@ function summaryOf(task, attempt) {
 }
 
 // One pass over the task under its lock. Returns { settled, lines }. batchId names the batch of a held attempt (null otherwise).
-async function collectOnce(ctx, dir, batchId = null) {
+// Every read of the batch is bounded by the deadline (epoch ms; Infinity without --timeout).
+async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
   const task = ledger.readRecord(dir);
   const apiKey = apiKeyOf(ctx);
   assertPinned(ctx, task, apiKey);
@@ -468,15 +472,15 @@ async function collectOnce(ctx, dir, batchId = null) {
   const lines = [];
   if (batchId !== null) {
     if (attempt.state !== 'held') throw new BatchError(EXIT.CONFIG, `task ${task.id}: --batch names the batch of a held submission; attempt ${attempt.n} is ${attempt.state}`);
-    await adoptHeld(ctx, task, attempt, apiKey, batchId, lines);
+    await adoptHeld(ctx, task, attempt, apiKey, batchId, lines, deadline);
     ledger.writeRecord(dir, task);
   }
   if (attempt.state === 'intent' || attempt.state === 'submit-unknown') {
-    await reconcile(ctx, task, attempt, apiKey, lines);
+    await reconcile(ctx, task, attempt, apiKey, lines, deadline);
     ledger.writeRecord(dir, task);
   }
   if (attempt.state === 'submitted') {
-    const status = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId });
+    const status = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, deadline });
     if (status.processingStatus !== 'ended') {
       lines.push(`task ${task.id}: batch ${attempt.remoteId} ${status.processingStatus ?? 'unknown'}`);
       return { settled: false, lines };
@@ -506,14 +510,23 @@ async function collectOnce(ctx, dir, batchId = null) {
   throw new BatchError(EXIT.FAILURE, `task ${task.id}: attempt ${attempt.n} is ${attempt.state}`);
 }
 
+// A read of the batch cut short at the deadline is not a failure of the task: the wait reports it as still running.
+function stalledAtDeadline(deadline, taskId) {
+  return (error) => {
+    if (!(error?.transient === true && Date.now() >= deadline)) throw error;
+    return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout; collect again later`] };
+  };
+}
+
 async function collect(ctx, taskId, { wait, timeoutMs, batchId = null }) {
   const dir = ledger.taskDir(ctx.store, taskId);
   const started = Date.now();
+  const deadline = timeoutMs === null ? Infinity : started + timeoutMs;
   let delay = WAIT_FIRST_MS;
   let named = batchId;
   for (;;) {
     // The named batch is taken once: after it the attempt is no longer held.
-    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named));
+    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named, deadline).catch(stalledAtDeadline(deadline, taskId)));
     named = null;
     if (outcome.settled || !wait) return outcome.lines;
     if (timeoutMs !== null && Date.now() - started >= timeoutMs) {

@@ -49,6 +49,8 @@ function serve(state) {
         return;
       }
       const one = path.match(/^\/v1\/messages\/batches\/([^/]+)$/);
+      // state.stall: the batch read sends its headers and never its body.
+      if (req.method === 'GET' && one && state.stall) { res.writeHead(200, { 'content-type': 'application/json' }); res.flushHeaders(); return; }
       if (req.method === 'GET' && one && state.batches[one[1]]) { send(200, batchView(one[1])); return; }
       const results = path.match(/^\/v1\/messages\/batches\/([^/]+)\/results$/);
       if (req.method === 'GET' && results && state.batches[results[1]]) {
@@ -75,9 +77,9 @@ function serve(state) {
   }));
 }
 
-function run(args, { cwd, env }) {
+function run(args, { cwd, env, timeout }) {
   return new Promise((done) => {
-    const child = spawn(process.execPath, [CLI, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [CLI, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -815,4 +817,35 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(out.status).toBe(2);
     expect(out.stderr).toContain('batch.wireApi is not set');
   });
+
+  it('collect --wait --timeout returns when a batch read stalls: a body that never arrives does not hang the command', async () => {
+    const task = await submitPlan('plan-stall.json', plan([{ id: 'z', source: 'a.md', target: 'stall/z.md' }]));
+    state.stall = true;
+    try {
+      const started = Date.now();
+      const out = await run(['collect', task, '--wait', '--timeout', '1'], { cwd: project, env, timeout: 20000 });
+      expect(out.status).toBe(0);
+      expect(out.stdout).toContain('still running after the timeout');
+      expect(Date.now() - started).toBeLessThan(10000);
+    } finally {
+      state.stall = false;
+    }
+  }, 30000);
+
+  it('two concurrent runs of one plan submit once: the second is refused while the first holds the store lock', async () => {
+    const name = writePlan('plan-race.json', plan([{ id: 'r', source: 'a.md', target: 'race/r.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const digest = digestOf(dry.stdout);
+    // Each process holds the task record's rename for 1.5 s, so the gap between the ownership check and the record is wide.
+    const slow = join(tmp.dir, 'slow-rename.cjs');
+    writeFileSync(slow, "const fs = require('node:fs');\nconst rename = fs.renameSync;\nfs.renameSync = (from, to) => {\n  if (String(to).endsWith('task.json')) { const end = Date.now() + 1500; while (Date.now() < end) { /* hold */ } }\n  return rename(from, to);\n};\n");
+    const slowEnv = { ...env, NODE_OPTIONS: `--require ${slow}` };
+    const before = postsOf(state).length;
+    const [first, second] = await Promise.all([
+      run(['run', name, '--expect', digest], { cwd: project, env: slowEnv }),
+      run(['run', name, '--expect', digest], { cwd: project, env: slowEnv }),
+    ]);
+    expect(postsOf(state).length - before).toBe(1);
+    expect([first.status, second.status].filter((status) => status === 0)).toHaveLength(1);
+  }, 30000);
 });
