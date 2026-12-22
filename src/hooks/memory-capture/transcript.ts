@@ -26,7 +26,7 @@ const HOST_TAGS = [
   'bash-stderr',
   'local-command-caveat',
 ];
-const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\b[^>]*>[\s\S]*?</\1\b[^>]*>`, 'g');
+const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?</\\1\\b[^>]*>`, 'g');
 /** A host block the host never closed (cut by the host or by a size limit): everything from its opening tag is host text. */
 const HOST_OPEN_TO_END = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*$`);
 
