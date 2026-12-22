@@ -296,7 +296,14 @@ export async function runCouncil(request) {
   const ordered = panel
     ? [...candidates.filter((seat) => seat.persona === 'advisor'), ...candidates.filter((seat) => seat.persona !== 'advisor')]
     : candidates;
-  const chairAnswers = candidates.map((seat) => `Seat ${seat.seat}:\n${finalText.get(seat.seat)}`).join('\n\n');
+  // Standard runs critique without revision, so its critiques reach the chair here; deep folds them into the revisions.
+  const chairCritiques = revisionRuns ? [] : [...critique]
+    .filter(([, text]) => text !== null)
+    .map(([writer, text]) => `Critique by seat ${writer}:\n${text}`);
+  const chairAnswers = [
+    candidates.map((seat) => `Seat ${seat.seat}:\n${finalText.get(seat.seat)}`).join('\n\n'),
+    ...(chairCritiques.length > 0 ? [`Critiques of the answers:\n${chairCritiques.join('\n\n')}`] : []),
+  ].join('\n\n');
   const chair = { seat: null, text: null, grounding: null, attempts: 0 };
   for (const candidate of stopped ? [] : ordered.slice(0, 1 + chairFallbackMax)) {
     chair.attempts += 1;
@@ -310,12 +317,12 @@ export async function runCouncil(request) {
   if (chair.text !== null) writeFileSync(join(runDir, 'chair.txt'), `${chair.text}\n`);
 
   // Ratification: veto roles answer the chair synthesis. A REJECT verdict is a veto and is recorded with its reason.
-  // Every veto role gets a record: a failed call or an answer with no verdict line is 'none'. The chair seat and a
-  // blind seat are recorded but never veto.
+  // Every veto role gets a record: a seat that gave no answer, a failed call, an answer with no verdict line, or a run
+  // without a chair synthesis is 'none'. The chair seat and a blind seat are recorded but never veto.
   const vetoes = [];
   const ratified = [];
-  if (panel !== null && chair.text !== null) {
-    const ratifiers = active.filter((seat) => VETO_ROLES.has(seat.persona));
+  if (panel !== null) {
+    const ratifiers = chair.text === null ? [] : active.filter((seat) => VETO_ROLES.has(seat.persona));
     const results = await phase('ratify', ratifiers, (seat) => seatPrompt(
       seat.seat,
       task,
@@ -323,25 +330,31 @@ export async function runCouncil(request) {
       `Phase: ratify. The chair synthesis is below. Give your reason first, then VERDICT: APPROVE to ratify it or VERDICT: REJECT to veto it.\n\nChair synthesis:\n${chair.text}`,
       seat.persona,
     ));
-    ratifiers.forEach((seat, i) => {
-      const text = answerOf(results[i]);
+    const answers = new Map(ratifiers.map((seat, i) => [seat.seat, answerOf(results[i])]));
+    for (const seat of seats.filter((item) => VETO_ROLES.has(item.persona))) {
+      const text = answers.get(seat.seat) ?? null;
       const verdict = (text === null ? '' : verdictWordOf(text)).toLowerCase() || 'none';
       const isChair = seat.seat === chair.seat;
-      const blind = REJECTED.has(grades.get(seat.seat).status);
+      const grade = grades.get(seat.seat);
+      const blind = grade !== undefined && REJECTED.has(grade.status);
       ratified.push({ seat: seat.seat, persona: seat.persona, verdict, chair: isChair, blind });
       if (verdict === 'reject' && !isChair && !blind) vetoes.push({ seat: seat.seat, persona: seat.persona, reason: reasonOf(text) });
-    });
+    }
   }
 
-  const seatRecords = seats.map((seat, i) => {
-    if (advice.get(seat.seat) === null) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
-    const grade = grades.get(seat.seat);
+  const seatRecords = seats.map((seat) => {
+    const grade = grades.get(seat.seat) ?? null;
+    const blind = grade !== null && REJECTED.has(grade.status);
+    const status = advice.get(seat.seat) === null ? 'failed' : blind ? 'blind' : 'valid';
+    if (panel === null) return { seat: seat.seat, provider: seat.provider, status, grounding: grade };
     return {
       seat: seat.seat,
       provider: seat.provider,
-      status: REJECTED.has(grade.status) ? 'blind' : 'valid',
+      status,
       grounding: grade,
-      ...(panel ? { persona: seat.persona, answer: finalText.has(seat.seat) ? `answers/${seat.seat}.md` : null } : {}),
+      persona: seat.persona,
+      blind,
+      answer: finalText.has(seat.seat) ? `answers/${seat.seat}.md` : null,
     };
   });
   const valid = seatRecords.filter((seat) => seat.status === 'valid').length;
@@ -421,6 +434,8 @@ export async function runDebate(request) {
   let partial = false;
   for (let round = 1; round <= debate.rounds; round += 1) {
     const tag = roundTag(round);
+    // Round 1 has no other answers, so only later rounds score the peer check.
+    const peersOf = (seat) => (round === 1 ? [] : debatePeers(seat, seats, debate.critique));
     const prompts = new Map(seats.map((seat) => [seat.seat, debatePrompt({
       label: seatLabel(seat.index, seat.provider, debate.critique),
       round,
@@ -444,23 +459,23 @@ export async function runDebate(request) {
     for (const seat of seats) {
       const text = texts.get(seat.seat);
       if (text === null) continue;
-      const score = qualityScore(text, { peers: debatePeers(seat, seats, debate.critique) });
+      const score = qualityScore(text, { peers: peersOf(seat) });
       if (score >= PASS_SCORE) accepted.set(seat.seat, { text, path: `rounds/${tag}_${seat.seat}.md`, score });
       else retry.push(seat);
     }
     if (retry.length > 0) {
-      const elaborated = await phase(`retry-${round}`, retry, (seat) => elaboratePrompt(prompts.get(seat.seat), texts.get(seat.seat)));
+      const elaborated = await phase(`retry-${round}`, retry, (seat) => elaboratePrompt(prompts.get(seat.seat), texts.get(seat.seat), round));
       for (let i = 0; i < retry.length; i += 1) {
         const seat = retry[i];
-        const dir = join(runDir, 'retries', `${tag}_${seat.seat}`);
-        mkdirSync(dir, { recursive: true });
         const text = answerOf(elaborated[i]);
         if (text === null) continue;
-        const score = qualityScore(text, { peers: debatePeers(seat, seats, debate.critique) });
-        if (score < PASS_SCORE) continue;
+        // Every elaboration that came back is written, including one under the gate; the gate decides only acceptance.
+        const dir = join(runDir, 'retries', `${tag}_${seat.seat}`);
+        mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, 'response.md.tmp'), `${text}\n`);
         renameSync(join(dir, 'response.md.tmp'), join(dir, 'response.md'));
-        accepted.set(seat.seat, { text, path: `retries/${tag}_${seat.seat}/response.md`, score });
+        const score = qualityScore(text, { peers: peersOf(seat) });
+        if (score >= PASS_SCORE) accepted.set(seat.seat, { text, path: `retries/${tag}_${seat.seat}/response.md`, score });
       }
     }
 

@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { delimiter, dirname, join } from 'path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
@@ -8,7 +8,9 @@ import { startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 // Fake provider CLI, one file per provider name. It logs each call with its prompt to COUNCIL_STUB_LOG and answers:
 // a long answer with a citation, a reference to another advisor and a verdict; a short answer for the provider named in
 // COUNCIL_STUB_SHORT_BIN (every prompt) or COUNCIL_STUB_SHORT_ONCE_BIN (every prompt except an elaboration request);
-// a veto for a verifier in the ratification phase.
+// a veto for a verifier in the ratification phase (COUNCIL_STUB_VETO_FORM sets the verdict line of that veto). Round 1
+// answers cite a source but name no other seat; later rounds name one. COUNCIL_STUB_FAIL_BIN lists the providers that exit
+// with an error at once; COUNCIL_STUB_BLIND_BIN answers with a fabricated code quote outside the ratification and chair.
 const STUB_SOURCE = [
   '#!/usr/bin/env node',
   "const fs = require('fs');",
@@ -24,16 +26,22 @@ const STUB_SOURCE = [
   "  const idx = argv.indexOf('-p');",
   "  const prompt = input || (idx >= 0 ? argv[idx + 1] : argv[argv.length - 1]) || '';",
   "  emit({ ev: 'start', prompt });",
+  "  if ((process.env.COUNCIL_STUB_FAIL_BIN || '').split(',').includes(name)) process.exit(1);",
   "  const elaborating = prompt.includes('Elaborate');",
+  "  const roundOne = prompt.includes('Round 1 of');",
+  "  const blinding = name === process.env.COUNCIL_STUB_BLIND_BIN && !prompt.includes('Phase: ratify') && !prompt.includes('You are the council chair');",
   "  const short = name === process.env.COUNCIL_STUB_SHORT_BIN || (name === process.env.COUNCIL_STUB_SHORT_ONCE_BIN && !elaborating);",
   "  const mid = name === process.env.COUNCIL_STUB_MID_BIN;",
   "  const vetoing = prompt.includes('Phase: ratify') && prompt.includes('Persona: verifier');",
-  '  let text = Array(74).fill("argument").join(" ") + " Doradca 2 raises a point [1].\\nVERDICT: APPROVE";',
+  '  let text = Array(74).fill("argument").join(" ") + (roundOne ? " See [1]." : " Doradca 2 raises a point [1].") + "\\nVERDICT: APPROVE";',
+  "  if (blinding) text = 'Seat says `function nieistnieje()` exists.\\nVERDICT: APPROVE';",
+  "  if (prompt.includes('Phase: critique')) text = 'Critique marker: the cache TTL is unsupported.\\nVERDICT: APPROVE';",
   "  if (short) text = 'Too short answer here.\\nVERDICT: APPROVE';",
   "  if (mid) text = Array(74).fill('argument').join(' ') + ' See [1].\\nVERDICT: APPROVE';",
   "  if (vetoing) text = 'Unsupported claim in the chair synthesis.\\nVERDICT: REJECT';",
   "  if (vetoing && process.env.COUNCIL_STUB_RATIFY_FAIL === '1') process.exit(1);",
   "  if (vetoing && process.env.COUNCIL_STUB_QUOTE_VETO === '1') text = 'Must not write VERDICT: REJECT for a small risk.\\nVERDICT: APPROVE';",
+  "  if (vetoing && process.env.COUNCIL_STUB_VETO_FORM) text = 'Unsupported claim in the chair synthesis.\\n' + process.env.COUNCIL_STUB_VETO_FORM;",
   "  if (prompt.includes('You are the council chair')) text = 'Chair synthesis from the stub.\\nVERDICT: APPROVE';",
   '  setTimeout(() => {',
   "    emit({ ev: 'end', code: 0 });",
@@ -59,7 +67,8 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   let savedEnv: Record<string, string | undefined>;
 
   beforeEach(() => {
-    wd = mkdtempSync(join(tmpdir(), 'omc-council-debate-'));
+    // The council writes its run state under the project's OMC root, so the test project sits under the home directory.
+    wd = mkdtempSync(join(homedir(), 'omc-council-debate-'));
     binDir = join(wd, 'bin');
     stubLog = join(wd, 'stub.jsonl');
     mkdirSync(binDir, { recursive: true });
@@ -154,13 +163,14 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   it('accepts an answer that scores 50 to 74 and flags it in state.json', async () => {
     const { runDir, summary } = await runWith(debateEnv({ COUNCIL_STUB_MID_BIN: 'gemini' }), {
       mode: 'debate',
-      rounds: 1,
+      rounds: 2,
       critique: 'cross',
     });
     expect(summary?.status).toBe('complete');
+    // Round 2 is the first round with a peer check, so a seat without a reference to another seat scores 50.
     const state = JSON.parse(readFileSync(join(runDir, 'state.json'), 'utf8'));
-    expect(state.rounds[0].accepted).toEqual(['A', 'B']);
-    expect(state.rounds[0].flagged).toEqual(['B']);
+    expect(state.rounds[1].accepted).toEqual(['A', 'B']);
+    expect(state.rounds[1].flagged).toEqual(['B']);
     const flagged = Object.fromEntries(summary?.seats.map((seat: Record<string, any>) => [seat.seat, seat.flagged]));
     expect(flagged).toEqual({ A: false, B: true });
   });
@@ -174,6 +184,8 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(summary?.status).toBe('failed');
     const retries = readdirSync(join(runDir, 'retries'));
     expect(retries).toEqual(['r001_B']);
+    // The elaboration that stays under the gate is still written.
+    expect(readFileSync(join(runDir, 'retries', 'r001_B', 'response.md'), 'utf8')).toContain('Too short answer here.');
     const state = JSON.parse(readFileSync(join(runDir, 'state.json'), 'utf8'));
     expect(state.rounds[0].status).toBe('incomplete');
     expect(state.rounds_completed).toBe(0);
@@ -187,6 +199,25 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     });
     expect(summary?.status).toBe('complete');
     expect(existsSync(join(runDir, 'retries', 'r001_B', 'response.md'))).toBe(true);
+    const elaboration = readJsonLines(stubLog).filter((event) => event.ev === 'start' && String(event.prompt).includes('Elaborate'));
+    expect(elaboration).toHaveLength(1);
+    // Round 1 has no other answer to refer to, so its elaboration request does not ask for one.
+    expect(elaboration[0].prompt).toContain('Elaborate: write at least 50 words, cite a source in [brackets] or with a link.');
+    expect(elaboration[0].prompt).not.toContain('refer to another seat');
+  });
+
+  it('accepts a round 1 answer in plain prose with a citation, with no elaboration call', async () => {
+    const { runDir, summary } = await runWith(debateEnv(), { mode: 'debate', rounds: 1, critique: 'cross' });
+    expect(summary?.status).toBe('complete');
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage.map((entry) => entry.phase)).toEqual(['round-1', 'round-1']);
+    expect(existsSync(join(runDir, 'retries'))).toBe(false);
+    const prompts = readJsonLines(stubLog).filter((event) => event.ev === 'start').map((event) => String(event.prompt));
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      expect(prompt).toContain('Quality check, 25 points each: a length of 50 to 1000 words, a citation in [brackets] or a link, a code block. 50 points pass.');
+      expect(prompt).toContain('Cite at least one source in [brackets] or with a link.');
+    }
   });
 
   it('stops before any provider call on a dry run that exceeds --max-calls and exits 0', async () => {
@@ -266,9 +297,13 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'approve', chair: false, blind: false }]);
   });
 
-  // PATH holding the given extra directory first, then the node and system directories.
+  // PATH holding the given directory first, then a directory with only a link to node. The stub's env shebang finds node
+  // there, and no system directory is on the path, so no real provider CLI can answer a probe or a call.
   function pathWith(first: string): string {
-    return `${first}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`;
+    const nodeOnly = join(wd, 'node-only');
+    mkdirSync(nodeOnly, { recursive: true });
+    if (!existsSync(join(nodeOnly, 'node'))) symlinkSync(process.execPath, join(nodeOnly, 'node'));
+    return `${first}${delimiter}${nodeOnly}`;
   }
 
   function onlyCodexDir(): string {
@@ -348,6 +383,124 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(start.exitCode).toBe(2);
     expect(start.runDir).toBeUndefined();
     expect(readJsonLines(stubLog)).toEqual([]);
+  });
+
+  function chairPrompts(): string[] {
+    return readJsonLines(stubLog)
+      .filter((event) => event.ev === 'start' && String(event.prompt).includes('You are the council chair'))
+      .map((event) => String(event.prompt));
+  }
+
+  it('runs a quick panel as advice then chair, with no critique or revision', async () => {
+    const { runDir, summary } = await runWith(councilEnv(), { depth: 'quick', members: 3, maxCalls: 20, goal: 'review' });
+    expect(summary?.depth).toBe('quick');
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage.map((entry) => entry.phase)).toEqual(['advice', 'advice', 'advice', 'chair']);
+  });
+
+  it('runs a deep panel as advice, critique, revision and chair in that order, and keeps critiques out of the chair', async () => {
+    const { runDir } = await runWith(councilEnv(), { depth: 'deep', members: 3, maxCalls: 20, goal: 'review' });
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage.map((entry) => entry.phase)).toEqual([
+      'advice', 'advice', 'advice', 'critique', 'critique', 'critique', 'revision', 'revision', 'revision', 'chair',
+    ]);
+    expect(chairPrompts()).toHaveLength(1);
+    expect(chairPrompts()[0]).not.toContain('Critiques of the answers:');
+  });
+
+  it('passes the critiques of a standard panel to the chair, which has no revision phase', async () => {
+    await runWith(councilEnv(), { depth: 'standard', members: 3, maxCalls: 20, goal: 'review' });
+    const prompts = chairPrompts();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Critiques of the answers:');
+    expect(prompts[0]).toContain('Critique by seat A:\nCritique marker');
+    expect(prompts[0]).toContain('Critique by seat C:\nCritique marker');
+  });
+
+  it('runs research before advice with --research-first and shows the research notes to every seat', async () => {
+    const { runDir } = await runWith(councilEnv(), { depth: 'quick', members: 3, maxCalls: 20, goal: 'review', researchFirst: true });
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage.map((entry) => entry.phase)).toEqual(['research', 'advice', 'advice', 'advice', 'chair']);
+    const preflight = JSON.parse(readFileSync(join(runDir, 'preflight.json'), 'utf8'));
+    expect(usage).toHaveLength(preflight.totalCalls);
+    const advice = readJsonLines(stubLog).filter((event) => event.ev === 'start' && String(event.prompt).includes('Phase: advice'));
+    expect(advice).toHaveLength(3);
+    for (const event of advice) expect(event.prompt).toContain('Research notes (check them against the evidence):');
+  });
+
+  it('stops a standard panel after advice when quorum is lost: no critique, no chair, the veto role is none', async () => {
+    const { summary, runDir } = await runWith(councilEnv({ COUNCIL_STUB_FAIL_BIN: 'gemini,claude' }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.status).toBe('failed');
+    expect(summary?.quorum).toEqual({ met: false, valid: 1, blind_seats: [] });
+    expect(summary?.chair.attempts).toBe(0);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'none', chair: false, blind: false }]);
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage.map((entry) => entry.phase)).toEqual(['advice', 'advice', 'advice']);
+  });
+
+  it('does not veto from the chair seat itself and records it as the chair', async () => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_FAIL_BIN: 'gemini,claude' }), {
+      depth: 'quick',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.chair.seat).toBe('A');
+    expect(summary?.vetoes).toEqual([]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: true, blind: false }]);
+  });
+
+  it('records a REJECT from a blind seat as blind, with no veto', async () => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_BLIND_BIN: 'codex' }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.vetoes).toEqual([]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: true }]);
+    const seatA = (summary?.seats as Array<Record<string, any>>).find((seat) => seat.seat === 'A');
+    expect(seatA).toMatchObject({ status: 'blind', blind: true, persona: 'verifier' });
+  });
+
+  it('records a veto-role seat that gave no advice as none, with its persona on the seat record', async () => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_FAIL_BIN: 'codex' }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.quorum.met).toBe(true);
+    expect(summary?.vetoes).toEqual([]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'none', chair: false, blind: false }]);
+    const seatA = (summary?.seats as Array<Record<string, any>>).find((seat) => seat.seat === 'A');
+    expect(seatA).toMatchObject({ status: 'failed', persona: 'verifier', blind: false });
+  });
+
+  it.each([
+    '**VERDICT**: REJECT',
+    '## VERDICT: REJECT',
+    '- VERDICT: REJECT',
+    '**Verdict**: REJECT',
+  ])('keeps a veto whose verdict line reads %s', async (form) => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_VETO_FORM: form }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.vetoes).toEqual([{ seat: 'A', persona: 'verifier', reason: 'Unsupported claim in the chair synthesis.' }]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: false }]);
   });
 
   it('rejects an unknown persona during preflight', async () => {
