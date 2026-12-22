@@ -8,6 +8,7 @@
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
@@ -390,6 +391,9 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null });
 
     await runAgentPool(data);
 
