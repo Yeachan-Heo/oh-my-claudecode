@@ -579,20 +579,31 @@ export async function snapshotPublicBoundaryRules({ directory, sessionId, config
 
 /**
  * `omc public-check --accept-rules`: takes the current rules into the snapshot of every session of the project, so the
- * sessions go on after a deliberate change. Returns the number of snapshots written.
+ * sessions go on after a deliberate change. A snapshot whose external rules file is not the one the environment names is
+ * refused: the call throws and writes nothing, since the session would then be checked against rules it never had.
+ * Returns the number of snapshots written.
  */
 export async function acceptPublicBoundaryRules({ directory, configPath, env = process.env }) {
   const sessionsDir = join(await resolveOmcStateRoot(primaryCheckout(directory)), 'state', 'sessions');
   if (!existsSync(sessionsDir)) return 0;
   const fingerprint = rulesFingerprint({ configPath, env });
-  let written = 0;
+  const paths = [];
   for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
     const path = join(sessionsDir, entry.name, PUBLIC_BOUNDARY_RULES_FILE);
     if (!entry.isDirectory() || !existsSync(path)) continue;
-    writeSnapshot(path, fingerprint);
-    written += 1;
+    const snapshot = readSnapshot(path);
+    const sessionRules = snapshot?.external?.path ?? null;
+    const environmentRules = fingerprint.external?.path ?? null;
+    if (snapshot !== null && sessionRules !== environmentRules) {
+      throw new Error(
+        `session ${entry.name} has the external rules file ${sessionRules ?? 'none'}, the environment gives ${environmentRules ?? 'none'}; ` +
+          'set OMC_PUBLIC_BOUNDARY_LOCK and OMC_PUBLIC_BOUNDARY_CONFIG as the session has them',
+      );
+    }
+    paths.push(path);
   }
-  return written;
+  for (const path of paths) writeSnapshot(path, fingerprint);
+  return paths.length;
 }
 
 function rulesChangedDenial(detail) {

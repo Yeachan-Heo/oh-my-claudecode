@@ -88,17 +88,33 @@ function addHits(file: string, lines: NumberedLine[], settings: Settings, findin
   }
 }
 
-// One file read from disk and scanned; a binary file is skipped.
-function scanFile(file: string, path: string, settings: Settings, findings: PublicCheckFinding[]): void {
+// The text of a file read from disk, or null when it is binary. A UTF-16 file with a byte order mark is decoded from it: its ASCII
+// characters hold NUL bytes, so without the mark it would pass as binary and be reported clean.
+function readText(file: string, path: string): string | null {
   let content: Buffer;
   try {
     content = readFileSync(path);
   } catch {
     throw new PublicCheckError(`cannot read ${file}`);
   }
-  if (content.subarray(0, BINARY_PROBE_BYTES).includes(0)) return;
-  const lines = content.toString('utf8').split('\n').map((text, index) => ({ number: index + 1, text }));
+  if (content[0] === 0xff && content[1] === 0xfe) return content.subarray(2).toString('utf16le');
+  if (content[0] === 0xfe && content[1] === 0xff) {
+    const bytes = Buffer.from(content.subarray(2, content.length - ((content.length - 2) % 2)));
+    return bytes.swap16().toString('utf16le');
+  }
+  if (content.subarray(0, BINARY_PROBE_BYTES).includes(0)) return null;
+  return content.toString('utf8');
+}
+
+function scanText(file: string, text: string, settings: Settings, findings: PublicCheckFinding[]): void {
+  const lines = text.split('\n').map((line, index) => ({ number: index + 1, text: line }));
   addHits(file, lines, settings, findings);
+}
+
+// One file read from disk and scanned; a binary file is skipped.
+function scanFile(file: string, path: string, settings: Settings, findings: PublicCheckFinding[]): void {
+  const text = readText(file, path);
+  if (text !== null) scanText(file, text, settings, findings);
 }
 
 function scanTracked(root: string, settings: Settings, findings: PublicCheckFinding[]): void {
@@ -153,7 +169,10 @@ function collectFindings(options: PublicCheckOptions): PublicCheckFinding[] {
   const settings = settingsOrThrow(cwd);
   const findings: PublicCheckFinding[] = [];
   if (options.file !== undefined) {
-    scanFile(options.file, resolve(cwd, options.file), settings, findings);
+    const text = readText(options.file, resolve(cwd, options.file));
+    // An explicit file that cannot be scanned is an error, never a clean result.
+    if (text === null) throw new PublicCheckError(`${options.file} is a binary file, so it cannot be scanned`);
+    scanText(options.file, text, settings, findings);
   } else if (options.root !== undefined) {
     const base = resolve(cwd, options.root);
     scanDirectory(base, base, settings, findings);
