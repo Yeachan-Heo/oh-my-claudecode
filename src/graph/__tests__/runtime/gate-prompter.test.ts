@@ -83,7 +83,7 @@ describe("gate prompter poll", () => {
     const prompter = createGatePrompter({
       runsRoot,
       runId: "run-gate-files",
-      ghRunner: ghAnswering({ state: "MERGED", mergedAt: "2026-12-18T10:00:00Z" }),
+      ghRunner: ghAnswering({ state: "MERGED", mergedAt: new Date(START + MIN).toISOString() }),
     });
     prompter.open(request(), START);
     expect(prompter.poll(request(), START + MIN)).toBe("satisfied");

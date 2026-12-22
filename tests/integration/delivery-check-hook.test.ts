@@ -123,7 +123,7 @@ describe('deliveryTargets', () => {
   });
 
   it('adds an uncertain push for a redirected push that only the second reading sees', () => {
-    expect(deliveryTargets('git push>/dev/null', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true }]);
+    expect(deliveryTargets('git push>/dev/null', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true, unread: true }]);
   });
 
   it('marks a push after a cd in a pipeline as uncertain', () => {

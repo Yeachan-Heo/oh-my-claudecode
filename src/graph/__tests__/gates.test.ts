@@ -78,13 +78,13 @@ describe("evaluateGate gh_run", () => {
   it("asks gh for the run status and conclusion", () => {
     const gh = fakeGh(JSON.stringify({ status: "in_progress", conclusion: "" }));
     evaluateGate(spec, START, START, gh.run);
-    expect(gh.calls).toEqual([["run", "view", "42", "--json", "status,conclusion"]]);
+    expect(gh.calls).toEqual([["run", "view", "42", "--json", "status,conclusion,updatedAt"]]);
   });
 
   it("passes the repository with -R when the spec names one", () => {
     const gh = fakeGh(JSON.stringify({ status: "in_progress", conclusion: "" }));
     evaluateGate({ ...spec, gate: { type: "gh_run", run_id: "42", repo: "acme/tool" } }, START, START, gh.run);
-    expect(gh.calls[0]).toEqual(["run", "view", "42", "--json", "status,conclusion", "-R", "acme/tool"]);
+    expect(gh.calls[0]).toEqual(["run", "view", "42", "--json", "status,conclusion,updatedAt", "-R", "acme/tool"]);
   });
 
   it("is open while the run is in progress", () => {
@@ -115,7 +115,7 @@ describe("evaluateGate gh_pr", () => {
   });
 
   it("is satisfied when the pull request is merged", () => {
-    const gh = fakeGh(JSON.stringify({ state: "MERGED", mergedAt: "2026-12-18T10:00:00Z" }));
+    const gh = fakeGh(JSON.stringify({ state: "MERGED", mergedAt: new Date(START + MIN).toISOString() }));
     expect(evaluateGate(spec, START, START, gh.run).status).toBe("satisfied");
   });
 
