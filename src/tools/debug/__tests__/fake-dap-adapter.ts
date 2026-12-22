@@ -160,7 +160,8 @@ function serve(input, output) {
         respond(request, { address: '0x1000', unreadableBytes: 2, data: 'AQID' });
         return;
       case 'writeMemory':
-        respond(request, { bytesWritten: Buffer.from(request.arguments.data, 'base64').length });
+        // A partial write: the adapter wrote two of the three bytes sent, so the count differs from the length of the data.
+        respond(request, { bytesWritten: 2 });
         return;
       case 'modules':
         respond(request, { modules: [{ id: 1, name: 'libc.so.6', path: '/lib/libc.so.6' }] });
