@@ -12,7 +12,7 @@
  *
  * Exit codes: 1 bad input, 3 inventory_unavailable (the plan inventory is not installed; no state is written).
  * Periodic state lives in <state-dir>/report-state.json (default: state/manager under the OMC state root of the working directory).
- * It stores lastEnd with the zone it was written in; a run in another zone is refused. A run that falls back to the home
+ * It stores lastEnd with the zone, cadence and sorted roots it was written with; a run with another zone, cadence or set of roots is refused. A run that falls back to the home
  * directory prints a warning on stderr. The default moved from the working directory to the OMC state root; SKILL.md says so.
  *
  * Periodic report rules adapted from loopx (Apache-2.0): loopx/capabilities/manager_context/templates/REPORTING.md.
@@ -20,7 +20,7 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readPortfolio } from './portfolio.mjs';
 import { defaultWindow, nextWindow, sinceWall, toWall } from './window.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
@@ -72,11 +72,11 @@ async function readState(stateDir) {
   return state;
 }
 
-async function writeLastEnd(stateDir, lastEnd, tz) {
+async function writeLastEnd(stateDir, lastEnd, { tz, cadence, roots }) {
   await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, STATE_FILE);
   const temp = `${path}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify({ lastEnd, tz }, null, 2)}\n`);
+  await writeFile(temp, `${JSON.stringify({ lastEnd, tz, cadence, roots }, null, 2)}\n`);
   await rename(temp, path);
 }
 
@@ -108,8 +108,12 @@ async function runPeriodic(options, tz, now) {
   if (state?.tz !== undefined && state.tz !== tz) {
     throw new UsageError(`${STATE_FILE} was written for zone ${state.tz}; run with --tz ${state.tz}, or move the file.`);
   }
+  const roots = [...new Set(options.roots.map((root) => resolve(root)))].sort();
+  if (state !== null && (state.cadence !== options.cadence || JSON.stringify(state.roots) !== JSON.stringify(roots))) {
+    throw new UsageError(`${STATE_FILE} was written for another cadence or set of roots; pass a --state-dir of its own.`);
+  }
   if (lastEnd === null) {
-    if (options.commit) await writeLastEnd(stateDir, nowWall, tz);
+    if (options.commit) await writeLastEnd(stateDir, nowWall, { tz, cadence: options.cadence, roots });
     return { mode: 'periodic', initialized: true, lastEnd: nowWall, window: null, missedWindows: [], missedCount: 0, coverageGaps: [] };
   }
   const next = nextWindow({ lastEnd, cadence: options.cadence, now: nowWall });
@@ -120,7 +124,7 @@ async function runPeriodic(options, tz, now) {
     return { mode: 'periodic', initialized: false, lastEnd, window: null, missedWindows: [], missedCount: 0, coverageGaps };
   }
   const portfolio = await readPortfolio({ roots: options.roots, window: { ...next.window, tz } });
-  if (options.commit) await writeLastEnd(stateDir, next.window.end, tz);
+  if (options.commit) await writeLastEnd(stateDir, next.window.end, { tz, cadence: options.cadence, roots });
   return {
     mode: 'periodic',
     initialized: false,

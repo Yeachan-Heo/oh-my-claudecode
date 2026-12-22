@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readPortfolio } from '../../skills/manager/scripts/portfolio.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { defaultWindow, nextWindow } from '../../skills/manager/scripts/window.mjs';
 
 const REPORT_CLI = fileURLToPath(new URL('../../skills/manager/scripts/report.mjs', import.meta.url));
@@ -16,6 +17,35 @@ function writeLedger(root: string, planId: string, lines: unknown[]): void {
   const dir = join(root, '.omc', 'ultragoal', 'plans', planId);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'ledger.jsonl'), lines.map((line) => `${JSON.stringify(line)}\n`).join(''));
+}
+
+/** Plan inventory of a plugin copy: four plans, served two per page whatever limit the caller asks for. */
+const PAGED_INVENTORY = `const all = ${JSON.stringify([
+  { id: 'done', kind: 'ultragoal', path: '.omc/ultragoal/plans/done', status: 'complete', checked: 1, total: 1 },
+  { id: 'p1', kind: 'ultragoal', path: '.omc/ultragoal/plans/p1', status: 'open', checked: 0, total: 2 },
+  { id: 'broken', kind: 'planner', path: '.omc/plans/broken.md', status: 'unreadable', checked: 0, total: 0 },
+  { id: 'idle', kind: 'planner', path: '.omc/plans/idle.md', status: 'open', checked: 0, total: 3 },
+])};
+export async function listPlanInventory(directory, options = {}) {
+  const offset = options.offset ?? 0;
+  const candidates = all.slice(offset, offset + 2);
+  return { schema_version: 1, project: directory, active_plan: null, candidates, truncated: offset + candidates.length < all.length };
+}
+`;
+
+/** Copies the manager scripts into a plugin root of its own. `inventory` is its dist inventory module, null for none. */
+function copyPlugin(base: string, inventory: string | null): string {
+  const plugin = mkdtempSync(join(base, 'plugin-'));
+  const scripts = join(plugin, 'skills', 'manager', 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  mkdirSync(join(plugin, 'scripts', 'lib'), { recursive: true });
+  mkdirSync(join(plugin, 'dist', 'features', 'boulder-state'), { recursive: true });
+  for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
+  copyFileSync(STATE_ROOT, join(plugin, 'scripts', 'lib', 'state-root.mjs'));
+  copyFileSync(WINDOWS_SEARCH, join(plugin, 'scripts', 'lib', 'windows-search.mjs'));
+  writeFileSync(join(plugin, 'package.json'), '{"type": "module"}\n');
+  if (inventory !== null) writeFileSync(join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'), inventory);
+  return scripts;
 }
 
 /** Environment without the plugin root or the state dir variables, so the default state root is the one of the directory. */
@@ -31,6 +61,7 @@ describe('manager portfolio', () => {
   let work: string;
   let rootWithPlan: string;
   let rootWithoutOmc: string;
+  let savedHome: string | undefined;
 
   beforeEach(() => {
     work = mkdtempSync(join(tmpdir(), 'omc-manager-'));
@@ -38,6 +69,11 @@ describe('manager portfolio', () => {
     rootWithoutOmc = join(work, 'beta');
     mkdirSync(rootWithPlan, { recursive: true });
     mkdirSync(rootWithoutOmc, { recursive: true });
+    // A git root: its OMC state root is <root>/.omc, as the inventory resolves it. The home directory is the work dir,
+    // so a root outside a repository has no state of its own.
+    spawnSync('git', ['init', '-q', rootWithPlan]);
+    savedHome = process.env.HOME;
+    process.env.HOME = work;
     writeLedger(rootWithPlan, 'p1', [
       { ts: '2026-12-16T22:59:00.000Z', event: 'goal_started', goalId: 'G001' },
       { ts: '2026-12-16T23:30:00.000Z', event: 'goal_started', goalId: 'G001' },
@@ -46,7 +82,11 @@ describe('manager portfolio', () => {
     ]);
   });
 
-  afterEach(() => rmSync(work, { recursive: true, force: true }));
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(work, { recursive: true, force: true });
+  });
 
   it('counts plans per root and gaps the root without .omc', async () => {
     const calls: string[] = [];
@@ -101,18 +141,136 @@ describe('manager portfolio', () => {
     for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
     copyFileSync(STATE_ROOT, join(plugin, 'scripts', 'lib', 'state-root.mjs'));
     copyFileSync(WINDOWS_SEARCH, join(plugin, 'scripts', 'lib', 'windows-search.mjs'));
-    writeFileSync(
-      join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'),
-      'export async function listPlanInventory() {\n  return { total: 1, complete: 0, inProgress: 0, pending: 1, unreadable: 0 };\n}\n',
-    );
+    writeFileSync(join(plugin, 'package.json'), '{"type": "module"}\n');
+    writeFileSync(join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'), PAGED_INVENTORY);
     const env = { ...process.env, HOME: work };
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.OMC_PLUGIN_ROOT;
     const result = spawnSync(process.execPath, [
-      join(scripts, 'report.mjs'), 'status', '--root', rootWithPlan, '--since', '2026-12-17', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
+      join(scripts, 'report.mjs'), 'status', '--root', rootWithPlan, '--since', '2026-12-15', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
     ], { encoding: 'utf8', timeout: 15000, env });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain(rootWithPlan);
+    const body = JSON.parse(result.stdout);
+    expect(body.portfolio.window).toEqual({ start: '2026-12-15T00:00', end: '2026-12-18T09:00', tz: 'Europe/Berlin' });
+    expect(body.portfolio.roots[0]).toMatchObject({ root: rootWithPlan, total: 4, complete: 1, inProgress: 1, pending: 1, unreadable: 1 });
+    expect(body.portfolio.coverageGaps).toEqual([{ root: rootWithPlan, reason: 'plans_unreadable', count: 1 }]);
+  });
+
+  it('reads the ledgers of the state root that OMC_STATE_DIR moves out of the repository', async () => {
+    const saved = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(work, 'custom-state');
+    try {
+      const dir = join(await resolveOmcStateRoot(rootWithPlan), 'ultragoal', 'plans', 'p1');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'ledger.jsonl'), `${JSON.stringify({ ts: '2026-12-17T12:00:00.000Z', event: 'goal_completed', goalId: 'G001', status: 'complete' })}\n`);
+      const portfolio = await readPortfolio({
+        roots: [rootWithPlan],
+        window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+        inventory: async () => ({ total: 1, complete: 1, inProgress: 0, pending: 0, unreadable: 0 }),
+      });
+      expect(portfolio.roots[0].windowEvents).toBe(1);
+      expect(portfolio.coverageGaps).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = saved;
+    }
+  });
+
+  it('counts the events of plans archived in plans-archive, as the inventory moves them there', async () => {
+    const dir = join(rootWithPlan, '.omc', 'ultragoal', 'plans-archive', 'p3');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ledger.jsonl'), `${JSON.stringify({ ts: '2026-12-17T09:00:00.000Z', event: 'goal_completed', goalId: 'G009', status: 'complete' })}\n`);
+    const portfolio = await readPortfolio({
+      roots: [rootWithPlan],
+      window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+      inventory: async () => ({ total: 2, complete: 1, inProgress: 1, pending: 0, unreadable: 0 }),
+    });
+    expect(portfolio.roots[0].windowEvents).toBe(3);
+    expect(portfolio.roots[0].events.filter((event: { archived: boolean }) => event.archived).map((event: { plan: string }) => event.plan)).toEqual(['p3']);
+  });
+
+  it('counts an event at a DST midnight into the local day it belongs to', async () => {
+    writeLedger(rootWithPlan, 'dst', [
+      { ts: '2026-03-28T23:00:00.000Z', event: 'goal_completed', goalId: 'G001', status: 'complete' },
+      { ts: '2026-03-29T22:00:00.000Z', event: 'goal_completed', goalId: 'G002', status: 'complete' },
+      { ts: '2026-10-24T22:00:00.000Z', event: 'goal_completed', goalId: 'G003', status: 'complete' },
+      { ts: '2026-10-25T23:00:00.000Z', event: 'goal_completed', goalId: 'G004', status: 'complete' },
+    ]);
+    const inventory = async () => ({ total: 1, complete: 1, inProgress: 0, pending: 0, unreadable: 0 });
+    const march = await readPortfolio({ roots: [rootWithPlan], window: { start: '2026-03-29T00:00', end: '2026-03-30T00:00', tz: 'Europe/Berlin' }, inventory });
+    const october = await readPortfolio({ roots: [rootWithPlan], window: { start: '2026-10-25T00:00', end: '2026-10-26T00:00', tz: 'Europe/Berlin' }, inventory });
+    expect(march.roots[0].events.filter((event: { plan: string | null }) => event.plan === 'dst').map((event: { goalId: string }) => event.goalId)).toEqual(['G001']);
+    expect(october.roots[0].events.filter((event: { plan: string | null }) => event.plan === 'dst').map((event: { goalId: string }) => event.goalId)).toEqual(['G003']);
+  });
+
+  it('records state and inventory failures as coverage gaps, never as a quiet pass', async () => {
+    const window = { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' };
+    const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+    const noState = await readPortfolio({
+      roots: [rootWithPlan],
+      window,
+      fs: { stat: async () => { throw denied; }, readdir: async () => { throw denied; }, readFile: async () => { throw denied; } },
+      inventory: async () => ({ total: 1, complete: 0, inProgress: 0, pending: 1, unreadable: 0 }),
+    });
+    expect(noState.roots).toEqual([]);
+    expect(noState.coverageGaps).toEqual([{ root: rootWithPlan, reason: 'omc_unreadable' }]);
+    const noLedgers = await readPortfolio({
+      roots: [rootWithPlan],
+      window,
+      fs: { stat: async () => ({ isDirectory: () => true }), readdir: async () => { throw denied; }, readFile: async () => { throw denied; } },
+      inventory: async () => ({ total: 1, complete: 0, inProgress: 0, pending: 1, unreadable: 0 }),
+    });
+    expect(noLedgers.coverageGaps).toEqual(expect.arrayContaining([
+      { root: rootWithPlan, reason: 'plans_dir_unreadable' },
+      { root: rootWithPlan, reason: 'ledger_unreadable', plan: null },
+    ]));
+    const noInventory = await readPortfolio({ roots: [rootWithPlan], window, inventory: async () => { throw new Error('boom'); } });
+    expect(noInventory.coverageGaps).toEqual([{ root: rootWithPlan, reason: 'inventory_error' }]);
+  });
+
+  it('periodic reports the window of the state root, lists missed windows and keeps the coverage gaps', () => {
+    const scripts = copyPlugin(work, PAGED_INVENTORY);
+    const stateDir = join(work, 'state-periodic');
+    const run = (now: string, commit: boolean) => spawnSync(process.execPath, [
+      join(scripts, 'report.mjs'), 'periodic', '--root', rootWithPlan, '--root', rootWithoutOmc,
+      '--cadence', '1d', '--tz', 'Europe/Berlin', '--state-dir', stateDir, '--now', now, ...(commit ? ['--commit'] : []),
+    ], { encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
+    expect(run('2026-12-17T08:00', true).status).toBe(0);
+    const second = run('2026-12-18T09:00', true);
+    expect(second.status, second.stderr).toBe(0);
+    const body = JSON.parse(second.stdout);
+    expect(body.window).toEqual({ start: '2026-12-17T08:00', end: '2026-12-18T08:00' });
+    expect(body.portfolio.roots[0].events.map((event: { goalId: string }) => event.goalId)).toEqual(['G001', 'G002']);
+    expect(body.coverageGaps).toContainEqual({ root: rootWithoutOmc, reason: 'no_omc_dir' });
+    const late = JSON.parse(run('2026-12-20T09:00', false).stdout);
+    expect(late.window).toEqual({ start: '2026-12-19T08:00', end: '2026-12-20T08:00' });
+    expect(late.coverageGaps).toContainEqual({ reason: 'missed_cadence', missed: 1 });
+  });
+
+  it('periodic exits 3 when the plan inventory is missing and leaves the state file as it was', () => {
+    const scripts = copyPlugin(work, null);
+    const stateDir = join(work, 'state-missing-inventory');
+    mkdirSync(stateDir, { recursive: true });
+    const stateFile = join(stateDir, 'report-state.json');
+    writeFileSync(stateFile, JSON.stringify({ lastEnd: '2026-12-17T08:00', tz: 'Europe/Berlin', cadence: '1d', roots: [resolve(rootWithPlan)] }));
+    const before = readFileSync(stateFile, 'utf8');
+    const result = spawnSync(process.execPath, [
+      join(scripts, 'report.mjs'), 'periodic', '--root', rootWithPlan, '--cadence', '1d', '--tz', 'Europe/Berlin', '--state-dir', stateDir, '--now', '2026-12-18T09:00', '--commit',
+    ], { encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('inventory_unavailable');
+    expect(readFileSync(stateFile, 'utf8')).toBe(before);
+  });
+
+  it('periodic refuses a state file written for another cadence or set of roots', () => {
+    const stateDir = join(work, 'state-cadence');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'report-state.json'), JSON.stringify({ lastEnd: '2026-12-17T08:00', tz: 'Europe/Berlin', cadence: '1d', roots: [resolve(rootWithPlan)] }));
+    const result = spawnSync(process.execPath, [
+      REPORT_CLI, 'periodic', '--root', rootWithPlan, '--cadence', '1w', '--tz', 'Europe/Berlin', '--state-dir', stateDir, '--now', '2026-12-18T09:00', '--commit',
+    ], { encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('another cadence or set of roots');
   });
 
   it('hardens the Windows exe search in report.mjs before it spawns git from the working directory', () => {
@@ -234,6 +392,7 @@ describe('manager portfolio', () => {
     const body = JSON.parse(preview.stdout);
     expect(body.window).toEqual({ start: '2026-12-17T09:00', end: '2026-12-18T09:00' });
     expect(body.missedCount).toBe(2);
+    expect(body.coverageGaps).toEqual(expect.arrayContaining([{ reason: 'missed_cadence', missed: 2 }, { root: rootWithoutOmc, reason: 'no_omc_dir' }]));
     expect(readFileSync(stateFile, 'utf8')).toBe(before);
     writeFileSync(stateFile, '{"lastEnd": ');
     const corrupt = spawnSync(process.execPath, [

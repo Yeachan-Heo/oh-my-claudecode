@@ -480,6 +480,14 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(`${result.stdout}${result.stderr}`).not.toContain('CHROME_PATH unset');
   });
 
+  it('doctor fails on an executablePath that is not executable, even when CHROME_PATH points at a working Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeProjectConfig(sb, { browser: { profiles: { omc: { executablePath: join(sb.root, 'absent-chrome') } } } });
+    const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.bin, 'chrome') });
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain('fail chrome: executablePath is not an executable file');
+  });
+
   it('doctor warns about a SingletonLock symlink whose target is gone', () => {
     const sb = makeSandbox({ chrome: true });
     const dataDir = join(sb.home, '.omc', 'browser', 'omc');
@@ -1347,6 +1355,14 @@ describe('browser launcher on Node.js below 22', () => {
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+  });
+});
+
+describe('ws is a development dependency only', () => {
+  it('package.json lists ws under devDependencies, because only the tests import it', () => {
+    const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+    expect(pkg.dependencies?.ws).toBeUndefined();
+    expect(pkg.devDependencies.ws).toBeDefined();
   });
 });
 

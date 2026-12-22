@@ -11,7 +11,7 @@ change tasks, merge or publish.
   reading time. Do not call it a rolling 24 hours.
 - A periodic report covers one fixed half-open window `[start, end)`. Events exactly at `end` belong to the next window.
 - A window with no events still gets a report. Say "no completed items in this period" and list what is still open.
-- Events after the window end are reported in their own section, with their time, never folded into the window.
+- Events after the window end belong to the next window; a periodic report does not list them.
 
 ## Read everything the window needs
 
