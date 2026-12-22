@@ -7,6 +7,9 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { InboundMessage } from "../inbound-router.js";
+import { pairingPaths } from "../platforms/pairing.js";
+import { registerPlatform } from "../platforms/registry.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
 const stateHome = await vi.hoisted(async () => {
@@ -51,11 +54,13 @@ import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
   processSlackSocketMessage,
+  startAdapterInbound,
   RateLimiter,
   recordDaemonStartIdentity,
   sendReplyInjectionSteps,
   SlackConnectionStateTracker,
   startReplyListener,
+  type ReplyListenerDaemonConfig,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
@@ -359,6 +364,72 @@ describe("literal reply text starts after -- in send-keys only when it begins wi
 
     expect(sendReplyInjectionSteps("%5", steps)).toBe(true);
     expect(mocks.tmuxExec).toHaveBeenCalledWith(["send-keys", "-t", "%5", "-l", "approved"], expect.anything());
+  });
+});
+
+describe("the daemon and pair approve share one notify state directory", () => {
+  const savedEnv = process.env;
+
+  afterEach(() => {
+    process.env = savedEnv;
+  });
+
+  /** The pending-file path that pair approve or the daemon resolves under the given environment. */
+  function pendingFileUnder(env: NodeJS.ProcessEnv): string {
+    process.env = env;
+    try {
+      return pairingPaths("ntfy").pendingFile;
+    } finally {
+      process.env = savedEnv;
+    }
+  }
+
+  /** The environment the daemon is started with when the user runs under `userEnv`. */
+  function daemonEnvUnder(userEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    process.env = userEnv;
+    try {
+      return createMinimalDaemonEnv();
+    } finally {
+      process.env = savedEnv;
+    }
+  }
+
+  it.each([
+    ["XDG_STATE_HOME", { HOME: "/home/tester", XDG_STATE_HOME: "/srv/xdg-state" }],
+    ["OMC_HOME", { HOME: "/home/tester", OMC_HOME: "/srv/omc-home" }],
+  ])("the daemon resolves the pending file that pair approve reads when %s is set", (_name, userEnv) => {
+    expect(pendingFileUnder(daemonEnvUnder(userEnv))).toBe(pendingFileUnder(userEnv));
+  });
+});
+
+describe("chat adapters that take input start with the daemon", () => {
+  afterEach(() => {
+    delete process.env.OMC_TEST_INBOUND;
+  });
+
+  it("starts the inbound loop of an active adapter and hands its message to the handler", () => {
+    const handlers: Array<(message: InboundMessage) => void> = [];
+    const startInbound = vi.fn(async (onMessage: (message: InboundMessage) => void) => {
+      handlers.push(onMessage);
+    });
+    const idleStartInbound = vi.fn(async () => {});
+    const unusedSend = vi.fn(async () => {
+      throw new Error("send is not used in this test");
+    });
+    registerPlatform({ id: "test-inbound", send: unusedSend, startInbound });
+    registerPlatform({ id: "test-idle", send: unusedSend, startInbound: idleStartInbound });
+    process.env.OMC_TEST_INBOUND = "1";
+    const handle = vi.fn(async (_message: InboundMessage, _config: unknown, _state: unknown, _limiter: unknown) => {});
+    const abort = new AbortController();
+
+    startAdapterInbound({} as ReplyListenerDaemonConfig, {} as ReplyListenerState, new RateLimiter(10), abort.signal, vi.fn(), handle);
+
+    expect(startInbound).toHaveBeenCalledTimes(1);
+    expect(idleStartInbound).not.toHaveBeenCalled();
+    handlers[0]({ chat: "c1", senderId: "u1", sender: "Ann", messageId: "m1", text: "hi" } as unknown as InboundMessage);
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(handle.mock.calls[0][0]).toMatchObject({ platform: "test-inbound", messageId: "m1", text: "hi" });
+    abort.abort();
   });
 });
 
