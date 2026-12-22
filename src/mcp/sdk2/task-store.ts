@@ -49,8 +49,6 @@ interface StoredTask {
 export interface FileTaskStoreOptions {
   /** Directory of the task files; created when missing. */
   dir: string;
-  /** Called once when a working task is cancelled, with the context it was created with. */
-  onCancel?: (context: Record<string, unknown>) => unknown;
 }
 
 function snapshot(record: StoredTask): Task {
@@ -121,11 +119,11 @@ function expired(record: StoredTask, now: number): boolean {
 
 export class FileTaskStore implements TaskStore {
   readonly #dir: string;
-  readonly #onCancel: ((context: Record<string, unknown>) => unknown) | undefined;
+  /** The abort controllers of the tasks whose work runs in this process, by task id. */
+  readonly #running = new Map<string, AbortController>();
 
   constructor(options: FileTaskStoreOptions) {
     this.#dir = options.dir;
-    this.#onCancel = options.onCancel;
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     this.#settleInterrupted();
   }
@@ -169,21 +167,19 @@ export class FileTaskStore implements TaskStore {
     record.status = 'cancelled';
     record.lastUpdatedAt = Date.now();
     this.#write(record);
-    const context = record.context;
-    if (context !== undefined && this.#onCancel !== undefined) {
-      const onCancel = this.#onCancel;
-      Promise.resolve()
-        .then(() => onCancel(context))
-        .catch((error: unknown) => {
-          console.error(`OMC MCP task interrupt failed: ${error instanceof Error ? error.message : String(error)}`);
-        });
-    }
+    // The work of this task sees its signal aborted and stops. A task whose work runs in another process has no controller here.
+    this.#running.get(taskId)?.abort();
     return true;
   }
 
-  /** Runs `work` in the background and settles the task with its result, or as failed when `work` throws. */
-  run(taskId: string, work: () => Promise<CallToolResult>): void {
-    work().then(
+  /**
+   * Runs `work` in the background and settles the task with its result, or as failed when `work` throws. The signal that
+   * `work` receives is aborted when the task is cancelled.
+   */
+  run(taskId: string, work: (signal: AbortSignal) => Promise<CallToolResult>): void {
+    const controller = new AbortController();
+    this.#running.set(taskId, controller);
+    work(controller.signal).then(
       (result) => this.#settle(taskId, (record) => {
         record.status = 'completed';
         record.result = result;
@@ -202,6 +198,7 @@ export class FileTaskStore implements TaskStore {
   }
 
   #settle(taskId: string, change: (record: StoredTask) => void): void {
+    this.#running.delete(taskId);
     const record = this.#load(taskId);
     // A task cancelled while its work ran stays cancelled; its late result is dropped.
     if (record === undefined || record.status !== 'working') return;
