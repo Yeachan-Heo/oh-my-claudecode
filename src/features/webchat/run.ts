@@ -27,6 +27,8 @@ export interface WebchatRunIo {
   fileSignature(): string;
   /** The next input line, or null when the input has ended. */
   nextLine(): Promise<string | null>;
+  /** True once the input is closed: the run then stops at its next poll. */
+  closed?(): boolean;
   log(message: string): void;
   sleep(ms: number): Promise<void>;
 }
@@ -95,6 +97,10 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
   }
   for (let poll = 0; options.maxPolls === undefined || poll < options.maxPolls; poll++) {
     await io.sleep(interval);
+    if (io.closed?.() === true) {
+      io.log('Input closed; stopped.');
+      return;
+    }
     const current = io.fileSignature();
     if (current !== signature) {
       signature = current;

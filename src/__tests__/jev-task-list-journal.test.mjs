@@ -79,7 +79,8 @@ describe('event journal of the task lists', () => {
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
     const sid = 'journal-order';
     await hook(c, listCall(sid, 1, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }), environment);
-    await hook(c, listCall(sid, 2, { start: 1 }), environment);
+    // The first task of a replaced list is in progress already, so the start of task 2 is the change of the second call.
+    await hook(c, listCall(sid, 2, { start: 2 }), environment);
     await hook(c, listCall(sid, 3, { done: [1] }), environment);
 
     expect(recordNames(c)).toEqual(['000000000001.json', '000000000002.json', '000000000003.json']);
@@ -256,8 +257,31 @@ describe('retention of the event journal', () => {
     writeFileSync(join(journalDir(c), '000000000002.json'), 'not json');
     const environment = envFor(c);
 
-    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, records: [{ seq: 1 }] });
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, records: [{ seq: 1 }], hole: 2 });
     expect(L.readJournal(1, 100, environment)).toMatchObject({ truncated: true, since: 1, floor: 3, records: [] });
+  });
+
+  it('writes no record for a repeated call that leaves the list as it is', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const sid = 'journal-repeat';
+    const todos = { todos: [{ content: 'Delta', status: 'pending' }] };
+    await hook(c, { ...listCall(sid, 1, todos), tool_name: 'TodoWrite' }, environment);
+    await hook(c, { ...listCall(sid, 2, todos), tool_name: 'TodoWrite' }, environment);
+
+    expect(recordNames(c)).toEqual(['000000000001.json']);
+  }, CASE_MS);
+
+  it('writes no record for a refused call that only settles an older call', () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const sid = 'journal-refused';
+    const at = Date.now();
+    L.recordListCall(listCall(sid, 1, { items: itemsTo(2, 'refused') }), environment, at);
+    // Eleven seconds later the first call is settled into the base of the list; the refused call changes no item.
+    L.recordListCall(listCall(sid, 2, { done: [9] }), environment, at + 11_000);
+
+    expect(recordNames(c)).toEqual(['000000000001.json']);
   });
 
   it('reports a checkpoint above the head as truncated, so a reader of a wiped journal resyncs', () => {

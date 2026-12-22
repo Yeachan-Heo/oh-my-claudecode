@@ -228,6 +228,16 @@ describe('omc webchat run input', () => {
     lines.close();
   });
 
+  it('reports the input closed after Ctrl-C on a terminal, so the run can stop', async () => {
+    const input = new PassThrough();
+    const lines = stdinLines(input, true);
+    input.write('\x03');
+    await settle();
+
+    expect(lines.closed()).toBe(true);
+    expect(await lines.next()).toBeNull();
+  });
+
   it('drops a line typed before the prompt, so a stray Enter does not apply the changes', async () => {
     const input = new PassThrough();
     const lines = stdinLines(input, true);

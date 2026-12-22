@@ -1,24 +1,32 @@
-import { spawnSync } from 'node:child_process';
+import { type SpawnSyncOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type Dirent, type FSWatcher, existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
+import { type Dirent, type FSWatcher, type Stats, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
 import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect.js';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
+/** Panes that run one of these are shells: text typed into them runs as commands. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'ash']);
+/** A directory that cannot be watched for one of these reasons is skipped, and the watch goes on. */
+const SKIPPED_DIRECTORY_ERRORS = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR']);
 
 /** The keys of the comments delivered so far, by file. */
 type Delivered = Map<string, Set<string>>;
+
+/** `uncommitted`: the line differs from HEAD. `committed`: a commit holds the line (pulled, checked out or merged in). */
+export type AiCommentOrigin = 'uncommitted' | 'committed';
 
 /** One batch for a sink: the prompt and the first comment that triggered it. */
 export interface AiCommentDelivery {
   prompt: string;
   trigger: AiComment;
+  origin: AiCommentOrigin;
 }
 
 export interface AiCommentWatchOptions {
-  /** Repository root that is watched recursively. */
+  /** Repository root that is watched. */
   root: string;
   /** Omc state root; `<omcRoot>/state/watch/sent.json` records delivered comments. */
   omcRoot: string;
@@ -28,28 +36,57 @@ export interface AiCommentWatchOptions {
   debounceMs?: number;
   /** Called once when the watch cannot cover the repository (out of watches or descriptors) and has stopped. */
   onFatal?: () => void;
+  /** Also send comments on lines that a commit holds. Default false: only comments on lines that differ from HEAD are sent. */
+  includeCommitted?: boolean;
 }
 
 export interface AiCommentWatchHandle {
   close(): void;
 }
 
+interface FileContext {
+  root: string;
+  rootReal: string;
+  omcRel: string;
+  statePath: string;
+  delivered: Delivered;
+  deliver: AiCommentWatchOptions['deliver'];
+  includeCommitted: boolean;
+}
+
 /**
- * Watches the repository and sends each new `AI!` and `AI?` comment once. A comment that is still in its
+ * Watches the repository and sends each new `AI!`, `AI?` and `AI` comment once. A comment that is still in its
  * file is not sent again when its line moves. A comment that has left its file is forgotten, so the same
  * comment written again is sent again. Notes in the same file travel with it as context. A comment is
- * recorded as sent only after `deliver` succeeds.
+ * recorded as sent only after `deliver` succeeds. A comment on a line that HEAD already holds is not sent
+ * unless `includeCommitted` is set.
  */
 export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWatchHandle {
   const { root, deliver } = options;
   const debounceMs = options.debounceMs ?? 300;
   const omcRel = relative(root, options.omcRoot);
   const statePath = join(options.omcRoot, 'state', 'watch', 'sent.json');
-  const delivered = loadDelivered(statePath);
+  let rootReal = root;
+  try {
+    rootReal = realpathSync(root);
+  } catch {
+    // watchTree reports a root that cannot be watched.
+  }
+  const context: FileContext = {
+    root,
+    rootReal,
+    omcRel,
+    statePath,
+    delivered: loadDelivered(statePath),
+    deliver,
+    includeCommitted: options.includeCommitted === true,
+  };
   const changed = new Set<string>();
   let timer: NodeJS.Timeout | undefined;
   // One watch per directory, keyed by its absolute path. A recursive watch would also cover node_modules and .git.
   const watchers = new Map<string, FSWatcher>();
+  // The directories git ignores, found once: their watches would cost inotify watches and deliver nothing.
+  const ignored = ignoredDirectories(root);
   let stopped = false;
 
   const flush = () => {
@@ -58,12 +95,16 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     changed.clear();
     for (const file of files) {
       try {
-        processFile(root, omcRel, file, delivered, deliver, statePath);
+        processFile(context, file);
       } catch (error) {
         // A file that cannot be read now must not end the watch.
-        console.error(`omc watch comments: ${file}: ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`omc watch comments: ${file}: ${errorMessage(error)}`);
       }
     }
+  };
+  const schedule = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(flush, debounceMs);
   };
 
   const closeAll = () => {
@@ -80,73 +121,105 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     closeAll();
     options.onFatal?.();
   };
-  const isLimit = (error: NodeJS.ErrnoException) => error.code === 'ENOSPC' || error.code === 'EMFILE';
-  const skipped = (abs: string) => IGNORED_DIRS.has(basename(abs));
 
-  // A directory found after the start (`discovered`) was filled after the start too: its files are changed, and a watch that is still
-  // registered for it (its removal and creation came before the event was read) is replaced.
-  const watchDir = (dir: string, rel: string, discovered: boolean): void => {
-    if (stopped) return;
-    const previous = watchers.get(dir);
-    if (previous !== undefined) {
-      if (!discovered) return;
-      previous.close();
-      watchers.delete(dir);
+  /** Releases the watch of dir and of the directories below it: a directory that is gone, or made again, has a watch of the old one. */
+  const unwatch = (dir: string) => {
+    for (const [path, watcher] of watchers) {
+      if (path === dir || path.startsWith(dir + sep)) {
+        watcher.close();
+        watchers.delete(path);
+      }
     }
-    let watcher: FSWatcher;
-    try {
-      watcher = watch(dir, (_event, name) => {
-        if (!name || stopped) return;
-        const childRel = rel === '' ? name.toString() : join(rel, name.toString());
-        changed.add(childRel);
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(flush, debounceMs);
-        const child = join(dir, name.toString());
-        if (!existsSync(child)) {
-          // A removed directory: its watch is released.
-          for (const [path, old] of watchers) {
-            if (path === child || path.startsWith(child + sep)) {
-              old.close();
-              watchers.delete(path);
-            }
-          }
-          return;
-        }
-        if (skipped(child) || !isDirectory(child)) return;
-        watchDir(child, childRel, true);
-      });
-    } catch (error) {
-      // A directory that cannot be watched (no read permission, or removed after it was listed) is skipped; a limit stops the watch.
-      if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
-      else console.error(`omc watch comments: ${dir}: ${error instanceof Error ? error.message : String(error)}`);
-      return;
-    }
+  };
+
+  const skipDirectory = (rel: string, fresh: boolean): boolean => {
+    if (IGNORED_DIRS.has(basename(rel))) return true;
+    if (ignored.has(rel)) return true;
+    // A directory made while the watch runs was not in the listing: git decides for it.
+    return fresh && isGitIgnored(root, `${rel}/`);
+  };
+
+  const attach = (dir: string, rel: string): void => {
+    const watcher = watch(dir, (_event, name) => {
+      if (!name || stopped) return;
+      onChild(dir, rel, name.toString());
+    });
     watcher.on('error', (error: NodeJS.ErrnoException) => {
       console.error(`omc watch comments: ${error.message}`);
       if (isLimit(error)) stopForLimit();
+      else unwatch(dir);
     });
     watchers.set(dir, watcher);
-    let entries: Dirent[] = [];
+  };
+
+  // Starts the watch of dir and of the directories below it. A directory that cannot be watched for a reason in
+  // SKIPPED_DIRECTORY_ERRORS is skipped; any other error is thrown. A directory that an event reports (fresh) also has
+  // its files read: a file written before the watch of its directory started produces no event of its own.
+  const watchTree = (dir: string, rel: string, fresh: boolean): void => {
+    if (!isWithinRealRoot(rootReal, dir)) return;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      // A directory that cannot be listed (removed or not readable) has no children to watch here.
+      attach(dir, rel);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== undefined && SKIPPED_DIRECTORY_ERRORS.has(code)) {
+        console.error(`omc watch comments: ${rel || '.'} is not watched: ${errorMessage(error)}`);
+        return;
+      }
+      throw error;
     }
-    for (const entry of entries) {
-      const child = join(dir, entry.name);
+    for (const entry of listDirectory(dir)) {
       const childRel = rel === '' ? entry.name : join(rel, entry.name);
-      if (entry.isDirectory()) {
-        if (!skipped(child)) watchDir(child, childRel, discovered);
-      } else if (discovered) {
-        changed.add(childRel);
+      if (entry.isFile()) {
+        if (fresh) {
+          changed.add(childRel);
+          schedule();
+        }
+      } else if (entry.isDirectory() && !skipDirectory(childRel, fresh)) {
+        watchTree(join(dir, entry.name), childRel, fresh);
       }
     }
-    if (discovered && changed.size > 0) {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(flush, debounceMs);
-    }
   };
-  watchDir(root, '', false);
+
+  const onChild = (dir: string, rel: string, name: string) => {
+    const childRel = rel === '' ? name : join(rel, name);
+    const child = join(dir, name);
+    unwatch(child);
+    const entry = lstatOrNull(child);
+    if (entry === null) {
+      // Removed: the change clears the delivered record of a file that is gone.
+      changed.add(childRel);
+      schedule();
+      return;
+    }
+    // A symbolic link is neither watched nor read: its target can lie outside the repository.
+    if (entry.isSymbolicLink()) return;
+    if (entry.isDirectory()) {
+      if (skipDirectory(childRel, true) || !isWithinRealRoot(rootReal, child)) return;
+      changed.add(childRel);
+      schedule();
+      try {
+        watchTree(child, childRel, true);
+      } catch (error) {
+        if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
+        else console.error(`omc watch comments: ${childRel} is not watched: ${errorMessage(error)}`);
+      }
+      return;
+    }
+    if (!entry.isFile() || !isWithinRealRoot(rootReal, child)) return;
+    changed.add(childRel);
+    schedule();
+  };
+
+  try {
+    watchTree(root, '', false);
+  } catch (error) {
+    // A limit hit while the directories are walked: the watch cannot start, so it stops with the same exit code as a later limit.
+    if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
+    else {
+      closeAll();
+      throw error;
+    }
+  }
 
   return {
     close() {
@@ -156,29 +229,37 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   };
 }
 
-/** Sends one prompt to a tmux pane as typed text followed by Enter. */
+/** Sends one prompt to a tmux pane as typed text followed by Enter. Refused, with a message, when the pane runs a shell. */
 export function deliverToTmuxPane(paneId: string, prompt: string): boolean {
+  const command = paneCommand(paneId);
+  if (command !== null && SHELLS.has(command)) {
+    console.error(`omc watch comments: pane ${paneId} runs ${command}, a shell; nothing was typed into it. Pass --pane of the pane that runs the agent.`);
+    return false;
+  }
   return sendReplyInjectionSteps(paneId, [
     { kind: 'literal', value: sanitizeReplyInput(prompt) },
     { kind: 'key', value: 'Enter' },
   ]);
 }
 
-function processFile(
-  root: string,
-  omcRel: string,
-  rel: string,
-  delivered: Delivered,
-  deliver: (delivery: AiCommentDelivery) => boolean,
-  statePath: string,
-): void {
-  if (rel.split(/[\\/]/).some((segment) => IGNORED_DIRS.has(segment))) return;
-  if (isUnder(rel, omcRel)) return;
+/** The command a tmux pane runs (its pane_current_command), or null when tmux does not say. */
+function paneCommand(paneId: string): string | null {
+  const result = spawnSync('tmux', ['display-message', '-p', '-t', paneId, '#{pane_current_command}'], { encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) return null;
+  const command = String(result.stdout).trim().replace(/^-/, '');
+  return command === '' ? null : command;
+}
 
-  const content = readWatchedFile(root, rel);
+function processFile(context: FileContext, rel: string): void {
+  if (rel.split(/[\\/]/).some((segment) => IGNORED_DIRS.has(segment))) return;
+  if (isUnder(rel, context.omcRel)) return;
+  const { root, statePath, delivered } = context;
+
+  const content = readWatchedFile(root, rel, context.rootReal);
   if (content === null) {
-    // Deleted, ignored, binary or too large: it holds no comment to send, so its record is dropped.
-    if (delivered.delete(rel)) saveDelivered(statePath, delivered);
+    // Deleted, binary or too large: it holds no comment to send, so its record is dropped; a directory that is gone
+    // also drops the records of its descendants, so a file recreated there is delivered again.
+    if (clearDelivered(delivered, rel)) saveDelivered(statePath, delivered);
     return;
   }
 
@@ -195,25 +276,49 @@ function processFile(
   }
 
   const fresh = actions.filter(({ key }) => !known.has(key));
-  if (fresh.length > 0) {
-    const prompt = buildAiCommentPrompt([{ file: rel, content, comments }]);
-    let sent = false;
-    let reason = '';
-    try {
-      sent = deliver({ prompt, trigger: fresh[0].comment });
-    } catch (error) {
-      reason = `: ${error instanceof Error ? error.message : String(error)}`;
+  // git runs only for a file that holds a comment not yet sent: most files hold none.
+  if (fresh.length > 0 && !isGitIgnored(root, rel)) {
+    const uncommitted = uncommittedLines(root, rel);
+    if (uncommitted === null) {
+      // The changed lines are unknown (a git or buffer failure): fail closed instead of treating every line as uncommitted.
+      console.error(`omc watch comments: the diff of ${rel} from HEAD failed; its comments are not sent`);
+      if (known.size > 0) delivered.set(rel, known);
+      else delivered.delete(rel);
+      if (recordChanged) saveDelivered(statePath, delivered);
+      return;
     }
-    if (sent) {
-      for (const { key, comment } of fresh) {
-        known.add(key);
-        // What was typed or sent into the session is shown here, so a comment from a file the user did not edit is visible.
-        console.log(`omc watch comments: sent ${rel}:${comment.line}: ${comment.text}`);
+    const originOf = (line: number): AiCommentOrigin => (uncommitted === 'all' || uncommitted.has(line) ? 'uncommitted' : 'committed');
+    const sendable = fresh.filter(({ comment }) => context.includeCommitted || originOf(comment.line) === 'uncommitted');
+    if (sendable.length > 0) {
+      // Notes are context only. Delivered actions stay in the file's text as unmarked context, but are not marked for action again.
+      const notes = comments.filter((comment) => comment.kind === 'note');
+      // Committed and uncommitted requests go in separate deliveries: the origin says whether the session may act on the batch.
+      for (const origin of ['committed', 'uncommitted'] as const) {
+        const group = sendable.filter(({ comment }) => originOf(comment.line) === origin);
+        if (group.length === 0) continue;
+        const shown = [...notes, ...group.map(({ comment }) => comment)].sort((left, right) => left.line - right.line);
+        const trigger = group[0].comment;
+        const prompt = buildAiCommentPrompt([{ file: rel, content, comments: shown }]);
+        let sent = false;
+        let reason = '';
+        try {
+          sent = context.deliver({ prompt, trigger, origin });
+        } catch (error) {
+          reason = `: ${errorMessage(error)}`;
+        }
+        if (sent) {
+          for (const { key, comment } of group) {
+            known.add(key);
+            // What was typed or sent into the session is shown here, so a comment from a commit the user did not write is visible.
+            const tag = origin === 'committed' ? ' (committed line)' : '';
+            console.log(`omc watch comments: sent ${rel}:${comment.line}${tag}: ${comment.text}`);
+          }
+          recordChanged = true;
+        } else {
+          // The comments stay unrecorded, so the next change of the file delivers them again.
+          console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
+        }
       }
-      recordChanged = true;
-    } else {
-      // The comments stay unrecorded, so the next change of the file delivers them again.
-      console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
     }
   }
 
@@ -222,31 +327,66 @@ function processFile(
   if (recordChanged) saveDelivered(statePath, delivered);
 }
 
-/** The text of a file to read for comments, or null when it holds none: missing, ignored, binary or too large. */
-function readWatchedFile(root: string, rel: string): string | null {
+/** The text of a file to read for comments, or null when it holds none: missing, a link, outside the root, binary or too large. */
+function readWatchedFile(root: string, rel: string, rootReal: string): string | null {
+  const absolute = join(root, rel);
+  const entry = lstatOrNull(absolute);
+  if (entry === null || !entry.isFile() || !isWithinRealRoot(rootReal, absolute)) return null;
   let size: number;
   let isFile: boolean;
   try {
-    const stats = statSync(join(root, rel));
+    const stats = statSync(absolute);
     size = stats.size;
     isFile = stats.isFile();
   } catch {
     return null; // deleted before it was read
   }
   if (!isFile || size > MAX_FILE_BYTES) return null;
-  if (isGitIgnored(root, rel)) return null;
 
-  const bytes = readFileSync(join(root, rel));
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(absolute);
+  } catch {
+    return null;
+  }
   if (bytes.includes(0)) return null; // binary file
   return bytes.toString('utf8');
 }
 
-function isDirectory(path: string): boolean {
+/** The entries of a directory; none when it cannot be listed (removed or not readable). */
+function listDirectory(dir: string): Dirent[] {
   try {
-    return statSync(path).isDirectory();
+    return readdirSync(dir, { withFileTypes: true });
   } catch {
-    return false; // removed before it was read
+    return [];
   }
+}
+
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null; // removed before it was read
+  }
+}
+
+/** True when path resolves (through any links) inside the repository root; false when it does not exist. */
+function isWithinRealRoot(rootReal: string, path: string): boolean {
+  try {
+    const real = realpathSync(path);
+    const base = rootReal.endsWith(sep) ? rootReal : (rootReal + sep);
+    return real === rootReal || real.startsWith(base);
+  } catch {
+    return false;
+  }
+}
+
+function isLimit(error: NodeJS.ErrnoException): boolean {
+  return error.code === 'ENOSPC' || error.code === 'EMFILE';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function isUnder(rel: string, dir: string): boolean {
@@ -254,9 +394,51 @@ function isUnder(rel: string, dir: string): boolean {
   return rel === dir || rel.startsWith(dir + sep);
 }
 
+/** `git check-ignore` runs in the repository root. A path with a trailing slash is a directory. */
 function isGitIgnored(root: string, rel: string): boolean {
-  const result = spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true });
-  return result.status === 0;
+  const options: SpawnSyncOptions = { cwd: root, stdio: 'ignore', windowsHide: true };
+  return spawnSync('git', ['check-ignore', '-q', '--', rel], options).status === 0;
+}
+
+/** The directories (relative, slash-separated) that git ignores and holds no tracked file; empty outside a repository. */
+function ignoredDirectories(root: string): Set<string> {
+  const result = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'], { cwd: root, encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) return new Set();
+  const dirs = String(result.stdout)
+    .split('\n')
+    .filter((line) => line.endsWith('/'))
+    .map((line) => line.slice(0, -1));
+  return new Set(dirs);
+}
+
+/**
+ * The lines of a file that differ from HEAD, or `all` when HEAD does not hold the file (untracked, or no commit yet):
+ * every line of such a file is uncommitted.
+ */
+function uncommittedLines(root: string, rel: string): Set<number> | 'all' | null {
+  const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true });
+  if (tracked.error || tracked.status === null) return null;
+  if (tracked.status === 1) return 'all'; // confirmed not in the index: untracked
+  if (tracked.status !== 0) return null;
+  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], {
+    cwd: root,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (diff.error || diff.status === null) return null;
+  if (diff.status !== 0) {
+    // An unborn branch has no HEAD: the lines of a tracked file are still uncommitted. Any other failure is unknown.
+    const head = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, stdio: 'ignore', windowsHide: true });
+    return !head.error && head.status === 1 ? 'all' : null;
+  }
+  const lines = new Set<number>();
+  for (const match of String(diff.stdout).matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(match[1]);
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    for (let i = 0; i < count; i++) lines.add(start + i);
+  }
+  return lines;
 }
 
 /**
@@ -271,6 +453,19 @@ function keyComments(file: string, comments: readonly AiComment[]): Array<{ key:
     const key = createHash('sha256').update(`${file}\n${comment.text}\n${occurrence}`).digest('hex').slice(0, 16);
     return { key, comment };
   });
+}
+
+/** Removes the delivered record of rel and of every path below it; true when anything was removed. */
+function clearDelivered(delivered: Delivered, rel: string): boolean {
+  let changed = false;
+  const prefixes = [`${rel}${sep}`, `${rel}/`];
+  for (const key of [...delivered.keys()]) {
+    if (key === rel || prefixes.some((prefix) => key.startsWith(prefix))) {
+      delivered.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function loadDelivered(statePath: string): Delivered {

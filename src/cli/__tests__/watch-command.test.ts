@@ -4,13 +4,22 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelMcpConfig, watchCommand } from '../commands/watch.js';
 
+vi.mock('../../features/ai-comments/watch.js', () => ({
+  deliverToTmuxPane: vi.fn(() => true),
+  startAiCommentWatch: vi.fn(() => ({ close: vi.fn() })),
+}));
+
 describe('omc watch comments', () => {
   let previousWatch: string | undefined;
   let previousChannel: string | undefined;
+  let previousTmuxPane: string | undefined;
+  let previousTmux: string | undefined;
 
   beforeEach(() => {
     previousWatch = process.env.OMC_WATCH;
     previousChannel = process.env.OMC_CHANNEL;
+    previousTmuxPane = process.env.TMUX_PANE;
+    previousTmux = process.env.TMUX;
     delete process.env.OMC_WATCH;
     delete process.env.OMC_CHANNEL;
     process.exitCode = undefined;
@@ -22,8 +31,41 @@ describe('omc watch comments', () => {
     else process.env.OMC_WATCH = previousWatch;
     if (previousChannel === undefined) delete process.env.OMC_CHANNEL;
     else process.env.OMC_CHANNEL = previousChannel;
+    if (previousTmuxPane === undefined) delete process.env.TMUX_PANE;
+    else process.env.TMUX_PANE = previousTmuxPane;
+    if (previousTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = previousTmux;
     process.exitCode = undefined;
     vi.restoreAllMocks();
+  });
+
+  it('refuses its own pane without --pane: types nothing and names --pane', async () => {
+    const watch = await import('../../features/ai-comments/watch.js');
+    vi.mocked(watch.startAiCommentWatch).mockClear();
+    vi.mocked(watch.deliverToTmuxPane).mockClear();
+    process.env.OMC_WATCH = '1';
+    // Inside tmux: the pane of the watcher is TMUX_PANE, the pane the current code would type into.
+    process.env.TMUX = '/tmp/tmux-1000/default,1234,0';
+    process.env.TMUX_PANE = '%4';
+
+    await watchCommand().parseAsync(['comments'], { from: 'user' });
+
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('--pane'));
+    expect(watch.startAiCommentWatch).not.toHaveBeenCalled();
+    expect(watch.deliverToTmuxPane).not.toHaveBeenCalled();
+  });
+
+  it('sends to the pane named by --pane when it is not the own pane', async () => {
+    const watch = await import('../../features/ai-comments/watch.js');
+    vi.mocked(watch.startAiCommentWatch).mockClear();
+    process.env.OMC_WATCH = '1';
+    process.env.TMUX_PANE = '%4';
+
+    await watchCommand().parseAsync(['comments', '--pane', '%7'], { from: 'user' });
+
+    expect(process.exitCode).toBeUndefined();
+    expect(watch.startAiCommentWatch).toHaveBeenCalledTimes(1);
   });
 
   it('refuses to start unless OMC_WATCH=1', async () => {

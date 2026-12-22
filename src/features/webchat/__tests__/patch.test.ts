@@ -80,6 +80,11 @@ describe('parseWebchatBlocks', () => {
     expect(parseWebchatBlocks(`**Usage**\n\`\`\`bash\nnpm test\n\`\`\`\n`)).toEqual([]);
   });
 
+  it('does not take a prose line that ends with a period, or an ellipsis, for a file path', () => {
+    expect(parseWebchatBlocks(`Example.\n${FENCE}bash\nnpm test\n${FENCE}\n`)).toEqual([]);
+    expect(parseWebchatBlocks(`...\n${FENCE}bash\nnpm test\n${FENCE}\n`)).toEqual([]);
+  });
+
   it('takes a bare name as a path only when that file exists in the repository', () => {
     const text = `Makefile\n${FENCE}\nall:\n${FENCE}\n`;
 
@@ -94,6 +99,29 @@ describe('parseWebchatBlocks', () => {
     expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
   });
 
+  it('recognizes path lines with valid filename characters: route brackets, parentheses and spaces', () => {
+    const text = [
+      'app/[slug]/page.tsx',
+      FENCE,
+      'one',
+      FENCE,
+      'app/(auth)/page.tsx',
+      FENCE,
+      'two',
+      FENCE,
+      'docs/my notes.md',
+      FENCE,
+      'three',
+      FENCE,
+    ].join('\n');
+
+    expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual([
+      'app/[slug]/page.tsx',
+      'app/(auth)/page.tsx',
+      'docs/my notes.md',
+    ]);
+  });
+
   it('keeps two whole-file blocks with consecutive path lines', () => {
     const text = `a.ts\n${FENCE}\nx\n${FENCE}\nb.ts\n${FENCE}\ny\n${FENCE}\n`;
 
@@ -102,6 +130,35 @@ describe('parseWebchatBlocks', () => {
 });
 
 describe('applyWebchatBlocks', () => {
+  it('applies whole-file answers to paths with route brackets, parentheses and spaces', () => {
+    mkdirSync(join(root, 'app', '[slug]'), { recursive: true });
+    mkdirSync(join(root, 'app', '(auth)'), { recursive: true });
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    writeFileSync(join(root, 'app', '[slug]', 'page.tsx'), 'old slug\n');
+    writeFileSync(join(root, 'app', '(auth)', 'page.tsx'), 'old auth\n');
+    writeFileSync(join(root, 'docs', 'my notes.md'), 'old notes\n');
+    const text = [
+      'app/[slug]/page.tsx',
+      FENCE,
+      'new slug',
+      FENCE,
+      'app/(auth)/page.tsx',
+      FENCE,
+      'new auth',
+      FENCE,
+      'docs/my notes.md',
+      FENCE,
+      'new notes',
+      FENCE,
+    ].join('\n');
+
+    applyWebchatBlocks(root, parseWebchatBlocks(text, { root }), { dryRun: false });
+
+    expect(readFileSync(join(root, 'app', '[slug]', 'page.tsx'), 'utf8')).toBe('new slug\n');
+    expect(readFileSync(join(root, 'app', '(auth)', 'page.tsx'), 'utf8')).toBe('new auth\n');
+    expect(readFileSync(join(root, 'docs', 'my notes.md'), 'utf8')).toBe('new notes\n');
+  });
+
   it('refuses a SEARCH that occurs twice and writes nothing', () => {
     writeFileSync(join(root, 'a.txt'), 'dup\ndup\n');
     const blocks = parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\ndup\n=======\nDUP\n>>>>>>> REPLACE\n');

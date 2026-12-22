@@ -25,8 +25,39 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SCRIPT = join(ROOT, 'scripts', 'jev-session.mjs');
 const SLOW = 180_000;
 const CLEANUPS = [];
-afterAll(() => {
-  for (const path of CLEANUPS.splice(0)) rmSync(path, { recursive: true, force: true });
+const SERVER_CLOSERS = [];
+const ACTIVE_CHILDREN = new Set();
+const RETRYABLE_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'EACCES']);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function removePath(path) {
+  let lastError;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RETRYABLE_REMOVE_CODES.has(error?.code)) throw error;
+      await pause(100);
+    }
+  }
+  throw lastError;
+}
+
+async function stopChildren() {
+  await Promise.all([...ACTIVE_CHILDREN].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+    const timer = setTimeout(resolve, 2_000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+    try { child.kill(); } catch { clearTimeout(timer); resolve(); }
+  })));
+}
+
+afterAll(async () => {
+  await stopChildren();
+  for (const close of SERVER_CLOSERS.splice(0).reverse()) await close();
+  for (const path of CLEANUPS.splice(0)) await removePath(path);
 });
 function tempDir(prefix = 'jev-session-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -96,10 +127,8 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
       });
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    SERVER_CLOSERS.push(() => new Promise((resolve) => server.close(resolve)));
     port = server.address().port;
-  });
-  afterAll(async () => {
-    await new Promise((resolve) => server.close(resolve));
   });
 
   // Answers by question name, in the reverse order of the questions (an answer taken by position would be caught).
@@ -131,13 +160,26 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
   function run(argv, env, script = SCRIPT) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, ...argv], { cwd: project, env, windowsHide: true });
+      ACTIVE_CHILDREN.add(child);
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); reject(new Error('jev-session: timeout')); }, 90_000);
+      let timedOut = false;
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ACTIVE_CHILDREN.delete(child);
+        fn(value);
+      };
+      const timer = setTimeout(() => { timedOut = true; child.kill(); }, 90_000);
       child.stdout.on('data', (chunk) => { stdout += chunk; });
       child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', reject);
-      child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+      child.on('error', (error) => finish(reject, error));
+      child.on('close', (code) => {
+        if (timedOut) { finish(reject, new Error('jev-session: timeout')); return; }
+        finish(resolve, { code, stdout, stderr });
+      });
     });
   }
 
@@ -409,7 +451,16 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
   // A helper process that stands for a Claude Code process: `sleep` started in a directory (Linux: /proc/<pid>/cwd).
   async function withProcess(dir, fn) {
     const child = spawn('sleep', ['120'], { cwd: dir, stdio: 'ignore' });
-    try { await new Promise((resolve) => setTimeout(resolve, 100)); return await fn(child.pid); } finally { child.kill(); }
+    ACTIVE_CHILDREN.add(child);
+    try { await new Promise((resolve) => setTimeout(resolve, 100)); return await fn(child.pid); }
+    finally {
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+        const timer = setTimeout(resolve, 2_000);
+        child.once('close', () => { ACTIVE_CHILDREN.delete(child); clearTimeout(timer); resolve(); });
+        try { child.kill(); } catch { ACTIVE_CHILDREN.delete(child); clearTimeout(timer); resolve(); }
+      });
+    }
   }
 
   it.skipIf(!linuxOnly)('(G1) without --cwd the start directory is the directory of the process CLAUDE_PID, not the directory of the call; the row carries cwd_source=CLAUDE_PID', async () => {

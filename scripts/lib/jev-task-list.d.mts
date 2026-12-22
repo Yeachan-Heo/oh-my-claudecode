@@ -89,6 +89,8 @@ export interface JournalRead {
   floor: number;
   head: number;
   records: JournalRecord[];
+  /** The number of a listed record that cannot be read, after the returned records: the batch stops before it. */
+  hole?: number;
 }
 
 /** Written when OMC_TASK_JOURNAL=1 and OMC_TASK_LIST=1: whether the journal of list changes is on. */

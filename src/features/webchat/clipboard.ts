@@ -4,7 +4,7 @@
  * search with a shell command (text on stdin for copy, text on stdout for paste).
  */
 
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { type SpawnSyncOptions, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { WebchatError } from './types.js';
 
 interface ClipboardTool {
@@ -12,8 +12,8 @@ interface ClipboardTool {
   args: string[];
 }
 
-// Windows: clip.exe takes the text in the console code page, so it is not used; PowerShell gets UTF-8 on its console streams, as the text may hold
-// non-ASCII letters.
+// Windows: clip.exe takes the text in the console code page, so it is not used. PowerShell reads stdin and writes stdout as raw UTF-8 bytes: its `$input`
+// reads the text in the console code page, which turns non-ASCII letters into other characters.
 export const COPY_TOOLS: ClipboardTool[] = [
   { command: 'pbcopy', args: [] },
   { command: 'wl-copy', args: [] },
@@ -21,7 +21,11 @@ export const COPY_TOOLS: ClipboardTool[] = [
   { command: 'xsel', args: ['--clipboard', '--input'] },
   {
     command: 'powershell',
-    args: ['-NoProfile', '-Command', '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard'],
+    args: [
+      '-NoProfile',
+      '-Command',
+      '$r = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); Set-Clipboard -Value $r.ReadToEnd()',
+    ],
   },
 ];
 
@@ -32,11 +36,18 @@ export const PASTE_TOOLS: ClipboardTool[] = [
   { command: 'xsel', args: ['--clipboard', '--output'] },
   {
     command: 'powershell',
-    args: ['-NoProfile', '-Command', '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
+    args: [
+      '-NoProfile',
+      '-Command',
+      '$b = [System.Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw)); $o = [Console]::OpenStandardOutput(); $o.Write($b, 0, $b.Length); $o.Flush()',
+    ],
   },
 ];
 
 const COMMAND_TIMEOUT_MS = 30_000;
+// A copy tool may fork into the background and keep its output open (xclip and xsel do): its output is not read, so the copy returns when the
+// tool exits, not when that child closes the pipes.
+const COPY_STDIO: SpawnSyncOptions['stdio'] = ['pipe', 'ignore', 'ignore'];
 
 function isMissing(result: SpawnSyncReturns<string>): boolean {
   return (result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
@@ -54,12 +65,12 @@ function describeFailure(result: SpawnSyncReturns<string>): string {
 export function copyClipboardText(text: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_COPY_CMD;
   if (custom) {
-    const result = spawnSync(custom, { cwd, shell: true, input: text, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(custom, { cwd, shell: true, input: text, encoding: 'utf-8', stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_COPY_CMD failed: the command ${describeFailure(result)}`);
     return 'OMC_WEBCHAT_COPY_CMD';
   }
   for (const tool of COPY_TOOLS) {
-    const result = spawnSync(tool.command, tool.args, { cwd, input: text, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(tool.command, tool.args, { cwd, input: text, encoding: 'utf-8', stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return tool.command;
   }

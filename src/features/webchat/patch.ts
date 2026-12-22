@@ -21,7 +21,9 @@ import { WebchatError } from './types.js';
 const FENCE = /^(`{3,})/;
 /** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
 const MASK = '[REDACTED]';
-const PATH_LINE = /^[A-Za-z0-9._@+\-/]+$/;
+// A path line may hold valid file-name characters (spaces, route brackets and parentheses, non-ASCII); control characters,
+// the Windows-invalid characters and the path separator of another platform are not part of a path line here.
+const PATH_LINE = /^[^\u0000-\u001f\u007f:"<>|?*\\]+$/;
 const BOM = '\uFEFF';
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
@@ -42,12 +44,13 @@ export interface WebchatChange {
 }
 
 /**
- * A path needs a directory part or an extension (a heading such as `Usage` is not one). A bare name such as `Makefile` is a path only when
- * that file exists in the repository.
+ * A path needs a directory part, an extension or a leading dot (a heading such as `Usage` is not one; a line that ends with a period, such as
+ * `Example.` or `...`, is prose). A bare name such as `Makefile` is a path only when that file exists in the repository.
  */
 function isPathCandidate(candidate: string, root: string | undefined): boolean {
-  if (!PATH_LINE.test(candidate)) return false;
-  if (candidate.includes('/') || candidate.includes('.')) return true;
+  if (!PATH_LINE.test(candidate) || candidate.endsWith('.')) return false;
+  if (candidate.includes('/')) return true;
+  if (/\.[A-Za-z0-9_-]+$/.test(candidate) || /^\.[A-Za-z0-9_-]/.test(candidate)) return true;
   if (root === undefined) return false;
   try {
     return statSync(join(root, candidate)).isFile();

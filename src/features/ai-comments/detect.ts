@@ -29,33 +29,93 @@ const CONTEXT_LINES = 3;
 /** Prose files: their `#` lines are headings and their `//` lines are text, so they hold no code comment. */
 const PROSE_FILE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
 
-/** The index of the comment marker that starts a comment on the line, or -1: a marker inside a quoted string does not count. */
-function markerStart(line: string): number {
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i++) {
+function isMarkerAt(line: string, i: number): boolean {
+  const ch = line[i];
+  return ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-');
+}
+
+type MultilineQuote = { quote: string; triple: boolean };
+
+/**
+ * The index of each comment marker on the line that is outside a quoted string, in order. The state of a string that
+ * spans lines (a JavaScript template literal or a Python triple-quoted string) carries into the next line. A single-
+ * or double-quoted string still open at the end of the line never closes there (the apostrophe of a lifetime, `'a`,
+ * opens one), so the markers after it count too.
+ * A comment marker ends the line's string state: the text after it is comment, so a backtick or triple quote in that
+ * comment opens nothing for the lines below.
+ */
+function markerStarts(line: string, state: MultilineQuote | null): { starts: number[]; state: MultilineQuote | null } {
+  const starts: number[] = [];
+  let i = 0;
+  const carry = (open: MultilineQuote): MultilineQuote | null => (starts.length === 0 ? open : null);
+  // Scans a quoted string from the current index; true when it closes on this line.
+  const consumeQuoted = (quote: string, triple: boolean): boolean => {
+    const delimiter = triple ? quote.repeat(3) : quote;
+    while (i < line.length) {
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (triple) {
+        if (line.startsWith(delimiter, i)) {
+          i += delimiter.length;
+          return true;
+        }
+      } else if (line[i] === quote) {
+        i += 1;
+        return true;
+      }
+      i += 1;
+    }
+    return false;
+  };
+  if (state !== null) {
+    if (!consumeQuoted(state.quote, state.triple)) return { starts, state };
+    state = null;
+  }
+  while (i < line.length) {
     const ch = line[i];
-    if (quote !== null) {
-      if (ch === '\\') i++;
-      else if (ch === quote) quote = null;
+    if (ch === '`') {
+      i += 1;
+      if (!consumeQuoted(ch, false)) return { starts, state: carry({ quote: ch, triple: false }) };
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
-    else if (ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-')) return i;
+    if (ch === '"' || ch === "'") {
+      if (line.startsWith(ch.repeat(3), i)) {
+        i += 3;
+        if (!consumeQuoted(ch, true)) return { starts, state: carry({ quote: ch, triple: true }) };
+        continue;
+      }
+      const openedAt = i;
+      i += 1;
+      if (consumeQuoted(ch, false)) continue;
+      // A single quote that opens and never closes on the line is a lifetime or an apostrophe: the markers after it count.
+      i = openedAt + 1;
+      continue;
+    }
+    if (isMarkerAt(line, i)) starts.push(i);
+    i += 1;
   }
-  return -1;
+  return { starts, state: null };
 }
 
 export function detectAiComments(file: string, content: string): AiComment[] {
   if (PROSE_FILE.test(file)) return [];
   const comments: AiComment[] = [];
   const lines = content.split(/\r?\n/);
+  let state: MultilineQuote | null = null;
   for (let index = 0; index < lines.length; index++) {
-    const start = markerStart(lines[index]);
-    if (start < 0) continue;
-    const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
-    const kind = classify(text);
-    if (kind === null) continue;
-    comments.push({ file, line: index + 1, text, kind });
+    const scanned = markerStarts(lines[index], state);
+    state = scanned.state;
+    // The first marker whose text is a comment decides: `--flag`, `n--`, `n // 2` or `#fff` before the real `# AI!` is not one.
+    for (const start of scanned.starts) {
+      const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
+      const kind = classify(text);
+      if (kind !== null) {
+        comments.push({ file, line: index + 1, text, kind });
+        break;
+      }
+    }
   }
   return comments;
 }

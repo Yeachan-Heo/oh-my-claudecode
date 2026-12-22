@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+/* global process, console, Buffer */
+/**
+ * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to.
+ *
+ *   run [--profile <name>]           serve MCP over stdio (the command `enable` registers)
+ *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
+ *   doctor [--deep] [--profile <n>]  check Chrome, npx, the endpoint and the profile directory
+ *
+ * The profile is --profile, else OMC_BROWSER_PROFILE, else "omc". Profiles are declared under browser.profiles in
+ * the user config (claude-omc/config.jsonc) or in .claude/omc.jsonc, which may add managed profiles only (see
+ * scripts/lib/browser-profiles.mjs).
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import { lstatSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import {
+  buildPlaywrightArgs,
+  DEFAULT_PROFILE_NAME,
+  profileWarnings,
+  readBrowserProfiles,
+  redactUrl,
+  resolveExecutable,
+  resolveNpx,
+  selectProfile,
+  browserDataDir,
+} from './lib/browser-profiles.mjs';
+import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
+import { loadBrowserPackage } from './lib/browser-packages.mjs';
+import {
+  acquireBrowser,
+  managedState,
+  releaseBrowser,
+  resolveAttachEndpoint,
+} from './lib/browser-session.mjs';
+
+hardenWindowsExeSearch();
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const SERVER_NAME = 'omc-browser';
+// The dialog guard uses the global WebSocket, which Node.js 22 has and Node.js 20 and 21 lack. A plugin install has no npm
+// package to stand in for it, so the launcher refuses older Node.js rather than running without the guard.
+export const MIN_NODE_MAJOR = 22;
+
+/** The reason this launcher cannot run on `nodeVersion`, or null when it can. */
+export function nodeProblem(nodeVersion = process.versions.node) {
+  if (Number.parseInt(nodeVersion, 10) >= MIN_NODE_MAJOR) return null;
+  return `Node.js ${MIN_NODE_MAJOR} or newer is required (this is Node.js ${nodeVersion}): the dialog guard needs the WebSocket of Node.js ${MIN_NODE_MAJOR}`;
+}
+
+function parseArgs(argv) {
+  const [command, ...rest] = argv;
+  const options = { command, profile: undefined, deep: false };
+  for (let index = 0; index < rest.length; index++) {
+    const arg = rest[index];
+    if (arg === '--profile') {
+      if (rest[index + 1] === undefined) throw new Error('--profile needs a name');
+      options.profile = rest[++index];
+    } else if (arg === '--deep') {
+      options.deep = true;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return options;
+}
+
+async function chooseProfile(options, env, cwd) {
+  const name = options.profile ?? env.OMC_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
+  return selectProfile(await readBrowserProfiles(cwd, env), name);
+}
+
+function signalExitCode(signal) {
+  return signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
+}
+
+async function runSession({ profile, env }) {
+  // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
+  const npx = resolveNpx({ env });
+  if (npx === null) {
+    console.error('omc-browser: npx not found; install Node.js with npm (on Windows, npm\'s npx-cli.js must sit next to node.exe)');
+    return 1;
+  }
+  const ownerPid = process.ppid;
+  let acquired = false;
+  let guard = null;
+  let child = null;
+  let requestedSignal = null;
+  const controller = new AbortController();
+  const onSignal = (signal) => {
+    if (requestedSignal !== null) return;
+    requestedSignal = signal;
+    if (child !== null) child.kill(signal);
+    else controller.abort();
+  };
+  const onSigint = () => onSignal('SIGINT');
+  const onSigterm = () => onSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+    acquired = true;
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
+
+    guard = await startDialogGuard({
+      wsUrl: wsEndpoint,
+      policy: profile.dialogPolicy,
+      signal: controller.signal,
+      onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+    }).catch((error) => {
+      if (requestedSignal === null) {
+        console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
+      }
+      return null;
+    });
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
+
+    child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
+    const code = await new Promise((resolveExit) => {
+      child.on('error', (error) => {
+        console.error(`omc-browser: cannot start npx: ${error.message}`);
+        resolveExit(1);
+      });
+      child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
+    });
+    return code;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    const guardClosed = guard ? guard.close() : Promise.resolve();
+    try {
+      if (acquired) await releaseBrowser({ profile, ownerPid });
+    } finally {
+      await guardClosed;
+    }
+  }
+}
+
+// Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
+// can be a checked-in or local entry this launcher did not add, and refuses when the name sits in several scopes.
+function registerServer(env, profile) {
+  // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
+  // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
+  const previous = spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'ignore', env });
+  if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
+  // The registered command carries the profile, so every session the server starts uses the profile named at enable.
+  const runArgs = profile === undefined ? ['run'] : ['run', '--profile', profile];
+  return spawnSync('claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs], {
+    stdio: 'inherit',
+    env,
+  });
+}
+
+function unregisterServer(env) {
+  return spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'inherit', env });
+}
+
+async function deepCheck({ profile, env, out, npx }) {
+  const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
+  const ownerPid = process.pid;
+  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+  const client = new Client({ name: 'omc-browser-doctor', version: '1' });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: npx.command,
+      args: [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })],
+      env,
+      stderr: 'ignore',
+    }));
+    const { tools } = await client.listTools();
+    let total = 0;
+    for (const tool of tools) {
+      const bytes = Buffer.byteLength(JSON.stringify(tool.inputSchema ?? {}));
+      total += bytes;
+      out(`  tool ${tool.name}: ${bytes} bytes of input schema`);
+    }
+    out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
+  } finally {
+    await client.close().catch(() => {});
+    await releaseBrowser({ profile, ownerPid });
+  }
+}
+
+function lockPresent(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function doctor({ profile, deep, env, out, problem }) {
+  let failed = false;
+  const report = (level, name, detail) => {
+    out(`${level} ${name}: ${redactUrl(detail)}`);
+    if (level === 'fail') failed = true;
+  };
+
+  if (problem !== null) report('fail', 'node', problem);
+
+  if (profile.mode === 'managed') {
+    const chrome = resolveExecutable({ env });
+    if (chrome) report('ok', 'chrome', chrome);
+    else if (env.CHROME_PATH) report('fail', 'chrome', `CHROME_PATH is set but is not an executable file: ${env.CHROME_PATH}`);
+    else report('fail', 'chrome', 'not found (CHROME_PATH unset; tried google-chrome, chromium, chromium-browser, and on macOS the Chrome and Chromium apps)');
+  } else {
+    report('ok', 'chrome', 'not needed: profile attaches to a running browser');
+  }
+
+  const npx = resolveNpx({ env });
+  if (npx === null) report('fail', 'npx', 'not found (on PATH; on Windows next to node.exe as npx-cli.js)');
+  else report('ok', 'npx', [npx.command, ...npx.prefix].join(' '));
+
+  if (profile.mode === 'attach') {
+    try {
+      const wsEndpoint = await resolveAttachEndpoint(profile.cdpUrl);
+      report('ok', 'cdp', wsEndpoint);
+    } catch (error) {
+      report('fail', 'cdp', error.message);
+    }
+  } else {
+    const state = managedState(profile.name);
+    if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
+    else report('ok', 'cdp', 'started on demand in ports 18800-18899');
+    // lstat, not existsSync: a SingletonLock is a symlink to `<host>-<pid>`, and existsSync reads through it to a pid that
+    // may be gone. The lock of the managed Chrome that the state file records as running is this launcher's own.
+    const dataDir = browserDataDir(profile.name);
+    if (lockPresent(join(dataDir, 'SingletonLock')) && !state?.running) {
+      report('warn', 'profile', `${dataDir} has a SingletonLock: a Chrome may be running on it outside this launcher`);
+    } else {
+      report('ok', 'profile', dataDir);
+    }
+  }
+
+  for (const warning of profileWarnings({ env, profile })) report('warn', 'display', warning);
+
+  if (deep && !failed) {
+    try {
+      await deepCheck({ profile, env, out, npx });
+    } catch (error) {
+      report('fail', 'tools/list', error.message);
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+export async function main(argv, {
+  env = process.env,
+  cwd = process.cwd(),
+  out = (line) => console.log(line),
+  nodeVersion = process.versions.node,
+} = {}) {
+  const options = parseArgs(argv);
+  const problem = nodeProblem(nodeVersion);
+  // Refused before anything is registered or started. `disable` and `doctor` still run: doctor reports the problem.
+  if (problem !== null && (options.command === 'enable' || options.command === 'run')) {
+    console.error(`omc-browser: ${problem}`);
+    return 1;
+  }
+  if (options.command === 'enable') {
+    const result = registerServer(env, options.profile);
+    if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
+    return result.status ?? 1;
+  }
+  if (options.command === 'disable') {
+    const result = unregisterServer(env);
+    if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
+    return result.status ?? 1;
+  }
+  if (options.command === 'run') {
+    return runSession({ profile: await chooseProfile(options, env, cwd), env });
+  }
+  if (options.command === 'doctor') {
+    return doctor({ profile: await chooseProfile(options, env, cwd), deep: options.deep, env, out, problem });
+  }
+  throw new Error('usage: browser-mcp.mjs <run|enable|disable|doctor> [--profile <name>] [--deep]');
+}
+
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked plugin or script
+// directory on the path is still the entry. A process with no script path (node -e importing this file) is not the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === SCRIPT_PATH;
+  } catch {
+    return false;
+  }
+}
+
+function exitAfterCleanup(code) {
+  process.exitCode = code;
+  let pending = 2;
+  let finished = false;
+  let fallback;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (fallback !== undefined) clearTimeout(fallback);
+    process.exit(code);
+  };
+  const markFlushed = () => {
+    pending -= 1;
+    if (pending === 0) finish();
+  };
+  fallback = setTimeout(finish, 500);
+  try {
+    process.stdout.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+  try {
+    process.stderr.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+}
+
+if (isCliEntry()) {
+  main(process.argv.slice(2)).then(
+    (code) => exitAfterCleanup(code),
+    (error) => {
+      console.error(`omc-browser: ${error.message}`);
+      exitAfterCleanup(1);
+    },
+  );
+}

@@ -32,7 +32,6 @@
     "bridge",
     "bridge/mcp-server.cjs",
     "bridge/team-mcp.cjs",
-    "bridge/channel-mcp.cjs",
     "bridge/claude-md-coordinator.cjs",
     "bridge/cli.cjs",
     "bridge/runtime-cli.cjs",
@@ -103,7 +102,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
-    "eval:plugin": "npm run build && claude plugin eval .",
+    "eval:plugin": "npm run build && claude plugin eval . --allow-tools Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },
@@ -115,7 +114,9 @@
     "ajv": "^8.18.0",
     "better-sqlite3": "^12.10.0",
     "chalk": "^5.3.0",
+    "chardet": "^2.2.0",
     "commander": "^12.1.0",
+    "iconv-lite": "^0.7.3",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
@@ -139,7 +140,8 @@
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "ws": "^8.23.3"
   },
   "optionalDependencies": {
     "maxmind": "^5.1.1"
