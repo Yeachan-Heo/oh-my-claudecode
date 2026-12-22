@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   accountPoolView,
   accountsStateDir,
+  noticeCommandOf,
   renderAccountPool,
   type AccountPoolView,
 } from '../accounts-pool.js';
@@ -164,7 +165,8 @@ describe('accountPoolView and renderAccountPool', () => {
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
     expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command });
     // The line shows the command the notice carries, which runs as written (not a bare launcher name).
-    expect(renderAccountPool(view)).toBe(`pool: a · auto · limit on a, continue: ${command}`);
+    expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue with the command printed below');
+    expect(noticeCommandOf(view)).toBe(command);
     writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'node\u0007 --resume-on b' });
     expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: null });
   });
