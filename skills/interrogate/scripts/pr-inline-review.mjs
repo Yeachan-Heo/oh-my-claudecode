@@ -317,12 +317,16 @@ function relativeToRoot(cwd, path) {
 }
 
 // Free text (a command, an output) loses the working-tree prefix, which may be written with either separator.
-// Only a whole path is cut: the prefix may not follow a word, dot or dash, so a one-word root such as /app leaves src/app/ alone.
+// A one-word root such as /app is a common name, so it is cut only where a whole path starts: src/app/ stays.
+// A longer root is cut wherever it occurs, so a flag (-I/home/..), a colour code (ESC[31m/home/..) or a drive after a flag
+// (-IC:\Users\..) cannot keep the local root in published text.
 function stripRoot(text, cwd) {
   const root = rootPrefix(cwd);
   if (root.length <= 1) return text;
-  const body = root.slice(0, -1).split('/').map(escapeRegExp).join('[\\\\/]');
-  return text.replace(new RegExp(`(?<![\\w.-])${body}[\\\\/]`, process.platform === 'win32' ? 'gi' : 'g'), '');
+  const segments = root.slice(0, -1).split('/');
+  const body = segments.map(escapeRegExp).join('[\\\\/]');
+  const boundary = segments.filter(Boolean).length === 1 ? '(?<![\\w.-])' : '';
+  return text.replace(new RegExp(`${boundary}${body}[\\\\/]`, process.platform === 'win32' ? 'gi' : 'g'), '');
 }
 
 function escapeRegExp(text) {

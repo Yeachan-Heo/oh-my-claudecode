@@ -3,7 +3,7 @@
 // request leaves the test process; the gh stub records every call and the payload of every write.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   fingerprint,
@@ -151,13 +151,13 @@ function setup(options: {
   return harness;
 }
 
-function run(harness: Harness, argv: string[], options: { env?: Record<string, string>; scan?: typeof scanText } = {}) {
+function run(harness: Harness, argv: string[], options: { env?: Record<string, string>; scan?: typeof scanText; cwd?: string } = {}) {
   const out: string[] = [];
   const err: string[] = [];
   return runInlineReview(
     [join(harness.dir, 'findings.json'), '--pr', '7', '--repo', 'o/r', ...argv],
     {
-      cwd: harness.dir,
+      cwd: options.cwd ?? harness.dir,
       env: options.env ?? {},
       gh: harness.gh,
       git: harness.git,
@@ -797,6 +797,36 @@ describe('pr-inline-review: one-word working-tree root', () => {
     expect(body).toContain('Reproduction: `cat src/app/page.tsx`');
     expect(body).toContain('Expected: curl localhost:3000/api/app/users');
     expect(body).toContain('Actual: read src/a.ts');
+  });
+});
+
+describe('pr-inline-review: local root glued to a flag or a colour code', () => {
+  // A longer root is cut wherever it occurs, so the local root is not published behind -I, -L or an ANSI code.
+  const root = resolve('/home/alice/proj');
+
+  async function bodyOf(command: string, actualOutput: string): Promise<string> {
+    const harness = track(setup({ findings: [{ ...BLOCKER, command, actualOutput }] }));
+    const trial = await run(harness, [], { cwd: root });
+    expect(trial.code, trial.stderr).toBe(0);
+    return (JSON.parse(trial.stdout) as { payload: { comments: { body: string }[] } }).payload.comments[0].body;
+  }
+
+  it('-I directly before the root is cut: -I<root>/include publishes as -Iinclude', async () => {
+    const body = await bodyOf(`gcc -I${join(root, 'include')} t.c`, 'throws');
+    expect(body).toContain('Reproduction: `gcc -Iinclude t.c`');
+    expect(body).not.toContain(root);
+  });
+
+  it('-L directly before the root is cut: -L<root>/lib publishes as -Llib', async () => {
+    const body = await bodyOf(`gcc -L${join(root, 'lib')} t.c`, 'throws');
+    expect(body).toContain('Reproduction: `gcc -Llib t.c`');
+    expect(body).not.toContain(root);
+  });
+
+  it('a colour code before the root is cut and the code itself is kept', async () => {
+    const body = await bodyOf('make', `\u001b[31m${join(root, 'src', 'a.ts')}: error`);
+    expect(body).toContain('Actual: \u001b[31msrc/a.ts: error');
+    expect(body).not.toContain(root);
   });
 });
 
