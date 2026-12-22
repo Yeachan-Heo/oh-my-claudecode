@@ -346,7 +346,9 @@ export async function runSignalInbound(options: SignalInboundOptions): Promise<v
       await readEvents(response.body, (data) => {
         const message = signalMessageFromEvent(data, settings, Date.now(), options.sentFile);
         if (message) onMessage(message);
-        else if (lacksSenderNumber(data, settings)) log("WARN: signal message without a sender number was not delivered");
+        else if (lacksSenderNumber(data, settings)) {
+          log("WARN: signal message without a sender number was not delivered");
+        }
       });
     } catch (error) {
       if (signal.aborted) return;
