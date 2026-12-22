@@ -521,7 +521,7 @@ describe.skipIf(process.platform === "win32")("review-notify command with the pr
   /** Runs `omc review-notify <args>` through the real program and returns its exit code and printed output. */
   async function runCli(args: string[]): Promise<{ exitCode: unknown; stdout: string; stderr: string }> {
     vi.resetModules();
-    const { buildProgram } = await import("../index.js");
+    const { buildProgram } = await import("../../index.js");
     const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
