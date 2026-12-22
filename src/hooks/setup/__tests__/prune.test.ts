@@ -127,6 +127,68 @@ describe('pruneOldStateFiles', () => {
     expect(existsSync(join(stateDir, 'ultrawork-state.json'))).toBe(false);
   });
 
+  it.each([
+    'team-state.json',
+    'autoresearch-state.json',
+    'ralplan-state.json',
+    'deep-interview-state.json',
+    'self-improve-state.json',
+  ])('should NOT prune old active %s', (file) => {
+    writeStateFile(file, { active: true }, 10);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(join(stateDir, file))).toBe(true);
+  });
+
+  it('should NOT prune an old skill ledger with a live workflow slot', () => {
+    writeStateFile(
+      'skill-active-state.json',
+      { version: 2, active_skills: { autopilot: { skill_name: 'autopilot', started_at: '2026-01-01T00:00:00.000Z', completed_at: null } } },
+      10,
+    );
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(join(stateDir, 'skill-active-state.json'))).toBe(true);
+  });
+
+  it('should NOT prune an old skill ledger whose support skill is active', () => {
+    writeStateFile('skill-active-state.json', { version: 2, active_skills: {}, support_skill: { active: true, skill_name: 'plan' } }, 10);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(join(stateDir, 'skill-active-state.json'))).toBe(true);
+  });
+
+  it('should prune an old skill ledger whose slots are all tombstoned', () => {
+    writeStateFile(
+      'skill-active-state.json',
+      { version: 2, active_skills: { autopilot: { skill_name: 'autopilot', started_at: '2026-01-01T00:00:00.000Z', completed_at: '2026-01-02T00:00:00.000Z' } } },
+      10,
+    );
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(1);
+    expect(existsSync(join(stateDir, 'skill-active-state.json'))).toBe(false);
+  });
+
+  it('should NOT prune old SQLite database or lock files', () => {
+    const dbPath = join(stateDir, '.state-mutation-locks.db');
+    writeFileSync(dbPath, 'sqlite bytes');
+    const pastTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    utimesSync(dbPath, pastTime, pastTime);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(dbPath)).toBe(true);
+  });
+
   it('should return 0 when state directory does not exist', () => {
     rmSync(stateDir, { recursive: true, force: true });
 
