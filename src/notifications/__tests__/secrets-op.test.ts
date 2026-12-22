@@ -27,6 +27,7 @@ function opSandbox(tokenMode = 0o600, delayMs = 0): OpSandbox {
   const omcHome = join(root, "omc");
   const secretsDir = join(omcHome, "secrets");
   mkdirSync(bin, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
   mkdirSync(secretsDir, { recursive: true });
   const counter = join(root, "op-runs.txt");
   const envDump = join(root, "op-env.json");
