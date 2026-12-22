@@ -2257,7 +2257,7 @@ const attention = program
   .command('attention')
   .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
   .option('--json', 'Print the queue as JSON')
-  .option('--all', 'Keep the items of every directory, not only this one')
+  .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
     const { attentionCommand } = await import('./commands/attention.js');
