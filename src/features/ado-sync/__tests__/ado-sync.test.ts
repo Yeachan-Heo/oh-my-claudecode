@@ -342,11 +342,33 @@ describe('omc tasks ado sync', () => {
     saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
     await sync(sid);
     saveList(sid, [{ content: 'Alpha', status: 'completed' }, { content: 'Alpha', status: 'pending' }]);
+    const before = writes().length;
 
     const result = await sync(sid);
 
     expect(result.code).toBe(0);
-    expect(writes().map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Closed' }]]);
+    expect(writes().slice(before).map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Closed' }]]);
+  });
+
+  it('links the second of two tasks of one text when the first is abandoned, so a save that starts it sends nothing for it', async () => {
+    remote.set(1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2026-12-01T10:00:00Z' });
+    remote.set(2, { id: 2, rev: 3, title: 'Zeta', state: 'Active', changed: '2026-12-01T10:00:00Z' });
+    const sid = session();
+    saveList(sid, [{ content: 'Zeta', status: 'in_progress' }, { content: 'Alpha', status: 'pending' }]);
+    await sync(sid);
+    saveList(sid, [{ content: 'Zeta', status: 'in_progress' }, { content: 'Alpha', status: 'abandoned' }, { content: 'Alpha', status: 'pending' }]);
+    remote.set(2, { id: 2, rev: 4, title: 'Zeta', state: 'Closed', changed: '2026-12-02T10:00:00Z' });
+    const before = writes().length;
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Zeta', 'completed'],
+      ['Alpha', 'abandoned'],
+      ['Alpha', 'in_progress'],
+    ]);
+    expect(writes().slice(before)).toEqual([]);
   });
 
   it('takes a state that differs only in letter case as the same state, so a comment keeps the local change', async () => {

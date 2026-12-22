@@ -329,12 +329,15 @@ describe('omc tasks ado pull', () => {
   it('takes the service status of a task of the same text on the first pull with --prefer-ado', async () => {
     const sid = session();
     remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2099-01-01T00:00:00Z' }]]);
-    saveList(sid, [{ content: 'Alpha', status: 'completed' }]);
+    saveList(sid, [{ content: 'Zeta', status: 'in_progress' }, { content: 'Alpha', status: 'completed' }]);
 
     const result = await pull(sid, { prefer: ['ado'] });
 
     expect(result.code).toBe(0);
-    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([['Alpha', 'pending']]);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Zeta', 'in_progress'],
+      ['Alpha', 'pending'],
+    ]);
   });
 
   it('reads from the UTC day before the stored last sync, not from the clock', async () => {

@@ -33,21 +33,23 @@ const hasHostTasks = (items: TaskListItem[]): boolean => items.some((item) => it
  * The save of a list can store a status other than the one it was given: at most one task is in progress, so the save normalizes the rest.
  * That is the list's own rule, not a change made here. A link that had the status the save was given takes the stored status, so the next
  * push sends nothing for it; a link with another status keeps it, so a local change not yet sent still reaches the service. Only the first
- * task of a text counts, as in the push.
+ * task of a text that is not abandoned counts, as in the push, which sends no abandoned task.
  */
 function alignLinkStatuses(file: LinkFile, saved: TaskListItem[], sessionId: string, env: NodeJS.ProcessEnv): void {
   const given = new Map<string, string>();
   for (const item of saved) {
+    if (item.status === 'abandoned') continue;
     const key = contentKey(item.content);
     if (!given.has(key)) given.set(key, item.status);
   }
   const seen = new Set<string>();
   for (const item of readList(sessionId, MAIN, env)?.items ?? []) {
+    if (item.status === 'abandoned') continue;
     const key = contentKey(item.content);
     if (seen.has(key)) continue;
     seen.add(key);
     const link = file.links[key];
-    if (link === undefined || item.status === 'abandoned' || link.status !== given.get(key)) continue;
+    if (link === undefined || link.status !== given.get(key)) continue;
     link.status = item.status as LocalStatus;
   }
 }
