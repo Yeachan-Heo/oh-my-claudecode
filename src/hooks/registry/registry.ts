@@ -30,7 +30,7 @@ const HARD_RISK_ENTRYPOINTS: ReadonlyMap<string, RiskClass> = new Map([
   ['permission-handler.mjs', 'security-boundary'],
 ]);
 
-const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)((?:"|\s)[^"]*)?$/;
+const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)"?((?:\s[^"]*)?)$/;
 
 const EXEC_SCRIPT_RE = /^[A-Za-z0-9._-]+\.mjs$/;
 
@@ -93,7 +93,7 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
     if (!HOOK_EVENTS.includes(event as HookEvent)) continue;
     // Groups sharing a matcher form one sequence: SessionStart '*' holds two groups, and their order is the array order.
     const positions = new Map<string, number>();
-    for (const group of groups) {
+    for (const [groupIndex, group] of groups.entries()) {
       for (const hook of group.hooks) {
         const order = positions.get(group.matcher) ?? 0;
         positions.set(group.matcher, order + 1);
@@ -105,6 +105,7 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
           event: event as HookEvent,
           matcher: group.matcher,
           order,
+          groupIndex,
           entrypoint: parsed.entrypoint,
           args: parsed.args,
           timeoutMs: (hook.timeout ?? 0) * 1000,
@@ -172,5 +173,10 @@ export function selectApplicableEntries(
           (matcherInput !== undefined &&
             e.matcher.split('|').includes(matcherInput))),
     )
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    .sort(
+      (a, b) =>
+        (a.groupIndex ?? 0) - (b.groupIndex ?? 0) ||
+        a.order - b.order ||
+        a.id.localeCompare(b.id),
+    );
 }
