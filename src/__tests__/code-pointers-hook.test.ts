@@ -53,7 +53,8 @@ function bigRepo(count: number): string {
   return dir;
 }
 
-// The host hooks (skill-injector, pre-tool-enforcer) carry the code-pointers block; the test drives them as run.cjs does.
+// The host hooks (skill-injector, pre-tool-enforcer) carry the code-pointers block. The tests run the hook scripts directly,
+// not through scripts/run.cjs.
 function runHost(script: string, payload: Record<string, unknown>, env: Record<string, string>): { stdout: string; status: number | null } {
   const result = spawnSync(process.execPath, [script], {
     cwd: repo,
