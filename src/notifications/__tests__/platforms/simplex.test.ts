@@ -332,10 +332,12 @@ describe("SimpleX inbound", () => {
   it("logs a missing WebSocket once and does not retry", async () => {
     vi.stubGlobal("WebSocket", undefined);
     const logs: string[] = [];
-    const sleep = vi.fn(async () => {});
+    const controller = new AbortController();
+    // A retry would reach the sleep; the sleep ends the loop, so a failing run cannot spin forever.
+    const sleep = vi.fn(async () => controller.abort());
     await runSimplexInbound({
       settings: simplexSettings({}),
-      signal: new AbortController().signal,
+      signal: controller.signal,
       log: (message) => {
         logs.push(message);
       },
