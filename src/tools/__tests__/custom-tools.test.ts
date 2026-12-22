@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames, TOOL_SWITCHES } from '../../mcp/tool-registry.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
 
 let root: string;
@@ -111,12 +112,14 @@ export default () => ({
   });
 
   it('loads the project directory .omc/tools only when OMC_TRUST_PROJECT_TOOLS=1', async () => {
-    writeModule(join(root, '.omc', 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
+    // The OMC root is moved by OMC_STATE_DIR, so the project directory is the one the loader reads.
+    const project = { OMC_STATE_DIR: join(root, 'central') };
+    writeModule(join(getOmcRoot(root, project), 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
 
-    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    await load({ OMC_ENABLE_TOOLS: 'custom', ...project });
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('project_tool');
 
-    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' });
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1', ...project });
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
   });
 

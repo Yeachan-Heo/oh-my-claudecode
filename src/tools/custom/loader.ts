@@ -12,6 +12,7 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
@@ -39,14 +40,15 @@ export interface CustomToolsSource {
 
 /**
  * The directories read for custom tools: the global OMC tools directory, the directories named in
- * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the project's .omc/tools only when OMC_TRUST_PROJECT_TOOLS=1.
+ * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the tools directory of the project's OMC root (getOmcRoot) only when
+ * OMC_TRUST_PROJECT_TOOLS=1.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
   const dirs = [getGlobalOmcConfigPath('tools')];
   for (const entry of (env.OMC_CUSTOM_TOOLS_PATHS ?? '').split(delimiter)) {
     if (entry.trim()) dirs.push(resolve(cwd, entry.trim()));
   }
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(cwd, '.omc', 'tools'));
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(cwd, env), 'tools'));
   return dirs;
 }
 
