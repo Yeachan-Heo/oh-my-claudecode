@@ -77,3 +77,11 @@ export function pendingCount(db: EventsDb, session: string): number;
 
 /** Time of the newest event of a session, processed or not, or 0. */
 export function lastEventTime(db: EventsDb, session: string): number;
+
+/** Stores one observation and returns its id. Fields are cleaned first. */
+export function insertObservation(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
+): number;
