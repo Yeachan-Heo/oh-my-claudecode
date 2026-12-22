@@ -10,12 +10,11 @@
  */
 
 import { readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
+// A static import, not a runtime require: esbuild bundles this file into bridge/cli.cjs and bridge/mcp-server.cjs, and a require
+// made at run time from the bundle looks for secret-command.cjs beside the bundle, where it does not exist.
+import { runSecretCommand } from './secret-command.cjs';
 import { secretsDir } from './secret-store.mjs';
-
-const require = createRequire(import.meta.url);
-const { runSecretCommand } = require('./secret-command.cjs');
 
 // op://, then at least one more character. Vault, item and field names may contain spaces, which the reference keeps as one argv
 // element; control characters (a line break, a tab) are not allowed.
