@@ -80,10 +80,40 @@ qwen-code as the source.
 
 ## Other ported sources
 
-Three more upstream projects supply text or method to this branch. Each is MIT licensed. The copyright lines are copied from the `LICENSE` file on each upstream `main` branch. No upstream project in this table has a NOTICE file.
+Three more upstream projects supply text or method to the files named in the last column. Each is MIT licensed. The copyright lines are copied from the `LICENSE` file on each upstream `main` branch. No upstream project in this table has a NOTICE file.
 
 | Source | Repository | Licence | Copyright line | Used in |
 | --- | --- | --- | --- | --- |
 | openclaw | https://github.com/openclaw/openclaw | MIT | Copyright (c) 2026 OpenClaw Foundation | `skills/test-audit/` (text from `.agents/skills/test-audit/CAMPAIGN.md`); `skills/adversarial-qa/references/campaign.md` (text from `auto-qa`) |
 | oh-my-codex | https://github.com/Yeachan-Heo/oh-my-codex | MIT | Copyright (c) 2026 Yeachan-Heo | `skills/adversarial-qa/SKILL.md` (cycle, status lines and report contract of `ultraqa`) |
-| oh-my-pi (Stencil Labs) | https://github.com/can1357/oh-my-pi, project site https://omp.sh | MIT | Copyright (c) 2025 Mario Zechner; Copyright (c) 2025-2026 Can Bölük; Copyright (c) 2026 Stencil Labs, Inc. | `skills/prompt-craft/` (from `.omp/skills/system-prompts`: `SKILL.md` sections Tags, Normative language, Density and voice, Placement and anti-patterns and Checklist; from `tool-prompt-optimization`: `references/tool-prompts.md` and the Probe section of `SKILL.md`) and `scripts/tool-prompt-probe.mjs` (method of `tool-prompt-optimization`) |
+| oh-my-pi (Stencil Labs) | https://github.com/can1357/oh-my-pi, project site https://omp.sh | MIT | Copyright (c) 2025 Mario Zechner; Copyright (c) 2025-2026 Can Bölük; Copyright (c) 2026 Stencil Labs, Inc. | `skills/prompt-craft/SKILL.md` (text adapted from `.omp/skills/system-prompts/SKILL.md`: the description, the rule that every sentence MUST shift an agent decision, and the sections Tags, Normative language, Density and voice, Placement and anti-patterns and Checklist, which are the SP sections Tags, Normative Language, Density, Voice, Positioning, Anti-Patterns and Checklist; from `.omp/skills/tool-prompt-optimization/SKILL.md`: the description, the same rule and the Probe section); `skills/prompt-craft/references/tool-prompts.md` (text adapted from both files; the section Examples drive the contract comes from `system-prompts` only; the closing Example is OMC's own); `scripts/tool-prompt-probe.mjs` (method of `tool-prompt-optimization`; the implementation is OMC's own and calls the provider CLIs directly) |
+
+## MIT License text (oh-my-pi)
+
+The text adapted into `skills/prompt-craft/` comes from oh-my-pi and keeps this notice:
+
+```text
+MIT License
+
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
