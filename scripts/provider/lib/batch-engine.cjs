@@ -234,7 +234,9 @@ async function run(ctx, { planFile, expect, dryRun }) {
       items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
       attempts: [],
     };
-    return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst);
+    // The task lock is taken on the new directory before its first record exists, and held until the outcome is recorded:
+    // a collect of this task that runs meanwhile is refused as busy and cannot write over the submission.
+    return ledger.withDirLock(dir, () => submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst));
   });
 }
 
@@ -485,10 +487,10 @@ async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
       lines.push(`task ${task.id}: batch ${attempt.remoteId} ${status.processingStatus ?? 'unknown'}`);
       return { settled: false, lines };
     }
-    if (!status.resultsUrl && status.endedWithoutResults !== true) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
-    if (status.resultsUrl) {
-      // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
-      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl });
+    if (!status.resultsUrl && !status.errorUrl && status.endedWithoutResults !== true) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
+    if (status.resultsUrl || status.errorUrl) {
+      // Both files are read: a batch can carry answers in its output file and failures in its error file.
+      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl ?? null, errorUrl: status.errorUrl ?? null });
       applyResults(task, attempt, rows, lines);
     } else {
       // A batch that ended with no results file (failed, expired, cancelled) fails the items of this attempt with its status.
@@ -649,14 +651,10 @@ async function removeRemote(ctx, task) {
   }
 }
 
-// Collects each open task of the project (every project when `project` is undefined) once, without waiting. Returns the lines
-// of the tasks that settled in this pass; a failing task adds one line and the others still run.
-// `deadline` (epoch ms): no task starts at or after it. `quietBusy`: a task another live command holds is skipped without a line
-// (the SessionStart collect); the manual --all-ready reports it.
-async function collectReady(ctx, { project, deadline, quietBusy = false }) {
-  const lines = [];
+// The open tasks of the project (every project when `project` is undefined): the records that have not settled yet.
+function openTasks(ctx, project) {
+  const open = [];
   for (const id of ledger.listTaskIds(ctx.store)) {
-    if (deadline !== undefined && Date.now() >= deadline) break;
     const dir = ledger.taskDir(ctx.store, id);
     let task;
     try {
@@ -667,15 +665,75 @@ async function collectReady(ctx, { project, deadline, quietBusy = false }) {
     if (project !== undefined && task.root !== project) continue;
     const last = task.attempts.at(-1);
     if (last.state === 'collected' || last.state === 'rejected' || last.state === 'held') continue;
+    open.push({ id, dir });
+  }
+  return open;
+}
+
+// The manual collect --all-ready: collects each open task of the project once, without waiting. Returns the lines of the tasks that
+// settled in this pass; a failing task adds one line and the others still run.
+async function collectReady(ctx, { project }) {
+  const lines = [];
+  for (const { id, dir } of openTasks(ctx, project)) {
     try {
       const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir));
       if (outcome.settled) lines.push(...outcome.lines);
     } catch (error) {
-      if (quietBusy && ledger.isBusy(error)) continue;
       lines.push(`task ${id}: not collected (${mask(error.message)})`);
     }
   }
   return lines;
+}
+
+// The SessionStart collect: settles each open task of the project once, without waiting. The lines of a task it settles are kept as
+// its notice on the record until confirmNotices clears them, so a line the session never received is offered by the next SessionStart.
+// Returns every pending notice of the project as { id, lines }. A task that is busy or fails stays open and adds no line here: the
+// next SessionStart retries it, and collect --all-ready reports the failure.
+async function sessionNotices(ctx, { project, deadline }) {
+  for (const { dir } of openTasks(ctx, project)) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    try {
+      await ledger.withLock(dir, async () => {
+        const outcome = await collectOnce(ctx, dir);
+        if (outcome.settled && outcome.lines.length > 0) {
+          const task = ledger.readRecord(dir);
+          task.notice = outcome.lines;
+          ledger.writeRecord(dir, task);
+        }
+      });
+    } catch {
+      // Busy, or failing: the task stays open for the next SessionStart.
+    }
+  }
+  const notices = [];
+  for (const id of ledger.listTaskIds(ctx.store)) {
+    let task;
+    try {
+      task = ledger.readRecord(ledger.taskDir(ctx.store, id));
+    } catch {
+      continue;
+    }
+    if (task.root === project && Array.isArray(task.notice) && task.notice.length > 0) notices.push({ id, lines: task.notice });
+  }
+  return notices;
+}
+
+// Clears the notices a session received. A notice that changed meanwhile, or a task that is busy, keeps its notice: a line is cleared
+// only once it has reached the user, so a repeat is possible and a loss is not.
+async function confirmNotices(ctx, notices) {
+  for (const { id, lines } of notices) {
+    const dir = ledger.taskDir(ctx.store, id);
+    try {
+      await ledger.withLock(dir, async () => {
+        const task = ledger.readRecord(dir);
+        if (JSON.stringify(task.notice) !== JSON.stringify(lines)) return;
+        delete task.notice;
+        ledger.writeRecord(dir, task);
+      });
+    } catch {
+      // Busy, or the record is gone: the notice stays until the next SessionStart finds it.
+    }
+  }
 }
 
 async function check(ctx) {
@@ -685,4 +743,4 @@ async function check(ctx) {
 }
 
 // writeTarget is exported for the unit test of the write without hard links; the CLI uses the functions above.
-module.exports = { run, collect, collectReady, retry, cancel, listTasks, clean, check, writeTarget, BatchError };
+module.exports = { run, collect, collectReady, sessionNotices, confirmNotices, retry, cancel, listTasks, clean, check, writeTarget, BatchError };

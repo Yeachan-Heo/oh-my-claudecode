@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { fork, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -57,6 +57,13 @@ function serve(state) {
           output_file_id: null,
         };
         if (state.create === 'drop') { state.create = 'accept'; drop(); return; }
+        // delayCreate holds the create answer of the next batch: a submission that is still in flight.
+        if (state.delayCreate > 0) {
+          const wait = state.delayCreate;
+          state.delayCreate = 0;
+          setTimeout(() => send(200, batchView(id)), wait);
+          return;
+        }
         send(200, batchView(id));
         return;
       }
@@ -263,15 +270,18 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
   });
 
-  it('a lost upload answer with no batch behind it is held, never adopted from another batch', async () => {
+  it('a lost upload answer is a definite refusal: no batch exists, the items fail and no other batch is adopted', async () => {
     state.upload = 'drop';
     const before = hitsOf(state, 'POST', '/v1/batches').length;
     const real = await submit('plan-upload.json', plan([{ id: 'v', source: 'a.md', target: 'out/v.md' }]));
     expect(real.status).toBe(1);
+    expect(`${real.stdout}${real.stderr}`).toContain('nothing was created, retry is safe');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
     const out = await run(['collect', task], { cwd: project, env });
-    expect(out.stdout).toContain('held');
+    expect(out.stdout).toContain('0 delivered, 1 failed');
+    expect(out.stdout).toContain('submission rejected');
+    expect(existsSync(join(project, 'out/v.md'))).toBe(false);
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before);
   });
 
@@ -329,10 +339,13 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
     const hookEnv = { ...env, OMC_BATCH_AUTOCOLLECT: undefined };
     const before = state.hits.length;
-    const line = await batchAutocollectLine({ directory: project, env: hookEnv });
-    expect(line).toMatch(new RegExp(`^task ${task}: 1 delivered`));
-    expect(line.includes('\n')).toBe(false);
+    const notice = await batchAutocollectLine({ directory: project, env: hookEnv });
+    expect(notice.line).toMatch(new RegExp(`^task ${task}: 1 delivered`));
+    expect(notice.line.includes('\n')).toBe(false);
     expect(readFileSync(join(project, 'hook/h.md'), 'utf8')).toBe('H-OUT');
+    // Offered again until the session confirms the line.
+    expect((await batchAutocollectLine({ directory: project, env: hookEnv })).line).toBe(notice.line);
+    await notice.confirm();
 
     expect(await batchAutocollectLine({ directory: project, env: hookEnv })).toBeNull();
 
@@ -502,14 +515,18 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   });
 
   it('a held submission is named with --batch on the OpenAI wire: the batch built on its input file is adopted and collected', async () => {
-    state.upload = 'drop';
+    state.create = 'drop';
     const real = await submit('plan-named.json', plan([{ id: 'w', source: 'a.md', target: 'named/w.md' }]));
     expect(real.status).toBe(1);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
+    const fileId = Object.keys(state.files).find((id) => state.files[id].includes('"custom_id":"w#1"'));
+    // The lost create answer left a batch on the provider that this task cannot match: its input file is not the uploaded one.
+    for (const batch of Object.values(state.batches)) {
+      if (batch.input_file_id === fileId) batch.input_file_id = 'file-in-unmatched';
+    }
     const held = await run(['collect', task], { cwd: project, env });
     expect(held.stdout).toContain('held');
-    // The console shows the batch the lost upload was meant for: a batch on the uploaded file that carries the item's request.
-    const fileId = Object.keys(state.files).find((id) => state.files[id].includes('"custom_id":"w#1"'));
+    // The console shows the batch the lost create answer was meant for: a batch on the uploaded file that carries the item's request.
     const created = await fetch(`${state.origin}/v1/batches`, {
       method: 'POST',
       headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
@@ -522,6 +539,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(named.stdout).toContain('named for attempt 1');
     expect(named.stdout).toContain('1 delivered');
     expect(readFileSync(join(project, 'named/w.md'), 'utf8')).toBe('W-OUT');
+    // The attempt keeps the input file the failed create named: clean removes it.
+    expect((await run(['clean', task], { cwd: project, env })).status).toBe(0);
+    expect(state.files[fileId]).toBeUndefined();
   });
 
   it('clean --force deletes a settled record after the key changed; without --force the record is kept', async () => {
@@ -552,6 +572,120 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const out = await run(['clean', task], { cwd: project, env });
     expect(out.status, out.stderr).toBe(0);
     expect(state.files[inputFile]).toBeUndefined();
+  });
+
+  it('a submission in flight keeps its task at intent: a session collect records no held attempt and offers no line', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const storeDir = join(tmp.dir, 'state', 'batch');
+    const known = new Set(existsSync(storeDir) ? readdirSync(storeDir) : []);
+    state.delayCreate = 3000;
+    writePlan('plan-inflight.json', plan([{ id: 'i', source: 'a.md', target: 'inflight/i.md' }]));
+    const dry = await run(['run', 'plan-inflight.json', '--dry-run'], { cwd: project, env });
+    const mark = state.hits.length;
+    const sending = run(['run', 'plan-inflight.json', '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    const until = Date.now() + 20000;
+    while (!state.hits.slice(mark).some((h) => h.path === '/v1/batches') && Date.now() < until) {
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    const task = readdirSync(storeDir).find((id) => /^[0-9a-f]{16}$/.test(id) && !known.has(id));
+    expect(task).toBeDefined();
+    const recordOf = () => JSON.parse(readFileSync(join(storeDir, task, 'task.json'), 'utf8'));
+    expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1' } })).toBeNull();
+    expect(recordOf().attempts.at(-1).state).toBe('intent');
+    const sent = await sending;
+    expect(sent.status, sent.stderr).toBe(0);
+    expect(recordOf().attempts.at(-1).state).toBe('submitted');
+  }, 30000);
+
+  it('a batch with answers in its output file and failures in its error file settles both, with the error message of the body', async () => {
+    const real = await submit('plan-partial.json', plan([
+      { id: 'p', source: 'a.md', target: 'partial/p.md' },
+      { id: 'q', source: 'b.md', target: 'partial/q.md' },
+      { id: 'r', source: 'c.md', target: 'partial/r.md' },
+    ]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const bodyOnly = JSON.stringify({ custom_id: 'r#1', response: { status_code: 400, request_id: 'r-r', body: { error: { message: 'max_tokens too large' } } }, error: null });
+    endWith(lastBatch(), 'completed', { lines: [outputLine('p#1', { content: 'P-OUT' })], errors: [errorLine('q#1', 'bad line'), bodyOnly] });
+    const out = await run(['collect', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('1 delivered, 2 failed');
+    expect(out.stdout).toContain('errored: bad line');
+    expect(out.stdout).toContain('errored: max_tokens too large');
+    expect(readFileSync(join(project, 'partial/p.md'), 'utf8')).toBe('P-OUT');
+    expect(existsSync(join(project, 'partial/q.md'))).toBe(false);
+  });
+
+  it('a read of the batch stops at the collect timeout: a provider that answers late does not hold the collect', async () => {
+    const real = await submit('plan-slow.json', plan([{ id: 'l', source: 'a.md', target: 'slow/l.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    state.delayStatus[lastBatch()] = 20000;
+    const started = Date.now();
+    const out = await run(['collect', task, '--timeout', '1'], { cwd: project, env });
+    expect(Date.now() - started).toBeLessThan(10000);
+    expect(out.stdout).toContain('stalled at the timeout');
+    expect(existsSync(join(project, 'slow/l.md'))).toBe(false);
+  }, 30000);
+
+  it('a session line stays pending until the session confirms it: a slow provider is offered again at the next SessionStart', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const hook = { ...env, OMC_BATCH: '1' };
+    const real = await submit('plan-notice.json', plan([{ id: 'n', source: 'a.md', target: 'notice/n.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const batch = lastBatch();
+    complete(batch, [outputLine('n#1', { content: 'N-OUT' })]);
+    state.delayStatus[batch] = 2500;
+    const first = await batchAutocollectLine({ directory: project, env: hook, budgetMs: 10000 });
+    expect(first.line).toContain(`task ${task}: 1 delivered`);
+    expect(readFileSync(join(project, 'notice/n.md'), 'utf8')).toBe('N-OUT');
+    // The hook did not confirm the line: the next SessionStart offers the same line again.
+    const again = await batchAutocollectLine({ directory: project, env: hook, budgetMs: 10000 });
+    expect(again.line).toBe(first.line);
+    await again.confirm();
+    expect(await batchAutocollectLine({ directory: project, env: hook, budgetMs: 10000 })).toBeNull();
+  }, 30000);
+
+  it('a task that the manual collect settled is not announced at the next SessionStart', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const real = await submit('plan-manual.json', plan([{ id: 'm', source: 'a.md', target: 'manual/m.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    complete(lastBatch(), [outputLine('m#1', { content: 'M-OUT' })]);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+    expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1' } })).toBeNull();
+  });
+
+  it('a task that cannot be read at the session collect adds no line; its notice comes once the key is back', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const real = await submit('plan-nokey.json', plan([{ id: 'x', source: 'a.md', target: 'nokey/x.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    complete(lastBatch(), [outputLine('x#1', { content: 'X-OUT' })]);
+    expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1', [KEY_ENV]: '' } })).toBeNull();
+    expect(existsSync(join(project, 'nokey/x.md'))).toBe(false);
+    const notice = await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1' } });
+    expect(notice.line).toContain(`task ${task}: 1 delivered`);
+    await notice.confirm();
+  });
+
+  it('clean removes the input file of a task whose record lost the input file id, and deletes it once', async () => {
+    const real = await submit('plan-clean-ref.json', plan([{ id: 'r', source: 'a.md', target: 'clean/r.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const batchId = lastBatch();
+    const inputFile = state.batches[batchId].input_file_id;
+    complete(batchId, [outputLine('r#1', { content: 'R-OUT' })]);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+    const path = join(tmp.dir, 'state', 'batch', task, 'task.json');
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    record.attempts[0].inputRef = null;
+    writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`);
+    const out = await run(['clean', task], { cwd: project, env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(state.files[inputFile]).toBeUndefined();
+    expect(hitsOf(state, 'DELETE', `/v1/files/${inputFile}`).length).toBe(1);
   });
 
   it('collect --all-ready: flag refusals, the project filter and the batch.* environment overrides', async () => {

@@ -1767,19 +1767,37 @@ async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS
     execArgv: [],
   });
   let timer;
+  // A batch line is confirmed to the child only while this hook still waits for it; a line that arrives later stays with the child.
+  let waiting = true;
+  let confirmed = false;
   try {
     return await new Promise((resolve) => {
-      timer = setTimeout(resolve, budgetMs, null);
-      child.once('message', resolve);
-      child.once('exit', () => resolve(null));
-      child.on('error', () => resolve(null));
+      const finish = (value) => {
+        if (!waiting) return;
+        waiting = false;
+        resolve(value);
+      };
+      timer = setTimeout(finish, budgetMs, null);
+      child.once('message', (value) => {
+        if (step === 'batch' && value !== null && waiting && child.connected) {
+          child.send({ ack: true });
+          confirmed = true;
+        }
+        finish(value);
+      });
+      child.once('exit', () => finish(null));
+      child.on('error', () => finish(null));
       child.send({ step, options, deadline: Date.now() + budgetMs, budgetMs });
     });
   } finally {
     clearTimeout(timer);
+    waiting = false;
     // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
     // interrupting an atomic save or a collect write. The batch child is bounded by its own hard exit (session-advisory.mjs).
-    if (step === 'rescan' || step === 'wiki' || step === 'batch') {
+    if (step === 'batch') {
+      // A confirmed batch child disconnects itself once it has cleared the notice, so it is not killed here.
+      if (!confirmed && child.connected) child.disconnect();
+    } else if (step === 'rescan' || step === 'wiki') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
