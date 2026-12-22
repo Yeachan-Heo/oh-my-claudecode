@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { HISTORY_FAILURE_LIMIT } from '../constants.js';
 import type { ChatEvent, ChatSource } from '../types.js';
 import { windowKey, type ChatWindow } from '../windows.js';
 
@@ -368,9 +369,10 @@ export class SlackSource implements ChatSource {
     const fetchImpl = this.options.fetch ?? defaultSlackFetch;
     let channels = [...this.options.channels];
     let historyRead = false;
+    // Channels read without an error in some poll, and the polls each channel failed in a row.
+    const readOnce = new Set<string>();
+    const failures = new Map<string, number>();
     while (!this.stopped && channels.length > 0) {
-      // A pass is clean when every channel still polled was read without an error.
-      let clean = true;
       for (const channel of [...channels]) {
         if (this.stopped) return;
         try {
@@ -385,13 +387,14 @@ export class SlackSource implements ChatSource {
             deliver: this.track(onEvent),
             log: this.options.log,
           });
+          readOnce.add(channel.id);
+          failures.delete(channel.id);
         } catch (error) {
+          failures.set(channel.id, (failures.get(channel.id) ?? 0) + 1);
           if (!(error instanceof SlackError)) {
             // A network error, a timeout or a body that is not JSON: the next turn tries again.
-            clean = false;
             this.options.log(`Reading #${channel.name} failed: ${error instanceof Error ? error.message : String(error)}.`);
           } else if (error.reason === 'rate_limited') {
-            clean = false;
             const seconds = Number(error.detail.retry_after_s) || this.options.pollMs / 1000;
             this.options.log(`Slack limited the reads; waiting ${seconds}s.`);
             await this.sleep(seconds * 1000);
@@ -401,13 +404,13 @@ export class SlackSource implements ChatSource {
               : `Stopped #${channel.name}: ${error.reason}.`);
             channels = channels.filter(candidate => candidate.id !== channel.id);
           } else {
-            clean = false;
             this.options.log(`Reading #${channel.name} failed: ${error.reason}.`);
           }
         }
       }
-      // A pass that read every channel without an error has read the history: what comes after is live. A stop does not count.
-      if (clean && !this.stopped && !historyRead) {
+      // The history is read once every channel still polled was read without an error, or failed HISTORY_FAILURE_LIMIT polls in a row: what comes after is live. A stop does not count.
+      const settled = channels.every(channel => readOnce.has(channel.id) || (failures.get(channel.id) ?? 0) >= HISTORY_FAILURE_LIMIT);
+      if (settled && !this.stopped && !historyRead) {
         historyRead = true;
         onCaughtUp?.();
       }

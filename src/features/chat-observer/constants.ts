@@ -18,6 +18,8 @@ export const MAX_WRITE_ATTEMPTS = 3;
 export const RETRY_BASE_MS = 30_000;
 /** How often the observer checks the open windows against the clock. */
 export const TICK_MS = 5_000;
+/** A Slack channel that fails this many polls in a row stops holding back the end of the history read. */
+export const HISTORY_FAILURE_LIMIT = 3;
 
 function positiveInteger(value: string | undefined, fallback: number): number {
   if (value === undefined || !/^\d+$/.test(value.trim())) return fallback;

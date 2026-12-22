@@ -508,6 +508,58 @@ describe('Slack threads', () => {
     expect(trace).toEqual(['Read late', 'caught-up']);
   });
 
+  it('calls onCaughtUp once a channel that keeps failing has failed three polls in a row, so a quiet channel is handed over before the stop', async () => {
+    const handled: ChatWindow[] = [];
+    let staleReads = 0;
+    let handledBeforeStop = -1;
+    let source: SlackSource | undefined;
+    const { fetch } = slackApi({
+      'conversations.info': (url) => ({ body: publicChannel(url.searchParams.get('channel') ?? '', url.searchParams.get('channel') === 'C1' ? 'general' : 'random') }),
+      'conversations.history': (url) => {
+        if (url.searchParams.get('channel') === 'C1') return { body: { ok: true, messages: [{ ts: '1734516000.000100', user: 'U1', text: 'Quiet message' }] } };
+        staleReads += 1;
+        // The stop comes only after the quiet window of the healthy channel had its chance to be handed over.
+        if (staleReads === 10) {
+          handledBeforeStop = handled.length;
+          void source?.stop();
+        }
+        return { body: { ok: false, error: 'internal_error' } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }, { id: 'C2', name: 'random' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    const observer = new ChatObserver({
+      sourceId: 'slack', windows: DEFAULT_WINDOW_OPTIONS, includeDirect: false, onlyChats: [], handle: async window => { handled.push(window); }, log: () => undefined,
+    });
+    await runSource(source, observer, { replay: true });
+    expect(handledBeforeStop).toBe(1);
+    expect(handled.map(window => window.chatId)).toEqual(['C1']);
+    expect(handled[0].lines.map(line => line.text)).toEqual(['Quiet message']);
+  });
+
+  it('holds onCaughtUp back for a channel that failed one poll, until that channel is read', async () => {
+    const trace: string[] = [];
+    let source: SlackSource | undefined;
+    let flaky = 0;
+    const { fetch } = slackApi({
+      'conversations.info': (url) => ({ body: publicChannel(url.searchParams.get('channel') ?? '', url.searchParams.get('channel') === 'C1' ? 'general' : 'random') }),
+      'conversations.history': (url) => {
+        if (url.searchParams.get('channel') === 'C1') return { body: { ok: true, messages: [] } };
+        flaky += 1;
+        if (flaky === 1) return { body: { ok: false, error: 'internal_error' } };
+        if (flaky === 2) return { body: { ok: true, messages: [{ ts: '1734516100.000100', user: 'U2', text: 'Read on the second poll' }] } };
+        void source?.stop();
+        return { body: { ok: true, messages: [] } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }, { id: 'C2', name: 'random' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(event => trace.push(event.text), () => trace.push('caught-up'));
+    expect(trace).toEqual(['Read on the second poll', 'caught-up']);
+  });
+
   it('does not call onCaughtUp when the source is stopped while it reads the last channel', async () => {
     const trace: string[] = [];
     let source: SlackSource | undefined;
@@ -529,10 +581,14 @@ describe('Slack threads', () => {
     const trace: string[] = [];
     let source: SlackSource | undefined;
     let general = 0;
+    let c1Reads = 0;
     const { fetch } = slackApi({
       'conversations.info': (url) => ({ body: publicChannel(url.searchParams.get('channel') ?? '', url.searchParams.get('channel') === 'C1' ? 'general' : 'random') }),
       'conversations.history': (url) => {
-        if (url.searchParams.get('channel') === 'C1') return { body: { ok: false, error: 'not_in_channel' } };
+        if (url.searchParams.get('channel') === 'C1') {
+          c1Reads += 1;
+          return { body: { ok: false, error: 'not_in_channel' } };
+        }
         general += 1;
         if (general === 2) void source?.stop();
         return { body: { ok: true, messages: [] } };
@@ -544,6 +600,7 @@ describe('Slack threads', () => {
     await source.start(() => undefined, () => trace.push('caught-up'));
     expect(trace).toEqual(['caught-up']);
     expect(general).toBe(2);
+    expect(c1Reads).toBe(1);
   });
 
   it('waits for the time Slack asks for before it asks again', async () => {
