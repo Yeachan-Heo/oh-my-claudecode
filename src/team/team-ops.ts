@@ -18,10 +18,13 @@ import { TeamPaths, absPath } from './state-paths.js';
 import {
   advanceWorkerWorktreeToBase,
   assertWorkerWorktreeHasBase,
+  autoCommitWorkerWorktree,
   getWorktreePath,
   isStackBaseEnabled,
+  workerWorktreeHasChangesOutside,
   workerWorktreeHead,
 } from './git-worktree.js';
+import { HARNESS_MERGE_PATHS } from './merge-coordinator.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
@@ -706,6 +709,8 @@ interface StackBase {
   id: string;
   owner: string | null;
   completionCommit: string | undefined;
+  /** Why the base recorded no completion commit, when its worktree had uncommitted work at completion. */
+  completionRefusal: string | undefined;
 }
 
 async function readStackBase(teamName: string, taskId: string, cwd: string): Promise<StackBase | undefined> {
@@ -714,7 +719,9 @@ async function readStackBase(teamName: string, taskId: string, cwd: string): Pro
   const base = await teamReadTask(teamName, task.base_task_id, cwd);
   const recorded = base?.metadata?.worktree_completion_commit;
   const completionCommit = typeof recorded === 'string' && recorded.trim() !== '' ? recorded.trim() : undefined;
-  return { id: task.base_task_id, owner: base?.owner ?? null, completionCommit };
+  const refusal = base?.metadata?.worktree_completion_refusal;
+  const completionRefusal = typeof refusal === 'string' && refusal.trim() !== '' ? refusal.trim() : undefined;
+  return { id: task.base_task_id, owner: base?.owner ?? null, completionCommit, completionRefusal };
 }
 
 /**
@@ -815,8 +822,12 @@ export async function teamClaimTask(
       if (stackBase.owner === null) return 'the base task has no owner yet';
       // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
       if (stackBase.completionCommit === undefined) {
+        if (stackBase.completionRefusal !== undefined) {
+          return `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
+            + 'Create a new base task, or create this task without base_task_id.';
+        }
         return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
-          + 'Complete the base task from a worker that has a worktree, or create this task without base_task_id.';
+          + 'Create a new base task, or create this task without base_task_id.';
       }
       try {
         // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
@@ -833,6 +844,42 @@ export async function teamClaimTask(
   });
 }
 
+/** Overlay status paths of a worker worktree: HARNESS_MERGE_PATHS, where `.claude/**` also names the `.claude` directory. */
+function isHarnessOverlayPath(statusPath: string): boolean {
+  const path = statusPath.replace(/\/$/, '');
+  return HARNESS_MERGE_PATHS.some((pattern) => (pattern.endsWith('/**')
+    ? path === pattern.slice(0, -3) || path.startsWith(pattern.slice(0, -2))
+    : path === pattern));
+}
+
+/**
+ * Metadata a completed task records for the stacked tasks that start from its worker: the worker's HEAD as the completion
+ * commit. With auto-merge enabled the pending work is committed first. Work outside the overlay is never recorded as a base:
+ * only its reason is, and a dependent claim is refused with it. Completion itself still goes through. Shared by the transition
+ * and the CLI verdict write, so both record the same commit.
+ */
+export async function completionMetadataFor(
+  teamName: string,
+  cwd: string,
+  ownerName: string,
+): Promise<Record<string, unknown> | undefined> {
+  const wtPath = getWorktreePath(cwd, teamName, ownerName);
+  if (!existsSync(wtPath)) return undefined;
+  const config = await teamReadConfig(teamName, cwd);
+  if (config?.service_descriptor?.auto_merge_enabled === true) {
+    autoCommitWorkerWorktree(
+      wtPath,
+      HARNESS_MERGE_PATHS.map((path) => `:(exclude)${path}`),
+      'Auto-commit worker work at task completion',
+    );
+  }
+  if (workerWorktreeHasChangesOutside(wtPath, isHarnessOverlayPath)) {
+    return { worktree_completion_refusal: `worker ${ownerName} had uncommitted changes at completion` };
+  }
+  const head = workerWorktreeHead(wtPath);
+  return head ? { worktree_completion_commit: head } : undefined;
+}
+
 export async function teamTransitionTaskStatus(
   teamName: string,
   taskId: string,
@@ -843,11 +890,7 @@ export async function teamTransitionTaskStatus(
   terminalData?: { result?: string; error?: string; metadata?: Record<string, unknown> },
 ): Promise<TransitionTaskResult> {
   return transitionTaskStatusImpl(taskId, from, to, claimToken, terminalData, {
-    completionMetadata: (ownerName) => {
-      // The owner's worktree is found by its canonical path, as the claim of a stacked dependent finds the base.
-      const head = workerWorktreeHead(getWorktreePath(cwd, teamName, ownerName));
-      return head ? { worktree_completion_commit: head } : undefined;
-    },
+    completionMetadata: (ownerName) => completionMetadataFor(teamName, cwd, ownerName),
     teamName,
     cwd,
     readTask: teamReadTask,

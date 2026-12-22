@@ -34,6 +34,21 @@ function commitFile(cwd: string, name: string, content: string, message: string)
   return git(cwd, ['rev-parse', 'HEAD']);
 }
 
+function enableAutoMerge(repo: string): void {
+  const file = join(teamStateRoot(repo, teamName), 'config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  config.service_descriptor = {
+    schema_version: 1,
+    service_generation: 1,
+    service_attempt_id: 'stack-base-test',
+    auto_merge_enabled: true,
+    workspace_root: repo,
+    leader_branch: 'main',
+    cadence_policy: 'worker-auto-commit-v1',
+  };
+  writeFileSync(file, JSON.stringify(config, null, 2), 'utf8');
+}
+
 function writeTeamConfig(repo: string, worktreeMode: 'named' | 'detached'): void {
   const root = teamStateRoot(repo, teamName);
   mkdirSync(root, { recursive: true });
@@ -201,12 +216,14 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
 
   async function completedBaseWithDependent(
     workBeforeCompletion: (base: EnsureWorkerWorktreeResult) => string = (base) => commitFile(base.path, 'base.txt', 'base\n', 'Base work'),
+    options: { autoMerge?: boolean } = {},
   ): Promise<{
     base: EnsureWorkerWorktreeResult;
     dependent: EnsureWorkerWorktreeResult;
     baseCommit: string;
   }> {
     writeTeamConfig(repo, 'named');
+    if (options.autoMerge) enableAutoMerge(repo);
     const base = ensureWorkerWorktree(teamName, 'worker-1', repo, {
       mode: 'named',
       requireCleanLeader: false,
@@ -273,6 +290,53 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
 
+    it('does not count the leader overlay as uncommitted work at completion', async () => {
+      await completedBaseWithDependent((base) => {
+        mkdirSync(join(base.path, '.claude'), { recursive: true });
+        writeFileSync(join(base.path, '.claude', 'settings.json'), '{}\n');
+        return git(base.path, ['rev-parse', 'HEAD']);
+      });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: expect.any(String) },
+      });
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+    });
+
+    it('records the reason instead of a base commit when the base worktree has uncommitted work', async () => {
+      await completedBaseWithDependent((base) => {
+        writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+        return git(base.path, ['rev-parse', 'HEAD']);
+      });
+      const base = await teamReadTask(teamName, '1', repo);
+      expect(base?.metadata?.worktree_completion_commit).toBeUndefined();
+      expect(base?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
+      });
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed.ok).toBe(false);
+      expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
+    });
+
+    it('commits the pending work at completion when auto-merge is enabled, but not the overlay', async () => {
+      let before = '';
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{}\n');
+        before = git(worker.path, ['rev-parse', 'HEAD']);
+        return before;
+      }, { autoMerge: true });
+      const completion = git(base.path, ['rev-parse', 'HEAD']);
+      expect(completion).not.toBe(before);
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: completion },
+      });
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+    });
+
     it('refuses a claim by the base owner whose HEAD no longer holds the completion commit', async () => {
       const { base } = await completedBaseWithDependent();
       git(base.path, ['checkout', '-q', '-b', 'feat/three', 'HEAD~1']);
@@ -282,6 +346,25 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
         error: 'stack_base_unavailable',
         reason: expect.stringMatching(/does not contain the base commit/),
       });
+    });
+  });
+
+  describe('explanation of a base without a completion commit', () => {
+    it('names a new base task, not a second completion, when the base worker had no worktree', async () => {
+      writeTeamConfig(repo, 'named');
+      ensureWorkerWorktree(teamName, 'worker-2', repo, { mode: 'named', requireCleanLeader: false });
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      await teamCreateTask(teamName, {
+        subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      const text = JSON.stringify(claimed);
+      expect(text).toMatch(/has no completion commit: its worker had no worktree when it completed/);
+      expect(text).toMatch(/Create a new base task, or create this task without base_task_id/);
+      expect(text).not.toMatch(/Complete the base task/);
     });
   });
 

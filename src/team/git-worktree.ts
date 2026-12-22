@@ -449,6 +449,41 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
 }
 
 /**
+ * Whether a worker worktree has a change whose git status path `isOverlay` does not name. A git failure counts as a change,
+ * so an unreadable worktree never passes as clean.
+ */
+export function workerWorktreeHasChangesOutside(wtPath: string, isOverlay: (statusPath: string) => boolean): boolean {
+  try {
+    const entries = execFileSync('git', ['status', '--porcelain'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+      .split('\n')
+      .filter(line => line.trim().length > 0);
+    return entries.some(line => !isOverlay(statusEntryPath(line)));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Commits the pending work of a worker worktree, leaving out the git pathspecs in `excludes`. Best effort: when a step fails
+ * the work stays uncommitted, and the caller's status check then refuses the worktree as a base.
+ */
+export function autoCommitWorkerWorktree(wtPath: string, excludes: readonly string[], message: string): void {
+  const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
+  try {
+    execFileSync('git', ['add', '-A', '--', '.', ...excludes], options);
+    try {
+      execFileSync('git', ['diff', '--cached', '--quiet'], options);
+      return;
+    } catch {
+      // Exit status 1: changes are staged, so they are committed below.
+    }
+    execFileSync('git', ['commit', '-m', message], options);
+  } catch {
+    // Left uncommitted; the caller's status check reports it.
+  }
+}
+
+/**
  * Whether a worker worktree changed since its baseline commit: a tracked or untracked file differs, or a commit was made after that
  * commit. A task baseline is the worker worktree's HEAD when the task was claimed; without one, the worktree creation commit is used.
  * The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
