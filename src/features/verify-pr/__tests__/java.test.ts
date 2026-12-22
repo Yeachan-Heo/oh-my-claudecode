@@ -1,14 +1,16 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { DEFAULT_MIRROR, JAVA_IMAGE, JavaRefusal, m2RepoDir, runBattery, seedArm, sourceDir, stripPomRepositories } from '../java.js';
+import { Command } from 'commander';
+import { DEFAULT_MIRROR, JAVA_IMAGE, JavaRefusal, m2RepoDir, mirrorSettings, runBattery, seedArm, sourceDir, stripPomRepositories } from '../java.js';
+import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
 import { scanArtifacts } from '../container.js';
 import type { PrepareContext } from '../prepare.js';
 import { prependPath } from './fakes.js';
 
-/** A docker double: logs argv and stdin; a copy out creates the destination; exec exits with FAKE_DOCKER_EXEC_EXIT. */
+/** A docker double: logs argv and stdin; a copy out creates the destination; a Maven exec exits with FAKE_DOCKER_EXEC_EXIT. */
 const DOCKER_SCRIPT = `#!/usr/bin/env node
 const fs = require('fs');
 const path = require('path');
@@ -21,7 +23,7 @@ if (args[0] === 'cp' && !args[1].startsWith('/')) {
   fs.writeFileSync(path.join(args[2], 'artifact.jar'), 'jar');
   process.exit(0);
 }
-if (args[0] === 'exec') process.exit(Number(process.env.FAKE_DOCKER_EXEC_EXIT || 0));
+if (args[0] === 'exec') process.exit(args.includes('mvn') ? Number(process.env.FAKE_DOCKER_EXEC_EXIT || 0) : 0);
 process.stdout.write('fake-container-id\\n');
 process.exit(0);
 `;
@@ -69,7 +71,10 @@ beforeEach(() => {
   writeFileSync(join(origin, 'head.txt'), 'head\n');
   mkdirSync(join(origin, '.mvn'));
   writeFileSync(join(origin, '.mvn', 'maven.config'), '-X\n');
-  git(origin, ['add', 'head.txt', '.mvn/maven.config']);
+  mkdirSync(join(origin, 'module'));
+  writeFileSync(join(origin, 'module', 'pom.xml'), POM);
+  symlinkSync('/etc/hostname', join(origin, 'escape'));
+  git(origin, ['add', 'head.txt', '.mvn/maven.config', 'module/pom.xml', 'escape']);
   git(origin, ['commit', '-q', '-m', 'head']);
   headSha = git(origin, ['rev-parse', 'HEAD']);
 
@@ -135,6 +140,27 @@ function dockerArgs(sub: string): string[][] {
   return readDockerCalls().map((call) => call.args).filter((args) => args[0] === sub);
 }
 
+function lexists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs the action with the docker double's Maven exec exiting with `code`. */
+function withMvnExit<T>(code: string, action: () => T): T {
+  const previous = process.env.FAKE_DOCKER_EXEC_EXIT;
+  process.env.FAKE_DOCKER_EXEC_EXIT = code;
+  try {
+    return action();
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_DOCKER_EXEC_EXIT;
+    else process.env.FAKE_DOCKER_EXEC_EXIT = previous;
+  }
+}
+
 describe('verify-pr java profile', () => {
   it('refuses an image that is not pinned by digest before any docker call', () => {
     const refusal = refusalOf(() => seedArm({ roundDir, context, arm: 'head', runtime: 'docker', image: 'maven:3.9.11-eclipse-temurin-21', mirror: DEFAULT_MIRROR }));
@@ -181,7 +207,9 @@ describe('verify-pr java profile', () => {
     expect(settingsWrite?.input).toContain('<mirrorOf>*</mirrorOf>');
     expect(settingsWrite?.input).toContain(`<url>${DEFAULT_MIRROR}</url>`);
     const seedBuild = readDockerCalls().find((call) => call.args.includes('install'));
-    expect(seedBuild?.args).toContain('/opt/omc/settings.xml');
+    expect(seedBuild?.args).toContain('/tmp/omc/settings.xml');
+    expect(seedBuild?.args).toContain('-Dmaven.test.failure.ignore=true');
+    expect(seedBuild?.args).not.toContain('-DskipTests');
     expect(seedBuild?.args).toContain('-Dmaven.repo.local=/omc-m2');
     expect(dockerArgs('rm')).toContainEqual(['rm', '-f', name]);
 
@@ -220,10 +248,12 @@ describe('verify-pr java profile', () => {
     expect(create[create.indexOf('--network') + 1]).toBe('none');
     expect(create).toContain(`${m2RepoDir(roundDir, 'head')}:/m2:ro`);
     expect(create).not.toContain('-e');
-    expect(dockerArgs('cp')).toContainEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+    expect(dockerArgs('cp')).toContainEqual(['cp', '-a', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+    expect(create[create.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+    const settings = readDockerCalls().find((call) => call.args[0] === 'exec' && call.args.includes('-i') && call.args.includes(name));
+    expect(settings?.input).toBe(mirrorSettings(DEFAULT_MIRROR));
     const exec = dockerArgs('exec').find((args) => args.includes(name) && args.includes('mvn'))!;
-    expect(exec.slice(exec.indexOf(name) + 1)).toEqual(['mvn', '-o', '-B', '-ntp', '-Dmaven.repo.local=/m2', 'test']);
-    expect(exec).not.toContain('/opt/omc/settings.xml');
+    expect(exec.slice(exec.indexOf(name) + 1)).toEqual(['mvn', '-o', '-B', '-ntp', '-s', '/tmp/omc/settings.xml', '-Dmaven.repo.local=/m2', 'test']);
     expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('exit 0');
   });
 
@@ -263,6 +293,7 @@ describe('verify-pr java profile', () => {
     const creates = dockerArgs('create');
     const create = creates[creates.length - 1];
     expect(create).toContain(`${own}:/m2:rw`);
+    expect(create).toContain('--user');
     expect(existsSync(join(own, 'artifact.jar'))).toBe(true);
     expect(create).not.toContain(`${m2RepoDir(roundDir, 'head')}:/m2:ro`);
   });
@@ -284,5 +315,69 @@ describe('verify-pr java profile', () => {
     expect(scanArtifacts(roundDir)).toEqual([]);
     writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
     expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+  });
+
+  it('keeps the plugin extensions flag and strips only the build extensions', () => {
+    const pom = '<project><build><extensions><extension/></extensions><plugins><plugin><artifactId>bundle</artifactId>'
+      + '<extensions>true</extensions></plugin></plugins></build></project>';
+    const stripped = stripPomRepositories(pom);
+    expect(stripped).not.toContain('<extension/>');
+    expect(stripped).toContain('<extensions>true</extensions>');
+  });
+
+  it('removes the symbolic links and the repositories of nested poms from the copied source', () => {
+    seedHead();
+    const source = sourceDir(roundDir, 'head');
+    expect(lexists(join(source, 'escape'))).toBe(false);
+    expect(readFileSync(join(source, 'module', 'pom.xml'), 'utf8')).not.toContain('<repositories>');
+  });
+
+  it('keeps the code copies out of the artifact scan, not only the seed', () => {
+    seedHead();
+    const secret = ['sk', 'ant', 'abcdef1234567890XYZ'].join('-');
+    for (const dir of ['java-src-head', 'java-src-base', 'm2repo-row-x-head']) {
+      mkdirSync(join(roundDir, dir), { recursive: true });
+      writeFileSync(join(roundDir, dir, 'leak.txt'), `token ${secret}\n`);
+    }
+    expect(scanArtifacts(roundDir)).toEqual([]);
+  });
+
+  it('fails the seed when the Maven build fails: keeps its log and writes no marker', () => {
+    withMvnExit('1', () => {
+      expect(() => seedHead()).toThrow(/seed build failed \(exit 1\), see logs\/seed-head\.log/);
+    });
+    expect(existsSync(join(m2RepoDir(roundDir, 'head'), 'seed.json'))).toBe(false);
+    expect(readFileSync(join(roundDir, 'logs', 'seed-head.log'), 'utf8')).toContain('exit 1');
+    expect(dockerArgs('rm')).toHaveLength(1);
+  });
+
+  it('runs seed and battery through the CLI, and a refusal exits with its code', async () => {
+    vi.stubEnv('OMC_ENABLE_VERIFY_PR', '1');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const contextPath = join(roundDir, 'context.json');
+    writeFileSync(contextPath, JSON.stringify(context));
+    const run = (...args: string[]) => {
+      const program = new Command();
+      verifyPrCommand(program);
+      return program.parseAsync(['node', 'omc', 'verify-pr', ...args], { from: 'node' });
+    };
+    try {
+      await run('java', 'seed', roundDir, '--context', contextPath, '--arm', 'head');
+      expect(exit).toHaveBeenLastCalledWith(0);
+      await run('java', 'battery', roundDir, '--context', contextPath, '--arm', 'head', '--', 'test');
+      expect(exit).toHaveBeenLastCalledWith(0);
+      const execs = dockerArgs('exec').filter((args) => args.includes('mvn'));
+      const battery = execs[execs.length - 1];
+      expect(battery.slice(battery.indexOf('mvn'))).toEqual(['mvn', '-o', '-B', '-ntp', '-s', '/tmp/omc/settings.xml', '-Dmaven.repo.local=/m2', 'test']);
+      await run('java', 'seed', roundDir, '--context', contextPath, '--arm', 'head', '--image', 'maven:3.9.11-eclipse-temurin-21');
+      expect(exit).toHaveBeenLastCalledWith(2);
+    } finally {
+      exit.mockRestore();
+      log.mockRestore();
+      error.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 });

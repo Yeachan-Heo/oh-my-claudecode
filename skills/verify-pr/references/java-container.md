@@ -29,10 +29,18 @@ The head arm seeds the PR head. The base arm seeds the base commit, so a regress
 hide from the base run. Each arm has its own directory, `m2repo-sbx-<arm>`, and a `seed.json` marker. A directory
 without the marker is absent. A host-seeded `m2repo-head` or `m2repo-prev` is refused with exit 4; remove it first.
 
-The seed container gets the sanitized source copied in with `docker cp`, no bind mount, no environment variables,
-no host `settings.xml`, and one settings file that mirrors every repository (`<mirrorOf>*</mirrorOf>`). The copied-out
-repository is the seed. Symbolic links, `.mvn/` and the `<repositories>`, `<pluginRepositories>` and build
-`<extensions>` of every pom are removed before the copy.
+The seed container gets the sanitized source copied in with `docker cp`, no bind mount, no environment variables, no
+host `settings.xml`, and one settings file, `/tmp/omc/settings.xml`, that mirrors every repository (`<mirrorOf>*</mirrorOf>`,
+id `omc-mirror`). The seed runs `mvn install -Dmaven.test.failure.ignore=true`: the test phase runs too, so the Surefire
+providers reach the repository, and the test code of the PR runs in the seed container under the same isolation
+(`--cap-drop ALL`, `no-new-privileges`, no credentials, no host mounts). Failing tests do not stop the seed. The Maven
+output is in `logs/seed-<arm>.log`; a failed build names that file. The copied-out repository is the seed. Symbolic
+links it holds are removed before the marker is written. Symbolic links, `.mvn/` and the `<repositories>`,
+`<pluginRepositories>` and build `<extensions>` of every pom are removed from the source before the copy; a plugin's
+own `<extensions>true</extensions>` is kept.
+
+The source is the files of the arm's commit, checked out with a private index. It is not `git archive`: archive drops
+`export-ignore` paths and expands `export-subst` from the PR's own `.gitattributes`.
 
 ## Battery
 
@@ -41,14 +49,23 @@ omc verify-pr java battery <dir> --context <file> --arm head -- test
 omc verify-pr java battery <dir> --context <file> --arm head --row sdk-write -- install
 ```
 
-The battery runs `mvn -o -Dmaven.repo.local=/m2 ...` with `--network none` and the arm's repository mounted read-only.
-A row that writes gets its own read-write copy with `--row`. The log is `logs/battery-<arm>-<n>.log`; the exit code is the
-exit code of Maven (124 on timeout). The battery writes no gate record of its own.
+The battery runs `mvn -o -s /tmp/omc/settings.xml -Dmaven.repo.local=/m2 ...` with `--network none`, as the host user
+(`--user <uid>:<gid>`), and the arm's repository mounted read-only. The battery writes the same mirror settings as the
+seed, with the same id `omc-mirror`: Maven records which repository an artifact came from, and offline builds only
+accept the artifacts of a repository the build names. The source is copied in with `docker cp -a`, so the host user owns
+it inside the container and `target/` can be written.
+
+A row that writes gets its own read-write copy with `--row`. The log is `logs/battery-<arm>-<n>.log`, or
+`logs/battery-<arm>-<row>-<n>.log` with `--row`. The exit code is the exit code of Maven (124 on timeout). The battery
+writes no gate record of its own.
 
 ## What this does not protect against
 
-- Lifecycle-bound Maven executions run in the seed container, and no strip list removes them. The container is the
-  containment, not the strip.
+- Lifecycle-bound Maven executions and the test phase run in the seed container, and no strip list removes them. The
+  container is the containment, not the strip.
 - The mirror-only egress is the host network policy; this code does not enforce it.
 - The seed attestation is host-constructed, not measured. `gate` is `null`.
-- The strip is a regex over pom text, not an XML parse.
+- The strip is a regex over pom text, not an XML parse. A `<extension>` element inside a plugin's configuration is
+  stripped with the build extensions.
+- Rootless Docker and rootless Podman are not supported: `--user <uid>:<gid>` maps to a subordinate uid there, which
+  cannot write the copy the host owns.

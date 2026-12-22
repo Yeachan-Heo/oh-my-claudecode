@@ -1,15 +1,15 @@
 /**
  * Java profile for verify-pr. Each arm (head, or the base commit) gets its own Maven repository, seeded inside a
  * container: the sanitized source is copied in, the container gets only a mirror-only settings file, and the
- * copied-out repository carries a seed.json marker. The battery runs Maven offline with --network none against the
- * arm's repository mounted read-only; a writing row runs on its own copy. A Java round is prepared with the waived
- * execution, because no PR code runs on the host. Recipe: qwen-code docs/design/2026-11-14-verify-pr-java-container-recipe.md
- * (Apache-2.0); the code is written for this repository.
+ * copied-out repository carries a seed.json marker. The battery runs Maven offline with --network none, as the host
+ * user, against the arm's repository mounted read-only; a writing row runs on its own copy. A Java round is prepared
+ * with the waived execution, because no PR code runs on the host. Recipe: qwen-code
+ * docs/design/2026-11-14-verify-pr-java-container-recipe.md (Apache-2.0); the code is written for this repository.
  */
 import { randomBytes } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { ContainerRuntime } from '../../team/container-launch.js';
 import { runtimeCall } from './container.js';
 import type { PrepareContext } from './prepare.js';
@@ -29,8 +29,12 @@ const LEGACY_DIRS = ['m2repo-head', 'm2repo-prev'];
 const SEED_MARKER = 'seed.json';
 /** Local repository inside the seed container; copied out as the arm's seed. */
 const SEED_REPO = '/omc-m2';
+/** The mirror settings file, the same in both containers: the seed writes it, the battery names it with -s. */
+const SETTINGS_DIR = '/tmp/omc';
+const SETTINGS_FILE = `${SETTINGS_DIR}/settings.xml`;
+/** Writes stdin to the settings file as the container's user, mode 600; /tmp is writable for any user. */
+const SETTINGS_WRITE = ['sh', '-c', `mkdir -p ${SETTINGS_DIR} && umask 077 && cat > ${SETTINGS_FILE}`];
 const SEED_TIMEOUT_SEC = 3600;
-const MAX_BUFFER = 256 * 1024 * 1024;
 
 /** A refusal carries the exit code the command returns: 2 for an unpinned image, 4 for a host-seeded directory, 1 otherwise. */
 export class JavaRefusal extends Error {
@@ -81,14 +85,17 @@ export function m2RepoDir(roundDir: string, arm: JavaArm): string {
   return join(roundDir, `m2repo-sbx-${arm}`);
 }
 
-/** Removes `<repositories>`, `<pluginRepositories>` and the `<extensions>` inside `<build>`. A regex strip, not an XML parser. */
+/**
+ * Removes `<repositories>` and `<pluginRepositories>`, and the build `<extensions>` (the ones that list `<extension>`,
+ * so a plugin's `<extensions>true</extensions>` stays). A regex strip, not an XML parser.
+ */
 export function stripPomRepositories(xml: string): string {
   return xml
     .replace(/<(pluginRepositories|repositories)>[\s\S]*?<\/\1>/g, '')
-    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(/<extensions>[\s\S]*?<\/extensions>/g, ''));
+    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(/<extensions>\s*<extension[\s/>][\s\S]*?<\/extensions>/g, ''));
 }
 
-/** Settings the seed container gets: one mirror for every repository, and no credentials. */
+/** Settings the seed and the battery get: one mirror for every repository, and no credentials. */
 export function mirrorSettings(mirror: string): string {
   return [
     '<settings>',
@@ -123,6 +130,14 @@ function assertMirror(mirror: string): void {
   if (!HTTPS_MIRROR.test(mirror)) throw new JavaRefusal(1, '--mirror must be an https URL without spaces, quotes or ampersands');
 }
 
+/** The host user's uid:gid for `--user`: the copy the battery writes belongs to the host user, so the container runs as it. */
+function hostUser(): string {
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) throw new JavaRefusal(1, 'java battery needs POSIX user and group ids');
+  return `${uid}:${gid}`;
+}
+
 function containerName(kind: string, arm: JavaArm, context: PrepareContext, roundDir: string): string {
   return `omc-java-${kind}-${arm}-pr${context.pr}-${basename(roundDir)}-${randomBytes(3).toString('hex')}`;
 }
@@ -142,23 +157,43 @@ function sanitizeTree(dir: string): void {
   }
 }
 
+/** Removes the symbolic links of a copied-out tree: a link the seed container wrote must not be followed on the host. */
+function removeSymlinks(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isSymbolicLink()) rmSync(path, { force: true });
+    else if (entry.isDirectory()) removeSymlinks(path);
+  }
+}
+
 /** Fetches the commit by its SHA when the round clone does not hold it (the base commit usually does not). */
 function ensureCommit(clone: string, repo: string, sha: string): void {
   if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${sha}^{commit}`], { windowsHide: true }).status === 0) return;
   must(spawnSync('git', ['-C', clone, 'fetch', '-q', `https://github.com/${repo}.git`, sha], { encoding: 'utf8', windowsHide: true }), 'git fetch');
 }
 
-/** Writes the sanitized tree of one arm: `git archive` of its commit, extracted, symlinks removed, poms stripped. */
+/**
+ * Writes the sanitized tree of one arm: the files of its commit, checked out, symlinks removed, poms stripped.
+ * Not `git archive`: archive drops the `export-ignore` paths and expands `export-subst` from the PR's own .gitattributes.
+ * checkout-index keeps every path; it applies only the eol and filter attributes of a normal checkout.
+ */
 function materializeSource(roundDir: string, context: PrepareContext, arm: JavaArm): string {
-  const clone = join(roundDir, 'clone');
+  const round = resolve(roundDir);
+  const clone = join(round, 'clone');
   const sha = armSha(context, arm);
   ensureCommit(clone, context.repo, sha);
-  const dest = sourceDir(roundDir, arm);
+  const dest = resolve(sourceDir(round, arm));
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
-  const archive = spawnSync('git', ['-C', clone, 'archive', '--format=tar', sha], { maxBuffer: MAX_BUFFER, windowsHide: true });
-  must(archive, 'git archive');
-  must(spawnSync('tar', ['-x', '-f', '-', '-C', dest], { input: archive.stdout, maxBuffer: MAX_BUFFER }), 'tar extract');
+  const index = resolve(round, `index-${arm}`);
+  const env = { ...process.env, GIT_INDEX_FILE: index };
+  rmSync(index, { force: true });
+  try {
+    must(spawnSync('git', ['-C', clone, 'read-tree', sha], { env, encoding: 'utf8', windowsHide: true }), 'git read-tree');
+    must(spawnSync('git', ['-C', clone, 'checkout-index', '-a', `--prefix=${dest}/`], { env, encoding: 'utf8', windowsHide: true }), 'git checkout-index');
+  } finally {
+    rmSync(index, { force: true });
+  }
   sanitizeTree(dest);
   return dest;
 }
@@ -170,6 +205,19 @@ export interface SeedOptions {
   runtime: ContainerRuntime;
   image: string;
   mirror: string;
+}
+
+/** A command log: the argv, a timeout note, stdout, stderr and the exit code. */
+function commandLog(argv: readonly string[], run: SpawnSyncReturns<string>, exitCode: number, timeoutSec: number): string {
+  const timedOut = run.error !== undefined && (run.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
+  return [
+    `$ ${argv.join(' ')}`,
+    ...(timedOut ? [`timed out after ${timeoutSec}s`] : []),
+    run.stdout ?? '',
+    run.stderr ?? '',
+    `exit ${exitCode}`,
+    '',
+  ].join('\n');
 }
 
 /** Seeds one arm's Maven repository in a container and writes its seed.json marker. Refuses before any container starts. */
@@ -192,14 +240,21 @@ export function seedArm(options: SeedOptions): SeedMarker {
   try {
     mustRun(runtime, ['start', name], 'start seed container');
     mustRun(runtime, ['cp', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
-    mustRun(runtime, ['exec', '-i', name, 'sh', '-c', 'mkdir -p /opt/omc && umask 077 && cat > /opt/omc/settings.xml'], 'write mirror settings', mirrorSettings(mirror));
-    const build = runtimeCall(runtime, ['exec', '-w', '/work', name, 'mvn', '-B', '-ntp', '-s', '/opt/omc/settings.xml', `-Dmaven.repo.local=${SEED_REPO}`, '-DskipTests', 'install'], undefined, SEED_TIMEOUT_SEC * 1000);
-    if (build.status !== 0) throw new Error(`seed build failed (exit ${build.status ?? 124}): ${build.stderr.trim()}`);
+    mustRun(runtime, ['exec', '-i', name, ...SETTINGS_WRITE], 'write mirror settings', mirrorSettings(mirror));
+    // The test phase runs too, so the Surefire providers reach the repository; failing tests do not stop the seed.
+    const argv = ['mvn', '-B', '-ntp', '-s', SETTINGS_FILE, `-Dmaven.repo.local=${SEED_REPO}`, '-Dmaven.test.failure.ignore=true', 'install'];
+    const build = runtimeCall(runtime, ['exec', '-w', '/work', name, ...argv], undefined, SEED_TIMEOUT_SEC * 1000);
+    const status = build.status ?? 124;
+    const logsDir = join(roundDir, 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, `seed-${arm}.log`), commandLog(argv, build, status, SEED_TIMEOUT_SEC));
+    if (status !== 0) throw new Error(`seed build failed (exit ${status}), see logs/seed-${arm}.log`);
     mustRun(runtime, ['cp', `${name}:${SEED_REPO}`, m2], 'copy seeded repository out');
   } finally {
     runtimeCall(runtime, ['rm', '-f', name]);
   }
   if (!existsSync(m2)) throw new Error('seeded repository was not copied out');
+  removeSymlinks(m2);
   const marker: SeedMarker = {
     schema: 1,
     arm,
@@ -242,23 +297,17 @@ export interface BatteryOptions {
   writableRow?: string;
 }
 
-/** Starts the created battery container, copies the source in, runs Maven, and removes the container. */
-function runBatteryContainer(runtime: ContainerRuntime, name: string, source: string, argv: readonly string[], timeoutSec: number): { exitCode: number; output: string } {
+/** Starts the created battery container, copies the source in, writes the mirror settings, runs Maven, and removes the container. */
+function runBatteryContainer(runtime: ContainerRuntime, name: string, source: string, settings: string, argv: readonly string[], timeoutSec: number): { exitCode: number; output: string } {
   try {
     mustRun(runtime, ['start', name], 'start battery container');
-    mustRun(runtime, ['cp', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
+    // -a keeps the host ownership of the copy, so the container user (--user) can write target/ in it.
+    mustRun(runtime, ['cp', '-a', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
+    mustRun(runtime, ['exec', '-i', name, ...SETTINGS_WRITE], 'write mirror settings', settings);
     const run = runtimeCall(runtime, ['exec', '-w', '/work', name, ...argv], undefined, timeoutSec * 1000);
     const timedOut = run.error !== undefined && (run.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
     const exitCode = timedOut ? 124 : (run.status ?? 1);
-    const output = [
-      `$ ${argv.join(' ')}`,
-      ...(timedOut ? [`timed out after ${timeoutSec}s`] : []),
-      run.stdout ?? '',
-      run.stderr ?? '',
-      `exit ${exitCode}`,
-      '',
-    ].join('\n');
-    return { exitCode, output };
+    return { exitCode, output: commandLog(argv, run, exitCode, timeoutSec) };
   } finally {
     runtimeCall(runtime, ['rm', '-f', name]);
   }
@@ -270,9 +319,10 @@ export function runBattery(options: BatteryOptions): BatteryResult {
   assertPinnedImage(image);
   requireWaived(context);
   if (writableRow !== undefined && !ROW_NAME.test(writableRow)) throw new JavaRefusal(1, '--row must be lowercase letters, digits and dashes');
-  readSeedMarker(roundDir, arm, context);
+  const marker = readSeedMarker(roundDir, arm, context);
   const source = sourceDir(roundDir, arm);
   if (!existsSync(source)) throw new JavaRefusal(1, `no sanitized source for ${arm}: run java seed first`);
+  const user = hostUser();
 
   let mount = m2RepoDir(roundDir, arm);
   let mode: 'ro' | 'rw' = 'ro';
@@ -284,9 +334,10 @@ export function runBattery(options: BatteryOptions): BatteryResult {
   }
 
   const name = containerName('battery', arm, context, roundDir);
-  const argv = ['mvn', '-o', '-B', '-ntp', '-Dmaven.repo.local=/m2', ...mavenArgs];
-  mustRun(runtime, ['create', '--name', name, '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
-  const { exitCode, output } = runBatteryContainer(runtime, name, source, argv, timeoutSec);
+  // The settings are the seed's own mirror settings: Maven tracks the repository an artifact came from by its id.
+  const argv = ['mvn', '-o', '-B', '-ntp', '-s', SETTINGS_FILE, '-Dmaven.repo.local=/m2', ...mavenArgs];
+  mustRun(runtime, ['create', '--name', name, '--user', user, '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
+  const { exitCode, output } = runBatteryContainer(runtime, name, source, mirrorSettings(marker.mirror), argv, timeoutSec);
 
   const logsDir = join(roundDir, 'logs');
   mkdirSync(logsDir, { recursive: true });
