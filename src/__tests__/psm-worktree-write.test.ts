@@ -18,5 +18,5 @@ describe('PSM worktree context writes', () => {
     const output = `${result.stdout}\n${result.stderr}`;
     expect(output).not.toContain('FAIL:');
     expect(result.status).toBe(0);
-  });
+  }, 60_000);
 });

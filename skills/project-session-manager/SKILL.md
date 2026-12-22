@@ -222,6 +222,9 @@ Parse `{{ARGUMENTS}}` to determine:
 
 5. **Create session metadata**:
    ```bash
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
+   source "$PSM_SKILL_DIR/lib/worktree.sh"
    psm_write_worktree_file "$worktree_path" .psm-session.json cat << EOF
    {
      "id": "$project_alias:pr-$pr_number",
@@ -243,7 +246,13 @@ Parse `{{ARGUMENTS}}` to determine:
      "state": "active"
    }
    EOF
+   rc=$?
+   if [[ $rc -eq 3 ]]; then
+     psm_discard_new_worktree "$local_path" "$worktree_path" || echo "Could not remove $worktree_path; delete it by hand"
+   fi
    ```
+
+   Exit code 3 means the worktree has a link or a file where PSM writes; nothing was written, and the fresh worktree was discarded above. Stop the review there: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`). Any other non-zero code stops the flow in the same way.
 
 6. **Update sessions registry**:
    ```bash

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # PSM Session Registry Management
 
-# Lock file for atomic registry operations
-PSM_LOCK_FILE="${PSM_DATA_DIR:-.psm}/.psm-lock"
+# Lock file for atomic registry operations. It always lives under HOME, never under
+# the working directory: a checkout (for example a pull request worktree) can hold a
+# link named .psm that would redirect the lock file outside the user's PSM root.
+PSM_LOCK_FILE="${HOME}/.psm/.psm-lock"
 
 # Wrapper for atomic operations with file locking
 # Usage: psm_with_lock <command> [args...]
 psm_with_lock() {
     local timeout="${PSM_LOCK_TIMEOUT:-5}"
+    mkdir -p -- "${PSM_LOCK_FILE%/*}" || return 1
     (
         flock -w "$timeout" 200 || {
             echo "error|Failed to acquire lock after ${timeout}s" >&2

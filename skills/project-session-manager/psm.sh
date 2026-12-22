@@ -280,7 +280,7 @@ cmd_review() {
             "CHANGED_FILES=${changed_files}" \
             || context_rc=$?
     if [[ $context_rc -eq 3 ]]; then
-        psm_remove_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
         return 1
     elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render review template; Claude will start without task context"
@@ -463,7 +463,7 @@ cmd_fix() {
             "BRANCH_NAME=${branch_name}" \
             || context_rc=$?
     if [[ $context_rc -eq 3 ]]; then
-        psm_remove_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
         return 1
     elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render issue fix template; Claude will start without task context"

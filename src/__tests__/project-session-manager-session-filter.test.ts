@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -24,6 +24,25 @@ describe('project-session-manager session filtering', () => {
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
+  });
+
+  it('takes the registry lock under HOME, never through a link in the working directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-psm-lock-home-'));
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-psm-lock-cwd-'));
+    const outside = mkdtempSync(join(tmpdir(), 'omc-psm-lock-outside-'));
+    tempDirs.push(home, cwd, outside);
+    writeFileSync(join(outside, '.psm-lock'), 'keep');
+    symlinkSync(outside, join(cwd, '.psm'));
+
+    const out = execFileSync('bash', ['-c', `source "${SESSION_LIB}"; psm_with_lock true && echo locked`], {
+      cwd,
+      encoding: 'utf-8',
+      env: { ...process.env, HOME: home },
+    }).trim();
+
+    expect(out).toBe('locked');
+    expect(readFileSync(join(outside, '.psm-lock'), 'utf-8')).toBe('keep');
+    expect(existsSync(join(home, '.psm', '.psm-lock'))).toBe(true);
   });
 
   it('returns only active review/fix sessions for cleanup scans', () => {

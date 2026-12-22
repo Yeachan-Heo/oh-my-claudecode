@@ -262,6 +262,26 @@ psm_remove_worktree() {
     return 0
 }
 
+# Remove a worktree that the current call created and then refused to use. Call it
+# only for a worktree this call created: the refusal happens before any write, so the
+# checkout and the node_modules link from psm_bootstrap_review_dependencies are all
+# that is in it. Untracked files are removed with it; a link is removed as a link and
+# its target (the source repo's node_modules) is never followed.
+# Usage: psm_discard_new_worktree <local_repo> <worktree_path>
+psm_discard_new_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+
+    validate_worktree_path "$worktree_path" || return 1
+
+    cd "$local_repo" || return 1
+    git worktree remove --force "$worktree_path" >/dev/null 2>&1 || rm -rf -- "$worktree_path" || return 1
+    git worktree prune >/dev/null 2>&1 || true
+
+    echo "removed|$worktree_path"
+    return 0
+}
+
 # List all PSM worktrees
 psm_list_worktrees() {
     local worktree_root=$(psm_get_worktree_root)
