@@ -82,6 +82,7 @@ process.stdout.write(route.out ?? '');
 
 // The git stand-in: the worktree, fetch, push and remote calls are answered here, every other call goes to real git.
 const FAKE_GIT = `#!${process.execPath}
+const fs = require('fs');
 const { spawnSync } = require('child_process');
 let args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GIT_LOG, JSON.stringify(args) + '\\n');
