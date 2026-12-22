@@ -16,10 +16,11 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import { type AdvisorInputLib, loadAdvisorInput } from './advisor-input.js';
-import { WebchatError } from './types.js';
+import { WEBCHAT_HEADER } from './pack.js';
+import { UNSAFE_PATH_CHARS, WebchatError } from './types.js';
 
 const FENCE = /^(`{3,})/;
-/** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
+/** The text the package shows in place of a secret (maskSecrets in scripts/provider/lib/advisor-input.cjs). */
 const MASK = '[REDACTED]';
 // A path line may hold valid file-name characters (spaces, route brackets and parentheses, non-ASCII); control characters,
 // the Windows-invalid characters and the path separator of another platform are not part of a path line here.
@@ -28,6 +29,13 @@ const BOM = '\uFEFF';
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
+const HEADER_FIRST_LINE = WEBCHAT_HEADER.split('\n')[0];
+// A heading, a list item or a quote is prose, never a path.
+const MARKDOWN_PREFIX = /^(?:#|>|[-+*]\s|\d+[.)]\s)/;
+// A Windows 8.3 short name (GIT~1, PROGRA~1.TXT). The native realpath expands one that exists; one that does not cannot be checked.
+const SHORT_NAME = /~\d+(?:\.[^.]*)?$/;
+// Windows resolves with the native realpath, which expands 8.3 short names; the JS realpath keeps them.
+const NATIVE_REALPATH = process.platform === 'win32';
 
 export interface WebchatEdit {
   search: string;
@@ -43,12 +51,25 @@ export interface WebchatChange {
   action: 'create' | 'overwrite' | 'edit';
 }
 
+/** True when root holds a regular file at candidate. */
+function isExistingFile(candidate: string, root: string | undefined): boolean {
+  if (root === undefined) return false;
+  try {
+    return statSync(join(root, candidate)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A path needs a directory part, an extension or a leading dot (a heading such as `Usage` is not one; a line that ends with a period, such as
  * `Example.` or `...`, is prose). A bare name such as `Makefile` is a path only when that file exists in the repository.
  */
 function isPathCandidate(candidate: string, root: string | undefined): boolean {
-  if (!PATH_LINE.test(candidate) || candidate.endsWith('.')) return false;
+  if (!PATH_LINE.test(candidate) || UNSAFE_PATH_CHARS.test(candidate) || candidate.endsWith('.')) return false;
+  if (MARKDOWN_PREFIX.test(candidate)) return false;
+  // A sentence or a heading with spaces (`Usage (macOS/Linux)`, `Updated src/a.ts`) is a path only when that file already exists.
+  if (/\s/.test(candidate)) return isExistingFile(candidate, root);
   if (candidate.includes('/')) return true;
   if (/\.[A-Za-z0-9_-]+$/.test(candidate) || /^\.[A-Za-z0-9_-]/.test(candidate)) return true;
   if (root === undefined) return false;
@@ -85,6 +106,9 @@ function parseSection(lines: string[], start: number): { edit: WebchatEdit; next
   if (divider < 0) throw new WebchatError(`line ${start + 1}: the SEARCH section has no ${DIVIDER} line`);
   const end = findMarker(lines, divider + 1, REPLACE_MARKER);
   if (end < 0) throw new WebchatError(`line ${start + 1}: the SEARCH section is not closed by ${REPLACE_MARKER}`);
+  if (lines.slice(start + 1, end).filter((line) => line.trim() === DIVIDER).length > 1) {
+    throw new WebchatError(`line ${start + 1}: more than one ${DIVIDER} line between SEARCH and REPLACE; the section is ambiguous`);
+  }
   const search = joinSection(lines.slice(start + 1, divider));
   if (search === '') throw new WebchatError(`line ${start + 1}: the SEARCH text is empty`);
   return { edit: { search, replace: joinSection(lines.slice(divider + 1, end)) }, next: end + 1 };
@@ -138,9 +162,12 @@ function unbalancedFence(body: string[]): boolean {
  * the file's text rather than to the answer. When the next fence has no path line above it, the block is ambiguous and is refused.
  */
 function refuseAmbiguousClose(lines: string[], close: number, path: string, root: string | undefined): void {
-  for (let j = close + 1; j < lines.length && lines[j].trim() !== ''; j++) {
-    if (!FENCE.test(lines[j].trim())) continue;
-    if (pathAbove(lines, j, root) === null) {
+  // Blank lines do not end the scan: the file's text can hold them before its next fence.
+  for (let j = close + 1; j < lines.length; j++) {
+    const trimmed = lines[j].trim();
+    if (!FENCE.test(trimmed)) continue;
+    // Only a bare fence (no language) can be the file's own fence; a fence with a language is an example in the prose.
+    if (/^`+$/.test(trimmed) && pathAbove(lines, j, root) === null) {
       throw new WebchatError(
         `line ${close + 1}: the block for ${path} is ambiguous: a code fence follows it with no path line (use a longer outer fence for a file that holds fences)`,
       );
@@ -172,6 +199,9 @@ function blockFromBody(path: string, body: string[], openedAt: number): WebchatB
  */
 export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
   const { root } = options;
+  if (text.trimStart().startsWith(HEADER_FIRST_LINE)) {
+    throw new WebchatError('the text is the context package itself, not an answer');
+  }
   const lines = text.split(/\r?\n/);
   const blocks: WebchatBlock[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -229,13 +259,20 @@ function checkedTarget(root: string, realRoot: string, path: string): string {
   const refusal = loadAdvisorInput().writeRefusal(path, parts.join('/'));
   if (refusal !== null) throw refuse(path, refusal);
   let current = root;
+  let missing = false;
   for (const part of parts) {
     current = join(current, part);
-    const stats = lstatOrNull(current);
-    if (stats === null) break;
+    const stats = missing ? null : lstatOrNull(current);
+    if (stats === null) {
+      // Below the first missing name there is nothing to expand, so a short name that does not exist cannot be checked.
+      missing = true;
+      if (SHORT_NAME.test(part)) throw refuse(path, 'a Windows short name (8.3) that does not exist cannot be checked');
+      continue;
+    }
     if (stats.isSymbolicLink()) throw refuse(path, 'symbolic links are not followed');
   }
-  const realRel = relative(realRoot, safeRealpath(absolute, { strict: true }));
+  // The native realpath expands the 8.3 short names of an existing path (GIT~1 is .git on Windows); the JS one keeps them.
+  const realRel = relative(realRoot, safeRealpath(absolute, { strict: true, native: NATIVE_REALPATH }));
   if (realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
     throw refuse(path, 'it resolves outside the repository');
   }
@@ -302,9 +339,13 @@ interface PlannedFile {
  * edit that names only text the package showed is not affected.
  */
 function refuseMaskedWrite(file: PlannedFile, lib: AdvisorInputLib): void {
-  if (file.content === null || !file.current.exists) return;
+  if (file.content === null) return;
+  if (!file.current.exists) {
+    if (file.content.includes(MASK)) throw refuse(file.path, `the answer writes the placeholder ${MASK} into a new file`);
+    return;
+  }
   const before = file.current.content ?? '';
-  if (file.wholeFile && lib.redactPatterns(before) !== before) {
+  if (file.wholeFile && lib.maskSecrets(before) !== before) {
     throw refuse(file.path, 'the file holds a secret that the package shows masked; a whole-file answer would lose it, so change it with SEARCH/REPLACE');
   }
   if (file.content.includes(MASK) && !before.includes(MASK)) {
@@ -322,20 +363,32 @@ function eolOf(text: string): '\r\n' | '\n' {
 /** The text with every line ending set to eol. */
 const withEol = (text: string, eol: string): string => text.replace(/\r?\n/g, eol);
 
+/** The offsets where search occurs in content as whole lines: the match starts at a line start and ends at a line end. */
+function lineMatches(content: string, search: string): number[] {
+  const found: number[] = [];
+  for (let at = content.indexOf(search); at >= 0; at = content.indexOf(search, at + 1)) {
+    const end = at + search.length;
+    const startsLine = at === 0 || content[at - 1] === '\n';
+    const endsLine = search.endsWith('\n') || end === content.length || content[end] === '\n' || content[end] === '\r';
+    if (startsLine && endsLine) found.push(at);
+  }
+  return found;
+}
+
 function applyEdit(content: string, edit: WebchatEdit, path: string): string {
   const eol = eolOf(content);
   let search = withEol(edit.search, eol);
   let replace = withEol(edit.replace, eol);
   // A file with no final newline ends in its last line: a SEARCH that ends the file matches there without the newline its section adds.
-  if (!content.includes(search) && search.endsWith(eol) && content.endsWith(search.slice(0, -eol.length))) {
+  let hits = lineMatches(content, search);
+  if (hits.length === 0 && search.endsWith(eol) && content.endsWith(search.slice(0, -eol.length))) {
     search = search.slice(0, -eol.length);
     if (replace.endsWith(eol)) replace = replace.slice(0, -eol.length);
+    hits = lineMatches(content, search);
   }
-  const first = content.indexOf(search);
-  if (first < 0) throw new WebchatError(`${path}: the SEARCH text is not in the file`);
-  if (content.indexOf(search, first + 1) >= 0) {
-    throw new WebchatError(`${path}: the SEARCH text occurs more than once; it must occur exactly once`);
-  }
+  if (hits.length === 0) throw new WebchatError(`${path}: the SEARCH text is not in the file (as whole lines)`);
+  if (hits.length > 1) throw new WebchatError(`${path}: the SEARCH text occurs more than once; it must occur exactly once`);
+  const first = hits[0];
   return content.slice(0, first) + replace + content.slice(first + search.length);
 }
 
@@ -361,7 +414,7 @@ function rollBack(written: PlannedFile[]): string[] {
  * Nothing is written when any block fails: the checks run on the text in memory first.
  */
 export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options: { dryRun: boolean }): WebchatChange[] {
-  const realRoot = safeRealpath(root, { strict: true });
+  const realRoot = safeRealpath(root, { strict: true, native: NATIVE_REALPATH });
   const planned = new Map<string, PlannedFile>();
   for (const block of blocks) {
     const target = checkedTarget(root, realRoot, block.path);

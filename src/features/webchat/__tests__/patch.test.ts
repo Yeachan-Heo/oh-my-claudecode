@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WEBCHAT_HEADER } from '../pack.js';
 import { applyWebchatBlocks, parseWebchatBlocks } from '../patch.js';
 
 const FENCE = '```';
@@ -334,6 +335,60 @@ describe('applyWebchatBlocks', () => {
 
     expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/binary/);
     expect(readFileSync(join(root, 'data.bin'))).toEqual(binary);
+  });
+
+  it('refuses a whole-file block cut at a bare fence, even when a blank line precedes it', () => {
+    const text = `README.md\n${FENCE}\n# T\n\n${FENCE}\nnpm i\n\nnpm test\n${FENCE}\n\nmore\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('does not take a heading or a sentence above a fence for a file name', () => {
+    expect(parseWebchatBlocks(`### src/a.ts\n${FENCE}\nx\n${FENCE}\n`)).toEqual([]);
+    expect(parseWebchatBlocks(`Usage (macOS/Linux)\n${FENCE}bash\nnpm i\n${FENCE}\n`)).toEqual([]);
+  });
+
+  it('refuses a SEARCH section with more than one ======= line between SEARCH and REPLACE', () => {
+    const text = 'a.txt\n<<<<<<< SEARCH\nIntro\n=======\nold\n=======\nnew\n>>>>>>> REPLACE\n';
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/more than one/);
+  });
+
+  it('matches a SEARCH text only as whole lines', () => {
+    writeFileSync(join(root, 'a.txt'), 'const max = 1;\n');
+    const blocks = parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\nx = 1;\n=======\ny = 2;\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: true })).toThrow(/as whole lines/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('const max = 1;\n');
+  });
+
+  it('refuses a new file that holds the masked placeholder', () => {
+    const blocks = parseWebchatBlocks(`keys.ts\n${FENCE}\nconst k = "[REDACTED]";\n${FENCE}\n`);
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: true })).toThrow(/placeholder/);
+    expect(existsSync(join(root, 'keys.ts'))).toBe(false);
+  });
+
+  it('refuses a whole-file answer over a file that holds a token of a known shape', () => {
+    writeFileSync(join(root, 'a.txt'), `const t = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';\n`);
+    const blocks = parseWebchatBlocks(`a.txt\n${FENCE}\nnew\n${FENCE}\n`);
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/secret/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toContain('ghp_abcdefghijklmnopqrstuvwxyz0123456789');
+  });
+
+  it('does not offer a path with a control or direction character', () => {
+    expect(parseWebchatBlocks(`docs/\u202Ehs.md\n${FENCE}\nx\n${FENCE}\n`)).toEqual([]);
+  });
+
+  it('refuses a short name (8.3) that does not exist, since it cannot be checked', () => {
+    const blocks = parseWebchatBlocks(`GIT~1/hooks/pre-commit\n${FENCE}\nx\n${FENCE}\n`);
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: true })).toThrow(/8\.3/);
+  });
+
+  it('does not read the context package itself as an answer', () => {
+    expect(() => parseWebchatBlocks(`${WEBCHAT_HEADER}\na.txt\n${FENCE}\nx\n${FENCE}\n`)).toThrow(/context package/);
   });
 
   it('keeps the byte order mark of a file that a whole-file answer replaces', () => {
