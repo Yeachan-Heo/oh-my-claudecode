@@ -77,8 +77,55 @@ describe('secret scan', () => {
     expect(scanSecrets('ACCESS_TOKEN=https://example.com/docs/tokens')).toContain('assigned-secret');
   });
 
-  it('flags a base64 key with a slash inside, which the entropy rule splits apart', () => {
-    expect(scanSecrets('secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY')).toContain('key-material');
+  it('flags an AWS secret key with a slash inside when a secret-named key holds it', () => {
+    expect(
+      scanSecrets('{"endpoint":"https://s3.amazonaws.com","secretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}'),
+    ).toContain('assigned-secret');
+    expect(scanSecrets('aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY')).toContain('assigned-secret');
+  });
+
+  it('flags a base64 run with a slash whose path segment has lower case, upper case and a digit', () => {
+    expect(scanSecrets('token aB3dEfGh5jKlMnOp/qRsTuVwXyZ0123456789/ab')).toContain('key-material');
+  });
+});
+
+describe('secret scan: the examples of the review', () => {
+  it.each([
+    'DB_PASS=hunter2hunter2',
+    'DB_PWD=Hunter2Hunter2',
+    'PASSWORD=supersecret',
+    'password=hunter2hunter2',
+    'TOKEN=abc123def456ghi',
+    'secret: s3cr3tV4lue99',
+    '{"password": "hunter2hunter2"}',
+    '{"client_secret":"Abc123def456Ghi789"}',
+  ])('flags the assignment %s', (sample) => {
+    expect(scanSecrets(sample)).toContain('assigned-secret');
+  });
+
+  it.each([
+    'sk-proj-Ab1_cd2-Ef3gH4ij5',
+    'sk_live_4f9a2b7c9d1e3f5a7b8c',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJldmFsdWU',
+  ])('flags the key shape %s', (sample) => {
+    expect(scanSecrets(`key ${sample}`)).toContain('secret-pattern');
+  });
+
+  it.each([
+    'src/components/UserAccountSettingsPanel/index',
+    'packages/web/src/hooks/useKeyboardNavigationHandler',
+    'packages/web-ui/src/components/Sidebar2/useKeyboardNav',
+    'see src/components/Dashboard2/widgets/UserList',
+    'All tests pass: 42/42',
+    'pass: required',
+  ])('lets the path or the prose %s through', (sample) => {
+    expect(scanSecrets(sample)).toEqual([]);
+  });
+
+  it('ends a URL at a quote, so a key run after it is still scanned', () => {
+    expect(
+      scanSecrets('{"endpoint":"https://example.com/x","blob":"aB3dEfGh5jKlMnOp/qRsTuVwXyZ0123456789/ab"}'),
+    ).toContain('key-material');
   });
 });
 

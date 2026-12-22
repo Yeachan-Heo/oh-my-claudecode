@@ -3,9 +3,11 @@
  * enters this instance: a secret scan, then an isolated `claude -p` run that answers allow or block. A failed check blocks an
  * outgoing message and holds an incoming one, so the guard fails closed.
  *
- * The secret scan reuses the token rules of notifications/redact.ts in prose mode and adds an entropy rule. A 40-character
- * commit, blob or tree id in a GitHub link is not a secret and passes. The entropy rule reads each run of token characters on
- * its own, so `/`, `-` and `_` split a path, a branch name or a link into words that are too short to look random.
+ * The secret scan has four rules: a value assigned to a secret-named variable (`NAME=value`, `NAME: value`, `"name": "value"`),
+ * key material in a base64 run, the key shapes and Authorization values of redact.ts, and an entropy rule for a long random-looking
+ * token. A 40-character commit, blob or tree id in a GitHub link is not a secret and passes. A path, a branch name or a link is
+ * split into words by `/`, `-`, `_` and `.`, and a path segment is key-like only when it is 16 characters or more with lower case,
+ * upper case and a digit.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -18,10 +20,19 @@ const GUARD_TIMEOUT_MS = 120_000;
 const COMMIT_LINK = /github\.com\/[\w.-]+\/[\w.-]+\/(?:commit|blob|tree)\/[0-9a-f]{40}\b/g;
 const TOKEN_RUN = /[A-Za-z0-9+]{32,}/g;
 const ENTROPY_BITS = 4.0;
-/** A value of 8 characters or more assigned to a name that ends in KEY, TOKEN, SECRET, PASSWORD or PASSWD: `NAME=value` or `name: value`. */
-const ASSIGNMENT = /\b[A-Za-z_][A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
-/** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or path does not use. */
+/** A URL ends at a quote, a comma, an angle bracket or a closing parenthesis, so the text after it is still scanned. */
+const URL_TAIL = /https?:\/\/[^\s"'`,<>)]+/gi;
+/** The name words of the NAME=value rule of redact.ts. They are blanked before the key-shape scan (see hasKeyShape). */
+const SECRET_NAME_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS/gi;
+/**
+ * A value of 8 characters or more assigned to a name that ends in a secret word. The quote and the separator may stand between the
+ * name and the value, so the JSON form `"name": "value"` matches too.
+ */
+const ASSIGNMENT = /\b[A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS)["'`]?\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
+/** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or a path does not use. */
 const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
+/** The length a path segment needs to be taken for key material. */
+const KEY_SEGMENT_MIN = 16;
 
 const GUARD_ARGS = [
   '-p',
@@ -60,8 +71,8 @@ function shannonBits(text: string): number {
 }
 
 /**
- * Whether a secret-named assignment carries a value. With `=` every value counts, `DB_PASSWORD=supersecret` included. With `:` a
- * value of letters only is a word of prose ("password: required"), and a URL is a link; both pass.
+ * Whether a secret-named assignment carries a value. With `=` a value of 8 characters or more counts. With `:` a value of letters
+ * only is a word of prose ("password: required"), and a URL is a link; both pass.
  */
 function hasAssignedSecret(text: string): boolean {
   for (const [, separator = '', value = ''] of text.matchAll(ASSIGNMENT)) {
@@ -71,29 +82,45 @@ function hasAssignedSecret(text: string): boolean {
   return false;
 }
 
-/**
- * Whether the text holds a base64 run that looks like key material: `+` or `/` inside it, and upper case, lower case and a digit.
- * A path of lower-case segments has no upper case, so it is not taken for a key. URLs are removed first.
- */
-function hasKeyMaterial(text: string): boolean {
-  for (const run of text.replace(/https?:\/\/\S+/gi, ' ').match(BASE64_RUN) ?? []) {
-    const inner = run.replace(/=+$/, '');
-    if (!/[+/]/.test(inner.slice(1, -1))) continue;
-    if (!/[a-z]/.test(inner) || !/[A-Z]/.test(inner) || !/[0-9]/.test(inner)) continue;
-    return true;
-  }
-  return false;
+function hasMixedCase(text: string): boolean {
+  return /[a-z]/.test(text) && /[A-Z]/.test(text) && /[0-9]/.test(text);
 }
 
-/** Names of the findings in the text: `secret-pattern` for a token rule, `high-entropy` for a long random-looking token. */
+/**
+ * Whether a base64 run is key material. A run with `/` is split into its path segments, and one segment of 16 characters or more
+ * with lower case, upper case and a digit makes it key-like, so a path of plain words is not. A run without `/` is key-like with a
+ * `+` and mixed case.
+ */
+function isKeyRun(run: string): boolean {
+  const body = run.replace(/=+$/, '');
+  const segments = body.split('/');
+  if (segments.length > 1) return segments.some((segment) => segment.length >= KEY_SEGMENT_MIN && hasMixedCase(segment));
+  return body.includes('+') && hasMixedCase(body);
+}
+
+/** Whether the text holds a base64 run that looks like key material. URLs are removed first, so their paths are not runs. */
+function hasKeyMaterial(text: string): boolean {
+  return (text.replace(URL_TAIL, ' ').match(BASE64_RUN) ?? []).some(isKeyRun);
+}
+
+/**
+ * Whether the key shapes of redact.ts (prefixes such as `sk-` and `sk_live_`, and JWTs) or the Bearer and Bot values of an
+ * Authorization header are in the text. The NAME=value rule of redact.ts is not used: it masks any value after a secret word, prose
+ * included ("All tests pass: 42/42"), and hasAssignedSecret judges those values. So the secret words are blanked first. Blanking
+ * keeps the length of each word, so the prefix and JWT rules see the same token runs.
+ */
+function hasKeyShape(text: string): boolean {
+  const blanked = text.replace(SECRET_NAME_WORD, (word) => 'x'.repeat(word.length));
+  return redactTokens(blanked, { prose: true, keyShapes: true }) !== blanked;
+}
+
+/** Names of the findings in the text: `assigned-secret`, `key-material`, `secret-pattern`, or `high-entropy` for a long random-looking token. */
 export function scanSecrets(text: string): string[] {
   const cleaned = text.replace(COMMIT_LINK, 'github.com/x/x/commit/');
   const findings: string[] = [];
   if (hasAssignedSecret(cleaned)) findings.push('assigned-secret');
   if (hasKeyMaterial(cleaned)) findings.push('key-material');
-  // Prose mode masks a Bot or Bearer value only after an Authorization header. The key-shape scan stays off: its NAME=value
-  // rule would mask ordinary prose such as "All tests pass: 42/42".
-  if (redactTokens(cleaned, { prose: true, keyShapes: false }) !== cleaned) findings.push('secret-pattern');
+  if (hasKeyShape(cleaned)) findings.push('secret-pattern');
   for (const token of cleaned.match(TOKEN_RUN) ?? []) {
     if (/[A-Za-z]/.test(token) && /[0-9]/.test(token) && shannonBits(token) >= ENTROPY_BITS) {
       findings.push('high-entropy');

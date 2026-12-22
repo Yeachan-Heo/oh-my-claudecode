@@ -41,6 +41,13 @@ export function toA2ATaskState(state: string): A2aTaskState {
   }
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether a taskId or a contextId is a UUID: the form this server makes, and the only form it takes from a peer. */
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value);
+}
+
 export function tasksFileOf(stateDir: string): string {
   return join(stateDir, 'tasks.json');
 }
