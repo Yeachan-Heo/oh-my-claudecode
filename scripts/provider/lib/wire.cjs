@@ -590,6 +590,8 @@ class ChatStream extends AnthropicEvents {
         this.callKeys.set(callKey, key);
         this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
       }
+      // A fragment without an index that repeats the id goes to the last call with that id.
+      this.callKeys.set(call.id, key);
       if (index !== null) this.indexKeys.set(index, key);
       this.lastKey = key;
       return key;
