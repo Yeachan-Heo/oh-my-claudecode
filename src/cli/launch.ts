@@ -1720,8 +1720,6 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
-  // Read the raw flag before normalization maps --madmax/--yolo away.
-  const madmaxRequested = hasMadmaxFlag(argsAfterWebhook);
   // --model-profile selects the profile for this launch; its main model fills --model
   const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterWebhook);
   if (missingName) {
@@ -1747,6 +1745,8 @@ export async function launchCommand(args: string[]): Promise<void> {
     launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
   }
 
+  // Read the raw flag before normalization maps --madmax/--yolo away.
+  const madmaxRequested = hasMadmaxFlag(launchArgs);
   const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
