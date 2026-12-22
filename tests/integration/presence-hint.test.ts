@@ -101,7 +101,7 @@ describe("presence hint in SessionStart and UserPromptSubmit", () => {
       expect(changed.hookSpecificOutput.additionalContext).toContain("user_presence=active");
     });
 
-    it("cuts a slow SessionStart read at its budget, so no presence line is added", () => {
+    it("cuts a slow SessionStart read at its budget, so the presence line says unknown", () => {
       // The source answers 1.5 s after it starts, past the 1 s SessionStart read budget. Without the budget the
       // source answers inside its own 2 s limit and adds `user_presence=away`; with it the reading is `unknown`.
       const slow = join(dir, "slow-source.cjs");
@@ -112,7 +112,11 @@ describe("presence hint in SessionStart and UserPromptSubmit", () => {
         on(`${process.execPath} ${slow}`),
       );
       expect(start.continue).toBe(true);
-      expect(JSON.stringify(start)).not.toContain("user_presence");
+      // The cut reading is unknown: the line is still added to the start context, and no away reading is.
+      expect(start.hookSpecificOutput.hookEventName).toBe("SessionStart");
+      const startContext: string = start.hookSpecificOutput.additionalContext;
+      expect(startContext).toContain("user_presence=unknown");
+      expect(startContext).not.toContain("user_presence=away");
     });
 
     it("gives the state again when the prompt that first reads it exits early", () => {
