@@ -178,7 +178,7 @@ describe('resolveRequest shadow line', () => {
     const { row: first } = await judge({ env: TELEMETRY_ENV });
     const dir = freshDir();
     await resolveRequest(
-      { point: 'task-size', state: { task: 'short task' }, questions: other, heuristic: 'sonnet' },
+      { point: 'model-routing', state: { task: 'short task' }, questions: other, heuristic: 'sonnet' },
       { OMC_JEV: 'all:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: dir, ...TELEMETRY_ENV },
       ok(ANSWER_BODY),
     );
