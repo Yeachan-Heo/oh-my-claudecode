@@ -4,9 +4,9 @@
 
 // Directory names that are protected wherever they stand, so a nested copy in a monorepo (pkg/.github/workflows/ci.yml) counts too.
 // The last segment of a path is a file name and is not compared here.
-const PROTECTED_DIR_SEGMENTS = new Set(['.claude', '.github', '.claude-plugin', '.husky', '.omc', 'commands']);
+const PROTECTED_DIR_SEGMENTS = new Set(['.claude', '.github', '.claude-plugin', '.husky', '.omc']);
 // Top-level directories the build or the install runs.
-const PROTECTED_DIR_PREFIXES = ['hooks/', 'scripts/', 'skills/', 'agents/', 'templates/', 'bridge/', 'bin/'];
+const PROTECTED_DIR_PREFIXES = ['hooks/', 'scripts/', 'skills/', 'agents/', 'commands/', 'templates/', 'bridge/', 'bin/'];
 // Context, manifest and settings files load from any depth, so a nested copy steers the agent or the install too.
 // Compared lowercase: macOS and Windows file systems open `claude.md` as CLAUDE.md, and the agent loads CLAUDE.local.md as instructions too.
 const PROTECTED_FILE_NAMES = new Set([

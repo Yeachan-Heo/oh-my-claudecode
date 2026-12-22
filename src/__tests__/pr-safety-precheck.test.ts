@@ -65,10 +65,15 @@ function diffAdding(path: string, added: string[]): string {
 }
 
 describe('protected paths', () => {
-  it('protects .claude, .github, .claude-plugin, .husky, .omc and commands directories at any depth', () => {
-    for (const path of ['pkg/.claude/commands/x.md', 'pkg/.github/workflows/ci.yml', 'pkg/.claude-plugin/plugin.json', 'commands/evil.md']) {
+  it('protects .claude, .github, .claude-plugin, .husky and .omc directories at any depth', () => {
+    for (const path of ['pkg/.claude/commands/x.md', 'pkg/.github/workflows/ci.yml', 'pkg/.claude-plugin/plugin.json']) {
       expect(isProtectedPath(path), path).toBe(true);
     }
+  });
+
+  it('protects the commands directory only at the root of the repository', () => {
+    expect(isProtectedPath('commands/evil.md')).toBe(true);
+    expect(isProtectedPath('src/cli/commands/x.ts')).toBe(false);
   });
 
   it('leaves an ordinary file unprotected', () => {
