@@ -2380,6 +2380,20 @@ program
   });
 
 /**
+ * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
+ */
+program
+  .command('hub [subcommand] [args...]')
+  .description('Browser hub: serve (needs OMC_HUB=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { hubCommand } = await import('./commands/hub.js');
+    process.exitCode = await hubCommand(subcommand, args ?? []);
+  });
+
+/**
  * Autoresearch command - hard-deprecated shim preserved only for migration messaging
  */
 program
