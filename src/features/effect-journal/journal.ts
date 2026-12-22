@@ -9,9 +9,10 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, readdirSync } from 'fs';
+import { existsSync, readdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { EFFECT_LOCK_TIMEOUT_MS, EFFECT_TRANSITIONS } from './constants.js';
 import { EffectKeySchema, EffectScopeSchema } from './schemas.js';
@@ -120,8 +121,14 @@ export function transitionEffect(input: {
 }
 
 function readRecordAt(path: string): EffectRecord | undefined {
-  if (!existsSync(path)) return undefined;
-  return JSON.parse(readFileSync(path, 'utf8')) as EffectRecord;
+  let text: string;
+  try {
+    text = readRegularFile(path);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return undefined;
+    throw new Error(`effect record ${path} is not a readable regular file: ${(error as Error).message}`);
+  }
+  return JSON.parse(text) as EffectRecord;
 }
 
 function withRecordLock<T>(path: string, fn: () => T): T {

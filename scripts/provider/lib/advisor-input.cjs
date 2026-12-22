@@ -448,6 +448,8 @@ function buildInput({ env, question, planSection, context, token }) {
       const embedded = wp.hunks.length === 0 ? headerOnlyFile(wp) : embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
+        // The same secret scan as a modified file: the removed lines of a deleted file are text of the diff and carry its secrets.
+        if (secretsInText(block).length > 0) { skippedDiff.push(`${wp.file} (suspected secret in the diff)`); continue; }
         if (block.length + 48 > left) { skippedDiff.push(`${wp.file} (input budget exhausted)`); continue; }
         diffParts.push(`=== diff file ${wp.file} (deleted) ===\n${block}`);
         left -= block.length + 48;
