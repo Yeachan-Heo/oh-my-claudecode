@@ -336,6 +336,8 @@ describe('issue-create diagnostics: --lint-draft', () => {
       'Config ~/.claude/projects/-home-anna-app/session.jsonl.',
       'Config ~/.claude\\projects\\-home-anna-acme\\s.jsonl',
       'Config ~/.claude%APPDATA%\\app.log',
+      'Config ~/.claude/żółta-firma/notes.md',
+      'Config ~/.claude/@acme/client.md',
       'Config ~/.claude.json.bak',
       'Source https://git.corp.internal/blob/main/app.md',
     ];
