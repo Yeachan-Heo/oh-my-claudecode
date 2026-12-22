@@ -11,6 +11,8 @@ const NODE_REFERENCE = readFileSync(join(REPO_ROOT, 'skills', 'attach-debugger',
 describe('attach-debugger skill text', () => {
   it('binds debugger ports to loopback and names the Node and tmux paths', () => {
     expect(SKILL).toContain('127.0.0.1');
+    expect(SKILL).toContain('Inspector ports must bind to `127.0.0.1` only');
+    expect(SKILL).toContain('Do not pass `--inspect=0.0.0.0');
     expect(SKILL).toContain('--inspect-brk');
     expect(SKILL).toContain('cdp-break.mjs');
     expect(SKILL).toContain('tmux');

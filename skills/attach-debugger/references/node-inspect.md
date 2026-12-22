@@ -54,14 +54,14 @@ For TypeScript run directly by tsx:
 node --inspect-brk --import tsx ./src/main.ts
 ```
 
-Line numbers in the REPL refer to the transpiled code unless source maps load. Add `--enable-source-maps` when the frames must point at `.ts` lines.
+tsx runs transpiled, whitespace-minified code, so a `.ts` line number does not exist in the running code. A probe such as `--break 'file\.ts$:N'` finds no breakpoint and times out. `--enable-source-maps` only maps the stack traces of errors; it does not move breakpoints, and `cdp-break.mjs` reports the locations of the running code. To stop on a line of TypeScript, use the matching line of the JavaScript that tsx runs, or set the breakpoint in the `.js` file your build emits.
 
 ## Reading `--cpu-profile` output
 
 `cdp-break.mjs --cpu-profile <ms> <file>` writes a V8 `.cpuprofile`. Read it with the perf skill's reader:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs" inspect --profile-json <file> --top 15
+node <plugin root>/scripts/perf-profile.mjs inspect --profile-json <file> --top 15
 ```
 
 Self and inclusive time are separate rankings. Do not add inclusive rows together.
