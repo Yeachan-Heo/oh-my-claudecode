@@ -6,10 +6,31 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
+
+// The answer at the terminal: the trust command reads it through readline/promises, as the ssh command does (ssh.test.ts).
+const readlineMock = vi.hoisted(() => ({ answers: [] as string[] }));
+vi.mock('readline/promises', () => ({
+  createInterface: () => {
+    const closeListeners: Array<() => void> = [];
+    return {
+      question: () => Promise.resolve(readlineMock.answers.shift() ?? ''),
+      once: (_event: string, listener: () => void) => {
+        closeListeners.push(listener);
+      },
+      close: () => {
+        for (const listener of closeListeners.splice(0)) listener();
+      },
+    };
+  },
+}));
+
+// The hook's state root resolver (scripts/lib/state-root.mjs), the one the PostToolUse hook calls for the rules of a call.
+const STATE_ROOT = new URL('../../scripts/lib/state-root.mjs', import.meta.url).href;
 
 import {
   applyCompressRules,
@@ -51,6 +72,19 @@ const writeRules = (file: string, rules: unknown[]) => {
   writeFileSync(file, JSON.stringify({ rules }));
 };
 const trustProject = () => trustRuleFile(projectFile(), trustFile());
+// Runs the trust command as in a terminal: stdin and stdout are TTYs, and the answer comes from the readline mock.
+async function trustAtTerminal(): Promise<number> {
+  const savedIn = process.stdin.isTTY;
+  const savedOut = process.stdout.isTTY;
+  Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+  Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+  try {
+    return await compressTrustCommand({ cwd: project });
+  } finally {
+    Object.defineProperty(process.stdin, 'isTTY', { value: savedIn, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: savedOut, configurable: true });
+  }
+}
 const load = () => loadCompressRules(ruleFilePaths({ stateRoot }));
 // The applied rule; a test fails at this line when no rule applied.
 const applied = (result: ReturnType<typeof applyCompressRules>) => {
@@ -77,6 +111,7 @@ beforeEach(() => {
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_COMPRESS_OUTPUT;
   delete process.env.OMC_OUTPUT_INDEX;
+  readlineMock.answers.length = 0;
   stateRoot = getOmcRoot(project);
 });
 
@@ -233,36 +268,69 @@ describe('compress rules: validate, explain and trust commands', () => {
     expect(lines.mock.calls.map((call) => String(call[0])).join('\n')).toContain('no rule matches');
   });
 
-  it('trust refuses an invalid project file and writes no trust entry', () => {
+  it('trust refuses an invalid project file and writes no trust entry', async () => {
     writeRules(projectFile(), [{ match: { tool: 'Bash' }, chain: ['cutt'] }]);
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(1);
+    expect(await compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(1);
     expect(existsSync(trustFile())).toBe(false);
   });
 
-  it('trust returns 1 when the project has no rule file', () => {
+  it('trust returns 1 when the project has no rule file', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(compressTrustCommand({ cwd: project })).toBe(1);
+    expect(await compressTrustCommand({ cwd: project })).toBe(1);
   });
 
-  it('trust without an interactive terminal asks nothing and writes no trust entry', () => {
+  it('trust without an interactive terminal asks nothing and writes no trust entry', async () => {
     writeRules(projectFile(), [MAKE_RULE]);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const answer = vi.fn(() => 'yes');
-    expect(compressTrustCommand({ cwd: project, interactive: false, answer })).toBe(1);
+    expect(await compressTrustCommand({ cwd: project, interactive: false, answer })).toBe(1);
     expect(answer).not.toHaveBeenCalled();
     expect(existsSync(trustFile())).toBe(false);
   });
 
-  it('trust stores the file only after a yes, and shows the rules as JSON lines', () => {
+  it('trust stores the file only after a yes, and shows the rules as JSON lines', async () => {
     writeRules(projectFile(), [MAKE_RULE]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'no' })).toBe(1);
+    expect(await compressTrustCommand({ cwd: project, interactive: true, answer: () => 'no' })).toBe(1);
     expect(existsSync(trustFile())).toBe(false);
-    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(0);
+    expect(await compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(0);
     expect(load().rules).toHaveLength(1);
     expect(log.mock.calls.map((call) => String(call[0])).join('\n')).toContain('"match"');
+  });
+
+  it('trust without an answer reads the yes from the terminal and trusts the file', async () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    readlineMock.answers.push('yes');
+    expect(await trustAtTerminal()).toBe(0);
+    expect(readlineMock.answers).toEqual([]);
+    expect(load().rules).toHaveLength(1);
+  });
+
+  it('trust without an answer leaves the file untrusted when the terminal answer is not yes', async () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    readlineMock.answers.push('no');
+    expect(await trustAtTerminal()).toBe(1);
+    expect(existsSync(trustFile())).toBe(false);
+  });
+
+  it('trust from a subdirectory of a git repository trusts the rules of its root, and the hook applies them', async () => {
+    const repo = join(root, 'repo');
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'ignore', windowsHide: true });
+    writeRules(join(getOmcRoot(repo), 'compress-rules.json'), [MAKE_RULE]);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await compressTrustCommand({ cwd: sub, interactive: true, answer: () => 'yes' })).toBe(0);
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    const { resolveOmcStateRoot } = await import(STATE_ROOT);
+    const hookStateRoot = await resolveOmcStateRoot(sub);
+    const composed = composeToolOutput({ ...bashData('s-git-subdir', makeTest()), cwd: sub }, '', { stateRoot: hookStateRoot });
+    expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1' });
   });
 });
 
