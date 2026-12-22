@@ -172,6 +172,16 @@ describe("GitHub channel: replies and failures", () => {
     expect(fx.posts()).toHaveLength(1);
     expect(fx.claudeCalls()).toHaveLength(1);
   });
+
+  it("posts no failure comment and decides nothing when the channel is stopped during a run", async () => {
+    const stop = new AbortController();
+    stop.abort();
+
+    await expect(pollGithubOnce({ ...options, signal: stop.signal })).rejects.toThrow("the channel was stopped");
+    expect(fx.claudeCalls()).toEqual([]);
+    expect(fx.posts()).toEqual([]);
+    expect(fx.ghCalls().some((call) => call.includes("PATCH"))).toBe(false);
+  });
 });
 
 describe("GitHub channel: text helpers", () => {
