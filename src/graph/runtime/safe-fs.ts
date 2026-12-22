@@ -249,8 +249,13 @@ export function removeOrphanedRollbackLinks(operations: DirectoryOperations, fil
   }
   if (!file.isFile()) return;
   for (const name of names) {
-    const link = operations.lstat(name);
-    if (link.dev === file.dev && link.ino === file.ino) operations.unlink(name);
+    try {
+      const link = operations.lstat(name);
+      if (link.dev === file.dev && link.ino === file.ino) operations.unlink(name);
+    } catch (error) {
+      // The owner removed this link after the listing: nothing is left to remove under this name.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 }
 
