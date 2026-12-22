@@ -856,6 +856,67 @@ omc session discover --no-rtk
 - Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
+### `omc memory export|lint|import|sync`
+
+A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills`), the notepad, and the observations and summaries of the events database.
+
+```bash
+omc memory export --out ./bundle              # or --json-file memory.json
+omc memory lint ./bundle [--strict] [--json]  # exit 0 clean, 1 warnings, 2 critical (or any issue with --strict)
+omc memory import ./bundle [--dry-run] [--prune]
+omc memory sync --dir ~/Syncthing/omc-memory [--push|--pull]
+```
+
+- Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
+- Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ.
+- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files.
+- `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. An element both devices changed keeps the newer version; the other version is kept in `state/memory-sync/conflicts/`. Deletions are not propagated.
+
+### `omc memory import --from`
+
+```bash
+omc memory import --from claude-auto [--source <dir>|--all] [--dry-run]
+omc memory import --from watch                 # folders in OMC_MEMORY_WATCH_ROOTS
+omc memory import --from mem0 --source-account <label> --user <id> [--max-records N] [--timeout-ms N]
+omc memory import --from supermemory --source-account <label> --namespace <name> [--documents]
+omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
+```
+
+- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused.
+- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by the platform path separator). Hidden names, links and files over 64 KiB are skipped; sources are never written.
+- `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done.
+- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new.
+
+### `omc memory backup|restore`
+
+```bash
+omc memory backup run | list | status
+omc memory restore <snapshot>
+```
+
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
+- Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
+- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.
+### `omc backup`
+
+Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
+
+```bash
+omc backup export --out ~/omc-backup.ndjson
+omc backup verify ~/omc-backup.ndjson
+omc backup restore ~/omc-backup.ndjson --destination ~/omc-restored --execute
+omc backup receipt ~/omc-restored
+omc backup compare ~/omc-backup.ndjson ~/omc-restored
+```
+
+- `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links in the state root are not followed; a configuration file that is a symbolic link is followed, and a link whose target is missing fails the export. `export` prints the state root it read and the number of state files. It fails, and writes nothing, when that root holds no state file, so a missing or mistyped state root cannot produce an archive that holds only the configuration. The state root is taken from the environment of the command, so a centralized `OMC_STATE_DIR` must be set there.
+- Masking is by key name only, unless `--include-secrets` is given: the value under a key whose name contains `webhook`, or ends in `token(s)` (except a count such as `maxTokens`), `secret(s)`, `password`, `passwd`, `passphrase`, `key` (for example `apiKey`, `AWS_SECRET_ACCESS_KEY`, `privateKey`), `apiKeys`, `credential(s)`, `authorization`, `cookie` or `connectionString`, is replaced by `[redacted]`; so is the whole `env` block of an MCP server, and every `headers` value. In a string under a key whose name ends in `uri`, `url` or `dsn`, only the password of a `scheme://user:password@host` value is replaced. A secret under any other name, inside a value (an `args` entry such as `--api-key`, a password in a URL) is not masked. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
+- An archive holds at most 128 MiB of state: `export` refuses the state as soon as the files it reads take it over, before it reads the file that does so; it also refuses an archive whose text would be over 256 MiB, which is the size `verify`, `restore` and `compare` accept, so an archive that `export` writes can be read back. `export` writes nothing in either case, and it refuses an `--out` inside the state root. Both are limits of the single-string format, not of the state itself: back up a larger state in parts.
+- Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
+- `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
+- `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 
 ### `omc session timeline | turns | usage | compare | export`
 
