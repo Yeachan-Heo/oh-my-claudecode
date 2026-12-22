@@ -349,6 +349,8 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
     OMC_NOTIFY: '0',
     OMC_SESSION_OWNERSHIP: 'enforce',
     OMC_SESSION_OWNER_PID: '',
+    // Keeps the hooks from starting detached background helpers that outlive the test and write into its sandbox.
+    OMC_HOOK_BACKGROUND_CHILD: '1',
   });
 
   // An intermediate host: a node process that runs the runner as its child, so the runner's parent PID is this process.
@@ -359,7 +361,7 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
         input: ${JSON.stringify(JSON.stringify(input))}, encoding: 'utf8', env: ${JSON.stringify(runnerEnv())}, cwd: ${JSON.stringify(project)},
       });
       process.stdout.write(result.stdout);
-      ${keepAlive ? 'setTimeout(() => {}, 60000);' : ''}
+      ${keepAlive ? "process.stdout.write('HOOK-DONE\\n'); setTimeout(() => {}, 60000);" : ''}
     `;
   }
 
@@ -373,9 +375,12 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
     const start = { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' };
     const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: project, prompt: 'hello there' };
 
-    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: 'ignore' });
+    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: ['ignore', 'pipe', 'ignore'] });
     hosts.push(first);
-    await waitFor(() => existsSync(ownerFile));
+    let firstOut = '';
+    first.stdout?.on('data', (chunk) => { firstOut += chunk; });
+    // The host reports done only after SessionStart has returned, so the owner claim is final when it does.
+    await waitFor(() => firstOut.includes('HOOK-DONE'));
     expect(readOwner().pid).toBe(first.pid);
 
     const blocked = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });
