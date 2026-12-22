@@ -9,6 +9,7 @@ import { closeStore, ftsStoreUnavailableReason, type FtsStore } from '../../scri
 import {
   getMem,
   indexMemSources,
+  memProjectRoot,
   openMemStore,
   searchMem,
   timelineMem,
@@ -40,16 +41,18 @@ const listLine = (row: { id: string; created: number; kind: string }, title: str
   `${row.id} ${stamp(row.created)} ${row.kind} ${title}`;
 
 /**
- * Runs `use` on the mem index of the project after indexing its transcripts. The project is the session's working
- * directory when the tools are bound to one (the directory the host gave the session), else the host's project.
+ * Runs `use` on the mem index of the project after indexing its transcripts. The project is the directory the tools are bound
+ * to (its git root, or the directory itself outside git), else the host's project.
  */
-function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStore) => T): T {
-  const root = resolveToWorktreeRoot(workingDirectory ?? validateWorkingDirectory());
+function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStore, projectRoot: string) => T): T {
+  const root = workingDirectory === undefined
+    ? resolveToWorktreeRoot(validateWorkingDirectory())
+    : memProjectRoot(workingDirectory);
   const store = openMemStore(root);
   if (!store) throw new Error(ftsStoreUnavailableReason() ?? 'the mem index is unavailable');
   try {
     indexMemSources(store, root);
-    return use(store);
+    return use(store, root);
   } finally {
     closeStore(store);
   }
@@ -91,8 +94,8 @@ export function createMemTools(workingDirectory?: string) {
         if (since === undefined) return fail('mem_search: since must be a duration such as 7d or 24h, or a date');
       }
       try {
-        return withIndex(workingDirectory, (store) => {
-          const hits = searchMem(store, { query: input.query, since, limit: input.limit });
+        return withIndex(workingDirectory, (store, root) => {
+          const hits = searchMem(store, root, { query: input.query, since, limit: input.limit });
           if (hits.length === 0) return ok('mem_search', 'no rows match', LIST_BYTES);
           return ok('mem_search', hits.map((hit) => listLine(hit, hit.title)).join('\n'), LIST_BYTES);
         });
@@ -112,8 +115,8 @@ export function createMemTools(workingDirectory?: string) {
       if (!parsed.success) return fail(`mem_timeline: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
       const input = parsed.data;
       try {
-        return withIndex(workingDirectory, (store) => {
-          const rows = timelineMem(store, input.id, { before: input.before ?? 0, after: input.after ?? 0 });
+        return withIndex(workingDirectory, (store, root) => {
+          const rows = timelineMem(store, root, input.id, { before: input.before ?? 0, after: input.after ?? 0 });
           if (rows === null) return fail(`mem_timeline: row ${input.id} not found in the current project`);
           return ok('mem_timeline', rows.map((row) => listLine(row, titleOf(row.text))).join('\n'), LIST_BYTES);
         });
@@ -132,9 +135,9 @@ export function createMemTools(workingDirectory?: string) {
       const parsed = z.object(memGetSchema).safeParse(args);
       if (!parsed.success) return fail(`mem_get: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
       try {
-        return withIndex(workingDirectory, (store) => {
+        return withIndex(workingDirectory, (store, root) => {
           const parts = parsed.data.ids.map((id) => {
-            const entry = getMem(store, id);
+            const entry = getMem(store, root, id);
             return entry ? renderEntry(entry) : `## ${id}\nnot found in the current project`;
           });
           return ok('mem_get', parts.join('\n\n'), GET_BYTES);

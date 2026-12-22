@@ -475,19 +475,34 @@ function ftsQuery(query) {
   return terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
 }
 
+// The best chunk of each source, in rank order, up to CANDIDATES_PER_TABLE sources: a long source cannot fill the pool by itself.
+function firstChunkPerSource(rows) {
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (seen.has(row.sourceId)) continue;
+    seen.add(row.sourceId);
+    out.push(row);
+    if (out.length === CANDIDATES_PER_TABLE) break;
+  }
+  return out;
+}
+
 /**
  * Chunks matching `query`, best first. `source` keeps one kind prefix (`'tool:'`, `'run:'`, `'doc:'`); `kind` keeps one exact
  * kind (the kind of an upsert); `since` keeps the sources created at or after that time (ms); `sort` is `'rank'` (fused rank)
  * or `'recent'` (newest source first, then rank). Each hit has `sha`, `kind`, `session`, `agent`, `tool`,
- * `created` (ms), `ord` (chunk index in its source) and `text`.
+ * `created` (ms), `ord` (chunk index in its source) and `text`. `perSource` keeps one hit per source (its best chunk), so the
+ * candidates and the limit count sources, not chunks.
  */
-export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank', shas = null } = {}) {
+export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank', shas = null, perSource = false } = {}) {
   if (typeof query !== 'string') throw new TypeError('search needs a query string');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
   if (source !== null && !SOURCE_PREFIXES.has(source)) throw new TypeError('source must be tool:, run: or doc:');
   if (kind !== null && (typeof kind !== 'string' || kind === '')) throw new TypeError('kind must be a non-empty string or null');
   if (since !== null && !Number.isFinite(since)) throw new TypeError('since must be a timestamp in milliseconds or null');
   if (sort !== 'rank' && sort !== 'recent') throw new TypeError("sort must be 'rank' or 'recent'");
+  if (typeof perSource !== 'boolean') throw new TypeError('perSource must be a boolean');
   if (shas !== null && (!Array.isArray(shas) || shas.some((sha) => typeof sha !== 'string' || !SHA_PATTERN.test(sha)))) {
     throw new TypeError('shas must be an array of 12-character sha prefixes or null');
   }
@@ -498,17 +513,19 @@ export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = nu
   return run(store, [], (db) => {
     const merged = new Map();
     for (const table of ['chunks_porter', 'chunks_trigram']) {
-      const rows = db.prepare(
+      const statement = db.prepare(
         `SELECT sources.sha AS sha, sources.kind AS kind, sources.session AS session, sources.agent AS agent,
            sources.tool AS tool, sources.created AS created, sources.row_key AS key, ${table}.source_id AS sourceId, ${table}.ord AS ord, ${table}.text AS text
          FROM ${table} JOIN sources ON sources.id = CAST(${table}.source_id AS INTEGER)
          WHERE ${table} MATCH ? AND (? IS NULL OR substr(sources.kind, 1, length(?)) = ?)
            AND (? IS NULL OR sources.kind = ?) AND (? IS NULL OR sources.created >= ?)
            ${shaClause}
-         ORDER BY bm25(${table}) LIMIT ?`,
-      ).all(match, source, source, source, kind, kind, since, since, ...(shas ?? []), CANDIDATES_PER_TABLE);
+         ORDER BY bm25(${table})${perSource ? '' : ' LIMIT ?'}`,
+      );
+      const params = [match, source, source, source, kind, kind, since, since, ...(shas ?? [])];
+      const rows = perSource ? firstChunkPerSource(statement.iterate(...params)) : statement.all(...params, CANDIDATES_PER_TABLE);
       rows.forEach((row, index) => {
-        const key = `${row.sourceId}:${row.ord}`;
+        const key = perSource ? `${row.sourceId}` : `${row.sourceId}:${row.ord}`;
         const entry = merged.get(key) ?? { row, score: 0 };
         entry.score += 1 / (RRF_K + index + 1);
         merged.set(key, entry);
