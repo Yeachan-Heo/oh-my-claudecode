@@ -153,13 +153,16 @@ function textOfResult(content) {
 
 /**
  * The tool results of a request body that can be cut: each with its tool use id, the name of its tool (from the tool_use blocks of
- * the same body; '' when the body does not name it), its text and its block. A result without text (images among them) is left out.
+ * the same body; '' when the body does not name it), the command of its call (the command text of its input, or null), its text and its block. A result without text (images among them) is left out.
  */
 export function toolResultsOf(body) {
-  const names = new Map();
+  const uses = new Map();
   for (const message of body.messages) {
     for (const block of contentOf(message)) {
-      if (block?.type === 'tool_use' && typeof block.id === 'string') names.set(block.id, typeof block.name === 'string' ? block.name : '');
+      if (block?.type !== 'tool_use' || typeof block.id !== 'string') continue;
+      // The command of a call is the command text of its input, as PostToolUse reads it (bashCommand in scripts/post-tool-verifier.mjs).
+      const command = typeof block.input?.command === 'string' ? block.input.command : null;
+      uses.set(block.id, { name: typeof block.name === 'string' ? block.name : '', command });
     }
   }
   const results = [];
@@ -168,7 +171,8 @@ export function toolResultsOf(body) {
       if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string' || block.tool_use_id === '') continue;
       const text = textOfResult(block.content);
       if (text === null) continue;
-      results.push({ id: block.tool_use_id, name: names.get(block.tool_use_id) ?? '', text, block });
+      const use = uses.get(block.tool_use_id);
+      results.push({ id: block.tool_use_id, name: use?.name ?? '', command: use?.command ?? null, text, block });
     }
   }
   return results;

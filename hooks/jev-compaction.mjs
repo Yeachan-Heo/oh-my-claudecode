@@ -294,6 +294,7 @@ import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput, inCutBounds } from '../scripts/lib/tool-output-cut.mjs';
 import { compressJson, parseJsonDocument } from '../scripts/lib/tool-output-compress-json.mjs';
+import { findCompressRule, parseRulesText } from '../scripts/lib/compress-rules-compile.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -928,6 +929,7 @@ function freshState() {
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
+    requestRules: undefined, // the rules of the request path (requestRulesNow), read again once CONFIG_TTL_MS has passed
     requestCompressed: new Map(), // per tool use id: the text that the engine's requests carry in its place (null when it is not cut), so every later request carries the same bytes
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
     // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
@@ -9430,10 +9432,11 @@ async function compressedRequestBody($, text) {
   let sessionId;
   try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
   if (typeof sessionId !== 'string' || sessionId === '') return null;
+  const rules = await requestRulesNow($, cfg);
   let changed = false;
   for (const result of toolResultsOf(body)) {
     if (!result.name) continue; // the tool of the result is not named in the body: it is left as it is
-    const replaced = await requestReplacement($, cfg, sessionId, result);
+    const replaced = await requestReplacement($, cfg, sessionId, result, rules);
     if (replaced === null) continue;
     result.block.content = replaced;
     changed = true;
@@ -9441,19 +9444,21 @@ async function compressedRequestBody($, text) {
   return changed ? JSON.stringify(body) : null;
 }
 
-async function requestReplacement($, cfg, sessionId, result) {
+async function requestReplacement($, cfg, sessionId, result, rules) {
   if (!session.requestCompressed.has(result.id)) {
     let replaced = null;
-    try { replaced = await compressRequestResult($, cfg, sessionId, result); } catch { replaced = null; }
+    try { replaced = await compressRequestResult($, cfg, sessionId, result, rules); } catch { replaced = null; }
     session.requestCompressed.set(result.id, replaced);
   }
   return session.requestCompressed.get(result.id);
 }
 
 // The text that replaces one tool result: its cut with the marker, or null when it is not cut or its original cannot be stored.
-async function compressRequestResult($, cfg, sessionId, result) {
+async function compressRequestResult($, cfg, sessionId, result, rules) {
   // The tool and the size are checked before the secrets are masked: a result the cut does not take is never masked (masking a long run is quadratic).
   if (!cfg.compressTools.has(result.name) || !inCutBounds(result.text)) return null;
+  // A passthrough rule of the rules files (readRequestRules) keeps the result as it is: no cut and no original.
+  if (findCompressRule(rules, { tool: result.name, command: result.command })?.passthrough) return null;
   const masked = maskSecrets(result.text);
   const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
   let stored = false;
@@ -9465,6 +9470,60 @@ async function compressRequestResult($, cfg, sessionId, result) {
   if (cut.kind === 'json') return cut.text;
   return `${cut.text}\n${compressedMarker({ originalBytes: utf8Bytes(masked), compressedBytes: utf8Bytes(cut.text), kind: cut.kind, path })}`;
 }
+
+// The rules of the request path, read again once CONFIG_TTL_MS has passed, as the config is.
+async function requestRulesNow($, cfg) {
+  if (!session.requestRules || Date.now() - session.requestRules.at > CONFIG_TTL_MS) session.requestRules = { at: Date.now(), rules: await readRequestRules($, cfg) };
+  return session.requestRules.rules;
+}
+
+// The rules of the request path: the user file, then the project file when the trust file holds its sha256. The same files and checks as
+// scripts/lib/compress-rules.mjs, read through $.fs: a missing file gives no rule, and a file that does not check is skipped.
+async function readRequestRules($, cfg) {
+  if (!cfg.home) return [];
+  const windows = (await $.env.get('OS')) === 'Windows_NT';
+  const configDir = windows ? (await $.env.get('APPDATA')) || `${cfg.home}/AppData/Roaming` : (await $.env.get('XDG_CONFIG_HOME')) || `${cfg.home}/.config`;
+  const rules = [];
+  const load = (text, source, file) => {
+    try { rules.push(...parseRulesText(text, { source, file })); } catch { /* a file that does not check is not applied */ }
+  };
+  const user = `${slash(configDir)}/claude-omc/compress-rules.json`;
+  const userText = await readText($, user);
+  if (userText !== undefined) load(userText, 'user', user);
+  const cwd = await hostValue($, () => $.session.cwd(), Date.now() + CWD_MS);
+  if (typeof cwd === 'string' && cwd !== '') {
+    const project = `${await projectRootOf($, slash(cwd))}/.omc/compress-rules.json`;
+    const projectText = await readText($, project);
+    const trust = await readText($, `${cfg.home}/.omc/state/compress-trust.json`);
+    if (projectText !== undefined && trustedHashesOf(trust).has(await sha256Hex(projectText))) load(projectText, 'project', project);
+  }
+  return rules;
+}
+
+// The sha256 values of a trust file's text. A missing or corrupt file trusts nothing, as in scripts/lib/compress-rules.mjs.
+function trustedHashesOf(text) {
+  try {
+    const document = JSON.parse(text);
+    if (!document || typeof document !== 'object' || Array.isArray(document) || !Array.isArray(document.trusted)) return new Set();
+    return new Set(document.trusted.map((entry) => entry?.sha256));
+  } catch {
+    return new Set();
+  }
+}
+
+// The nearest directory upward from `start` with an `.omc` or `.git` entry, or `start` when none has one (as in scripts/lib/compress-rules.mjs).
+async function projectRootOf($, start) {
+  for (let dir = start; ;) {
+    if ((await ruleFileExists($, `${dir}/.omc`)) || (await ruleFileExists($, `${dir}/.git`))) return dir;
+    const parent = dir.replace(/\/[^/]*$/, '') || '/';
+    if (parent === dir) return start;
+    dir = parent;
+  }
+}
+
+const ruleFileExists = async ($, path) => {
+  try { return await $.fs.exists(path); } catch { return false; }
+};
 
 /** Registers the handlers; the session state starts fresh. */
 export function register(on) {

@@ -3,6 +3,8 @@
  * body, the original is stored, and a block carries the same bytes in every later request, so the prefix of the body holds.
  * A fake `$` keeps the files in memory; no network.
  */
+import { createHash } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { register } from '../../hooks/jev-compaction.mjs';
@@ -122,6 +124,44 @@ describe('request compression', () => {
     const fake = fakeDollar({ env: ON, failWrite: () => true });
     const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
     expect(sent.init.body).toBe(e.init.body);
+  });
+});
+
+describe('the rules of the request compression', () => {
+  const USER = '/home/u/.config/claude-omc/compress-rules.json';
+  const PROJECT = '/work/.omc/compress-rules.json';
+  const TRUST = '/home/u/.omc/state/compress-trust.json';
+  const PASSTHROUGH = JSON.stringify({ rules: [{ match: { tool: 'Bash' }, passthrough: true }] });
+  const storedOriginals = (fake) => [...fake.files.keys()].filter((p) => p.startsWith(STORE));
+  const resultSent = async (fake) => {
+    const { sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    return JSON.parse(sent.init.body).messages[2].content[0].content;
+  };
+  // A session in a subdirectory of a repository, with a project rules file at its root.
+  const withProjectRules = () => {
+    const fake = fakeDollar({ env: ON });
+    fake.$.session.cwd = async () => '/work/src';
+    fake.files.set('/work/.git', '');
+    fake.files.set(PROJECT, PASSTHROUGH);
+    return fake;
+  };
+
+  it('a passthrough rule of the user file keeps a Bash result as it is: no cut and no original', async () => {
+    const fake = fakeDollar({ env: ON });
+    fake.files.set(USER, PASSTHROUGH);
+    expect(await resultSent(fake)).toBe(LOG);
+    expect(storedOriginals(fake)).toEqual([]);
+  });
+
+  it('a project rules file that the trust file does not hold does not apply: the result is cut', async () => {
+    expect(await resultSent(withProjectRules())).toContain('[omc-compressed: ');
+  });
+
+  it('a project rules file applies once the trust file holds its sha256, found from a subdirectory', async () => {
+    const fake = withProjectRules();
+    fake.files.set(TRUST, JSON.stringify({ trusted: [{ sha256: createHash('sha256').update(PASSTHROUGH).digest('hex') }] }));
+    expect(await resultSent(fake)).toBe(LOG);
+    expect(storedOriginals(fake)).toEqual([]);
   });
 });
 
