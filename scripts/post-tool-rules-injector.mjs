@@ -201,17 +201,29 @@ async function main() {
       }
     }
 
-    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note take
-    // their room from the budget first; rules come next, and the directory context gets what the others left.
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint, the hashline
+    // tag line of a Read (OMC_HASHLINE=1) and the formatter note take their room from the budget first; rules come next,
+    // and the directory context gets what the others left.
     const hintText = conflictHintFor(args, toolInput.offset, rawPath);
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
+    let hashlineText = '';
+    if (process.env.OMC_HASHLINE === '1' && toolName === 'Read') {
+      // Loaded only with the switch on, so a broken library cannot stop the rules and the directory context.
+      try {
+        const { hashlineForRead } = await import('./lib/hashline-state.mjs');
+        hashlineText = hashlineForRead({ displayPath: rawPath, filePath });
+      } catch {
+        hashlineText = '';
+      }
+    }
+    const budget = hintBudget - (hashlineText ? hashlineText.length + PART_SEPARATOR.length : 0);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
     const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
-    const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
+    const rules = await rulesContextFor(args, budget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
     const directoryBudget = budget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hashlineText, hintText, rulesText, directoryText, formatterText].filter(Boolean);
+    const texts = [hintText, hashlineText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

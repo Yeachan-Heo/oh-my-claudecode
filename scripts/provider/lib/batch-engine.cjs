@@ -464,7 +464,7 @@ function summaryOf(task, attempt) {
 
 // One pass over the task under its lock. Returns { settled, lines }. batchId names the batch of a held attempt (null otherwise).
 // Every read of the batch is bounded by the deadline (epoch ms; Infinity without --timeout).
-async function collectOnce(ctx, dir, batchId, deadline = null) {
+async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
   const task = ledger.readRecord(dir);
   const apiKey = apiKeyOf(ctx);
   assertPinned(ctx, task, apiKey);
