@@ -449,7 +449,12 @@ interface Element {
   className: string;
   setAttribute(name: string, value: string): void;
   appendChild(child: Element): Element;
-  addEventListener(type: string, listener: () => void): void;
+  selected: boolean;
+  multiple: boolean;
+  listeners: Record<string, Array<(event: unknown) => void>>;
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+  click(): void;
+  dispatch(type: string, event?: unknown): void;
 }
 
 /** A minimal DOM: elements, text and listeners. Every element created is kept, so a test can search them. */
@@ -481,7 +486,18 @@ function fakeDocument(html: string) {
         this.children.push(child);
         return child;
       },
-      addEventListener() {},
+      selected: false,
+      multiple: false,
+      listeners: {},
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        this.listeners[type] = [...(this.listeners[type] ?? []), listener];
+      },
+      click() {
+        this.dispatch('click');
+      },
+      dispatch(type: string, event: unknown = { preventDefault() {} }) {
+        for (const listener of this.listeners[type] ?? []) listener(event);
+      },
     };
     created.push(element);
     return element;
@@ -489,6 +505,7 @@ function fakeDocument(html: string) {
   for (const match of html.matchAll(/\sid="([^"]+)"/g)) byId.set(match[1], make('div'));
   return {
     created,
+    byId,
     document: {
       getElementById: (id: string) => byId.get(id) ?? null,
       createElement: (tag: string) => make(tag),
@@ -575,13 +592,13 @@ describe('hub page', () => {
     await settle();
     const [picked] = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(picked).toBeDefined();
-    picked.value = 'B';
+    picked.children[1].selected = true;
     changed = true;
     tick();
     await settle();
     const selects = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(selects).toHaveLength(3);
-    expect(selects[1].value).toBe('B');
+    expect(selects[1].children.map((option) => option.selected)).toEqual([false, true]);
   });
 
   it('does not rebuild the question box on a refresh when the questions did not change', async () => {
@@ -620,5 +637,84 @@ describe('hub page', () => {
     tick();
     await settle();
     expect(dom.created.filter((element) => element.tagName === 'SELECT')).toHaveLength(built);
+  });
+});
+
+type PageRequest = { url: string; method: string; body: unknown };
+type PageReply = { status?: number; data: Record<string, unknown> };
+
+interface MountedPage {
+  dom: ReturnType<typeof fakeDocument>;
+  sources: Array<{ onmessage?: (message: { data: string }) => void }>;
+  tick: () => void;
+  settle: () => Promise<void>;
+}
+
+/** Loads the page script into the fake DOM; `reply` answers every fetch the page makes. */
+async function mountPage(reply: (request: PageRequest) => PageReply): Promise<MountedPage> {
+  const { port } = await start({}, { secret: SECRET });
+  const page = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
+  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(page.body)?.[1] ?? '';
+  const dom = fakeDocument(page.body);
+  const sources: MountedPage['sources'] = [];
+  let tick: () => void = () => {};
+  const fetchStub = async (url: string, init?: { method?: string; body?: string }) => {
+    const out = reply({ url, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : JSON.parse(init.body) });
+    const status = out.status ?? 200;
+    return { ok: status < 400, status, json: async () => out.data };
+  };
+  runInNewContext(script, {
+    document: dom.document,
+    fetch: fetchStub,
+    EventSource: class {
+      onmessage?: (message: { data: string }) => void;
+      constructor() {
+        sources.push(this);
+      }
+      close() {}
+    },
+    setInterval: (refresh: () => void) => {
+      tick = refresh;
+      return 0;
+    },
+    clearInterval: () => {},
+    console,
+  });
+  const settle = async () => {
+    for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  await settle();
+  return { dom, sources, tick: () => tick(), settle };
+}
+
+function findButton(dom: ReturnType<typeof fakeDocument>, label: string): Element | undefined {
+  return dom.created.find((element) => element.tagName === 'BUTTON' && element.textContent === label);
+}
+
+describe('hub page actions', () => {
+  it('sends every option picked in a multi-select question, not just the first', async () => {
+    const posted: PageRequest[] = [];
+    const multi = {
+      question_id: 'q9',
+      session: 's1',
+      questions: [{ question: 'Which?', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] }],
+    };
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        posted.push(request);
+        return { data: { accepted: true } };
+      }
+      if (request.url.startsWith('/api/questions')) return { data: { questions: [multi], errors: [] } };
+      if (request.url.startsWith('/api/permissions')) return { data: { requests: [], errors: [] } };
+      return { data: { sessions: [], errors: [] } };
+    });
+    const select = dom.created.find((element) => element.tagName === 'SELECT');
+    expect(select?.multiple).toBe(true);
+    const [first, , third] = select?.children ?? [];
+    first.selected = true;
+    third.selected = true;
+    findButton(dom, 'Answer')?.click();
+    await settle();
+    expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q9/answer', { answers: { 'Which?': ['A', 'C'] } }]]);
   });
 });

@@ -108,6 +108,11 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     });
   }
 
+  /** The values of the options that are selected, in the order they are listed. */
+  function picked(nodes) {
+    return nodes.filter(function (node) { return node.selected; }).map(function (node) { return node.value; });
+  }
+
   function renderQuestions(data) {
     var box = $('questions');
     // The refresh runs every 3 s: an unchanged list is left alone, so an open dropdown and the focus survive it.
@@ -124,23 +129,30 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       var fields = [];
       (item.questions || []).forEach(function (question) {
         card.appendChild(el('p', question.question));
+        var multi = question.multiSelect === true;
         var choice = el('select');
+        choice.multiple = multi;
         var key = item.question_id + '\\n' + question.question;
-        var kept = before[key] ? before[key].value : '';
+        // A refresh every 3 s rebuilds this box: keep what the person picked, for the options that still exist.
+        var kept = before[key] ? picked(before[key].nodes) : [];
+        var nodes = [];
         (question.options || []).forEach(function (option) {
           var node = el('option', option.label);
           node.value = option.label;
+          node.selected = kept.indexOf(option.label) >= 0;
           choice.appendChild(node);
+          nodes.push(node);
         });
-        // A refresh every 3 s rebuilds this box: keep the option the person picked, when it still exists.
-        if (kept && (question.options || []).some(function (option) { return option.label === kept; })) choice.value = kept;
-        chosen[key] = choice;
+        chosen[key] = { nodes: nodes };
         card.appendChild(choice);
-        fields.push({ question: question.question, choice: choice, multi: question.multiSelect === true });
+        fields.push({ question: question.question, multi: multi, nodes: nodes });
       });
       card.appendChild(button('Answer', function () {
         var answers = {};
-        fields.forEach(function (field) { answers[field.question] = field.multi ? [field.choice.value] : field.choice.value; });
+        fields.forEach(function (field) {
+          var values = picked(field.nodes);
+          answers[field.question] = field.multi ? values : values[0];
+        });
         run(function () { return api('POST', '/api/questions/' + encodeURIComponent(item.question_id) + '/answer', { answers: answers }); });
       }));
       box.appendChild(card);
