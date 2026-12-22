@@ -85,7 +85,7 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     const leasesOnDisk = () => JSON.parse(readFileSync(join(state, 'state.json'), 'utf8')).leases;
     const workers = () => (existsSync(join(dir, 'cfg', 'state', 'workers.jsonl')) ? readFileSync(join(dir, 'cfg', 'state', 'workers.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
     const run = (extraEnv = {}, args = ['--model', 'opus']) => {
-      for (const name of ['fake.seen.json', 'fake.secrets.json']) rmSync(join(home, name), { force: true });
+      for (const name of ['fake.seen.json', 'fake.secrets.json', 'fake.settings.json']) rmSync(join(home, name), { force: true });
       const result = spawnSync(process.execPath, [WORKER_SCRIPT, ...args], {
         encoding: 'utf8',
         cwd: join(dir, 'work'),
@@ -131,7 +131,7 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(r.status, r.stderr).toBe(0);
     const seen = f.seen();
     expect(seen.argv.filter((arg) => arg === '--settings')).toHaveLength(1);
-    const copy = JSON.parse(readFileSync(seen.argv[seen.argv.indexOf('--settings') + 1], 'utf8'));
+    const copy = JSON.parse(readFileSync(join(f.home, 'fake.settings.json'), 'utf8'));
     expect(copy.permissions).toEqual(own.permissions);
     expect(copy.hooks.PreToolUse).toHaveLength(1);
     expect(copy.hooks.PreToolUse[0].hooks[0].command).toContain('OMC_ACCOUNT_POOL=anthropic');
@@ -149,7 +149,7 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     // No provider role: no provider settings, no provider marker, no shim directory in PATH.
     // The one --settings is the copy of the account guard: its hook carries the account marker and the accounts directory, and no address or token.
     expect(seen.argv.filter((arg) => arg === '--settings')).toHaveLength(1);
-    const guardCopy = readFileSync(seen.argv[seen.argv.indexOf('--settings') + 1], 'utf8');
+    const guardCopy = readFileSync(join(f.home, 'fake.settings.json'), 'utf8');
     const copy = JSON.parse(guardCopy);
     expect(copy.env).toBeUndefined();
     expect(copy.apiKeyHelper).toBeUndefined();
