@@ -491,7 +491,8 @@ export function collectCurrentWork(transcriptPath: string | undefined): CompactC
       }
 
       if (Array.isArray(content)) {
-        for (const block of blocks) {
+        // Rows are read newest first; the blocks inside a row must be too.
+        for (const block of [...blocks].reverse()) {
           if (block?.type !== "tool_use" || !block.name) continue;
           const name = String(block.name);
           const input = (block.input && typeof block.input === "object" ? block.input : {}) as Record<string, unknown>;
