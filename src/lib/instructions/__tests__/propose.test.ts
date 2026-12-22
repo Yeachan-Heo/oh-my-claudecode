@@ -310,6 +310,39 @@ describe.skipIf(process.platform === 'win32')('omc instructions propose', () => 
     expect(sandbox.ghCalls().some((call) => /^pr (create|edit|comment) /.test(call))).toBe(false);
   });
 
+  it('refuses to clear a rules block on the base when memory has no directive and no manual note, and pushes nothing', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    await writeMemory(sandbox.root, []);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(2);
+    expect(logger.errors.join('\n')).toMatch(/project memory holds no directive/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
+    expect(sandbox.ghCalls().some((call) => /^pr (create|edit|comment) /.test(call))).toBe(false);
+  });
+
+  it('clears the base block once every directive in memory has expired', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    await writeMemory(sandbox.root, [{ ...directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'), expiresAt: 1 }]);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/Opened a PR|Pushed/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).not.toBe('');
+  });
+
   it('updates the body of the open PR instead of opening another one', async () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);

@@ -14,12 +14,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { getRuntimePackageRoot } from '../../installer/index.js';
 import { getMemoryPath, loadProjectMemory } from '../../hooks/project-memory/storage.js';
+import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
-import { checkInstructionBytes, chooseInstructionTarget, InstructionsError } from '../../lib/instructions/file.js';
+import { checkInstructionBytes, chooseInstructionTarget, InstructionsError, refuseClearingBlock } from '../../lib/instructions/file.js';
 import { planInstructionFile } from '../../lib/instructions/plan.js';
 import { proposeInstructions } from '../../lib/instructions/propose.js';
 import { syncInstructionDecisions } from '../../lib/instructions/sync.js';
-import { collectRules, type InstructionRule } from '../../lib/instructions/rules.js';
+import { collectRules, memoryHoldsRuleSource, type InstructionRule } from '../../lib/instructions/rules.js';
 
 export interface InstructionsOptions {
   /** Directory inside the repository to work in. */
@@ -60,13 +61,17 @@ function readTarget(root: string, target: string): string {
   return checkInstructionBytes(readFileSync(path));
 }
 
-/** The rules for `target` that no reviewer declined. Syncs the decisions from the PR first. */
-async function activeRules(root: string, target: string): Promise<InstructionRule[]> {
-  // Without the memory the rules are empty, and an empty block would delete the rules already in the file.
+/** The project memory of `root`. Without it the rules are empty, and an empty block would delete the rules in the file. */
+async function requireMemory(root: string): Promise<ProjectMemory> {
   const memory = await loadProjectMemory(root);
   if (!memory) {
     throw new InstructionsError(2, `project memory is missing or unreadable (${getMemoryPath(root)}); refusing to rewrite the rules block without it`);
   }
+  return memory;
+}
+
+/** The rules for `target` that no reviewer declined. Syncs the decisions from the PR first. */
+function activeRules(root: string, target: string, memory: ProjectMemory): InstructionRule[] {
   const { declined } = syncInstructionDecisions(root, target);
   return collectRules(memory, Date.now()).filter((rule) => !declined.includes(rule.id));
 }
@@ -80,8 +85,10 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
   try {
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
+    const memory = await requireMemory(root);
     const current = readTarget(root, target);
-    const plan = planInstructionFile(current, await activeRules(root, target));
+    refuseClearingBlock(current, memoryHoldsRuleSource(memory));
+    const plan = planInstructionFile(current, activeRules(root, target, memory));
     checkInstructionBytes(Buffer.from(plan.after));
     if (plan.after === current) {
       logger.log(`No change to ${target}.`);
@@ -105,7 +112,9 @@ export async function instructionsProposeCommand(options: InstructionsOptions, l
   try {
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
-    logger.log(proposeInstructions(root, target, await activeRules(root, target)).message);
+    const memory = await requireMemory(root);
+    const rules = activeRules(root, target, memory);
+    logger.log(proposeInstructions(root, target, rules, memoryHoldsRuleSource(memory)).message);
     return 0;
   } catch (error) {
     return reportError(error, logger);
