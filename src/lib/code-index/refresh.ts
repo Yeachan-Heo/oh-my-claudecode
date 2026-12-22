@@ -16,7 +16,7 @@ export const PARSE_TIMEOUT_MS = 30_000;
 
 export { openStore as openCodeIndex };
 
-async function parseBatch(root: string, paths: string[]): Promise<ParsedFile[]> {
+async function parseBatch(root: string, paths: string[], signal?: AbortSignal): Promise<ParsedFile[]> {
   let workerBuilt = true;
   try {
     toolWorkerScriptPath();
@@ -24,17 +24,21 @@ async function parseBatch(root: string, paths: string[]): Promise<ParsedFile[]> 
     workerBuilt = false;
   }
   if (workerBuilt) {
-    return (await runInWorker('code-index-parse', { root, paths }, PARSE_TIMEOUT_MS)) as ParsedFile[];
+    return (await runInWorker('code-index-parse', { root, paths }, PARSE_TIMEOUT_MS, signal)) as ParsedFile[];
   }
   return parseFileBatch(root, paths);
 }
 
 /**
  * Updates the index of the repository at root. Returns how many files were parsed again and how many were removed.
- * Throws when root is not a git repository, when it lists more than maxFiles names, or when a parse batch fails; the rows
- * of earlier batches stay stored.
+ * Throws when root is not a git repository, when it lists more than maxFiles names, when a parse batch fails, or when
+ * signal aborts; the rows of earlier batches stay stored. An abort starts no further batch and stops a running one.
  */
-export async function refreshCodeIndex(root: string, maxFiles?: number): Promise<{ parsed: number; removed: number }> {
+export async function refreshCodeIndex(
+  root: string,
+  maxFiles?: number,
+  signal?: AbortSignal,
+): Promise<{ parsed: number; removed: number }> {
   const db: Database = openStore(root);
   try {
     const listed = listCodeFiles(root, maxFiles);
@@ -48,8 +52,9 @@ export async function refreshCodeIndex(root: string, maxFiles?: number): Promise
       return state === undefined || state.mtimeMs !== file.mtimeMs || state.size !== file.size;
     });
     for (let start = 0; start < stale.length; start += PARSE_BATCH_FILES) {
+      if (signal?.aborted) throw new Error('Code index refresh was aborted before the next parse batch');
       const batch = stale.slice(start, start + PARSE_BATCH_FILES).map((file) => file.path);
-      applyParsed(db, await parseBatch(root, batch));
+      applyParsed(db, await parseBatch(root, batch, signal));
     }
     return { parsed: stale.length, removed: removed.length };
   } finally {

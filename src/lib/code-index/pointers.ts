@@ -10,6 +10,7 @@
 import { lexicalSearch, type CodeItem } from './graph.js';
 import { openCodeIndex, refreshCodeIndex } from './refresh.js';
 import { isTestPath } from './test-paths.js';
+import { getWorktreeRoot } from '../worktree-paths.js';
 
 export const POINTER_HEADER =
   'Index pointers for this prompt, candidates: Read a line range to check one, search if none fits:';
@@ -27,7 +28,7 @@ const CANDIDATE_LIMIT = 5;
 const ACTION_WORD = /\b(fix|add|change|implement|refactor|update|remove|rename|write|create|build|debug|support|move|split|replace|optimi[sz]e|handle|make|improve|migrate|delete|extend|wire|port)\b/i;
 const WORKING_STYLE_SENTENCE =
   /^(always|never|please\s+(keep|be|use|write|reply|answer|respond|format)|keep\s|be\s+(concise|brief)|use\s+(english|polish|markdown|tabs|spaces)|reply\s|answer\s|respond\s|format\s|do\s+not\s+(add|use)\s+(emoji|comments))/i;
-const SECRET = /\b(?:xai|sk|ghp|gho|ghu|ghs|glpat|xox[abprs]|AKIA|AIza)[-_A-Za-z0-9]{8,}/g;
+const SECRET = /\b(?:xai-|sk-|ghp_|gho_|ghu_|ghs_|glpat-|xox[abprs]-|AKIA|AIza)[-_A-Za-z0-9]{8,}/g;
 
 export function codePointersEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_CODE_POINTERS === '1';
@@ -51,11 +52,20 @@ export function promptQuery(prompt: string): string {
  * The pointer block for a prompt, or '' when there is none. Refreshes the index first, so it may parse changed files.
  * Throws when the project is not a git repository; pointerBlockWithin turns that into no block.
  */
-export async function pointerBlock(root: string, prompt: string, maxFiles: number = POINTER_MAX_FILES): Promise<string> {
+export async function pointerBlock(
+  root: string,
+  prompt: string,
+  maxFiles: number = POINTER_MAX_FILES,
+  signal?: AbortSignal,
+): Promise<string> {
   const query = promptQuery(prompt);
   if (query === '' || !ACTION_WORD.test(query)) return '';
-  await refreshCodeIndex(root, maxFiles);
-  const db = openCodeIndex(root);
+  // The index belongs to the worktree: a prompt from a subdirectory uses the index of the worktree root.
+  const repository = getWorktreeRoot(root);
+  if (repository === null) throw new Error(`Not a git repository: ${root}`);
+  await refreshCodeIndex(repository, maxFiles, signal);
+  if (signal?.aborted) return '';
+  const db = openCodeIndex(repository);
   try {
     const wantsTests = /\btests?\b|\bspecs?\b/i.test(query);
     const wantsDocs = /\bdocs?\b|\bdocumentation\b|\breadme\b/i.test(query);
@@ -81,7 +91,8 @@ function pointerLine(item: CodeItem): string {
 /**
  * pointerBlock with a time limit. Any failure, or a block that is not ready within deadlineMs, gives ''. The elapsed time is
  * checked as well as the timer: a refresh that only uses synchronous work (git ls-files, the database) never yields to the
- * timer, so it would otherwise finish first and be used after the deadline.
+ * timer, so it would otherwise finish first and be used after the deadline. At the limit the work is aborted: no further
+ * parse batch starts and a batch running in a worker is terminated. Batches already stored stay in the index.
  */
 export async function pointerBlockWithin(
   root: string,
@@ -90,16 +101,21 @@ export async function pointerBlockWithin(
   maxFiles: number = POINTER_MAX_FILES,
 ): Promise<string> {
   const started = Date.now();
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<string>((resolve) => {
-    timer = setTimeout(() => resolve(''), deadlineMs);
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve('');
+    }, deadlineMs);
   });
   try {
-    const block = await Promise.race([pointerBlock(root, prompt, maxFiles), deadline]);
+    const block = await Promise.race([pointerBlock(root, prompt, maxFiles, controller.signal), deadline]);
     return Date.now() - started >= deadlineMs ? '' : block;
   } catch {
     return '';
   } finally {
     clearTimeout(timer);
+    controller.abort();
   }
 }

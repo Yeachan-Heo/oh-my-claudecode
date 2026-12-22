@@ -30,24 +30,39 @@ export function toolWorkerScriptPath(): string {
   return found;
 }
 
-function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promise<unknown> {
+function waitForWorker(worker: Worker, label: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    const settle = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      settle();
+      void worker.terminate();
+      reject(new Error(`Tool task ${label} was aborted`));
+    };
     const timer = setTimeout(() => {
+      settle();
       void worker.terminate();
       reject(new Error(`Tool task ${label} timed out after ${timeoutMs} ms`));
     }, timeoutMs);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     worker.once('message', (message: WorkerMessage) => {
-      clearTimeout(timer);
+      settle();
       void worker.terminate();
       if (message.ok) resolve(message.value);
       else reject(new Error(message.error));
     });
     worker.once('error', (error) => {
-      clearTimeout(timer);
+      settle();
       reject(error);
     });
     worker.once('exit', (code) => {
-      clearTimeout(timer);
+      settle();
       reject(new Error(`Tool worker exited with code ${code} before it returned a result`));
     });
   });
@@ -55,11 +70,12 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promis
 
 /**
  * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
- * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
+ * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker. An abort of `signal`
+ * stops the run the same way, at once.
  */
-export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
+export async function runInWorker(task: string, payload: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   const script = toolWorkerScriptPath();
-  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
+  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs, signal);
 }
 
 /**
