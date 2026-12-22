@@ -59,6 +59,16 @@ export function repoMapStartBlock(directory, stateRoot, { budgetTokens = DEFAULT
   return { full: ['<repo-map>', ...body, '</repo-map>'].join('\n') };
 }
 
+// The block cut to at most maxChars: whole definition lines go from its end, and the closing tag stays. Null when no definition
+// line is left.
+export function cutRepoMapBlock(full, maxChars) {
+  if (full.length <= maxChars) return full;
+  const lines = full.split('\n');
+  const close = lines.pop();
+  while (lines.length > 1 && [...lines, close].join('\n').length > maxChars) lines.pop();
+  return lines.length > 1 ? [...lines, close].join('\n') : null;
+}
+
 // The global npm root, read once per process the way the bundle's banner reads it. '' when npm is not available.
 let globalRootCache;
 export function npmGlobalRoot() {

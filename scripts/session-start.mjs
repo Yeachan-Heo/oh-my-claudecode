@@ -875,16 +875,25 @@ function semverCompare(a, b) {
 }
 
 const DEFAULT_SESSION_START_CONTEXT_BUDGET = 6000;
+// The most the context reaches with the repo map: Claude Code cuts one hook's additionalContext at 10000 characters.
+const SESSION_START_MAX_CHARS = 9800;
 
 // Aggregate character budget shared by everything SessionStart injects.
 // Override with OMC_SESSION_START_CONTEXT_BUDGET (positive integer). Any other
 // value falls back to the default so a bad setting can never blank the context.
-// With OMC_REPO_MAP_START on, the default grows by the repo map budget; an explicit budget is used as it is.
-function resolveSessionStartContextBudget() {
+// The default is DEFAULT_SESSION_START_CONTEXT_BUDGET. The repo map adds its budget only while the map block is in the context
+// (withRepoMap), and never past SESSION_START_MAX_CHARS; an explicit budget is used as it is.
+function resolveSessionStartContextBudget(withRepoMap = false) {
   const raw = (process.env.OMC_SESSION_START_CONTEXT_BUDGET || '').trim();
   const parsed = Number(raw);
   if (raw && Number.isSafeInteger(parsed) && parsed > 0) return parsed;
-  return DEFAULT_SESSION_START_CONTEXT_BUDGET + repoMapStartBudgetChars();
+  if (!withRepoMap) return DEFAULT_SESSION_START_CONTEXT_BUDGET;
+  return Math.min(DEFAULT_SESSION_START_CONTEXT_BUDGET + repoMapStartBudgetChars(), SESSION_START_MAX_CHARS);
+}
+
+// The budget of the messages built so far: the map's extra budget applies only once the map block is among them.
+function sessionStartBudgetFor(messages) {
+  return resolveSessionStartContextBudget(messages.some((message) => message.startsWith('<repo-map>')));
 }
 
 function sessionStartOmissionNotice(budget) {
@@ -1092,7 +1101,7 @@ function buildSessionStartAdditionalContext(messages) {
   const ordered = [...prioritized.sort((a, b) => a.score - b.score || a.index - b.index), ...remaining]
     .map((entry) => entry.message);
 
-  const budget = resolveSessionStartContextBudget();
+  const budget = sessionStartBudgetFor(messages);
   let used = 0;
   const selected = [];
   for (const message of ordered) {
@@ -2514,8 +2523,14 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
-    // The repo map block is kept only whole and only when the final context, advisories included, still fits.
-    const repoMapDelivered = repoMap ? fitStartBlocks(messages, [repoMap], resolveSessionStartContextBudget()) : [];
+    // The map is cut to the room the context has left, at a whole line, and is kept only when a definition fits.
+    const repoMapRoom = resolveSessionStartContextBudget(true) - (messages.length > 0 ? messages.join('\n').length + 1 : 0);
+    const repoMapCut = repoMap
+      ? (await import('./lib/repo-map-start.mjs')).cutRepoMapBlock(repoMap.full, repoMapRoom)
+      : null;
+    const repoMapDelivered = repoMapCut
+      ? fitStartBlocks(messages, [{ full: repoMapCut, short: null }], resolveSessionStartContextBudget(true))
+      : [];
     if (repoMapDelivered.length > 0) {
       messages = [...messages, ...repoMapDelivered];
       additionalContext = buildSessionStartAdditionalContext(messages);
@@ -2523,7 +2538,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when
     // the final context, advisories included, still fits. It carries no claim, so there is nothing to commit.
-    const treeDelivered = tree ? fitStartBlocks(messages, [tree], resolveSessionStartContextBudget()) : [];
+    const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
       additionalContext = buildSessionStartAdditionalContext(messages);
