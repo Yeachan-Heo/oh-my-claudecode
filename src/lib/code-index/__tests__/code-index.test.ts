@@ -18,6 +18,10 @@ import {
 } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
+import { codeIndexDbPath, nameWords } from '../store.js';
+import { isTestPath } from '../test-paths.js';
+import { chunkSource } from '../../../features/semantic-index/chunker.js';
+import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Fixture',
@@ -106,6 +110,88 @@ afterEach(() => {
   db.close();
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
   roots = [];
+});
+
+describe('regressions of review round 2', () => {
+  it('names the definition that overlaps a semantic chunk most, for a chunk from chunkSource', async () => {
+    const [chunk] = await chunkSource('uploads/retry.ts', RETRY_TS);
+    // The chunk starts on the import line, so its first line alone is outside every definition.
+    expect(chunk.startLine).toBe(1);
+    const fake = async (): Promise<SemanticSearchResult> =>
+      ({
+        state: 'ok',
+        hits: [{ path: 'uploads/retry.ts', startLine: chunk.startLine, endLine: chunk.endLine, score: 0.9 }],
+      }) as SemanticSearchResult;
+    const answer = await searchCode(root, db, { query: 'upload', mode: 'semantic', limit: 5 }, { searchSemantic: fake });
+    expect(answer.data[0]).toMatchObject({ path: 'uploads/retry.ts', name: 'retryUpload', kind: 'def', line: 3 });
+  });
+
+  it('two roots under one workspace marker keep separate indexes', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'omc-code-index-ws-'));
+    roots.push(workspace);
+    write(workspace, '.omc-workspace', '');
+    const alpha = join(workspace, 'alpha');
+    const beta = join(workspace, 'beta');
+    for (const [repo, file, name] of [
+      [alpha, 'alpha.ts', 'alphaOnly'],
+      [beta, 'beta.ts', 'betaOnly'],
+    ]) {
+      mkdirSync(repo, { recursive: true });
+      git(repo, ['init', '-q', '-b', 'main']);
+      write(repo, file, `export function ${name}(): void {}\n`);
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-q', '-m', 'init']);
+    }
+    await refreshCodeIndex(alpha);
+    await refreshCodeIndex(beta);
+    expect(codeIndexDbPath(alpha)).not.toBe(codeIndexDbPath(beta));
+    const alphaDb = openCodeIndex(alpha);
+    try {
+      expect(lexicalSearch(alphaDb, 'alpha only', { limit: 10, defsOnly: true }).map((hit) => hit.name)).toContain('alphaOnly');
+    } finally {
+      alphaDb.close();
+    }
+  });
+
+  it('a path with ./ finds the same rows as the bare path', async () => {
+    const answer = await searchCode(root, db, { query: 'retry upload', mode: 'lexical', limit: 10, path: './uploads' });
+    expect(answer.data.map((item) => item.name)).toContain('retryUpload');
+  });
+
+  it('splits acronyms in name words', () => {
+    expect(nameWords('retryUpload')).toBe('retry upload');
+    expect(nameWords('HTTPServer')).toBe('http server');
+    expect(nameWords('parseJSONResponse')).toBe('parse json response');
+  });
+
+  it('treats Python _test.py files as tests', () => {
+    expect(isTestPath('pkg/upload_test.py')).toBe(true);
+    expect(isTestPath('pkg/upload.py')).toBe(false);
+  });
+
+  it('a test that only calls a wrapper of the changed definition is a static_call test; ./ and absolute paths work', async () => {
+    write(root, 'uploads/batch.ts', "import { retryUpload } from './retry';\n\nexport function uploadAll(): Promise<void> {\n  return retryUpload('key', 'body');\n}\n");
+    write(root, 'uploads/batch.test.ts', "import { uploadAll } from './batch';\n\nit('uploads all', async () => {\n  await uploadAll();\n});\n");
+    await refreshCodeIndex(root);
+    const gate = testGate(root, db, ['./uploads/retry.ts']).data;
+    expect(gate.tests).toContain('uploads/batch.test.ts');
+    expect(gate.evidence).toContainEqual({ kind: 'static_call', test: 'uploads/batch.test.ts', symbol: 'retryUpload' });
+    expect(gate.tests).toContain('uploads/retry.test.ts');
+    expect(gate.incomplete).toBeNull();
+    const absolute = testGate(root, db, [join(root, 'uploads/retry.ts')]).data;
+    expect(absolute.tests).toContain('uploads/retry.test.ts');
+  });
+
+  it('a method that delegates to another definition of its name is a caller', async () => {
+    write(
+      root,
+      'uploads/service.ts',
+      'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n\nexport class Service {\n  remove(id: string): void {\n    new Store().remove(id);\n  }\n}\n',
+    );
+    await refreshCodeIndex(root);
+    const callers = callersOf(root, db, 'remove').data.callers;
+    expect(callers).toContainEqual(expect.objectContaining({ kind: 'def', path: 'uploads/service.ts', line: 8 }));
+  });
 });
 
 describe('index contents', () => {

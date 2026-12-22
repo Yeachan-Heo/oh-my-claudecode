@@ -10,6 +10,7 @@ import type { Database } from 'better-sqlite3';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { isAbsolute, join, relative, sep } from 'path';
+import { relativePath } from './graph.js';
 import { isTestPath } from './test-paths.js';
 import {
   defsInFile,
@@ -116,7 +117,9 @@ export function callersOf(root: string, db: Database, name: string): GraphAnswer
   for (const ref of refsNamed(db, name)) {
     if (sites.has(`${ref.path}:${ref.line}`)) continue;
     const owner = enclosingDef(db, ref.path, ref.line);
-    if (owner !== null && owner.name === name) continue;
+    // With one definition of the name, a call from inside it is a recursion. A method of the same name that delegates to
+    // another definition is a caller.
+    if (owner !== null && owner.name === name && defs.length === 1) continue;
     const node = owner !== null ? nodeOfDef(owner) : nodeOfFile(ref.path, ref.line);
     nodes.set(nodeKey(node), node);
   }
@@ -134,7 +137,7 @@ export function calleesOf(db: Database, name: string): GraphAnswer<{ callees: Gr
   const nodes = new Map<string, GraphNode>();
   for (const def of defs) {
     for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      if (ref.name === name) continue;
+      if (ref.name === name && defs.length === 1) continue;
       for (const target of defsNamed(db, ref.name)) {
         const node = nodeOfDef(target);
         nodes.set(nodeKey(node), node);
@@ -209,25 +212,46 @@ export function testsFor(root: string, db: Database, name: string): GraphAnswer<
   };
 }
 
-/** Files changed in the working tree against HEAD, and untracked files. Empty when there is no commit yet. */
-function changedFiles(root: string): string[] {
+/** Whether the repository has a commit. Without one, git diff against HEAD has nothing to compare. */
+function hasHead(root: string): boolean {
+  try {
+    execFileSync('git', ['-C', root, 'rev-parse', '--verify', '--quiet', 'HEAD'], {
+      stdio: ['ignore', 'ignore', 'ignore'],
+      windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Files changed in the working tree against HEAD, and untracked files, without the state directory. `incomplete` names the
+ * git call that failed, so the list is not taken for a full one.
+ */
+function changedFiles(root: string): { files: string[]; incomplete: string | null } {
   const files = new Set<string>();
+  let incomplete: string | null = null;
+  const listings: string[][] = [['ls-files', '--others', '--exclude-standard', '-z']];
+  if (hasHead(root)) listings.unshift(['diff', '--name-only', '--relative', '-z', 'HEAD']);
   // --relative makes the paths relative to root, as the index holds them; -z keeps names with special characters as they are.
-  for (const args of [['diff', '--name-only', '--relative', '-z', 'HEAD'], ['ls-files', '--others', '--exclude-standard', '-z']]) {
+  for (const args of listings) {
     try {
       const output = execFileSync('git', ['-C', root, ...args], {
         encoding: 'utf-8',
         maxBuffer: 64 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         timeout: GIT_TIMEOUT_MS,
       });
-      for (const file of output.split('\0')) if (file !== '') files.add(file);
-    } catch {
-      // No commit yet, or git did not answer in time: the list is short by that part.
+      for (const file of output.split('\0')) if (file !== '' && !file.startsWith('.omc/')) files.add(file);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
+      incomplete = `git ${args[0]} failed: ${reason}`;
     }
   }
-  return [...files].sort(comparePaths);
+  return { files: [...files].sort(comparePaths), incomplete };
 }
 
 /** Line counts per file of coverage/lcov.info: file -> line -> hits. Empty when the report is absent. */
@@ -261,8 +285,14 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
   tests: string[];
   evidence: Evidence[];
   changed: string[];
+  incomplete: string | null;
 }> {
-  const changed = files ?? changedFiles(root);
+  // Given paths may be absolute or start with ./: the index keys files by their path relative to root.
+  const listing =
+    files === undefined
+      ? changedFiles(root)
+      : { files: files.map((file) => relativePath(isAbsolute(file) ? relative(root, file) : file)), incomplete: null };
+  const changed = listing.files;
   const tests = new Set<string>();
   const evidence: Evidence[] = [];
   const seen = new Set<string>();
@@ -311,7 +341,7 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
   return {
     op: 'code_test_gate',
     scope: { files: changed },
-    data: { tests: [...tests].sort(comparePaths), evidence, changed },
+    data: { tests: [...tests].sort(comparePaths), evidence, changed, incomplete: listing.incomplete },
     epistemic: 'name-match',
   };
 }
@@ -368,13 +398,17 @@ const MAX_DIAGRAM_EDGES = 40;
  */
 export function diagramOf(db: Database, name: string, depth: number): string {
   const maxDepth = Math.min(Math.max(Math.trunc(depth), 1), 3);
-  const edges: Array<[string, string]> = [];
-  const edgeKeys = new Set<string>();
-  const addEdge = (from: string, to: string): void => {
-    const key = `${from}>${to}`;
-    if (edgeKeys.has(key) || edges.length >= MAX_DIAGRAM_EDGES) return;
-    edgeKeys.add(key);
-    edges.push([from, to]);
+  // Callers and callees have a budget each, so a popular symbol cannot use up the callees.
+  const callerEdges: Array<[string, string]> = [];
+  const calleeEdges: Array<[string, string]> = [];
+  let omitted = 0;
+  const addEdge = (list: Array<[string, string]>, from: string, to: string): void => {
+    if (list.some(([a, b]) => a === from && b === to)) return;
+    if (list.length >= MAX_DIAGRAM_EDGES) {
+      omitted++;
+      return;
+    }
+    list.push([from, to]);
   };
 
   const visited = new Set<string>([name]);
@@ -386,8 +420,8 @@ export function diagramOf(db: Database, name: string, depth: number): string {
       for (const ref of refsNamed(db, symbol)) {
         if (sites.has(`${ref.path}:${ref.line}`)) continue;
         const owner = enclosingDef(db, ref.path, ref.line);
-        if (owner === null || owner.name === null || owner.name === symbol) continue;
-        addEdge(owner.name, symbol);
+        if (owner === null || owner.name === null || (owner.name === symbol && sites.size === 1)) continue;
+        addEdge(callerEdges, owner.name, symbol);
         if (!visited.has(owner.name)) {
           visited.add(owner.name);
           next.push(owner.name);
@@ -396,11 +430,12 @@ export function diagramOf(db: Database, name: string, depth: number): string {
     }
     frontier = next;
   }
+  const singleDef = defsNamed(db, name).length === 1;
   for (const def of defsNamed(db, name)) {
     for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      if (ref.name === name) continue;
+      if (ref.name === name && singleDef) continue;
       for (const target of defsNamed(db, ref.name)) {
-        if (target.name !== null) addEdge(name, target.name);
+        if (target.name !== null) addEdge(calleeEdges, name, target.name);
       }
     }
   }
@@ -413,8 +448,10 @@ export function diagramOf(db: Database, name: string, depth: number): string {
     ids.set(node, id);
     return id;
   };
+  const edges = [...callerEdges, ...calleeEdges];
   const lines = ['graph LR'];
   if (edges.length === 0) lines.push(`  ${idOf(name)}["${name}"]`);
   for (const [from, to] of edges) lines.push(`  ${idOf(from)}["${from}"] --> ${idOf(to)}["${to}"]`);
+  if (omitted > 0) lines.push(`  %% ${omitted} more edges left out`);
   return lines.join('\n');
 }
