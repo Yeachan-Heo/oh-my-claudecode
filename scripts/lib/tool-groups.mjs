@@ -24,6 +24,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',
+  'report-metric': 'report-metric',
   'output': 'output',
   'report-metric': 'report-metric',
   'sqlite': 'sqlite',
