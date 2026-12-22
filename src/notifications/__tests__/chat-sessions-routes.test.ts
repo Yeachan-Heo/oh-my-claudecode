@@ -13,7 +13,8 @@ import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
 // One fake Telegram endpoint: getUpdates returns the queued updates once, sendMessage is accepted.
-const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
+const telegram = vi.hoisted(() => ({ updates: [] as unknown[], written: [] as string[] }));
+const tmux = vi.hoisted(() => ({ panes: [] as Array<{ id: string; server: string }> }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-chat-sessions-${process.pid}` }));
 
 vi.mock("https", async () => {
@@ -23,11 +24,15 @@ vi.mock("https", async () => {
       const req = new EventEmitter() as InstanceType<typeof EventEmitter> & {
         write(chunk: unknown): boolean;
         destroy(): void;
-        end(): void;
+        end(chunk?: unknown): void;
       };
-      req.write = () => true;
+      req.write = (chunk: unknown) => {
+        telegram.written.push(String(chunk));
+        return true;
+      };
       req.destroy = () => {};
-      req.end = () => {
+      req.end = (chunk?: unknown) => {
+        if (chunk !== undefined) telegram.written.push(String(chunk));
         setImmediate(() => {
           const res = new EventEmitter() as InstanceType<typeof EventEmitter> & { statusCode?: number; resume(): void };
           res.statusCode = 200;
@@ -53,6 +58,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: vi.fn(() => "pane content"),
   sendToPane: vi.fn(() => true),
+  listTmuxPanesStrict: vi.fn(() => tmux.panes),
 }));
 
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
@@ -107,12 +113,20 @@ function update(updateId: number, messageId: number, text: string, fromId: numbe
   };
 }
 
-// Each fake tmux window gets the next pane id, the way tmux numbers new panes.
+const SERVER = "4100:1795000000";
+
+// Each fake tmux window gets the next pane id on one fake server, the way tmux numbers new panes. The project directory
+// of the route pane is /work/project.
 function fakeTmuxPanes(): void {
   let next = 41;
-  vi.mocked(tmuxExec).mockImplementation((args: string[]) =>
-    args[0] === "new-window" ? `%${next++}\n` : "",
-  );
+  tmux.panes.length = 0;
+  vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+    if (args[0] === "display-message") return "/work/project\n";
+    if (args[0] !== "new-window") return "";
+    const pane = { id: `%${next++}`, server: SERVER };
+    tmux.panes.push(pane);
+    return `${SERVER} ${pane.id}\n`;
+  });
 }
 
 const originalRoutes = process.env.OMC_REPLY_ROUTES;
@@ -127,6 +141,7 @@ beforeAll(() => {
 beforeEach(() => {
   vi.clearAllMocks();
   telegram.updates.length = 0;
+  telegram.written.length = 0;
   rmSync(STORE, { force: true });
   process.env.OMC_REPLY_ROUTES = "1";
   process.env.OMC_CHAT_SESSIONS = "1";
@@ -187,5 +202,52 @@ describe("named chat tasks in a routed chat", () => {
 
     expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["new-window"]), expect.anything());
     expect(readChatTasks(STORE).records).toEqual([]);
+  });
+
+  it("sends a text to the task selected when it was sent, even when a command for another task follows it", async () => {
+    telegram.updates.push(
+      update(609, 609, "/session new a", 42),
+      update(610, 610, "/session new b", 42),
+      update(611, 611, "popraw", 42),
+      update(612, 612, "/session use a", 42),
+    );
+    const state = daemonState();
+
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%42", "[reply:telegram] popraw", true);
+    expect(selectedChatTask(readChatTasks(STORE).records[0])?.name).toBe("a");
+  });
+
+  it("starts a new task in the directory of the route pane", async () => {
+    telegram.updates.push(update(613, 613, "/session new a", 42));
+    const state = daemonState();
+
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+    expect(tmuxExec).toHaveBeenCalledWith(["display-message", "-p", "-t", "%7", "#{pane_current_path}"], expect.anything());
+    const newWindow = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === "new-window")?.[0];
+    expect(newWindow).toEqual(expect.arrayContaining(["-c", "/work/project"]));
+  });
+
+  it("when the pane of the selected task is gone, closes the task, tells the sender, and sends the text to no pane", async () => {
+    telegram.updates.push(update(614, 614, "/session new a", 42));
+    const state = daemonState();
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+    tmux.panes.length = 0;
+    telegram.updates.push(update(615, 615, "hello", 42));
+
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(telegram.written.join("")).toContain("has ended");
+    const record = readChatTasks(STORE).records[0];
+    expect(activeTasks(record)).toHaveLength(0);
+    expect(record.selected).toBeUndefined();
   });
 });

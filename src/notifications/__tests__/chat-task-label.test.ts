@@ -48,7 +48,7 @@ const originalSessions = process.env.OMC_CHAT_SESSIONS;
 
 function addTask(key: ChatTaskKey, name: string, paneId: string): void {
   updateChatTasks(key, (record) => {
-    addChatTask(record, { name, paneId, state: "active" });
+    addChatTask(record, { name, paneId, server: "4100:1795000000", state: "active" });
   });
 }
 
