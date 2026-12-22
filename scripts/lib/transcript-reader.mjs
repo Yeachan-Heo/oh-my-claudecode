@@ -13,7 +13,7 @@
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
 //
 // readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched`
-// (the unique paths of Write and Edit calls, in order of first use).
+// (the unique paths of Write, Edit and NotebookEdit calls that did not fail, in order of first use).
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
@@ -35,7 +35,7 @@ function targetOf(input) {
 }
 
 // Tools whose target is a file the session changed.
-const WRITE_TOOLS = new Set(['Write', 'Edit']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit']);
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
 function resultText(content) {
@@ -94,11 +94,12 @@ function lastAssistantTextOf(entries) {
   return null;
 }
 
-// Unique paths of the Write and Edit calls, in order of first use.
+// Unique paths of the Write, Edit and NotebookEdit calls that did not fail, in order of first use.
 function filesTouchedOf(entries) {
+  const failed = new Set(entries.filter((entry) => entry.kind === 'tool_result' && entry.isError).map((entry) => entry.toolUseId));
   const paths = new Set();
   for (const entry of entries) {
-    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target) paths.add(entry.target);
+    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target && !failed.has(entry.toolUseId)) paths.add(entry.target);
   }
   return [...paths];
 }
