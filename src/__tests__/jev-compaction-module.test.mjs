@@ -21,7 +21,7 @@ import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
-import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
+import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig, parseJevCore, pointState } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
@@ -52,13 +52,13 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, clockEarlyMs = 0, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
   let gated = false;
   let rpmReads = 0;
-  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0 };
+  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0, commandRegister: [] };
   const $ = {
     env: { get: async (name) => env[name] },
     settings: { read: async ({ key }) => { calls.settings++; if (stallSettings) return new Promise(() => {}); return key === 'env' ? settingsEnv : undefined; } },
@@ -99,7 +99,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
     },
     clock: {
       after: (ms, fn) => {
-        const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        const delay = clockAfter !== undefined && ms >= 5000 ? clockAfter : ms;
+        const t = setTimeout(fn, Math.max(0, delay - clockEarlyMs));
         return { cancel: () => clearTimeout(t) };
       },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
@@ -112,6 +113,7 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
       compact: async () => { calls.compact++; if (compactResult instanceof Error) throw compactResult; return compactResult ?? {}; },
     },
     ui: { log: () => { calls.log++; }, toast: (text) => { calls.toast.push(text); } },
+    command: { register: (spec) => { calls.commandRegister.push(spec); } },
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   return { $, calls, files, records };
@@ -119,7 +121,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
 
 function load() {
   const handlers = {};
-  register((event, hook) => { handlers[event] = hook; });
+  // on(event, fn) or on(event, filter, fn): the handler is the last argument.
+  register((event, ...rest) => { handlers[event] = rest[rest.length - 1]; });
   return handlers;
 }
 
@@ -2512,11 +2515,11 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
   const grants = (c) => (existsSync(c.settings.dir) ? readdirSync(c.settings.dir).filter((n) => n.startsWith('rpm-')) : [])
     .flatMap((n) => readFileSync(join(c.settings.dir, n), 'utf8').split('\n').filter(Boolean));
 
-  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes', async () => {
+  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes, even when the step timer fires a millisecond early', async () => {
     await calmMinute();
     const c = shared({ OMC_JEV_MAX_RPM: '10' });
     const gate = reservationPastDeadline();
-    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates });
+    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates, clockEarlyMs: 1 });
     expect(run.calls.fetch).toHaveLength(1);
     expect(run.records()[0]).toMatchObject({ held: 'deadline', requests: 1 });
     gate.release();
@@ -2978,15 +2981,34 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
 });
 
 describe('jev-compaction module: mirrors and mods API', () => {
-  it('pointMode matches parseJevEnv for the named-only point', () => {
-    for (const value of [undefined, '', 'off', 'all', 'all:active', 'compaction', 'compaction:active', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction: OFF', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction']) {
-      for (const key of [undefined, 'k']) {
-        expect(pointMode(value, key), `${value} / ${key}`).toBe(parseJevEnv('compaction', { OMC_JEV: value, TYPESAFE_API_KEY: key }));
+  it('pointMode matches parseJevEnv and the TS config for the named-only point, in both readings of OMC_JEV_SESSION_STRICT', () => {
+    const values = [undefined, '', 'off', 'OFF', 'Off', ' off ', 'all', 'all:active', 'compaction', 'compaction:active', 'compaction:ACTIVE', 'compaction:Shadow', 'compaction:SHADOW', 'compaction:Off', 'compaction:disabled', 'compaction:abc', 'compaction: OFF', 'compaction:active,compaction', 'compaction:active,compaction:abc', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction', 'OFF,compaction:active'];
+    // The hook copy, parseJevEnv and the TS config (parseJevCore through pointState) agree for every value, in the released reading and with OMC_JEV_SESSION_STRICT=1.
+    for (const strict of [false, true]) {
+      const reading = strict ? { OMC_JEV_SESSION_STRICT: '1' } : {};
+      for (const value of values) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, ...reading };
+          const want = parseJevEnv('compaction', env);
+          expect(pointMode(value, key, undefined, strict), `${value} / ${key} / strict ${strict}`).toBe(want);
+          expect(pointState('compaction', parseJevCore(env)), `${value} / ${key} / strict ${strict}`).toBe(want);
+        }
       }
     }
     expect(pointMode('compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:active,compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
+    expect(pointMode('compaction:ACTIVE', 'k')).toBe('active');
+    expect(pointMode('compaction:abc', 'k')).toBe('shadow');
+    expect(pointMode('compaction:abc', 'k', undefined, true)).toBe('off');
+    expect(pointMode('compaction:active,compaction:abc', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction:abc', 'k', undefined, true)).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('compaction:Shadow', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('OFF', 'k', undefined, true)).toBe('off');
+    expect(pointMode('OFF,compaction:active', 'k')).toBe('active');
+    expect(pointMode('OFF,compaction:active', 'k', undefined, true)).toBe('active');
   });
 
   it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {
@@ -3062,14 +3084,14 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const hooks = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'));
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
-    const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start']);
+    const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)];
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'tool.call']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z0-9_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/message-groups.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3132,7 +3154,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
@@ -3897,7 +3919,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
@@ -5951,5 +5973,171 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     for (const value of ['0', '', '(', '2.5', '1x', '-1', ' 2 ']) expect(await of(value), value).toBe(0);
     expect(await of('1')).toBe(1);
     expect(await of('12')).toBe(12);
+  });
+});
+
+describe('jev-compaction module: /cut removes chosen message groups from the context', () => {
+  // Jev is off here: the cut needs no request, and the fake transport records any that happens.
+  const CUT_ENV = { OMC_CUT_COMMAND: '1', HOME: '/home/u' };
+  const user = (text) => Object.freeze({ role: 'user', text, toolUses: [], toolResults: [] });
+  const assistant = (text, toolUses = []) => Object.freeze({ role: 'assistant', text, toolUses, toolResults: [] });
+  const result = (id, text) => Object.freeze({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
+  const use = (id) => ({ tool_use_id: id, tool: 'Bash', input: { command: 'ls' } });
+  // Four groups: group 1 holds the first row and group 4 is the last one, so both are locked; groups 2 and 3 can be cut.
+  const fourGroups = () => [
+    user('Task: review the notes'),
+    assistant('look', [use('c1')]),
+    result('c1', 'LISTING-1'),
+    user('Question two'),
+    assistant('answer two', [use('c2')]),
+    result('c2', 'LISTING-2'),
+    user('Question three'),
+    assistant('answer three'),
+    user('Question four'),
+    assistant('answer four'),
+  ];
+  // The host runs /cut through command.run and the plugin's compaction through $.session.compact, which calls the module's own compact handler.
+  function session(rows, env = CUT_ENV) {
+    const fake = fakeDollar({ env, messages: rows });
+    const handlers = load();
+    const next = summaryNext();
+    const compacts = [];
+    fake.$.session.compact = async () => {
+      const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'plugin', messages: rows }), next);
+      compacts.push(out);
+      return out;
+    };
+    const say = async (args) => (await handlers['command.run'](fake.$, Object.freeze({ command: 'cut', args }), next)).text;
+    return { fake, handlers, next, compacts, say, rows };
+  }
+
+  it('the command is registered only with OMC_CUT_COMMAND=1', async () => {
+    const off = fakeDollar({ env: { HOME: '/home/u' } });
+    await load()['session.start'](off.$, Object.freeze({ cwd: '/work/app' }), summaryNext());
+    expect(off.calls.commandRegister).toHaveLength(0);
+    const on = fakeDollar({ env: CUT_ENV });
+    await load()['session.start'](on.$, Object.freeze({ cwd: '/work/app' }), summaryNext());
+    expect(on.calls.commandRegister).toEqual([expect.objectContaining({ name: 'cut' })]);
+  });
+
+  it('list prints one numbered line per group with its characters and a preview, as a display-only reply', async () => {
+    const s = session(fourGroups());
+    const reply = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: 'list' }), s.next);
+    expect(reply).toMatchObject({ isTextDisplayOnly: true });
+    const lines = reply.text.split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[1]).toMatch(/^2\. \d+ chars: Question two$/);
+    expect(lines[0]).toMatch(/\(locked\)/);
+    expect(s.next.seen).toHaveLength(0);
+  });
+
+  it('2-3 then confirm removes groups 2 and 3 through a plugin compaction: no Jev request, no built-in summary, and the plan is taken once', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('2-3')).toBe('selected: 2, 3 (run confirm to remove them)');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.compacts).toHaveLength(1);
+    expect(s.compacts[0].messages.map((m) => m.text)).toEqual(['Task: review the notes', 'look', '', 'Question four', 'answer four']);
+    expect(s.fake.calls.fetch).toHaveLength(0);
+    expect(s.next.seen).toHaveLength(0);
+    expect(await s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: s.rows }), s.next)).toBe(SUMMARY);
+  });
+
+  it('a conversation that changed after the list is stale: the selection is dropped and confirm has nothing to cut', async () => {
+    const rows = fourGroups();
+    const s = session(rows);
+    await s.say('list');
+    rows.push(user('Question five'), assistant('answer five'));
+    expect(await s.say('2')).toBe('stale: run /cut list');
+    expect(await s.say('confirm')).toBe('nothing selected');
+    expect(s.compacts).toHaveLength(0);
+  });
+
+  it('the group with the first row and the last group are refused, and the selection stays empty', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('4')).toBe('group 4 is locked and cannot be cut');
+    expect(await s.say('1-2')).toBe('group 1 is locked and cannot be cut');
+    expect(await s.say('confirm')).toBe('nothing selected');
+  });
+
+  it('numbers outside the list and malformed selections are refused, and clear empties the selection', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('9')).toBe('no group 9');
+    expect(await s.say('3-2')).toMatch(/^usage: /);
+    expect(await s.say('2')).toBe('selected: 2 (run confirm to remove them)');
+    expect(await s.say('clear')).toBe('selection cleared');
+    expect(await s.say('confirm')).toBe('nothing selected');
+  });
+
+  it('a compaction whose groups do not match the confirmed selection is skipped and cuts nothing', async () => {
+    const rows = fourGroups();
+    const s = session(rows);
+    await s.say('list');
+    await s.say('2');
+    const changed = rows.map((m) => (m.text === 'Question two' ? Object.freeze({ ...m, text: 'Question changed' }) : m));
+    s.fake.$.session.compact = async () => s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: changed }), s.next);
+    expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
+    expect(s.next.seen).toHaveLength(0);
+  });
+
+  it('with OMC_CUT_COMMAND unset a command.run for cut reaches the next handler and gets no reply', async () => {
+    const fake = fakeDollar({ env: { HOME: '/home/u' }, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'cut', args: 'list' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('with OMC_CUT_COMMAND=1 a command.run for another name reaches the next handler', async () => {
+    const fake = fakeDollar({ env: CUT_ENV, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'compact', args: '' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('reads the words of a command when the host gives its args as an array', async () => {
+    const s = session(fourGroups());
+    const listed = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['list'] }), s.next);
+    expect(listed.text.split('\n')).toHaveLength(4);
+    const selected = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['2', '3'] }), s.next);
+    expect(selected.text).toBe('selected: 2, 3 (run confirm to remove them)');
+  });
+
+  it('with OMC_JEV off a confirmed cut writes no record to the spool, since no SessionStart would ever claim it', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([]);
+  });
+
+  // The point on in shadow (a key is needed for the mode to be on at all): the cut runs without a request and writes its record.
+  const SHADOW_CUT_ENV = { ...CUT_ENV, OMC_JEV: 'compaction:shadow', TYPESAFE_API_KEY: 'test-key' };
+
+  it('with the compaction point on a confirmed cut writes one cut record: the groups, the counts and no agent', async () => {
+    const s = session(fourGroups(), SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.calls.fetch).toHaveLength(0);
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), point: 'compaction', event: 'cut', session_id: 'sess-1', agent_id: null,
+      trigger: 'plugin', result: 'cut', cut_groups: [2, 3], messages_before: 10, messages_after: 5,
+    })]);
+    expect(s.fake.records().find((r) => r.event === 'cut').chars_removed).toBeGreaterThan(0);
+  });
+
+  it('with the compaction point on a confirmed cut that no longer matches writes a cut record with result skipped and removes nothing', async () => {
+    const rows = fourGroups();
+    const s = session(rows, SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2');
+    const changed = rows.map((m) => (m.text === 'Question two' ? Object.freeze({ ...m, text: 'Question changed' }) : m));
+    s.fake.$.session.compact = async () => s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: changed }), s.next);
+    expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      event: 'cut', result: 'skipped', agent_id: null, cut_groups: [2], messages_before: 10, messages_after: 10, chars_removed: 0,
+    })]);
   });
 });

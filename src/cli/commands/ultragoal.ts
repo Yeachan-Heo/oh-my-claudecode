@@ -116,6 +116,8 @@ Environment:
     records bound to the committed tree; the names of the missing roles are printed.
   OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
     condition of new plans (unset or 0: no turn clause).
+  OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE=1  refuse to add a goal, or a blocker story, to a plan already complete
+    through aggregate reconciliation (unset: the goal is appended, as before).
 `;
 
 function hasFlag(args: readonly string[], flag: string): boolean {

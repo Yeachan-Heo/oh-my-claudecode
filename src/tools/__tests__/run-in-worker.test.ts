@@ -2,10 +2,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync, spawn } from 'child_process';
+import { pathToFileURL } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 let dir: string;
 
 beforeAll(() => {
@@ -54,6 +56,37 @@ describe('runInChildProcess', () => {
     expect(isGone(pid)).toBe(true);
     await expect(runInChildProcess('echo', { ok: true }, 10_000)).resolves.toEqual({ ok: true });
   }, 40_000);
+
+  it('kills its child when the parent process exits before the deadline', async () => {
+    // The busy task writes its pid and then spins for a minute, so only the parent's exit handler can end it here: the
+    // child's own watchdog has the same one-minute deadline.
+    const pidFile = join(dir, 'parent-exit.pid');
+    const moduleUrl = pathToFileURL(join(REPO_ROOT, 'src', 'tools', 'run-in-worker.ts')).href;
+    const script = `
+      import { existsSync } from 'node:fs';
+      import { runInChildProcess } from ${JSON.stringify(moduleUrl)};
+      void runInChildProcess('busy', { ms: 60_000, pidFile: ${JSON.stringify(pidFile)} }, 60_000);
+      const timer = setInterval(() => {
+        if (existsSync(${JSON.stringify(pidFile)})) {
+          clearInterval(timer);
+          process.exit(0);
+        }
+      }, 10);
+    `;
+    const parent = spawn(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+      stdio: 'ignore',
+    });
+    // Registered before the wait: the parent exits as soon as it sees the pid file, so a listener added afterwards can
+    // miss the event.
+    const parentExited = new Promise<void>((resolve) => parent.once('exit', () => resolve()));
+    await waitForFile(pidFile);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await parentExited;
+    for (let attempt = 0; attempt < 100 && !isGone(pid); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(isGone(pid)).toBe(true);
+  }, 30_000);
 
   it('rejects an unknown task', async () => {
     await expect(runInChildProcess('nosuchtask', {}, 10_000)).rejects.toThrow(/Unknown tool task/);
