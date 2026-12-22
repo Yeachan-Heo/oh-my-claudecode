@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { claudeCore } from '../core.js';
+import { claudeCore, sessionIdFor } from '../core.js';
 
 /** A fake `claude` on PATH: it reads the message on stdin, prints `reply` and exits with `exitCode`. */
 function fakeClaude(reply: string, exitCode = 0): NodeJS.ProcessEnv {
@@ -47,6 +47,33 @@ describe('claudeCore working directory', () => {
     chmodSync(join(bin, 'claude'), 0o755);
     await claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` })({ ...turn, cwd: work });
     expect(readFileSync(join(bin, 'cwd.txt'), 'utf8').trim()).toBe(realpathSync(work));
+  });
+
+  it('starts the session under the same id when a resume names a session that claude never created', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'a2a-core-retry-'));
+    const log = join(bin, 'argv.txt');
+    writeFileSync(
+      join(bin, 'claude'),
+      `#!/bin/sh\ncat > /dev/null\necho "$@" >> "${log}"\ncase "$*" in\n  *--resume*) printf '%s' 'No conversation found with session ID: x' >&2; exit 1;;\nesac\nprintf '%s' '{"result":"42","is_error":false}'\n`,
+    );
+    chmodSync(join(bin, 'claude'), 0o755);
+    const reply = await claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` })({ ...turn, resume: true, cwd: tmpdir() });
+    expect(reply).toEqual({ text: '42', inputRequired: false });
+    const [first, second] = readFileSync(log, 'utf8').trim().split('\n');
+    const id = sessionIdFor('alpha', 'ctx-1');
+    expect(first).toContain(`--resume ${id}`);
+    expect(second).toContain(`--session-id ${id}`);
+  });
+
+  it('does not start a resume again for a failure that does not name a missing session', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'a2a-core-noretry-'));
+    const log = join(bin, 'argv.txt');
+    writeFileSync(join(bin, 'claude'), `#!/bin/sh\ncat > /dev/null\necho "$@" >> "${log}"\nprintf '%s' 'boom' >&2\nexit 1\n`);
+    chmodSync(join(bin, 'claude'), 0o755);
+    await expect(claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` })({ ...turn, resume: true, cwd: tmpdir() })).rejects.toThrow(
+      'claude exited with 1',
+    );
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
   });
 });
 

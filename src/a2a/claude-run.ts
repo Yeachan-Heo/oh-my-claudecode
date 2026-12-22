@@ -34,10 +34,10 @@ export function isolatedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * Runs `claude` once and resolves with its exit code and stdout. It rejects on a start error, and after the time limit when the
+ * Runs `claude` once and resolves with its exit code, stdout and stderr. It rejects on a start error, and after the time limit when the
  * child has been killed with SIGKILL. A child that exits before it reads its stdin is not an error here: the exit code decides.
  */
-export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout: string }> {
+export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
@@ -47,8 +47,9 @@ export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout
       if (timer) clearTimeout(timer);
       action();
     };
-    const child = spawn('claude', run.args, { env: isolatedEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn('claude', run.args, { env: isolatedEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
+    let stderr = '';
     timer = setTimeout(() => {
       child.kill('SIGKILL');
       settle(() => reject(new Error('the claude run timed out')));
@@ -56,11 +57,14 @@ export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
     });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
     child.stdin.on('error', () => {
       // EPIPE when the child exits before it reads the input: the exit code decides the outcome.
     });
     child.on('error', (error) => settle(() => reject(error)));
-    child.on('close', (code) => settle(() => resolve({ code, stdout })));
+    child.on('close', (code) => settle(() => resolve({ code, stdout, stderr })));
     child.stdin.end(run.input);
   });
 }
