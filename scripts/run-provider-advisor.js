@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
 import { homedir, tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import {
@@ -35,10 +35,74 @@ const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
 
 // Providers started without a shell on Windows. A shell spawn joins argv with spaces, unquoted, so cmd.exe would parse
 // the prompt (`&&`, quotes, `%`, newlines). opencode and openhands are native executables there, so they are spawned
-// directly; an npm .cmd shim cannot be started without a shell. Antigravity is spawned the same way.
+// directly. An npm .cmd shim cannot be started without a shell, so opencode uses the native executable of its npm
+// install instead (NPM_NATIVE_BINARIES). Antigravity is spawned the same way.
 const NO_SHELL_PROVIDERS = new Set(['antigravity', 'opencode', 'openhands']);
 // The version probe of opencode and openhands runs without a shell too. The antigravity probe keeps its shell spawn.
 const NO_SHELL_PROBE_PROVIDERS = new Set(['opencode', 'openhands']);
+
+// npm installs whose Windows CLI is a `.cmd` shim that runs a Node launcher, and whose native executable sits in a
+// platform package (`<platformPrefix><arch>`) that the launcher loads.
+const NPM_NATIVE_BINARIES = {
+  opencode: { npmPackage: 'opencode-ai', platformPrefix: 'opencode-windows-', exeName: 'opencode.exe' },
+};
+const NPM_NATIVE_ARCHES = new Set(['x64', 'arm64']);
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The first PATH entry holding the exact file name, or undefined.
+function findOnPath(fileName) {
+  for (const dir of (process.env.PATH || '').split(delimiter)) {
+    if (dir && isFile(join(dir, fileName))) {
+      return join(dir, fileName);
+    }
+  }
+  return undefined;
+}
+
+// The native executable of the npm install whose shim is shimPath. Node looks for the platform package from the
+// launcher's directory: first <npm package>/node_modules, then the hoisted node_modules of the install prefix.
+function findNpmNativeExecutable(shimPath, { npmPackage, platformPrefix, exeName }) {
+  if (!NPM_NATIVE_ARCHES.has(process.arch)) {
+    return undefined;
+  }
+  const prefixDir = dirname(shimPath);
+  const platformPackage = `${platformPrefix}${process.arch}`;
+  return [
+    join(prefixDir, 'node_modules', npmPackage, 'node_modules', platformPackage, 'bin', exeName),
+    join(prefixDir, 'node_modules', platformPackage, 'bin', exeName),
+  ].find(isFile);
+}
+
+// Windows starts a no-shell provider by its bare name, which finds only .exe and .com files. An npm install leaves
+// only <name>.cmd, so the native executable of that install is started instead. When it is missing the run stops
+// here, before the prompt is sent.
+function resolveNoShellBinary(provider, binary) {
+  const npmBinary = NPM_NATIVE_BINARIES[provider];
+  if (!SHOULD_USE_WINDOWS_SHELL || !NO_SHELL_PROVIDERS.has(provider) || !npmBinary) {
+    return binary;
+  }
+  if (findOnPath(`${binary}.exe`) || findOnPath(`${binary}.com`)) {
+    return binary;
+  }
+  const shimPath = findOnPath(`${binary}.cmd`);
+  if (!shimPath) {
+    return binary;
+  }
+  const native = findNpmNativeExecutable(shimPath, npmBinary);
+  if (!native) {
+    console.error(`[ask-${provider}] ${shimPath} is an npm shim, which cannot start without cmd.exe. Its ${npmBinary.exeName} was not found beside it in the ${npmBinary.npmPackage} npm package.`);
+    console.error(`[ask-${provider}] Install ${provider} with its native Windows executable, or put ${npmBinary.exeName} on PATH, then verify with: ${binary} --version`);
+    process.exit(1);
+  }
+  return native;
+}
 
 // Antigravity (`agy`) headless print mode has a known upstream non-TTY bug
 // (google-antigravity/antigravity-cli#76) that, beyond the empty-exit-0 case,
@@ -193,7 +257,7 @@ function ensureBinary(provider, binary) {
     const verify = `${binary} --version`;
     console.error(`[ask-${binary}] Missing required local CLI binary: ${binary}`);
     if (SHOULD_USE_WINDOWS_SHELL && NO_SHELL_PROVIDERS.has(provider)) {
-      console.error(`[ask-${binary}] ${provider} is started without a shell on Windows, so it needs ${binary}.exe on PATH; an npm .cmd shim is not started.`);
+      console.error(`[ask-${binary}] ${provider} is started without a shell on Windows, so it needs a native ${binary}.exe on PATH or in its npm package; an npm .cmd shim is not started.`);
     }
     console.error(`[ask-${binary}] Install/configure ${binary} CLI, then verify with: ${verify}`);
     process.exit(1);
@@ -313,7 +377,8 @@ async function main() {
     console.error('[ask-blackbox] blackbox needs a terminal wrapper (script), which Windows does not provide here; run omc ask blackbox on Linux or macOS.');
     process.exit(1);
   }
-  ensureBinary(provider, binary);
+  const binaryToRun = resolveNoShellBinary(provider, binary);
+  ensureBinary(provider, binaryToRun);
   if (provider === 'blackbox' && spawnSync('script', ['--version'], { stdio: 'ignore' }).error?.code === 'ENOENT') {
     console.error('[ask-blackbox] script(1) is required to run blackbox under a terminal; install it and retry.');
     process.exit(1);
@@ -347,7 +412,7 @@ async function main() {
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
     const target = provider === 'blackbox'
       ? runUnderTerminal(binary, providerArgs, join(pidDir, 'pid'))
-      : { command: binary, args: providerArgs, env: buildProviderEnv(provider) };
+      : { command: binaryToRun, args: providerArgs, env: buildProviderEnv(provider) };
     run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,

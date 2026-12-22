@@ -149,6 +149,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "import { syncBuiltinESMExports } from 'node:module';",
       '',
       "Object.defineProperty(process, 'platform', { value: 'win32' });",
+      "Object.defineProperty(process, 'arch', { value: 'x64' });",
       'const capturePath = process.env.SPAWN_CAPTURE_PATH;',
       "const mode = process.env.SPAWN_CAPTURE_MODE || 'success';",
       'const calls = [];',
@@ -993,6 +994,73 @@ describe('run-provider-advisor script contract', () => {
         args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', prompt],
         options: { shell: false },
       });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  function writeOpencodeNpmInstall(prefixDir: string): void {
+    // `npm install -g opencode-ai` on Windows: the .cmd shim in the prefix runs the package's Node launcher.
+    mkdirSync(join(prefixDir, 'node_modules', 'opencode-ai', 'bin'), { recursive: true });
+    writeFileSync(
+      join(prefixDir, 'opencode.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\opencode-ai\\bin\\opencode" %*\r\n',
+      'utf8',
+    );
+  }
+
+  function opencodeNpmEnv(wd: string, prefixDir: string, capturePath: string): Record<string, string> {
+    return {
+      SPAWN_CAPTURE_PATH: capturePath,
+      // Only the npm prefix is on PATH: the native executable is found through the shim and nowhere else.
+      PATH: prefixDir,
+      OMC_STATE_DIR: join(wd, 'state'),
+      TMPDIR: wd,
+      TEMP: wd,
+      TMP: wd,
+    };
+  }
+
+  it.each<[string, (prefixDir: string) => string]>([
+    ['hoisted into the prefix node_modules', (prefixDir: string) => join(prefixDir, 'node_modules', 'opencode-windows-x64')],
+    ['nested under opencode-ai', (prefixDir: string) => join(prefixDir, 'node_modules', 'opencode-ai', 'node_modules', 'opencode-windows-x64')],
+  ])('starts opencode from its npm .cmd shim through the native opencode.exe, %s, without a shell', (_layout, platformDirOf) => {
+    const prompt = 'review a && b, "quoted"';
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-npm-'));
+    try {
+      const prefixDir = join(wd, 'npm');
+      writeOpencodeNpmInstall(prefixDir);
+      const exePath = join(platformDirOf(prefixDir), 'bin', 'opencode.exe');
+      mkdirSync(dirname(exePath), { recursive: true });
+      writeFileSync(exePath, '', 'utf8');
+      const capturePath = join(wd, 'opencode-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // process.platform = win32, process.arch = x64
+      const result = runAdvisorScriptWithPrelude(preludePath, ['opencode', prompt], wd, opencodeNpmEnv(wd, prefixDir, capturePath));
+
+      expect(result.status, result.stderr).toBe(0);
+      // Version probe, then the run: both start the native executable with shell: false, so cmd.exe never parses the prompt.
+      expect(JSON.parse(readFileSync(capturePath, 'utf8'))).toMatchObject([
+        { command: exePath, args: ['--version'], options: { shell: false } },
+        { command: exePath, args: ['run', prompt], options: { shell: false } },
+      ]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses opencode when its npm .cmd shim has no native opencode.exe beside it, and starts nothing', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-npm-missing-'));
+    try {
+      const prefixDir = join(wd, 'npm');
+      writeOpencodeNpmInstall(prefixDir);
+      const capturePath = join(wd, 'opencode-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd);
+      const result = runAdvisorScriptWithPrelude(preludePath, ['opencode', 'ping'], wd, opencodeNpmEnv(wd, prefixDir, capturePath));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('opencode.exe');
+      expect(result.stderr).toContain('npm package opencode-ai');
+      expect(JSON.parse(readFileSync(capturePath, 'utf8'))).toEqual([]);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -2060,7 +2128,7 @@ describe('scripts/lib/provider-args.mjs', () => {
   it('builds the run, prompt and headless arguments of opencode, blackbox and openhands', () => {
     expect(buildProviderArgs('opencode', 'p')).toEqual(['run', 'p']);
     expect(buildProviderArgs('opencode', '---\nrole')).toEqual(['run', '--', '---\nrole']);
-    expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt', 'p']);
+    expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt=p']);
     expect(buildProviderArgs('openhands', 'p')).toEqual([
       '--headless', '--json', '--exit-without-confirmation', '-t', 'p',
     ]);
