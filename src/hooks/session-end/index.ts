@@ -12,7 +12,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
-import { currentProcessStartIdentity } from '../../team/team-owner-epoch.js';
+import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { teamTransitionHostPid, teamTransitionMarkerPath, type TeamLeaderTransitionMarker } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
@@ -848,13 +848,13 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
     if (!fs.existsSync(markerPath)) return [];
   }
   // The probe comes before the marker is read and removed: a probe that fails keeps the marker for a later SessionStart of this host.
-  const hostStartedAt = currentProcessStartIdentity(hostPid);
+  const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
   if (!hostStartedAt) return [];
   let parsed: unknown = null;
   try { parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')); } catch { parsed = null; }
   fs.rmSync(markerPath, { force: true });
   const marker = parsed as Partial<TeamLeaderTransitionMarker> | null;
-  if (!marker || !hostStartedAt || marker.schema_version !== 1 || marker.reason !== source
+  if (!marker || marker.schema_version !== 1 || marker.reason !== source
     || typeof marker.session_id !== 'string' || marker.session_id === sessionId
     || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt
     || typeof marker.created_at !== 'string') return [];

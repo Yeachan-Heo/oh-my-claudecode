@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
-import { currentProcessStartIdentity } from '../../team/team-owner-epoch.js';
+import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 
 // Kept light on purpose: the plugin SessionEnd hook imports this module as its first action, before the heavier hook code loads.
 
@@ -29,7 +29,7 @@ export function teamTransitionMarkerPath(directory: string, hostPid: number): st
 export function recordTeamLeaderTransition(directory: string, sessionId: string, reason: string): void {
   if (reason !== 'clear' && reason !== 'resume') return;
   const hostPid = teamTransitionHostPid();
-  const hostStartedAt = currentProcessStartIdentity(hostPid);
+  const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
   if (!hostStartedAt) return;
   const marker: TeamLeaderTransitionMarker = {
     schema_version: 1,

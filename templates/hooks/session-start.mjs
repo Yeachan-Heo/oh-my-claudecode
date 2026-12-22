@@ -1126,7 +1126,6 @@ async function main() {
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
-    // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
     // Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
     if ((data.source === 'clear' || data.source === 'resume') && sessionId && process.env.CLAUDE_PLUGIN_ROOT) {
@@ -1139,6 +1138,8 @@ async function main() {
         // dist/ is missing or the hand-over failed: the team keeps its previous owner.
       }
     }
+
+    // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
     // (source === 'compact'); never on startup, resume, or clear.
     if (data.source === 'compact' && sessionId) {
