@@ -16,6 +16,8 @@ import { capToolText, frameUntrusted } from './tool-output.js';
 const TOOL_NAME = 'voice_call';
 const FRAME_META = { tool: TOOL_NAME, source: 'voice-call' };
 const RESULT_CAP_BYTES = 4000;
+/** Said in get_status when the start of a long transcript is not in the text. */
+const STATUS_CUT_NOTE = '[the start of the transcript is cut]';
 /** The secrets helper runs with the timeout of its config, not the hook budget: this server lives as long as the session. */
 const HELPER_BUDGET_MS = Number.POSITIVE_INFINITY;
 const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8');
@@ -128,9 +130,29 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     }
     case 'get_status': {
       if (args.callId === undefined) throw new Error('get_status needs callId.');
-      return formatCallReport(manager.get(args.callId));
+      return statusText(manager.get(args.callId), RESULT_CAP_BYTES - FRAME_OVERHEAD);
     }
   }
+}
+
+/**
+ * The report of a call for get_status, within maxBytes. A long transcript keeps its end: the first line (the state) stays, the
+ * start of the rest is cut and the text says so. The cut moves to a line start when one is in reach.
+ */
+function statusText(record: CallRecord, maxBytes: number): string {
+  const text = formatCallReport(record);
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const headEnd = text.indexOf('\n');
+  const head = `${text.slice(0, headEnd)}\n${STATUS_CUT_NOTE}\n`;
+  const room = maxBytes - Buffer.byteLength(head, 'utf8');
+  if (room < 64) return capToolText(text, maxBytes);
+  const rest = Buffer.from(text.slice(headEnd + 1), 'utf8');
+  let from = Math.max(0, rest.length - room);
+  // A continuation byte at the cut would split a sequence: the cut moves past it.
+  while (from < rest.length && (rest[from] & 0xc0) === 0x80) from += 1;
+  const line = rest.indexOf(0x0a, from);
+  if (line !== -1) from = line + 1;
+  return head + rest.subarray(from).toString('utf8');
 }
 
 /** The runtime of the server process, built on first use from the calls file and the environment. */

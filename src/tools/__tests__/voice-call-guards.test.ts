@@ -105,6 +105,32 @@ describe('voice_call refusals', () => {
     expect(second.isError).toBeUndefined();
   });
 
+  it('a failed hangup is tried again by the next end_call on the same handler', async () => {
+    const { runtime, manager, report } = fakeRuntime({});
+    manager.end.mockRejectedValueOnce(new Error('hangup refused'));
+    const handler = voiceCallHandler(() => runtime);
+    const first = await handler({ action: 'end_call', callId: 'c1' });
+    expect(first.isError).toBe(true);
+    expect(report).not.toHaveBeenCalled();
+    const second = await handler({ action: 'end_call', callId: 'c1' });
+    expect(second.isError).toBeUndefined();
+    expect(manager.end).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it('a report the pane did not get is given again by the next end_call on the same handler', async () => {
+    const { runtime, manager, report } = fakeRuntime({});
+    report.mockResolvedValueOnce({ delivered: false, notes: ['report not given to the pane: pane closed'] });
+    const handler = voiceCallHandler(() => runtime);
+    const first = await handler({ action: 'end_call', callId: 'c1' });
+    expect(first.content[0].text).toContain('report not given to the pane: pane closed');
+    expect(manager.markReported).not.toHaveBeenCalled();
+    const second = await handler({ action: 'end_call', callId: 'c1' });
+    expect(report).toHaveBeenCalledTimes(2);
+    expect(manager.markReported).toHaveBeenCalledTimes(1);
+    expect(second.content[0].text).toContain('Call c1 completed.');
+  });
+
   it('two overlapping end_calls hang up once and give the report once', async () => {
     const { runtime, manager, report } = fakeRuntime({});
     let release: () => void = () => undefined;
@@ -124,6 +150,33 @@ describe('voice_call refusals', () => {
     expect(report).toHaveBeenCalledTimes(1);
     expect(a.isError).toBeUndefined();
     expect(b.content[0].text).toBe(a.content[0].text);
+  });
+});
+
+describe('realtime key from a helper slower than the hook budget', () => {
+  beforeEach(() => {
+    env.dir = mkdtempSync(join(tmpdir(), 'voice-slow-helper-'));
+    const line = `setTimeout(() => console.log('OMC_VOICE_REALTIME_API_KEY=${['sk', 'slow', 'key'].join('-')}'), 1500)`;
+    writeFileSync(
+      join(env.dir, '.omc-config.json'),
+      JSON.stringify({ secrets: { command: [process.execPath, '-e', line], helperTimeoutSeconds: 5 } }),
+    );
+    delete process.env.OMC_VOICE_REALTIME_API_KEY;
+    process.env.OMC_SECRETS_HELPER = '1';
+  });
+
+  afterEach(() => {
+    rmSync(env.dir, { recursive: true, force: true });
+  });
+
+  it('the voice tool runs the helper with the configured limit, so a key that arrives after the hook budget still counts', async () => {
+    // A fresh module: the helper's memo of the earlier tests in this file must not answer for this one.
+    vi.resetModules();
+    const fresh = await import('../voice-call-tools.js');
+    const { runtime, manager } = fakeRuntime({});
+    const result = await fresh.voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'owner' });
+    expect(result.isError).toBeUndefined();
+    expect(manager.initiate).toHaveBeenCalledTimes(1);
   });
 });
 

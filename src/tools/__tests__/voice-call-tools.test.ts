@@ -111,6 +111,20 @@ describe('voice_call with the mock provider', () => {
     expect(textOf(await call({ action: 'get_status', callId }))).toContain('- owner: Dzień dobry.');
   });
 
+  it('get_status of a long call keeps its end and says that the start is cut', async () => {
+    const started = textOf(await call({ action: 'initiate_call', to: '+48500000000', task: 'umów wizytę', policy: 'none' }));
+    const callId = /Call ([0-9a-f-]{36})/.exec(started)?.[1] as string;
+    runtime.manager.setState(callId, 'answered');
+    for (let line = 0; line < 80; line += 1) await runtime.manager.speak(callId, `linia ${line} ${'x'.repeat(90)}`);
+
+    const status = textOf(await call({ action: 'get_status', callId }));
+    expect(status).toContain(`Voice call ${callId} to +48500000000: answered.`);
+    expect(status).toContain('linia 79 ');
+    expect(status).not.toContain('linia 0 ');
+    expect(status).toContain('[the start of the transcript is cut]');
+    expect(Buffer.byteLength(status, 'utf8')).toBeLessThanOrEqual(4000);
+  });
+
   it('drops the turn in flight when the owner speaks, so the next line of the callee reaches the agent', async () => {
     const started = textOf(await call({ action: 'initiate_call', to: '+48500000000', task: 'umów wizytę', policy: 'safe-read-only' }));
     const callId = /Call ([0-9a-f-]{36})/.exec(started)?.[1] as string;
