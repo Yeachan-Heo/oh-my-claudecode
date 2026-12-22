@@ -910,7 +910,8 @@ export async function sendFeishu(
         operators,
         approvalRef: payload.approval,
         title: "Approval requested",
-        summary: config.mention ? `${config.mention} ${payload.message}` : payload.message,
+        summary: payload.message,
+        mention: config.mention,
         nowMs: Date.now(),
       });
       return { platform: "feishu", success: true, messageId };

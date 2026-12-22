@@ -78,12 +78,21 @@ export function approvalDigest(ref: ApprovalRef, title: string): string {
  * The card: a summary and two buttons. Each button carries the decision and the digest. `update_multi` lets the app
  * replace the card by a PATCH (buildResultCard), which Lark refuses otherwise.
  */
-export function buildApprovalCard(options: { title: string; summary: string; digest: string }): Record<string, unknown> {
+export function buildApprovalCard(options: {
+  title: string;
+  summary: string;
+  mention?: string;
+  digest: string;
+}): Record<string, unknown> {
   const value = (decision: "approve" | "deny") => ({ kind: "approval", decision, digest: options.digest });
+  // The mention is lark_md, where a `<at id=ou_x></at>` tag notifies that person. The summary stays plain_text, so its
+  // own characters are never read as markup.
+  const mention = options.mention ? [{ tag: "div", text: { tag: "lark_md", content: options.mention } }] : [];
   return {
     config: { update_multi: true },
     header: { template: "orange", title: { tag: "plain_text", content: options.title } },
     elements: [
+      ...mention,
       { tag: "div", text: { tag: "plain_text", content: options.summary } },
       {
         tag: "action",
@@ -116,13 +125,14 @@ export async function sendApprovalCard(options: {
   approvalRef: ApprovalRef;
   title: string;
   summary: string;
+  mention?: string;
   nowMs: number;
 }): Promise<string> {
   const digest = approvalDigest(options.approvalRef, options.title);
   const messageId = await sendCard({
     domain: options.domain,
     chatId: options.chatId,
-    card: buildApprovalCard({ title: options.title, summary: options.summary, digest }),
+    card: buildApprovalCard({ title: options.title, summary: options.summary, mention: options.mention, digest }),
     token: options.token,
   });
   if (messageId === undefined) throw new Error("Lark did not return the id of the approval card");

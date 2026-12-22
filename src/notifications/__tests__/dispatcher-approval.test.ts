@@ -103,15 +103,19 @@ describe("Feishu approval gates in the dispatcher", () => {
     expect(existsSync(join(home, "state", "lark", "cards"))).toBe(false);
   });
 
-  it("keeps the configured mention in the approval card", async () => {
+  it("puts the configured mention in its own lark_md element, where an <at> tag notifies the person, and the message in plain_text", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     const sends = installSends();
 
-    await sendFeishu({ ...target, mention: "@Ops" }, PAYLOAD);
+    await sendFeishu({ ...target, mention: "<at id=ou_ops></at>" }, PAYLOAD);
 
-    const card = JSON.parse(sends[0].content) as { elements: Array<{ text?: { content: string } }> };
-    expect(card.elements[0].text?.content).toBe("@Ops Deploy?");
+    const card = JSON.parse(sends[0].content) as { elements: unknown[] };
+    expect(card.elements).toEqual([
+      { tag: "div", text: { tag: "lark_md", content: "<at id=ou_ops></at>" } },
+      { tag: "div", text: { tag: "plain_text", content: "Deploy?" } },
+      { tag: "action", actions: expect.any(Array) },
+    ]);
   });
 
   it("sends the approval as text when no operator is listed, because no card button could be pressed", async () => {
