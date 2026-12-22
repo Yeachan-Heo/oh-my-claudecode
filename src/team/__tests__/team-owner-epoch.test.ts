@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -246,6 +247,31 @@ describe('runtime owner epochs', () => {
     const epoch2 = absPath(cwd, TeamPaths.ownerEpoch(teamName, 2));
     const epoch3 = absPath(cwd, TeamPaths.ownerEpoch(teamName, 3));
     writeFileSync(epoch3, readFileSync(epoch2));
+
+    expect(() => readLatestOwnerEpoch(cwd, teamName)).toThrow('invalid_owner_epoch_record');
+    expect(checkOwnerFence(cwd, teamName, { epoch: 2, nonce: 'two' })).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('publishes an epoch whose heartbeat has an undefined optional detail', () => {
+    const record = publishOwnerEpoch(cwd, teamName, 1, {
+      pid: process.pid, processStartedAt: start!, nonce: 'one', heartbeat: { observed_at: '2026-12-20T00:00:00.000Z', detail: undefined },
+    });
+    expect(record.heartbeat).toEqual({ observed_at: '2026-12-20T00:00:00.000Z' });
+    expect(readLatestOwnerEpoch(cwd, teamName)).toEqual(record);
+  });
+
+  it('refuses to publish an epoch with a non-positive or fractional pid, or an empty nonce', () => {
+    expect(() => publishOwnerEpoch(cwd, teamName, 1, { pid: 0, processStartedAt: start!, nonce: 'one' })).toThrow('invalid_owner_epoch');
+    expect(() => publishOwnerEpoch(cwd, teamName, 1, { pid: -1, processStartedAt: start!, nonce: 'one' })).toThrow('invalid_owner_epoch');
+    expect(() => publishOwnerEpoch(cwd, teamName, 1, { pid: 1.5, processStartedAt: start!, nonce: 'one' })).toThrow('invalid_owner_epoch');
+    expect(() => publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: start!, nonce: '' })).toThrow('invalid_owner_epoch');
+  });
+
+  it('rejects a validly signed owner epoch whose pid is not a positive integer', () => {
+    publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: start!, nonce: 'one' });
+    const unsigned = { created_at: '2026-12-20T00:00:00.000Z', epoch: 2, nonce: 'two', pid: 0, process_started_at: start!, schema_version: 1 };
+    const payloadHash = createHash('sha256').update(JSON.stringify(unsigned)).digest('hex');
+    writeFileSync(absPath(cwd, TeamPaths.ownerEpoch(teamName, 2)), JSON.stringify({ ...unsigned, payload_hash: payloadHash }));
 
     expect(() => readLatestOwnerEpoch(cwd, teamName)).toThrow('invalid_owner_epoch_record');
     expect(checkOwnerFence(cwd, teamName, { epoch: 2, nonce: 'two' })).toEqual({ ok: false, reason: 'malformed' });
