@@ -136,7 +136,6 @@ interface ToolNameFilterOptions {
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
   includeOutput?: boolean;
-  includeOutput?: boolean;
   includeDesktop?: boolean;
   includeReportMetric?: boolean;
 }
@@ -157,7 +156,6 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
-    includeOutput = true,
     includeOutput = true,
     includeDesktop = true,
     includeReportMetric = true,

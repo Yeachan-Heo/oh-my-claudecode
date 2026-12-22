@@ -102,7 +102,6 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
-import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
