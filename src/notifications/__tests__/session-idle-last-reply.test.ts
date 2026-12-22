@@ -142,4 +142,10 @@ describe("session-idle carries the last assistant reply", () => {
     expect(message).toContain("klucz sk-ant-api****");
     expect(message).not.toContain("abcdefghijklmnop");
   });
+
+  it("masks a short Bearer value in the reply", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "header Bearer abc123xyz koniec" });
+    expect(message).toContain("header Bearer **** koniec");
+    expect(message).not.toContain("abc123xyz");
+  });
 });

@@ -171,17 +171,27 @@ export function parseProgress(content: string): ProgressLog {
       continue;
     }
 
-    // Parse sections within entry
+    // Parse sections within entry. A bullet is an item unless it is a bold label
+    // ending in a colon (e.g. "- **Learnings:**"), which opens a section.
     if (currentEntry) {
-      if (trimmed.toLowerCase().includes('learnings')) {
-        currentSection = 'learnings';
-        continue;
+      const isBullet = /^[-*]\s/.test(trimmed);
+      const boldLabel = trimmed.match(/^(?:[-*]\s+)?\*\*([^*]+:)\*\*$/);
+      if (boldLabel || !isBullet) {
+        const label = (boldLabel ? boldLabel[1] : trimmed).toLowerCase();
+        if (label.includes('learnings')) {
+          currentSection = 'learnings';
+          continue;
+        }
+        if (label.includes('files changed') || label.includes('files:')) {
+          currentSection = 'files';
+          continue;
+        }
+        if (boldLabel) {
+          currentSection = '';
+          continue;
+        }
       }
-      if (trimmed.toLowerCase().includes('files changed') || trimmed.toLowerCase().includes('files:')) {
-        currentSection = 'files';
-        continue;
-      }
-      if (trimmed.startsWith('-') || trimmed.startsWith('*')) {
+      if (isBullet) {
         const item = trimmed.slice(1).trim();
         if (currentSection === 'learnings') {
           (currentEntry.learnings ??= []).push(item);
@@ -350,11 +360,12 @@ export function addPattern(directory: string, pattern: string, retryCount: numbe
       return false;
     }
 
-    // Find the first separator after patterns
-    const separatorPos = content.indexOf(ENTRY_SEPARATOR, patternsSectionStart);
-    if (separatorPos === -1) {
+    // Find the first separator line after patterns (not a '---' inside a pattern)
+    const separatorMatch = new RegExp(`^${ENTRY_SEPARATOR}\\r?$`, 'm').exec(content.slice(patternsSectionStart));
+    if (!separatorMatch) {
       return false;
     }
+    const separatorPos = patternsSectionStart + separatorMatch.index;
 
     // Insert the pattern before the separator
     const before = content.slice(0, separatorPos);

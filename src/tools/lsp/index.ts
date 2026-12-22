@@ -2,7 +2,7 @@
  * LSP Module Exports
  */
 
-export { LspClient, lspClientManager, disconnectAll, DEFAULT_LSP_REQUEST_TIMEOUT_MS } from './client.js';
+export { LspClient, lspClientManager, disconnectAll, DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DOCUMENT_OPEN_SETTLE_MS } from './client.js';
 export type {
   Position,
   Range,

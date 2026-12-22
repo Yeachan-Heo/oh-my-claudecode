@@ -216,6 +216,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -241,10 +244,30 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
-  for (const line of lines) {
+  const lastFooterIndex = lines.findLastIndex((line) => MAGIC_KEYWORD_FOOTER_PATTERN.test(line.trim()));
+
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    // A stop that a template footer still follows is the echo of a cancel too, so it stays payload.
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload) && lastFooterIndex < index;
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -268,9 +291,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -279,10 +300,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
