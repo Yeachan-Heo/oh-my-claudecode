@@ -30,10 +30,10 @@ export function channelsCommand(): Command {
 
   channels
     .command('github')
-    .description('Answer GitHub mentions, review requests and assignments with one headless Claude run per route')
+    .description('Answer GitHub mentions, review requests and assignments with one headless Claude run per route. A run starts in the directory the command is started from, and Read, Grep and Glob read that directory: start it in the repository directory, not in your home directory')
     .requiredOption('--bot <login>', 'GitHub login the bot answers to; a request names it as @<login>')
     .option('--allow <logins>', 'comma-separated logins whose requests are answered (default: none)', '')
-    .option('--allowed-tools <list>', 'comma-separated tool names a run may use without asking; Read, Grep and Glob read only the run directory', DEFAULT_ALLOWED_TOOLS.join(','))
+    .option('--allowed-tools <list>', 'comma-separated tool names a run may use without asking; Read, Grep and Glob read only the directory the command starts in', DEFAULT_ALLOWED_TOOLS.join(','))
     .option('--interval <seconds>', 'seconds between polls', '60')
     .option('--once', 'poll once, print the decisions as JSON and exit')
     .action((options: GithubCommandOptions) => runGithub(options));

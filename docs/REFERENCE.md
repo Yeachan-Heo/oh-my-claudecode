@@ -532,6 +532,10 @@ Tag behavior:
 - Discord: supports `@here`, `@everyone`, numeric user IDs (`<@id>`), and role tags (`role:<id>` -> `<@&id>`)
 - `file` callbacks ignore tag options
 
+### GitHub channel (`omc channels github`)
+
+`omc channels github --bot <login>` answers GitHub mentions, review requests and assignments, with one headless Claude run per route. It needs `OMC_CHANNEL_GITHUB=1`, and `gh` must be logged in as the `--bot` account (the command checks it with `gh api user` before it starts). A run starts in the directory the command is started from, and `Read`, `Grep` and `Glob` read everything under that directory. Start the command in the repository directory: started from `$HOME`, a run can read `~/.config/gh/hosts.yml` before the text of an outside author. Other tools are refused unless `--allowed-tools` names them.
+
 ### Channel sources (`omc channel`)
 
 `omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
