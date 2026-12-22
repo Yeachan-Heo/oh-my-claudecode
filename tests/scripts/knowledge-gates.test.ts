@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,26 @@ afterAll(() => {
   for (const cwd of cwds) rmSync(cwd, { recursive: true, force: true });
 });
 
+/**
+ * The standalone template (installed without the plugin) runs from a directory where its lib is next to it, as the installer
+ * puts it; the work-context test stages it the same way.
+ */
+function standaloneTemplate(): string {
+  const root = mkdtempSync(join(tmpdir(), 'knowledge-gates-template-'));
+  cwds.push(root);
+  mkdirSync(join(root, 'lib'), { recursive: true });
+  cpSync(join(ROOT, 'templates', 'hooks', 'lib'), join(root, 'lib'), { recursive: true });
+  cpSync(join(ROOT, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+  copyFileSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), join(root, 'keyword-detector.mjs'));
+  return join(root, 'keyword-detector.mjs');
+}
+
+let template: string | undefined;
+const templateDetector = (): string => {
+  template ??= standaloneTemplate();
+  return template;
+};
+
 /** A git project for the hook: its state root is <project>/.omc, as in the other keyword detector tests. */
 function fixtureProject(): string {
   const cwd = mkdtempSync(join(tmpdir(), 'knowledge-gates-project-'));
@@ -28,10 +48,10 @@ function fixtureProject(): string {
   return cwd;
 }
 
-function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
+function runKeywordHook(detector: string, cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
   const home = mkdtempSync(join(tmpdir(), 'knowledge-gates-home-'));
   try {
-    const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+    const raw = execFileSync(process.execPath, [detector], {
       cwd,
       input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
       encoding: 'utf-8',
@@ -59,11 +79,18 @@ function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: Nod
   }
 }
 
-describe('keyword detector quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1)', () => {
+const detectors: Array<[string, () => string]> = [
+  ['scripts/keyword-detector.mjs', () => KEYWORD_DETECTOR],
+  ['templates/hooks/keyword-detector.mjs', templateDetector],
+];
+
+describe.each(detectors)('keyword detector quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1) in %s', (_name, detectorPath) => {
   const ON = { OMC_KNOWLEDGE_GATES: '1' };
+  const run = (cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string =>
+    runKeywordHook(detectorPath(), cwd, prompt, sessionId, env);
 
   it('adds the completion gate when a workflow starts on knowledge work, as exactly one block', () => {
-    const context = runKeywordHook(fixtureProject(), KNOWLEDGE_PROMPT, 'session-gate-exec', ON);
+    const context = run(fixtureProject(), KNOWLEDGE_PROMPT, 'session-gate-exec', ON);
 
     const start = context.indexOf(GATE_START);
     expect(start).toBeGreaterThanOrEqual(0);
@@ -71,7 +98,7 @@ describe('keyword detector quality gate for knowledge work (OMC_KNOWLEDGE_GATES=
   });
 
   it('adds the planning gate for ralplan on knowledge work', () => {
-    const context = runKeywordHook(
+    const context = run(
       fixtureProject(),
       'ralplan: przygotuj raport o rynku i strategię dla interesariuszy',
       'session-gate-plan',
@@ -87,40 +114,35 @@ describe('keyword detector quality gate for knowledge work (OMC_KNOWLEDGE_GATES=
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'dev');
 
-    expect(runKeywordHook(cwd, KNOWLEDGE_PROMPT, 'session-gate-dev', ON)).not.toContain(GATE_START);
+    expect(run(cwd, KNOWLEDGE_PROMPT, 'session-gate-dev', ON)).not.toContain(GATE_START);
   });
 
   it('gives no gate line for a knowledge prompt without a workflow keyword', () => {
-    expect(runKeywordHook(fixtureProject(), 'raport o rynku', 'session-gate-none', ON)).not.toContain(GATE_START);
+    expect(run(fixtureProject(), 'raport o rynku', 'session-gate-none', ON)).not.toContain(GATE_START);
   });
 
   it('gives no gate line without the switch', () => {
-    expect(runKeywordHook(fixtureProject(), KNOWLEDGE_PROMPT, 'session-gate-off')).not.toContain(GATE_START);
+    expect(run(fixtureProject(), KNOWLEDGE_PROMPT, 'session-gate-off')).not.toContain(GATE_START);
   });
 
   it('still answers the prompt when the stored state cannot be read', () => {
     const cwd = fixtureProject();
     mkdirSync(join(cwd, '.omc', 'state', 'work-context.json'), { recursive: true });
 
-    const context = runKeywordHook(cwd, KNOWLEDGE_PROMPT, 'session-gate-unreadable', ON);
+    const context = run(cwd, KNOWLEDGE_PROMPT, 'session-gate-unreadable', ON);
     expect(context).toContain(EXECUTION_GATE);
   });
 
   it('gives no gate line when the knowledge reading has low confidence', () => {
     // Two knowledge terms against one dev term: the lead is 1, which is low confidence.
-    const context = runKeywordHook(
-      fixtureProject(),
-      'autopilot: przygotuj raport o strategii, popraw błąd',
-      'session-gate-low',
-      ON,
-    );
+    const context = run(fixtureProject(), 'autopilot: przygotuj raport o strategii, popraw błąd', 'session-gate-low', ON);
 
     expect(context).not.toContain(GATE_START);
   });
 
   it('gives the gate of the first resolved workflow in priority order', () => {
     // autopilot sorts before ralplan, so its completion criterion is the one given.
-    const context = runKeywordHook(
+    const context = run(
       fixtureProject(),
       'ralplan autopilot: przygotuj raport o rynku i strategię dla interesariuszy',
       'session-gate-order',
@@ -132,7 +154,7 @@ describe('keyword detector quality gate for knowledge work (OMC_KNOWLEDGE_GATES=
   });
 
   it('gives no gate line for a review workflow, which the detector never passes to the gate', () => {
-    const context = runKeywordHook(
+    const context = run(
       fixtureProject(),
       'code review: przygotuj raport o strategii dla interesariuszy',
       'session-gate-review',
