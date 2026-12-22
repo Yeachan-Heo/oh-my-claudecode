@@ -1058,11 +1058,10 @@ export async function searchMemoryWiki(
   try {
     store = await openMemoryIndex(root);
   } catch (error) {
-    if (error instanceof FtsUnavailableError) {
-      warnOnce('unavailable', `[omc] memory index unavailable, using keyword search: ${error.message}`);
-      return null;
-    }
-    throw error;
+    // Any failure to open or build the index falls back to keyword search; the reason is logged once.
+    const missing = error instanceof FtsUnavailableError;
+    warnOnce(missing ? 'unavailable' : 'index-open', `[omc] memory index unavailable, using keyword search: ${errorText(error)}`);
+    return null;
   }
   try {
     const queryTokens = tokensOf(queryText);

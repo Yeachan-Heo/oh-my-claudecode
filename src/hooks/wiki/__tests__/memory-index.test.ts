@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import Database from 'better-sqlite3';
 import {
   wikiAddIndexTool,
@@ -21,7 +21,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, searchMemoryWiki } from '../memory-index.js';
+import { collectMemoryDocs, memoryIndexPath, searchMemoryWiki } from '../memory-index.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 
 const ENV_KEYS = [
@@ -1023,5 +1023,18 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     expect(notes?.[0]).toMatch(/^note:/);
     expect(pages).toEqual(['Deploy guide']);
     expect(warn.mock.calls.some(call => String(call[0]).includes('project memory note 1 has no text'))).toBe(true);
+  });
+
+  it('falls back to keyword search when the index directory cannot be created', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await wikiAddTool.handler({ title: 'Rollout', content: 'Gradual rollout.', workingDirectory: root });
+    const indexDir = dirname(memoryIndexPath(root));
+    mkdirSync(dirname(indexDir), { recursive: true });
+    writeFileSync(indexDir, 'a file where the index directory belongs');
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(titles(result.content[0].text)).toEqual(['Rollout']);
+    expect(warn.mock.calls.some(call => String(call[0]).includes('memory index unavailable'))).toBe(true);
   });
 });
