@@ -8,6 +8,8 @@
 const SPECIFIC_SECRET_PATTERNS = [
   [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
+  // Stripe-style secret and restricted keys: the prefix, then 16 or more letters and digits.
+  [/\b(sk_live_|sk_test_|rk_live_)[A-Za-z0-9]{16,}/g, '$1[REDACTED]'],
   [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g, '$1[REDACTED]'],
   [/\b(AIza)[0-9A-Za-z_-]{30,}/g, '$1[REDACTED]'],
   // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.

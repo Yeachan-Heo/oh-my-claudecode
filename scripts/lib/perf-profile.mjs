@@ -640,19 +640,24 @@ export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {})
 }
 
 const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const SEPARATOR_TEXT = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const DISPLAY_TEXT_CAP = 200;
 
 /**
  * Masks credential-shaped values in a heap snapshot string with the patterns of
- * scripts/provider/lib/redact.cjs. The match runs on the text without control,
- * zero-width and bidi characters, so one of them in front of a token or inside it
- * cannot split the token. Text without a credential shape is returned unchanged.
+ * scripts/provider/lib/redact.cjs. Two variants are matched in order: first with
+ * control characters and U+2028/U+2029 turned into spaces (and invisible characters
+ * removed), so a token that ends at a separator still ends at a word boundary; then
+ * with all of them removed, so one inside a token cannot split it. The first variant
+ * that holds a credential is used. Text without a credential shape is returned unchanged.
  */
 function maskHeapText(value) {
   const raw = String(value);
-  const plain = raw.replace(UNSAFE_TEXT, '');
-  const masked = maskSpecific(plain);
-  return masked === plain ? raw : masked;
+  for (const plain of [raw.replace(SEPARATOR_TEXT, ' ').replace(UNSAFE_TEXT, ''), raw.replace(UNSAFE_TEXT, '')]) {
+    const masked = maskSpecific(plain);
+    if (masked !== plain) return masked;
+  }
+  return raw;
 }
 
 /**

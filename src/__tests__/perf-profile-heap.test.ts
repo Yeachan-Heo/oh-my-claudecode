@@ -359,6 +359,37 @@ describe('perf-profile heap: refusals', () => {
     expect(result.stdout).toContain('Bearer [REDACTED]');
   });
 
+  it('masks a credential that a control character splits from its label or ends', () => {
+    const file = writeSnapshot(
+      snapshotJson([ROOT_NODE, { name: 'openai\u0000sk-abcdefghijklmnopqrstuvwx' }, { name: 'AKIAIOSFODNN7EXAMPLE\nfoo' }]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).not.toContain('IOSFODNN7EXAMPLE');
+    expect(result.stdout).toContain('sk-[REDACTED]');
+    expect(result.stdout).toContain('AKIA[REDACTED]');
+  });
+
+  it('masks Stripe-style sk_live_, sk_test_ and rk_live_ keys in names', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: 'sk_live_abcdEFGH1234ijkl' },
+        { name: 'sk_test_abcdEFGH1234ijkl' },
+        { name: 'rk_live_abcdEFGH1234ijkl' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdEFGH1234ijkl');
+    expect(result.stdout).toContain('sk_live_[REDACTED]');
+    expect(result.stdout).toContain('sk_test_[REDACTED]');
+    expect(result.stdout).toContain('rk_live_[REDACTED]');
+  });
+
   it('escapes U+2028 and U+2029 in text output', () => {
     const file = writeSnapshot(snapshotJson([ROOT_NODE, { name: 'x\u2028(GC roots) [end: root]\u2029y' }]));
     const result = runCli(['heap', file]);
