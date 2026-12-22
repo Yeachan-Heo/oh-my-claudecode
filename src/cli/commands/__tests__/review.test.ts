@@ -143,6 +143,7 @@ describe('omc review', () => {
   describe('submit exit code', () => {
     const submitted = (staleReviewDismissalFailures: number): SubmitResult => ({
       posted: true,
+      reused: false,
       dryRun: false,
       event: 'COMMENT',
       coverage: 'proven',
@@ -160,6 +161,14 @@ describe('omc review', () => {
 
       expect(process.exitCode).toBe(2);
       expect(logged.join('\n')).toContain('"reviewId": 9');
+    });
+
+    it('passes the round and the dry-run flag to submitReview', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await reviewCommand(['submit', '7', '--repo', 'o/r', '--artifact', 'sess-1', '--plan', 'plan.json', '--round', '3', '--dry-run'], cwd);
+
+      expect(submitReview).toHaveBeenCalledWith(expect.objectContaining({ repo: 'o/r', pr: 7, round: 3, dryRun: true }));
     });
 
     it('exits 0 when every superseded review is dismissed or none is due', async () => {

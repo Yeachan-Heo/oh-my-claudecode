@@ -40,7 +40,8 @@ Usage:
   omc review submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run]
                                                   Publish the saved review with the ledger marker and dismiss your
                                                   superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
-                                                  the plan must be for the pull request head with no uncovered file
+                                                  the plan must be for the pull request head and cover every file of it.
+                                                  --round defaults to one above your highest round on the pull request
 
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
 Exit code: 0 on success, 1 when the review or the report cannot be used, 2 when submit posted the review but a superseded
@@ -121,7 +122,7 @@ function submitCommand(args: string[], cwd: string): void {
   let repo: string | undefined;
   let artifact: string | undefined;
   let plan: string | undefined;
-  let round = 1;
+  let round: number | undefined;
   let dryRun = false;
   for (let index = 0; index < rest.length; index++) {
     const arg = rest[index];
