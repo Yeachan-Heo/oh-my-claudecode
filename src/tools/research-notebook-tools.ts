@@ -41,6 +41,11 @@ const DEFAULT_MIN_SUCCESSFUL_RUNS = 1;
 const DEFAULT_TIMEOUT_SECONDS = 60;
 // The result of research_exec is capped at this many bytes, the frame of the untrusted text included.
 const EXEC_RESULT_MAX_BYTES = 16 * 1024;
+// Budgets of the sections inside that result. The error keeps its name and message at the head, stderr has its own
+// section, and stdout gets what the other sections leave.
+const EXEC_ERROR_MAX_BYTES = 8 * 1024;
+const EXEC_STDERR_MAX_BYTES = 4 * 1024;
+const EXEC_SECTION_RESERVE_BYTES = 64;
 const FRAME_META = { tool: 'research_exec', source: 'python' };
 
 const researchStartSchema = {
@@ -120,15 +125,27 @@ async function runStart(input: StartInput): Promise<ToolResult> {
 }
 
 function execResult(reply: RunnerReply): ToolResult {
-  const frameOverhead = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf-8');
-  const parts: string[] = [];
-  if (reply.stdout.length > 0) parts.push(reply.stdout);
-  if (reply.error !== null) {
-    parts.push(`${reply.error.name}: ${reply.error.message}`);
-    if (reply.error.traceback.length > 0) parts.push(reply.error.traceback);
-  }
-  const body = parts.length > 0 ? parts.join('\n') : '(no output)';
-  const framed = frameUntrusted(capToolText(body, EXEC_RESULT_MAX_BYTES - frameOverhead), FRAME_META);
+  const bytes = (value: string): number => Buffer.byteLength(value, 'utf-8');
+  const budget = EXEC_RESULT_MAX_BYTES - bytes(frameUntrusted('', FRAME_META));
+  const errorBody =
+    reply.error === null
+      ? ''
+      : [`${reply.error.name}: ${reply.error.message}`, reply.error.traceback].filter((part) => part.length > 0).join('\n');
+  const error =
+    errorBody.length > 0 ? capToolText(errorBody, Math.min(EXEC_ERROR_MAX_BYTES, budget - EXEC_SECTION_RESERVE_BYTES)) : '';
+  const stderr =
+    reply.stderr.length > 0
+      ? `--- stderr ---\n${capToolText(
+          reply.stderr,
+          Math.min(EXEC_STDERR_MAX_BYTES, budget - bytes(error) - EXEC_SECTION_RESERVE_BYTES),
+        )}`
+      : '';
+  const stdout =
+    reply.stdout.length > 0
+      ? capToolText(reply.stdout, budget - bytes(error) - bytes(stderr) - EXEC_SECTION_RESERVE_BYTES)
+      : '';
+  const sections = [stdout, stderr, error].filter((section) => section.length > 0);
+  const framed = frameUntrusted(sections.length > 0 ? sections.join('\n') : '(no output)', FRAME_META);
   return reply.success ? text(framed) : { content: [{ type: 'text', text: framed }], isError: true };
 }
 

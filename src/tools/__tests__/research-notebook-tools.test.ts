@@ -191,6 +191,17 @@ describe('research_exec', () => {
     expect(text.indexOf('from-shell')).toBeLessThan(text.indexOf('after'));
   });
 
+  it('keeps the error of a run with long stdout, and shows stderr in its own section', async () => {
+    await start('run-1');
+    const result = await exec(
+      "import sys\nfor i in range(5000):\n    print(i)\nprint('warn', file=sys.stderr)\nraise ValueError('bad-boom')",
+    );
+    expect(result.isError).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain('ValueError: bad-boom');
+    expect(text).toContain('--- stderr ---\nwarn');
+  });
+
   it('keeps the namespace and the protocol when the code calls exit() or quit()', async () => {
     await start('run-1');
     await exec('value = 7');
