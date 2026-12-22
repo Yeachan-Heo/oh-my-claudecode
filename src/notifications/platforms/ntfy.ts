@@ -215,11 +215,13 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? delay;
   const idleMs = options.idleMs ?? NTFY_IDLE_LIMIT_MS;
-  const state: { lastId?: string } = {};
+  // Until a message has been seen, a reconnect asks for the messages from the start of this run on, so a gap before
+  // the first message loses nothing. Messages from before the start are not replayed.
+  const state: { lastId?: string; startedAt: number } = { startedAt: Math.floor(Date.now() / 1000) };
   let failures = 0;
   while (!signal.aborted) {
     // A reconnect asks for the messages after the last one seen, so a gap in the stream loses nothing.
-    const since = state.lastId === undefined ? "" : `?since=${encodeURIComponent(state.lastId)}`;
+    const since = state.lastId === undefined ? `?since=${state.startedAt}` : `?since=${encodeURIComponent(state.lastId)}`;
     const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json${since}`;
     let response: Response;
     try {
