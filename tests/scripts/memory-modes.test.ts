@@ -179,6 +179,7 @@ describe('autonomous memory mode', () => {
   it.skipIf(process.platform === 'win32')('gives the rebuild the role of the chosen mode and names the mode in the summary', async () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-auto-mode-'));
     const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.OMC_STATE_DIR = join(root, 'state');
     try {
       const project = join(root, 'project');
@@ -187,6 +188,8 @@ describe('autonomous memory mode', () => {
       const projectDir = realpathSync(project);
       // An idle session of the project (two days old), in the transcript folder Claude Code uses for it.
       const claudeDir = join(root, 'claude');
+      // projectTranscriptDir reads this variable in the test process; the global setup clears it.
+      process.env.CLAUDE_CONFIG_DIR = claudeDir;
       const transcripts = join(claudeDir, 'projects', projectDir.replace(/[^A-Za-z0-9]/g, '-'));
       mkdirSync(transcripts, { recursive: true });
       const transcript = join(transcripts, 'session-1.jsonl');
@@ -209,12 +212,15 @@ describe('autonomous memory mode', () => {
       });
 
       expect(report).toMatchObject({ status: 'ok', extracted: 1, summary: true });
-      expect(readFileSync(log, 'utf8')).toContain('Write observations and summaries in Polish.');
+      // Each call (extraction, then summary) passes the role once, so the phrase is logged twice; a phase without it fails here.
+      expect(readFileSync(log, 'utf8').split('Write observations and summaries in Polish.').length - 1).toBe(2);
       const summary = join(autoMemoryDir(await resolveOmcStateRoot(project), projectMemoryRootOf(project)), 'memory_summary.md');
       expect(readFileSync(summary, 'utf8').split('\n')[0]).toBe('Mode: code--pl');
     } finally {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
       rmSync(root, { recursive: true, force: true });
     }
   });
