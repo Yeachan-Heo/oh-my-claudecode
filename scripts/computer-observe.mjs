@@ -71,7 +71,8 @@ function shrinkRow(line, allowed) {
 
 /**
  * Cuts a text to the budget in bytes. The lines from the start are kept while they fit, then the focused rows that are not yet
- * kept, with one line that says how many lines were cut. Returns the text unchanged when it fits.
+ * kept, with one line that says how many lines were cut. Returns the text unchanged when it fits, and an empty text when the
+ * marker that says lines were cut does not fit: a cut marker would misreport the omission.
  */
 export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   if (bytes(text) <= budget) return text;
@@ -94,7 +95,10 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   const tail = focused.filter(index => index >= end);
   const omitted = lines.length - end - tail.length;
   const out = lines.slice(0, end);
-  if (omitted > 0) out.push(marker(omitted));
+  if (omitted > 0) {
+    if (bytes(marker(omitted)) > budget) return '';
+    out.push(marker(omitted));
+  }
   const rows = tail.map(index => lines[index]);
   // When the marker and the focused rows alone are over the budget, the quoted values of those rows are shortened, each row to its
   // share of the room, so the cut at the end of the text rarely takes the word `focused` at the end of a row.
