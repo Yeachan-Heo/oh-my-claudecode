@@ -280,6 +280,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'design-lineage', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual design revision chain; writes only under the state root.' }),
   entry({ name: 'hud', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'issues', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual open-issue register; writes only under the state root.' }),
+  entry({ name: 'memory-palace', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Writes the memory as one local HTML page behind OMC_MEMORY_PALACE; the reply is the path only.' }),
   entry({ name: 'memory-review', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual review of the capture inbox; stores nothing until the user accepts a candidate.' }),
   entry({ name: 'self-improve', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in learning utility.' }),
   entry({ name: 'task-list', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in via OMC_TASK_LIST=1; with the switch off it only names the host task tools.' }),

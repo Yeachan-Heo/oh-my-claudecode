@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (124 Total)](#skills-124-total)
+- [Skills (118 Total)](#skills-118-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -937,6 +937,14 @@ omc memory utility [--json]
 
 Lists the memory utility conclusions (`OMC_MEMORY_UTILITY=1`): per item or set, the label, utility, confidence, evidence tier, support, and whether it is `attenuated` or needs `review`. It prints ids and numbers only, never memory text.
 
+### `omc memory palace`
+
+```bash
+omc memory palace [--out <file>] [--people]
+```
+
+Writes the memory as one local HTML page (`OMC_MEMORY_PALACE=1`): wiki pages and claims, project memory, the notepad, the inbox candidates (with `OMC_MEMORY_CAPTURE=1`), open conflicts, utility conclusions and the last 500 git commits with their last 50 patches. The default file is `.omc/memory/palace/palace-<date>.html`, mode `0600`, in a `0700` directory. The page has no external references and a Content-Security-Policy that allows only its own inline script and style. `--people` adds git author names and files changed together; e-mail addresses are never read. The command prints the path and counts only, never memory text.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -1348,7 +1356,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (124 Total)
+## Skills (118 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1424,6 +1432,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `learn-codebase`          | Prime a repository by reading every text source file in full, in pages of 500 lines, resumable after compaction | `/oh-my-claudecode:learn-codebase`          |
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
+| `memory-palace`           | Write the memory palace HTML page and report its path (behind `OMC_MEMORY_PALACE=1`) | `/oh-my-claudecode:memory-palace`        |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
 | `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |

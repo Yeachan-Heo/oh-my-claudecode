@@ -85,6 +85,7 @@
     "./skills/maintain-verification-skill/",
     "./skills/map/",
     "./skills/mem-search/",
+    "./skills/memory-palace/",
     "./skills/memory-review/",
     "./skills/minimal-code-discipline/",
     "./skills/minimal-prose-discipline/",
