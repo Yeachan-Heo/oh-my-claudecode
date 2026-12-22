@@ -55,7 +55,8 @@ function scriptedGh(script: Script) {
       // The API's since: only comments updated at or after the cursor.
       const from = decodeURIComponent(/since=([^&]+)/.exec(joined)?.[1] ?? '');
       const rows = script.comments.filter((row) => (row as { updated_at: string }).updated_at >= from);
-      const page = Number(/page=(\d+)/.exec(joined)?.[1] ?? 1);
+      // Anchored on ? or &: a bare `page=` also matches inside `per_page=100`, which read every page as page 100.
+      const page = Number(/[?&]page=(\d+)/.exec(joined)?.[1] ?? 1);
       return { code: 0, stdout: JSON.stringify(rows.slice((page - 1) * 100, page * 100)), stderr: '' };
     }
     if (/\/pulls\/\d+\/reviews/.test(joined)) return { code: 0, stdout: JSON.stringify(script.reviews ?? []), stderr: '' };
