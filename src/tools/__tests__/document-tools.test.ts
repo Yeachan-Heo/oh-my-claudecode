@@ -189,6 +189,7 @@ describe('document_read on docx files', () => {
       const result = await readTool(path, { offset });
       expect(result.isError).toBe(false);
       seen.push(...[...result.text.matchAll(/\| (row-\d+) \|/g)].map((match) => match[1]));
+      if (result.text.includes('| row-')) expect(result.text).toContain('| name | note |\n| --- | --- |');
       const next = /next_offset: (\d+)/.exec(result.text);
       if (next === null) break;
       offset = Number(next[1]);
@@ -204,6 +205,20 @@ describe('document_read on docx files', () => {
     const result = await readTool(path);
     expect(result.isError).toBe(true);
     expect(result.text).toContain('word/document.xml');
+  });
+
+  it('cuts a unit larger than a page, and the unit after it starts the next page', async () => {
+    const path = writeFile(
+      'huge-paragraph.docx',
+      buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara('x'.repeat(45 * 1024)) + docxPara('Short paragraph')) }]),
+    );
+    const first = await readTool(path);
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('[unit cut at');
+    expect(Buffer.byteLength(first.text)).toBeLessThan(40 * 1024);
+    expect(first.text).toContain('next_offset: 1');
+    const second = await readTool(path, { offset: 1 });
+    expect(second.text).toContain('Short paragraph');
   });
 
   it('cuts a page at 40 KB and gives the offset of the next unit', async () => {
@@ -586,6 +601,84 @@ describe('document_read on OpenDocument files', () => {
     expect(result.text).not.toContain('Deleted clause');
   });
 
+  it('reads the text of an odt body that follows automatic styles with a number format', async () => {
+    const content = `${XML_HEAD}<office:document-content ${ODF_NS}>`
+      + '<office:automatic-styles><number:date-style style:name="N1"><number:text>Styl</number:text></number:date-style></office:automatic-styles>'
+      + '<office:body><office:text><text:p>Kept text</text:p></office:text></office:body></office:document-content>';
+    const path = writeFile('styled.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Kept text');
+    expect(result.text).not.toContain('Styl');
+  });
+
+  it('leaves the comments of a paragraph out of its text', async () => {
+    const content = odfContent(
+      '<office:text><text:p>Akapit <office:annotation><dc:creator>Autor</dc:creator><dc:date>2026-12-22</dc:date><text:p>Komentarz</text:p></office:annotation>tekst zdania</text:p></office:text>',
+    );
+    const path = writeFile('comment.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Akapit tekst zdania');
+    expect(result.text).not.toContain('Komentarz');
+  });
+
+  it('leaves the comments of a cell out of its value', async () => {
+    const content = odfContent(
+      '<office:spreadsheet><table:table table:name="K"><table:table-row><table:table-cell><text:p>Wartosc</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1200"><text:p>1200<office:annotation><text:p>uwaga autora</text:p></office:annotation></text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
+    );
+    const path = writeFile('comment.ods', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 1200 |');
+    expect(result.text).not.toContain('uwaga');
+  });
+
+  it('pages a long odt table by row, so that the last row is reachable with an offset', async () => {
+    const cells = (name: string, note: string): string =>
+      `<table:table-row><table:table-cell><text:p>${name}</text:p></table:table-cell><table:table-cell><text:p>${note}</text:p></table:table-cell></table:table-row>`;
+    const names = Array.from({ length: 300 }, (_, index) => `row-${index + 1}`);
+    const body = names.map((name) => cells(name, 'x'.repeat(400))).join('');
+    const content = odfContent(`<office:text><table:table table:name="T">${cells('name', 'note')}${body}</table:table></office:text>`);
+    const path = writeFile('long-table.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const seen: string[] = [];
+    let offset = 0;
+    for (let page = 0; page < 400; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      seen.push(...[...result.text.matchAll(/\| (row-\d+) \|/g)].map((match) => match[1]));
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(seen).toEqual(names);
+  });
+
+  it('writes a row wider than 1024 columns as a list, so that the rows after it stay reachable', async () => {
+    const wide = '<table:table-row><table:table-cell><text:p>row-3</text:p></table:table-cell><table:table-cell table:number-columns-repeated="6999"/><table:table-cell><text:p>far</text:p></table:table-cell></table:table-row>';
+    const content = odfContent(
+      '<office:spreadsheet><table:table table:name="T"><table:table-row><table:table-cell><text:p>name</text:p></table:table-cell><table:table-cell><text:p>value</text:p></table:table-cell></table:table-row>'
+        + '<table:table-row><table:table-cell><text:p>row-2</text:p></table:table-cell></table:table-row>'
+        + wide
+        + '<table:table-row><table:table-cell><text:p>row-4</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
+    );
+    const path = writeFile('wide-row.ods', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path, { offset: 2 });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('- column 7001: far');
+    expect(result.text).toContain('| row-4 |');
+  });
+
+  it('counts the cells of an ods sheet as its rows times its widest row', async () => {
+    const wide = '<table:table-row><table:table-cell table:number-columns-repeated="7000"><text:p>x</text:p></table:table-cell></table:table-row>';
+    const tall = '<table:table-row table:number-rows-repeated="150000"><table:table-cell><text:p>y</text:p></table:table-cell></table:table-row>';
+    const content = odfContent(`<office:spreadsheet><table:table table:name="T">${wide}${tall}</table:table></office:spreadsheet>`);
+    const path = writeFile('tall.ods', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('cells');
+  });
+
   it('refuses an odt table with more cells than the document limit, instead of building it', async () => {
     const content = odfContent(
       '<office:text><table:table table:name="T"><table:table-row table:number-rows-repeated="2000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text>',
@@ -615,7 +708,8 @@ describe('document_read on OpenDocument files', () => {
     expect(result.isError).toBe(false);
     expect(result.text).toContain('## Slide 1');
     expect(result.text).toContain('Slajd tekst');
-    expect(result.text).toContain('Notes:\nNotatka');
+    expect(result.text).toContain('## Slide 1\n\nSlajd tekst\n\nNotes:\nNotatka');
+    expect(result.text.split('Notatka')).toHaveLength(2);
   });
 
   it('refuses an odt package that has no content.xml', async () => {
@@ -644,6 +738,56 @@ describe('document_read on epub files', () => {
     expect(result.text).toContain('First chapter text');
     expect(result.text).toContain('Second chapter text');
     expect(result.text.indexOf('Second chapter text')).toBeLessThan(result.text.indexOf('First chapter text'));
+  });
+
+  /** An epub of one chapter, whose body is `chapter`. */
+  function epubOf(name: string, chapter: string): string {
+    const container = `${XML_HEAD}<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `${XML_HEAD}<package ${OPF_NS} version="3.0"><manifest><item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch"/></spine></package>`;
+    return writeFile(
+      name,
+      buildZip([
+        { name: 'META-INF/container.xml', data: container },
+        { name: 'OEBPS/content.opf', data: opf },
+        { name: 'OEBPS/ch.xhtml', data: chapter },
+      ]),
+    );
+  }
+
+  it('keeps the headings, the paragraphs and the cells of main, figure and a table with tbody', async () => {
+    const chapter = xhtml(
+      '<main><h1>Titel</h1><p>Pierwszy</p><p>Drugi</p></main><figure><img src="x.png" alt=""/><figcaption>Podpis</figcaption></figure>'
+        + '<table><thead><tr><th>Nazwa</th><th>Wiek</th></tr></thead><tbody><tr><td>Anna</td><td>4</td></tr></tbody></table>',
+    );
+    const result = await readTool(epubOf('layout.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('# Titel');
+    expect(result.text).toContain('Pierwszy\n\nDrugi');
+    expect(result.text).toContain('Podpis');
+    expect(result.text).toContain('| Nazwa | Wiek |\n| --- | --- |\n| Anna | 4 |');
+  });
+
+  it('keeps the line break of a body and the white space of a preformatted block', async () => {
+    const result = await readTool(epubOf('code.epub', xhtml('pierwsza<br/>druga<pre>def f():\n    return 1</pre>')));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('pierwsza\ndruga');
+    expect(result.text).toContain('def f():\n    return 1');
+  });
+
+  it('splits a long block into units, so that every part of it has an offset', async () => {
+    const path = epubOf('long.epub', xhtml(`<p>${'word '.repeat(12000)}END</p>`));
+    let text = '';
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      text += result.text;
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(text).toContain('END');
+    expect(text).not.toContain('[unit cut');
   });
 });
 
@@ -703,6 +847,7 @@ describe('document_read pages xlsx and docx units', () => {
     expect(second.isError).toBe(false);
     expect(second.text).toContain('| row-51 |');
     expect(second.text).not.toContain('| row-50 |');
+    expect(second.text).toContain('| row-1 |\n| --- |\n| row-51 |');
   });
 });
 
