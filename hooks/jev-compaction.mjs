@@ -8807,7 +8807,6 @@ async function checkpointRun($, e, cfg, record, decision) {
     return decision;
   };
   if (!CHECKPOINT_TRIGGERS.includes(e.trigger) || e.agentId !== undefined) return fail('trigger');
-  if (typeof $.model?.complete !== 'function') return fail('no_model_api');
   if (session.checkpointTurn !== undefined && session.turnCount - session.checkpointTurn < MIN_TURNS_BETWEEN) return fail('too_soon');
   // The protected rows of the owner tail are not part of any cut: the checkpoint leaves the tail as the summary would not.
   if (record.owner_tail_applied === true) return fail('owner_tail');
