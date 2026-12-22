@@ -80,6 +80,10 @@ const WEIGHT_ONE_RANGES: Array<[number, number]> = [
 ];
 const CLAUDE_TIMEOUT_MS = 300_000;
 const OWN_POSTS_LIMIT = 500;
+// An isolated answer is cut to this many posts, so a guest cannot make the owner's account post without end.
+const ISOLATED_ANSWER_MAX_PARTS = 3;
+// Isolated runs for guests, all authors together, per day.
+const GUEST_RUNS_PER_DAY = 10;
 // Flags of an isolated run, the set the repo's isolated call uses (scripts/provider/lib/claude-child.cjs): no built-in
 // tools (--allowedTools would only skip the permission prompt and leave the owner's settings in place), no MCP servers,
 // no settings, no slash commands, no session written to disk.
@@ -162,7 +166,9 @@ function quotesOthers(tweet: XTweet, included: Map<string, XTweet>, state: XPoll
   return (tweet.referenced_tweets ?? []).some((reference) => {
     if (state.ownPosts.includes(reference.id)) return false;
     const found = included.get(reference.id);
-    return found === undefined || !options.allowFrom.includes(found.author_id);
+    // A bot post that the owner's runs did not post is a guest's answer, even when the bot account is on allowFrom.
+    if (found === undefined || found.author_id === options.botUserId) return true;
+    return !options.allowFrom.includes(found.author_id);
   });
 }
 
@@ -298,7 +304,7 @@ async function runAgent(
  * The answer in parts of at most 280 weighted characters, each part a reply to the part before it. Returns the ids of
  * the posted parts, so the caller can recognise its own answers later.
  */
-async function postAnswer(options: XPollOptions, inReplyTo: string, answer: string): Promise<string[]> {
+async function postAnswer(options: XPollOptions, inReplyTo: string, answer: string, maxParts: number): Promise<string[]> {
   const parts: string[] = [];
   let current = "";
   let weight = 0;
@@ -315,7 +321,7 @@ async function postAnswer(options: XPollOptions, inReplyTo: string, answer: stri
 
   const ids: string[] = [];
   let parent = inReplyTo;
-  for (const part of parts) {
+  for (const part of parts.slice(0, maxParts)) {
     const body = (await xRequest(options, "/2/tweets", {
       method: "POST",
       body: JSON.stringify({ text: part, reply: { in_reply_to_tweet_id: parent } }),
@@ -335,10 +341,16 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
   const tweets: XTweet[] = [];
   const included = new Map<string, XTweet>();
   let token: string | undefined;
-  // Every page of new mentions is read before any is answered. X lists the newest first, so stopping after one page
-  // would move sinceId past the older mentions on the pages not read. Each page counts against the daily limit.
+  // The first poll reads one page: it only sets the baseline from it. Later polls read every page before any is answered,
+  // because X lists the newest first and stopping early would move sinceId past the older mentions. Each page counts
+  // against the daily limit; when the limit runs out between pages, the pages read are answered and the rest is logged.
+  let pages = 0;
   do {
-    if (state.reads >= options.dailyReadLimit) return;
+    if (state.reads >= options.dailyReadLimit) {
+      if (pages === 0) return;
+      options.log("[x-poll] daily read limit reached, mentions on the pages not read are not answered");
+      break;
+    }
     // Counted before the request: X charges every read, a failed one included.
     state.reads++;
     writeState(options.stateFile, state);
@@ -351,9 +363,10 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     if (token !== undefined) params.set("pagination_token", token);
     const page = (await xRequest(options, `/2/users/${options.botUserId}/mentions?${params}`, { method: "GET" })) as XFeed;
     tweets.push(...(page.data ?? []));
+    pages++;
     for (const tweet of page.includes?.tweets ?? []) included.set(tweet.id, tweet);
     token = page.meta?.next_token;
-  } while (token !== undefined);
+  } while (token !== undefined && state.baselined);
 
   // The first poll only sets the baseline: mentions written before it run no agent. Also when it finds nothing.
   if (!state.baselined) {
@@ -365,9 +378,13 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
 
   for (const tweet of [...tweets].reverse()) {
     state.sinceId = newerId(state.sinceId, tweet.id);
+    // The bot's own posts are answers, not mentions: nothing answers them.
+    if (tweet.author_id === options.botUserId) continue;
     const owner = options.allowFrom.includes(tweet.author_id);
     if (!owner) {
       if (!options.guests.enabled) continue;
+      const guestRunsToday = Object.values(state.guestRuns).reduce((sum, count) => sum + count, 0);
+      if (guestRunsToday >= GUEST_RUNS_PER_DAY) continue;
       const runs = state.guestRuns[tweet.author_id] ?? 0;
       if (runs >= options.guests.perAuthorPerDay) continue;
       state.guestRuns[tweet.author_id] = runs + 1;
@@ -379,7 +396,7 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     const answer = await runAgent(options, state, tweet.author_id, contextOf(tweet, included), restricted);
     writeState(options.stateFile, state);
     if (answer === "") continue;
-    const posted = await postAnswer(options, tweet.id, answer);
+    const posted = await postAnswer(options, tweet.id, answer, restricted ? ISOLATED_ANSWER_MAX_PARTS : Number.POSITIVE_INFINITY);
     if (!restricted) {
       state.ownPosts = [...state.ownPosts, ...posted].slice(-OWN_POSTS_LIMIT);
       writeState(options.stateFile, state);
