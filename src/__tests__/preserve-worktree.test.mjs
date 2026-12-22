@@ -6,7 +6,7 @@ import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { preserveDirtyWorktree, prunePreserved } from '../../scripts/lib/preserve-worktree.mjs';
+import { preserveDirtyWorktree, prunePreserved, unquoteGitPath } from '../../scripts/lib/preserve-worktree.mjs';
 
 const created = [];
 afterAll(() => {
@@ -140,6 +140,43 @@ describe('preserveDirtyWorktree', () => {
     expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
   });
 
+  // Windows cannot store the quote, newline or tab in a file name.
+  (process.platform === 'win32' ? it.skip : it)(
+    'copies untracked files whose names git quotes in clean output, and completes the snapshot',
+    () => {
+      const repo = makeRepo();
+      writeFileSync(join(repo, 'plain.txt'), 'keep me\n');
+      const quoted = ['a"b.txt', 'nl\nname.txt', 'tab\tname.txt', 'zażółć.txt'];
+      for (const name of quoted) writeFileSync(join(repo, name), `${name}\n`);
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd'] });
+
+      expect(result.dirty).toBe(true);
+      expect(result.snapshotComplete).toBe(true);
+      expect(readFileSync(join(result.path, 'untracked', 'plain.txt'), 'utf8')).toBe('keep me\n');
+      for (const name of quoted) {
+        expect(readFileSync(join(result.path, 'untracked', name), 'utf8')).toBe(`${name}\n`);
+      }
+    },
+  );
+
+  // Linux only: other systems refuse a file name that is not valid UTF-8.
+  (process.platform === 'linux' ? it : it.skip)(
+    'fails closed when a git-quoted name is not valid UTF-8, even if a file with the decoded name exists',
+    () => {
+      const repo = makeRepo();
+      const latin1Name = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74]); // caf\351.txt
+      writeFileSync(Buffer.concat([Buffer.from(`${repo}/`), latin1Name]), 'latin1 name\n');
+      writeFileSync(join(repo, 'caf\uFFFD.txt'), 'other file\n');
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd'] });
+
+      expect(result.dirty).toBe(true);
+      expect(result.snapshotComplete).toBe(false);
+      expect(result.incompleteReasons).toEqual(['failed']);
+    },
+  );
+
   it('treats a tree with only ignored files as dirty when a clean would remove them', () => {
     const repo = makeRepo();
     writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
@@ -202,6 +239,21 @@ describe('preserveDirtyWorktree', () => {
 
     expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
     expect(result.snapshotComplete).toBe(true);
+  });
+});
+
+describe('unquoteGitPath', () => {
+  it('decodes the C-style escapes git writes into the exact bytes of the name', () => {
+    expect(unquoteGitPath('plain.txt')).toBe('plain.txt');
+    expect(unquoteGitPath('"a\\"b.txt"')).toBe('a"b.txt');
+    expect(unquoteGitPath('"nl\\nname.txt"')).toBe('nl\nname.txt');
+    expect(unquoteGitPath('"caf\\303\\251.txt"')).toBe('café.txt');
+  });
+
+  it('throws on input that git does not write, so the snapshot fails closed', () => {
+    for (const text of ['"abc', '"a\\', '"a\\1"', '"a\\777"', '"ab"c', '"a\\q"', '"\\351"']) {
+      expect(() => unquoteGitPath(text)).toThrow();
+    }
   });
 });
 
