@@ -132,8 +132,8 @@ export function probe(argv, env = process.env) {
   const args = parseArgs(argv);
   const now = args.now ?? Date.now();
   const defaultLogDir = join(homedir(), '.omc', 'state', 'jev');
-  const stateDir = args.stateDir ?? env.OMC_JEV_BREAKER_DIR ?? join(defaultLogDir, 'breaker');
-  const logDir = args.logDir ?? env.OMC_JEV_LOG_DIR ?? defaultLogDir;
+  const stateDir = args.stateDir || env.OMC_JEV_BREAKER_DIR || join(defaultLogDir, 'breaker');
+  const logDir = args.logDir || env.OMC_JEV_LOG_DIR || defaultLogDir;
   const alarmFile = args.alarmFile ?? join(stateDir, 'account-alarm.txt');
 
   const breakers = readBreakers(stateDir); // a throw is a read error (exit 2)

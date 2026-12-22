@@ -180,6 +180,9 @@ export function walkParts(parts: Part[], fn: (part: Part, ancestors: Part[]) => 
 /** The nesting limit of both tokenizers: deeper $( ${ " ` nesting stops the tokenizer with a too-deep error. */
 export const MAX_NESTING: number;
 
+/** The shell reserved words that may stand before a command without being it. */
+export const RESERVED_BEFORE_COMMAND: ReadonlySet<string>;
+
 /** A PowerShell segment: code, a quoted string or here-string, or a comment. */
 export interface PowerShellSegment extends Span {
   kind: 'code' | 'single' | 'double' | 'here-single' | 'here-double' | 'comment';
