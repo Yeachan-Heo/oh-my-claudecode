@@ -28,7 +28,7 @@ async function recordLeaderTransitionMarker(payload) {
   if (!pluginRoot || typeof payload?.session_id !== 'string' || typeof payload?.cwd !== 'string') return;
   try {
     const { recordTeamLeaderTransition } = await import(
-      pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'team-leader-transition.js')).href
+      pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'foreground-bootstrap.js')).href
     );
     recordTeamLeaderTransition(payload.cwd, payload.session_id, payload.reason);
   } catch (error) {

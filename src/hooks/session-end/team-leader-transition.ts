@@ -4,7 +4,9 @@ import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 
-// Kept light on purpose: the plugin SessionEnd hook imports this module as its first action, before the heavier hook code loads.
+// The SessionEnd hook calls recordTeamLeaderTransition as its first action after reading stdin. It reaches this module through
+// foreground-bootstrap.js, so that module's graph loads before the call. This module adds no dependencies beyond the worktree
+// and process-identity helpers.
 
 export interface TeamLeaderTransitionMarker {
   schema_version: 1;

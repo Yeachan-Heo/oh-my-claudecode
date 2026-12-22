@@ -14,7 +14,7 @@ export async function runSessionEndHook() {
   }
   // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
   try {
-    const { recordTeamLeaderTransition } = await import('../dist/hooks/session-end/team-leader-transition.js');
+    const { recordTeamLeaderTransition } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
     recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);

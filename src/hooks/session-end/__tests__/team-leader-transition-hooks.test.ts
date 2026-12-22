@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -65,9 +65,13 @@ function writeTeam(leaderSessionId: string): void {
   }));
 }
 
+interface PluginHookRun { stdout: string; stderr: string }
+
 // Runs a plugin hook script the way Claude Code does: the payload on stdin, the host pid in OMC_SESSION_OWNER_PID.
-function runPluginHook(script: string, payload: Record<string, unknown>): void {
-  execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', script)], {
+// The hook's stdout and stderr come back so an assertion on its effect can print why the hook did nothing.
+// A run that does not start or exits non-zero throws with both streams in the message.
+function runPluginHook(script: string, payload: Record<string, unknown>): PluginHookRun {
+  const run = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', script)], {
     input: JSON.stringify(payload),
     cwd: dir,
     env: {
@@ -75,9 +79,13 @@ function runPluginHook(script: string, payload: Record<string, unknown>): void {
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       OMC_SESSION_OWNER_PID: String(process.pid),
     },
-    stdio: ['pipe', 'pipe', 'pipe'],
+    encoding: 'utf8',
     timeout: 60_000,
   });
+  const streams = `${script} stdout:\n${run.stdout}\n${script} stderr:\n${run.stderr}`;
+  if (run.error) throw new Error(`${script} did not start: ${run.error.message}\n${streams}`);
+  if (run.status !== 0) throw new Error(`${script} exited with status ${run.status} (signal ${run.signal})\n${streams}`);
+  return { stdout: run.stdout, stderr: run.stderr };
 }
 
 beforeEach(() => {
@@ -97,7 +105,7 @@ describe('team leader hand-over through the plugin hooks', () => {
     writeTeam(OLD_SESSION);
     const transcriptPath = path.join(dir, 'transcript.jsonl');
 
-    runPluginHook('session-end.mjs', {
+    const endHook = runPluginHook('session-end.mjs', {
       session_id: OLD_SESSION,
       transcript_path: transcriptPath,
       cwd: dir,
@@ -105,7 +113,10 @@ describe('team leader hand-over through the plugin hooks', () => {
       hook_event_name: 'SessionEnd',
       reason: 'clear',
     });
-    expect(fs.existsSync(markerPath())).toBe(true);
+    expect(
+      fs.existsSync(markerPath()),
+      `session-end.mjs stdout:\n${endHook.stdout}\nsession-end.mjs stderr:\n${endHook.stderr}`,
+    ).toBe(true);
 
     runPluginHook('session-start.mjs', {
       session_id: NEW_SESSION,
