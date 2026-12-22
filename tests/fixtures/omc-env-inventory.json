@@ -782,6 +782,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLAY_CYCLE_RECENT_200",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPLY_CARRY_CURSORS",
       "class": "internal"
     },
@@ -900,6 +904,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
