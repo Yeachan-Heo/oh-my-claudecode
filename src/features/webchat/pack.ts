@@ -52,7 +52,7 @@ function mapBytes(env: NodeJS.ProcessEnv): number {
 
 /** The tracked files, one per line, cut before the line that would pass the byte limit. */
 function repositoryMap(root: string, limit: number): string {
-  const listed = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 })
+  const listed = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, windowsHide: true })
     .split('\n')
     .filter((line) => line.length > 0);
   const lines: string[] = [];
