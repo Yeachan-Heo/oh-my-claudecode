@@ -24,9 +24,16 @@ export function secretMaskLiterals(entries) {
   return [...forms].sort((a, b) => b.length - a.length);
 }
 
-/** Replaces every literal in the text with SECRET_MASK. */
+/**
+ * Replaces every literal in the text with SECRET_MASK in one pass. At each position the longest literal that matches is taken, whatever
+ * the order of the list, and a mask inserted by this call is never scanned again: a short literal such as "CTED" cannot cut into it.
+ */
 export function maskSecretLiterals(text, literals) {
-  let out = text;
-  for (const literal of literals) out = out.split(literal).join(SECRET_MASK);
-  return out;
+  const sorted = literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
+  if (sorted.length === 0) return text;
+  return text.replace(new RegExp(sorted.map(escapeRegExp).join('|'), 'g'), SECRET_MASK);
+}
+
+function escapeRegExp(literal) {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

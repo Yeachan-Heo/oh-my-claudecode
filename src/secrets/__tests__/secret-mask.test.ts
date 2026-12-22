@@ -38,6 +38,14 @@ describe('the masking literals', () => {
     expect(maskSecretLiterals(text, literals)).toBe('raw [REDACTED] b64 [REDACTED] hex [REDACTED] keep this');
   });
 
+  it('replaces in one pass, so a short literal inside an inserted mask does not corrupt it', () => {
+    expect(maskSecretLiterals('REDA CTED', ['REDA', 'CTED'])).toBe('[REDACTED] [REDACTED]');
+  });
+
+  it('takes the longest literal at a position, whatever the order of the list', () => {
+    expect(maskSecretLiterals('x SECRETLONG y', ['SECRET', 'SECRETLONG'])).toBe('x [REDACTED] y');
+  });
+
   it('skips a value shorter than four characters, which would mask ordinary text', () => {
     const short = { name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' };
     expect(secretMaskLiterals([short])).toEqual([]);
