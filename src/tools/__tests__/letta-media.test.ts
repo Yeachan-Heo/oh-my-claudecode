@@ -153,6 +153,18 @@ describe('letta speech provider of tts', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the suggestion of a 400 whole up to 32 000 characters and cuts a longer reply', async () => {
+    const suggestion = 'x'.repeat(40_000);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ code: 'bad_prompt', suggestion }), { status: 400 }));
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('bad_prompt');
+    expect(textOf(result)).toContain('x'.repeat(31_000));
+    expect(textOf(result)).not.toContain('x'.repeat(32_000));
+  });
+
   it('sends no request without LETTA_API_KEY and names the sign-in step', async () => {
     delete process.env.LETTA_API_KEY;
 
@@ -457,6 +469,8 @@ describe('video_generate parameters through the job and the real worker', () => 
   const MODEL = 'bytedance/seedance-2.5';
   let server: ReturnType<typeof createServer>;
   let posts: Array<Record<string, unknown>> = [];
+  let stateDir = '';
+  let savedStateDir: string | undefined;
 
   function readBody(request: IncomingMessage): Promise<string> {
     return new Promise((resolve) => {
@@ -495,6 +509,11 @@ describe('video_generate parameters through the job and the real worker', () => 
   }
 
   beforeEach(async () => {
+    // The job store lives in a directory of its own: the tool and the worker read OMC_STATE_DIR, so no job of another test
+    // is listed. The variable is restored after each test.
+    savedStateDir = process.env.OMC_STATE_DIR;
+    stateDir = mkdtempSync(join(tmpdir(), 'letta-media-state-'));
+    process.env.OMC_STATE_DIR = stateDir;
     // The real fetch: the parameter check and the worker (a separate process) reach the loopback stand-in.
     vi.unstubAllGlobals();
     posts = [];
@@ -515,6 +534,9 @@ describe('video_generate parameters through the job and the real worker', () => 
   afterEach(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    rmSync(stateDir, { recursive: true, force: true });
   });
 
   /** Reads the job until the worker has finished it. */
