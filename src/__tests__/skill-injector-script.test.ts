@@ -54,7 +54,7 @@ Module._load = function(request, parent, isMain) {
   return originalLoad.apply(this, arguments);
 };
 `);
-  return { NODE_OPTIONS: `--require=${preload}` };
+  return { NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` };
 }
 
 afterEach(() => {
