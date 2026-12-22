@@ -1144,6 +1144,9 @@ describe('pre-tool-use packaged artifacts', () => {
     const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
     const sourceUtf8BomHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
     const sourceWindowsSearchHelperPath = join(packageRoot, 'scripts', 'lib', 'windows-search.mjs');
+    const sourceEffectGuardPath = join(packageRoot, 'scripts', 'lib', 'effect-guard.mjs');
+    const sourceEffectAcceptPath = join(packageRoot, 'scripts', 'lib', 'effect-accept.mjs');
+    const sourceRegularFilePath = join(packageRoot, 'scripts', 'lib', 'regular-file.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1161,6 +1164,9 @@ describe('pre-tool-use packaged artifacts', () => {
     copyFileSync(sourceSkillEntitlementsPath, join(installedHookDir, 'lib', 'skill-entitlements.mjs'));
     copyFileSync(sourceUtf8BomHelperPath, join(installedHookDir, 'lib', 'utf8-bom.mjs'));
     copyFileSync(sourceWindowsSearchHelperPath, join(installedHookDir, 'lib', 'windows-search.mjs'));
+    copyFileSync(sourceEffectGuardPath, join(installedHookDir, 'lib', 'effect-guard.mjs'));
+    copyFileSync(sourceEffectAcceptPath, join(installedHookDir, 'lib', 'effect-accept.mjs'));
+    copyFileSync(sourceRegularFilePath, join(installedHookDir, 'lib', 'regular-file.mjs'));
     mkdirSync(installedSkillsDir, { recursive: true });
     writeFileSync(join(installedSkillsDir, 'SKILL.md'), '---\nname: ai-slop-cleaner\n---\nBundled skill.\n');
     mkdirSync(installedAgentsDir, { recursive: true });

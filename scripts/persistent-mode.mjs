@@ -52,6 +52,12 @@ let turnRecorded = false;
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
+// A terminal path owns stdout before it awaits the advisory Herdr report: a normal Stop branch that finishes meanwhile must not
+// write a second JSON answer. safeContinueStarted makes the one safe-continue write idempotent across those branches.
+let terminalExitStarted = false;
+let safeContinueStarted = false;
+let safeContinueFlushed = false;
+const safeContinueWaiters = [];
 /** Shared budget for all bridge delegation attempts inside one Stop event. */
 const BRIDGE_DELEGATION_TIMEOUT_MS = 6000;
 const LOOP_CONTINUATION_NOUL_QUESTIONS = JEV_POINTS["loop-continuation"].variants.script.questionSets[0];
@@ -146,13 +152,18 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
+  if (onFlushed) safeContinueWaiters.push(onFlushed);
+  if (safeContinueStarted) {
+    if (safeContinueFlushed) flushSafeContinueWaiters();
+    return;
+  }
+  safeContinueStarted = true;
   // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
   recordTurnEnd();
-  let settled = false;
   const finish = () => {
-    if (settled) return;
-    settled = true;
-    if (onFlushed) onFlushed();
+    if (safeContinueFlushed) return;
+    safeContinueFlushed = true;
+    flushSafeContinueWaiters();
   };
 
   try {
@@ -182,13 +193,48 @@ function shouldSkipPersistentModeHook() {
   );
 }
 
+// The Stop state for the Herdr bridge: working when this output blocks the stop, idle otherwise. Sent once: from main's finally on a
+// normal exit, and from forceSafeExit, because process.exit there skips finally. Without a payload (stdin did not arrive) it reports idle.
+// Declared before the safety timer can fire: the top-level awaits below let a timer run while the module is still loading.
+let herdrStopInput = null;
+let stopBlocking = false;
+let herdrStopReported = false;
+async function reportHerdrStop() {
+  if (herdrStopReported || process.env.OMC_HERDR_BRIDGE !== '1') return;
+  herdrStopReported = true;
+  await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
+}
+
+// Skip before the runtime imports and the Stop work (stdin wait, context load) so
+// DISABLE_OMC and OMC_SKIP_HOOKS exit on the hook's own clock. A skipped Stop
+// still reports idle to the Herdr bridge.
+if (shouldSkipPersistentModeHook()) {
+  await reportHerdrStop();
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
+}
+
+// A terminal path owns stdout before it awaits the advisory Herdr report: a normal Stop branch that finishes meanwhile must not
+// write a second JSON answer. safeContinueStarted makes the one safe-continue write idempotent across those branches.
+function flushSafeContinueWaiters() {
+  for (const waiter of safeContinueWaiters.splice(0)) {
+    try {
+      waiter();
+    } catch {
+      // A waiter only calls process.exit; a failure here must not hide the answer.
+    }
+  }
+}
+
 function forceSafeExit(message) {
+  // Set before the advisory await: main's pending work must not emit after the watchdog owns the answer.
+  terminalExitStarted = true;
   try {
     if (message) process.stderr.write(message + "\n");
   } catch {
     // Ignore stderr failures; the JSON decision is what matters.
   }
-  writeSafeContinue(() => process.exit(0));
+  reportHerdrStop().finally(() => writeSafeContinue(() => process.exit(0)));
 }
 
 
@@ -591,32 +637,45 @@ function recordIdleNotificationSent(stateDir) {
   writeJsonFile(cooldownPath, { lastSentAt: new Date().toISOString() });
 }
 
-function dispatchIdleNotificationInBackground(sessionId, directory) {
+function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
 
   const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
+  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
   const payload = {
     sessionId,
     projectPath: directory,
     profileName: process.env.OMC_NOTIFY_PROFILE,
+    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
+      ? boundLastAssistantMessage(lastMessage) ?? undefined
+      : undefined,
   };
+  // The payload (including the reply) travels on stdin, never in the detached child's argv, so a secret in the
+  // reply cannot be read from process arguments before notify() redacts it.
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
-    `  .then(({ notify }) => notify("session-idle", ${JSON.stringify(payload)}))\n` +
+    `  .then(async ({ notify }) => {\n` +
+    `    let raw = "";\n` +
+    `    process.stdin.setEncoding("utf8");\n` +
+    `    for await (const chunk of process.stdin) raw += chunk;\n` +
+    `    await notify("session-idle", JSON.parse(raw));\n` +
+    `  })\n` +
     `  .catch(() => {});`;
 
   try {
     const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
       env: {
         ...process.env,
         OMC_HOOK_BACKGROUND_CHILD: "1",
       },
     });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
     child.unref();
     return true;
   } catch {
@@ -1896,6 +1955,8 @@ function recordTurnEnd() {
 }
 
 function emit(output, { turnEnds = true } = {}) {
+  if (terminalExitStarted) return;
+  stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
   // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
   if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
@@ -1972,12 +2033,11 @@ async function taskListStopReminder(data, sessionId) {
 
 async function main() {
   try {
-    contextText = await loadContextText();
     if (shouldSkipPersistentModeHook()) {
       writeSafeContinue();
       return;
     }
-
+    contextText = await loadContextText();
     const input = await readStdin();
     let data = {};
     try {
@@ -1987,6 +2047,7 @@ async function main() {
       return;
     }
     stopInput = data;
+    herdrStopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2788,7 +2849,7 @@ async function main() {
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {
-      if (dispatchIdleNotificationInBackground(sessionId, directory)) {
+      if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
@@ -2806,6 +2867,7 @@ async function main() {
   }
 }
 
-main().finally(() => {
+main().finally(async () => {
   clearTimeout(safetyTimeout);
+  await reportHerdrStop();
 });

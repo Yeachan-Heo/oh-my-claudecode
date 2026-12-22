@@ -327,7 +327,7 @@ const OWNED_NESTED_GIT_FILES = [
   'scripts/code-simplifier.mjs',
   'templates/hooks/code-simplifier.mjs',
 ];
-const OWNED_NESTED_GIT_CALL_COUNT = 8;
+const OWNED_NESTED_GIT_CALL_COUNT = 9;
 
 // Tier 2 (ownership): the owned #3493 sites must use the shared BOUNDED_GIT_TIMEOUT_MS
 // constant specifically — not merely "some positive timeout" (tier 1). This resolves the
