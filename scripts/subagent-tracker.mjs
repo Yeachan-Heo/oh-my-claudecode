@@ -185,10 +185,20 @@ async function main() {
     if (action === 'start') recordAgentRole(data);
     // A stop releases its pool reservation only after the tracker has decided: a blocked stop keeps the agent working.
     if (action !== 'stop') await runAgentPool(data);
-    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook.
+    // The session premise audit judges the critic's last message in this process, so it needs no hook entry of its own. Only a
+    // critic stop loads its module (verdictHook does nothing for any other agent), and a failure there never skips the rest of the stop.
+    let auditValid = false;
+    if (action === 'stop' && /(^|:)critic$/.test(String(data.agent_type ?? ''))) {
+      try {
+        const { verdictHook } = await import('./session-audit-verdict.mjs');
+        auditValid = (await verdictHook(data)) === true;
+      } catch { /* fail-open: the audit is advisory */ }
+    }
+    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook. A
+    // token-validated audit answer uses the audit vocabulary (OKAY, ITERATE, REJECT, INSUFFICIENT_EVIDENCE) instead.
     if (action === 'stop' && String(process.env.OMC_VERDICT_GATE ?? '').trim() === '1') {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
-      verdictBlock = decideVerdictGate(data);
+      verdictBlock = decideVerdictGate(data, process.env, { auditValid });
     }
     const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
