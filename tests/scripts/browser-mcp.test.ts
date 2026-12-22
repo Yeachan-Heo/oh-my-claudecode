@@ -6,7 +6,7 @@
  * ~/.claude are never read or written. The live test runs only when CHROME_PATH
  * names a real Chrome or Chromium binary.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
@@ -27,7 +27,7 @@ import {
   resolveExecutable,
 } from '../../scripts/lib/browser-profiles.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
-import { releaseBrowser } from '../../scripts/lib/browser-session.mjs';
+import { acquireBrowser, releaseBrowser } from '../../scripts/lib/browser-session.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
@@ -407,12 +407,67 @@ describe('launcher run, enable, disable, doctor', () => {
     const pid = bystander.pid ?? 0;
     try {
       recordManagedState(sb, pid, 'not-the-recorded-start');
-      await releaseBrowser({ profile: { name: 'omc', mode: 'managed' }, omcRoot: join(sb.state, 'non-git') });
-      expect(isAlive(pid)).toBe(true);
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        await releaseBrowser({ profile: { name: 'omc', mode: 'managed' }, omcRoot: join(sb.state, 'non-git') });
+        expect(kill).not.toHaveBeenCalledWith(pid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
     } finally {
       bystander.kill();
     }
   }, 60_000);
+
+  it('a release whose identity probe fails keeps the Chrome and its state; the next run reuses that Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // The profile directory and the state live under the home directory the sandbox names.
+    vi.stubEnv('HOME', sb.home);
+    vi.stubEnv('NODE_ENV', 'test');
+    const omcRoot = join(sb.state, 'non-git');
+    const profile = { name: 'omc', mode: 'managed', headless: true };
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let chromePid = 0;
+    try {
+      ({ chromePid } = await acquireBrowser({ profile, omcRoot, ownerPid: process.pid, env: sandboxEnv(sb) }));
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      // The start-identity probe of the recorded pid returns null at release (the test hook of state-lock.mjs).
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', String(chromePid));
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        expect((await releaseBrowser({ profile, omcRoot })).stopped).toBe(false);
+        expect(kill).not.toHaveBeenCalledWith(chromePid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
+      expect(isAlive(chromePid)).toBe(true);
+      expect(existsSync(join(omcRoot, 'state', 'browser', 'omc.json'))).toBe(true);
+      const message = stderr.mock.calls.map((call) => String(call[0])).join('');
+      expect(message).toContain(`pid ${chromePid}`);
+      expect(message).toContain(join(sb.home, '.omc', 'browser', 'omc'));
+
+      // The probe works again: the next run recognises the recorded Chrome and does not start a second one.
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', '');
+      const again = await acquireBrowser({ profile, omcRoot, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(again.chromePid).toBe(chromePid);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      expect((await releaseBrowser({ profile, omcRoot })).stopped).toBe(true);
+      await waitFor(() => !isAlive(chromePid));
+      expect(existsSync(join(omcRoot, 'state', 'browser', 'omc.json'))).toBe(false);
+    } finally {
+      stderr.mockRestore();
+      vi.unstubAllEnvs();
+      if (chromePid) {
+        try {
+          process.kill(chromePid, 'SIGTERM');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 90_000);
 
   it('two runs under one parent keep separate leases: releasing one leaves the other its Chrome', async () => {
     const sb = makeSandbox({ chrome: true });

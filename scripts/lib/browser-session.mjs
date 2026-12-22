@@ -46,9 +46,16 @@ function startIdentity(pid) {
   return identity === 'absent' ? null : identity;
 }
 
-/** True when `pid` is alive and is still the process that was recorded with `startTime`. */
-function isRecordedProcess(pid, startTime) {
-  return Boolean(startTime) && isAlive(pid) && startIdentity(pid) === startTime;
+/**
+ * What a recorded managed Chrome is now: 'gone' (not alive), 'same' (alive with the recorded start identity),
+ * 'other' (alive with a readable identity that differs, so the pid was recycled) or 'unknown' (alive, but its identity
+ * cannot be read now or was not recorded). Only 'same' may be signalled; 'unknown' never starts a second Chrome.
+ */
+function recordedProcessState(pid, startTime) {
+  if (!isAlive(pid)) return 'gone';
+  const identity = startIdentity(pid);
+  if (!startTime || identity === null) return 'unknown';
+  return identity === startTime ? 'same' : 'other';
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -247,16 +254,30 @@ async function startChrome(profile, env) {
   child.on('error', (error) => startErrors.push(error));
   child.unref();
   const webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors);
-  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString(), startTime: startIdentity(child.pid) };
+  const startTime = startIdentity(child.pid);
+  if (startTime === null) {
+    // Without a start identity no later run could tell this Chrome from a recycled pid. The child is still the one spawned above, so it is stopped now.
+    if (child.exitCode === null) stopPid(child.pid);
+    throw new Error('cannot read the start time of the Chrome just started; it was stopped, so the next run starts a clean one');
+  }
+  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString(), startTime };
 }
 
-/** A recorded managed Chrome is reusable when its process is still the recorded one and its DevTools endpoint answers. */
-async function managedReusable(state) {
-  if (!state || !isRecordedProcess(state.chromePid, state.startTime)) return false;
+/**
+ * A recorded managed Chrome is reusable when its DevTools endpoint answers and its process is the recorded one or its
+ * identity cannot be read right now. A recycled pid is never reused or signalled. A confirmed Chrome whose endpoint does
+ * not answer is stopped. An unconfirmed one makes the run fail, so no second Chrome starts on the same profile.
+ */
+async function managedReusable(state, profile) {
+  const status = recordedProcessState(state?.chromePid, state?.startTime);
+  if (status === 'gone' || status === 'other') return false;
   try {
     await discoverWebSocket(`http://127.0.0.1:${state.port}`);
     return true;
   } catch {
+    if (status === 'unknown') {
+      throw new Error(`Chrome pid ${state.chromePid} of profile "${profile.name}" is alive, but its start identity cannot be read and its DevTools endpoint on port ${state.port} does not answer; not starting a second Chrome on ${browserDataDir(profile.name, homedir())}`);
+    }
     stopPid(state.chromePid);
     return false;
   }
@@ -284,7 +305,7 @@ export async function acquireBrowser({ profile, omcRoot, ownerPid, env }) {
       return { wsEndpoint, chromePid: null };
     }
     let state = readState(stateRoot, profile.name);
-    if (!(await managedReusable(state))) {
+    if (!(await managedReusable(state, profile))) {
       // Shared by all profiles: the port probe and the Chrome start cannot interleave with another profile's.
       state = await withLock(join(stateRoot, '-ports.lock'), () => startChrome(profile, env));
       writeState(stateRoot, profile.name, state);
@@ -303,7 +324,13 @@ export async function releaseBrowser({ profile, omcRoot }) {
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      if (state && isRecordedProcess(state.chromePid, state.startTime)) stopPid(state.chromePid);
+      const status = recordedProcessState(state?.chromePid, state?.startTime);
+      if (status === 'unknown') {
+        // Neither signalled nor forgotten: the next run checks the process again.
+        process.stderr.write(`browser-session: Chrome pid ${state.chromePid} for profile "${profile.name}" is alive but its start identity cannot be read. It was not signalled and its state is kept at ${statePath(stateRoot, profile.name)}. Profile directory: ${browserDataDir(profile.name, homedir())}\n`);
+        return { stopped: false };
+      }
+      if (status === 'same') stopPid(state.chromePid);
       rmSync(statePath(stateRoot, profile.name), { force: true });
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });
