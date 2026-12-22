@@ -170,11 +170,11 @@ describe('omc memory backup', () => {
     expect(await memoryBackupStatusCommand({ project, env, now: at(60) })).toBe(1);
   });
 
-  it('starts the snapshot from session start in a subdirectory with the project root as --project', async () => {
+  it('starts the snapshot from session start in a subdirectory with the subdirectory as --project, the CLI resolves the root', async () => {
     const sub = join(project, 'pkg', 'app');
     mkdirSync(sub, { recursive: true });
     const argv = await sessionStartLaunchArgs({ cwd: sub, session_id: 'backup-hook' }, { OMC_MEMORY_BACKUP: '1' });
-    expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', project]);
+    expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', sub]);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 });
