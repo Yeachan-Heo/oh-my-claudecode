@@ -1007,6 +1007,13 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
+// With the switch off (anything but exactly 1) no child process is started for it.
+function prWatchWakePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
+  return env.OMC_PR_WATCH === '1' ? null : 0;
+}
+
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
 function grepContextPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
@@ -1158,7 +1165,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || prWatchWakePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1229,6 +1236,7 @@ module.exports = {
   grepContextPreCheck,
   channelStreamPreCheck,
   accountsNoticePreCheck,
+  prWatchWakePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

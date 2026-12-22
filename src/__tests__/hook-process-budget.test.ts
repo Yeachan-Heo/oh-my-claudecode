@@ -56,7 +56,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   InstructionsLoaded: 2,
   Interrupt: 2,
   StopFailure: 3,
-  Stop: 14, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; pr-watch-wake.mjs is a child on every Stop, also without OMC_PR_WATCH
+  Stop: 13, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   SessionEnd: 1,
   // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
   // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
@@ -77,7 +77,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   InstructionsLoaded: 3,
   Interrupt: 3,
   StopFailure: 4,
-  Stop: 20, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; pr-watch-wake.mjs is a child on every Stop, also without OMC_PR_WATCH
+  Stop: 18, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   SessionEnd: 1,
   ConfigChange: 3,
 };
@@ -92,6 +92,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With the pr-watch switch off (no OMC_PR_WATCH=1) run.cjs exits before the pr-watch-wake child starts.
+  if (runner.prWatchWakePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
