@@ -176,6 +176,16 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
 });
 
 describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUSH)', () => {
+  it('an off-record session asks no model and writes no file or record, with both switches on', async () => {
+    const fake = fakeDollar({ env: { ...ON, OMC_OFF_RECORD: '1' }, messages: withRows([]), usage: usageAt(96500), fork: () => ({ isAnswered: true, text: '- decision: keep the module' }) });
+    fake.files.set(`${STATE}/off-record/${SESSION}`, '');
+    await turn(hooksWith(), fake);
+    await memoryFlushForTests.settled();
+    expect(fake.calls.fork).toHaveLength(0);
+    expect(fake.files.has(FILE)).toBe(false);
+    expect([...fake.files.values()].some((text) => String(text).includes('memory_flush'))).toBe(false);
+  });
+
   it('asks the fork once at the threshold less 4 000 tokens and writes at most 1 200 characters', async () => {
     const messages = withRows([]);
     const before = JSON.stringify(messages);
@@ -369,6 +379,12 @@ describe('the memory section of the system prompt (OMC_COMPACT_MEMORY_PROMPT)', 
     const fake = fakeDollar({ env: HOME });
     expect(await ask(fake, SECTION, HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
     expect(fake.files.size).toBe(0);
+  });
+
+  it('two sections asked at once are both written, one row each', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: 'probe' } });
+    await Promise.all([ask(fake, SECTION, HOST_TEXT), ask(fake, 'env_info', 'Environment: linux.')]);
+    expect(rowsOf(fake).map((row) => row.id).sort()).toEqual(['env_info', SECTION]);
   });
 
   it('probe writes one row per section with its name, size and SHA-256, never its text, and leaves every section as the host sent it', async () => {

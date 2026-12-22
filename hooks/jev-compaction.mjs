@@ -9040,7 +9040,7 @@ async function memoryFlush($, cfg) {
   try {
     // A host without model.fork cannot answer: no request, no cycle mark and no record, so the switch does nothing there.
     if (typeof $.model?.fork !== 'function') return;
-    // An off-record session sends nothing and leaves no record, also not the facts of this cycle (offRecordSession).
+    // An off-record session sends nothing: no usage read, no cycle mark, no request, no file and no record (offRecordSession).
     if (await offRecordSession($, cfg)) return;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
@@ -9275,16 +9275,22 @@ async function promptSectionAnswer($, cfg, e) {
   return undefined;
 }
 
-// Appends one row to the session's file, once per session, event and section name.
+// Appends one row to the session's file, once per session, event and section name. The appends of this process are queued, so two
+// sections asked at once are each written in turn (appendLine reads the file again before it writes). The key is marked only once
+// the row is in the file, so a row that failed to write is asked again.
+let promptSectionQueue = Promise.resolve();
 async function promptSectionRow($, cfg, event, id, fields) {
   if (!cfg.promptSectionDir) return;
   const sessionId = await $.session.id();
   if (typeof sessionId !== 'string' || sessionId === '') return;
   const key = `${sessionId}\n${event}\n${id}`;
   if (session.promptSectionRows.has(key)) return;
-  // appendLine re-reads the file and retries, so concurrent sections do not drop each other's rows; the key counts once the row is in.
-  await appendLine($, `${cfg.promptSectionDir}/${safeName(sessionId)}.jsonl`, JSON.stringify({ event, id, ...fields }));
-  session.promptSectionRows.add(key);
+  const line = JSON.stringify({ event, id, ...fields });
+  const path = `${cfg.promptSectionDir}/${safeName(sessionId)}.jsonl`;
+  const written = promptSectionQueue.then(() => appendLine($, path, line));
+  promptSectionQueue = written.catch(() => {});
+  const text = await written;
+  if (text.split('\n').includes(line)) session.promptSectionRows.add(key);
 }
 
 /** Registers the handlers; the session state starts fresh. */

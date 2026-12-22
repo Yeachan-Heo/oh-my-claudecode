@@ -1,10 +1,10 @@
 /* global Buffer, URL, clearTimeout, process, setTimeout */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const PACKAGE_ROOT = process.cwd();
@@ -33,8 +33,11 @@ function startServer(respond, port = 0) {
     req.on('end', () => {
       const reply = respond({ method: req.method, url: req.url, body, count: requests.length });
       requests.push({ method: req.method, url: req.url, headers: req.headers, body, status: reply.status });
-      res.writeHead(reply.status, reply.headers ?? { 'content-type': 'application/json' });
-      res.end(reply.body ?? '{}');
+      // delayMs holds the answer back, as a slow service does; the request is recorded at once.
+      setTimeout(() => {
+        res.writeHead(reply.status, reply.headers ?? { 'content-type': 'application/json' });
+        res.end(reply.body ?? '{}');
+      }, reply.delayMs ?? 0);
     });
   });
   servers.push(server);
@@ -133,23 +136,25 @@ function envelopeOf(stdout) {
   return JSON.parse(line);
 }
 
+// The bridge is built once for the whole file, so every describe below can run alone (vitest -t).
+beforeAll(() => {
+  const built = spawnSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], {
+    cwd: PACKAGE_ROOT,
+    encoding: 'utf-8',
+    timeout: 120_000,
+  });
+  if (built.status !== 0) throw new Error(`bridge build failed: ${built.stderr}`);
+  bridge = requireBridge(join(PACKAGE_ROOT, 'dist', 'hooks', 'memory-recall-bridge.cjs'));
+});
+
+afterAll(async () => {
+  for (const server of servers) await new Promise((done) => server.close(() => done()));
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)', () => {
-  beforeAll(() => {
-    const built = spawnSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], {
-      cwd: PACKAGE_ROOT,
-      encoding: 'utf-8',
-      timeout: 120_000,
-    });
-    if (built.status !== 0) throw new Error(`bridge build failed: ${built.stderr}`);
-    bridge = requireBridge(join(PACKAGE_ROOT, 'dist', 'hooks', 'memory-recall-bridge.cjs'));
-  });
 
-  afterAll(async () => {
-    for (const server of servers) await new Promise((done) => server.close(() => done()));
-    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('sends one GET with scope=session-start at SessionStart and injects the context in a 6 KB envelope', async () => {
+  it('sends one GET with scope=session-start at SessionStart and injects the context', async () => {
     const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X', count: 1 }) }));
     const cwd = tempDir('cmem-start-');
     const env = {
@@ -164,8 +169,9 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
       30_000,
     );
     expect(result.status).toBe(0);
-    const get = server.requests.find(request => request.method === 'GET' && request.url.startsWith('/api/hooks/context'));
-    expect(get, `hook stdout: ${result.stdout.slice(0, 300)} stderr: ${result.stderr.slice(-1500)}`).toBeDefined();
+    const gets = server.requests.filter(request => request.method === 'GET' && request.url.startsWith('/api/hooks/context'));
+    expect(gets, `hook stdout: ${result.stdout.slice(0, 300)} stderr: ${result.stderr.slice(-1500)}`).toHaveLength(1);
+    const get = gets[0];
     const query = new URL(get.url, server.url).searchParams;
     expect(query.get('scope')).toBe('session-start');
     expect(query.get('project')).toBe(basename(cwd));
@@ -204,6 +210,18 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     });
     expect(text).toBeNull();
     expect(server.requests.length).toBe(1);
+  });
+
+  it('cuts a context over 6 KB to 6 KB in whole characters', async () => {
+    const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'ż'.repeat(5000) }) }));
+    const cwd = tempDir('cmem-cut-');
+    const text = await bridge.sessionStartExternal({
+      cwd,
+      env: { OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url), OMC_TEST_CMEM_TOKEN: 'cmem-token' },
+      budgetMs: 2000,
+    });
+    // 'ż' takes two bytes, so 6 KB holds exactly 3 072 of them.
+    expect(JSON.parse(text).untrusted_external_context.context).toBe('ż'.repeat(3072));
   });
 });
 
@@ -297,17 +315,80 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(spoolLines(cwd)).toEqual([]);
   });
 
-  it('waits 60 seconds after a 429 with Retry-After: 60 before it sends again', async () => {
-    const server = await startServer(() => ({ status: 429, headers: { 'retry-after': '60' }, body: '{}' }));
-    const cwd = tempDir('remote-429-');
-    const env = ingestEnv(server.url);
-    await runObservation(bashPayload(cwd, 'ingest-5', 'tu-1', 'echo 1'), env);
-    expect(server.requests.length).toBe(1);
-    expect(spoolLines(cwd).length).toBe(1);
+  // One envelope line already in the spool, as an earlier hook left it.
+  function preEnvelope(cwd, id) {
+    return JSON.stringify({
+      v: 1, platform: 'claude', event: 'observation', project: basename(cwd), session_id: 'pre', ts: 1,
+      payload: { session_id: 'pre', cwd, tool_name: 'Bash', tool_use_id: id, tool_input: '', tool_response: '' },
+    });
+  }
 
-    await runObservation(bashPayload(cwd, 'ingest-5', 'tu-2', 'echo 2'), env);
-    expect(server.requests.length).toBe(1);
-    expect(spoolLines(cwd).length).toBe(2);
+  it('waits the Retry-After seconds after a 429 before it sends again', async () => {
+    const cwd = tempDir('remote-429-');
+    const env = ingestEnv('http://127.0.0.1:9');
+    const sentBatches = [];
+    const answer = (status, headers = {}) => async (_url, init) => {
+      sentBatches.push(JSON.parse(init.body).batch.length);
+      return new Response('{}', { status, headers });
+    };
+    const capture = (id, now, fetchImpl) => bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-5', id, `echo ${id}`), root: cwd, env, now, fetchImpl,
+    });
+    const start = Date.now();
+    await capture('tu-1', start, answer(429, { 'retry-after': '120' }));
+    expect(sentBatches).toEqual([1]);
+    await capture('tu-2', start + 119_000, answer(202));
+    expect(sentBatches).toEqual([1]);
+    expect(spoolLines(cwd)).toHaveLength(2);
+    await capture('tu-3', start + 121_000, answer(202));
+    expect(sentBatches).toEqual([1, 3]);
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('two parallel captures from a subdirectory of a git repository send each envelope once', async () => {
+    const repo = tempDir('remote-parallel-');
+    const sub = join(repo, 'src');
+    mkdirSync(sub);
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}', delayMs: 300 }));
+    const env = ingestEnv(server.url);
+    await Promise.all([
+      runObservation(bashPayload(sub, 'ingest-par', 'tu-par-a', 'echo a'), env),
+      runObservation(bashPayload(sub, 'ingest-par', 'tu-par-b', 'echo b'), env),
+    ]);
+    const sent = server.requests.flatMap(request => JSON.parse(request.body).batch.map(envelope => envelope.payload.tool_use_id)).sort();
+    expect(sent).toEqual(['tu-par-a', 'tu-par-b']);
+    expect(JSON.parse(server.requests[0].body).batch[0].project).toBe(basename(repo).replace(/[^A-Za-z0-9._-]/g, '-'));
+    expect(spoolLines(repo)).toEqual([]);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('stops sending when the capture budget ends and leaves the rest of a long spool for the next call', async () => {
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}', delayMs: 800 }));
+    const cwd = tempDir('remote-budget-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    writeFileSync(spool, `${Array.from({ length: 45 }, (_, i) => preEnvelope(cwd, `pre-${i}`)).join('\n')}\n`);
+    const hook = await runObservation(bashPayload(cwd, 'ingest-budget', 'tu-budget', 'echo b'), ingestEnv(server.url));
+    expect(hook.status).toBe(0);
+    expect(spoolLines(cwd).length).toBeGreaterThan(0);
+  });
+
+  it('drops an envelope the service rejects with 400 and sends the rest', async () => {
+    const server = await startServer((request) => {
+      try {
+        JSON.parse(request.body);
+        return { status: 202, body: '{"accepted":1}' };
+      } catch {
+        return { status: 400, body: '{}' };
+      }
+    });
+    const cwd = tempDir('remote-400-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    writeFileSync(spool, `${preEnvelope(cwd, 'pre-ok')}\n{"broken\n`);
+    await runObservation(bashPayload(cwd, 'ingest-400', 'tu-400', 'echo ok'), ingestEnv(server.url));
+    expect(spoolLines(cwd)).toEqual([]);
+    expect(readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8')).toContain('"reason":"rejected"');
   });
 
   it('writes nothing and sends nothing for an off-record session', async () => {

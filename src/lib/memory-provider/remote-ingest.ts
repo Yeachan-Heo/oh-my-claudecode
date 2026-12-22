@@ -1,22 +1,26 @@
 /**
  * Remote event spool of the tool-call capture (OMC_MEMORY_REMOTE_INGEST=1, with OMC_MEMORY_REMOTE_URL and the name of the
  * environment variable that holds the key in OMC_MEMORY_REMOTE_KEY_ENV). Each captured tool call is written as one envelope
- * line to a spool file, after the private blocks are removed and the secrets are masked; then the spool is sent in batches,
- * oldest first, to POST /api/hooks/ingest. Nothing is sent or written for an off-record session. A failed send keeps the
- * spool for the next call; the capture never fails.
+ * line, after the private blocks are removed and the secrets are masked. The line first goes to a file of its own in the
+ * inbox, which needs no lock. The holder of the spool lock then merges the inbox into spool.jsonl and sends the spool, oldest
+ * first, in batches, to POST /api/hooks/ingest. Only the lock holder sends, so parallel hooks neither lose nor repeat an
+ * envelope; an envelope that finds the lock taken waits in the inbox for the next call. Nothing is sent or written for an
+ * off-record session. A failed send keeps the spool for the next call; the capture never fails.
  *
- * Source of the request shape and the answers (202 removes the batch, 413 splits it, 429 waits Retry-After): claude-mem
- * (Apache-2.0), cowork/PRO-ENDPOINT-SPEC.md, section 1.
+ * Source of the request shape and the answers (202 removes the batch, 413 splits it, 400 and 422 split it down to the
+ * envelope the service rejects, 429 waits Retry-After): claude-mem (Apache-2.0), cowork/PRO-ENDPOINT-SPEC.md, section 1.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { randomBytes } from 'crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { getOmcRoot } from '../worktree-paths.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../file-lock.js';
+import { getOmcRoot, getWorktreeRoot } from '../worktree-paths.js';
 
 /** Each payload field, in bytes, after the masking. */
 export const FIELD_BYTES = 16 * 1024;
@@ -24,8 +28,12 @@ export const FIELD_BYTES = 16 * 1024;
 export const ENVELOPE_BYTES = 256 * 1024;
 const BATCH_ENVELOPES = 20;
 const REQUEST_TIMEOUT_MS = 2000;
-/** The whole send of one capture, so that the hook stays within its time limit. */
-const FLUSH_BUDGET_MS = 2000;
+/** The whole capture (lock wait and send included), so that the hook stays within its time limit of 3 s. */
+const CAPTURE_BUDGET_MS = 2000;
+/** A lock left by a hook that was killed is reaped after this age, once its holder is gone. */
+const LOCK_STALE_MS = 5000;
+/** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
+const MAX_SPOOL_ENVELOPES = 500;
 const RETRY_AFTER_DEFAULT_S = 60;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
@@ -119,6 +127,10 @@ function remoteDirOf(root: string): string {
   return dirname(remoteSpoolPath(root));
 }
 
+function inboxDirOf(root: string): string {
+  return join(remoteDirOf(root), 'inbox');
+}
+
 function readSpool(root: string): string[] {
   const path = remoteSpoolPath(root);
   if (!existsSync(path)) return [];
@@ -132,7 +144,36 @@ function writeSpool(root: string, lines: string[]): void {
 
 function appendRow(root: string, row: Record<string, unknown>): void {
   mkdirSync(remoteDirOf(root), { recursive: true });
-  appendFileSync(join(remoteDirOf(root), 'dropped.jsonl'), `${JSON.stringify(row)}\n`);
+  writeFileSync(join(remoteDirOf(root), 'dropped.jsonl'), `${JSON.stringify(row)}\n`, { flag: 'a' });
+}
+
+/** One envelope into the inbox, in a file of its own: written without the lock, merged into the spool by the lock holder. */
+function queueEnvelope(root: string, line: string): void {
+  const dir = inboxDirOf(root);
+  mkdirSync(dir, { recursive: true });
+  const name = `${String(Date.now()).padStart(15, '0')}-${process.pid}-${randomBytes(6).toString('hex')}`;
+  // Written under a temporary name and renamed, so the holder never reads a half-written envelope.
+  const temporary = join(dir, `${name}.tmp`);
+  writeFileSync(temporary, `${line}\n`);
+  renameSync(temporary, join(dir, `${name}.jsonl`));
+}
+
+/** Moves the inbox into the spool, oldest first. Caller holds the spool lock. */
+function mergeInbox(root: string): void {
+  const dir = inboxDirOf(root);
+  if (!existsSync(dir)) return;
+  const files = readdirSync(dir).filter(name => name.endsWith('.jsonl')).sort();
+  if (files.length === 0) return;
+  const lines = readSpool(root);
+  for (const file of files) {
+    lines.push(...readFileSync(join(dir, file), 'utf-8').split('\n').filter(line => line.trim() !== ''));
+  }
+  if (lines.length > MAX_SPOOL_ENVELOPES) {
+    appendRow(root, { ts: new Date().toISOString(), event: 'remote_dropped', reason: 'spool_full', count: lines.length - MAX_SPOOL_ENVELOPES });
+    lines.splice(0, lines.length - MAX_SPOOL_ENVELOPES);
+  }
+  writeSpool(root, lines);
+  for (const file of files) rmSync(join(dir, file), { force: true });
 }
 
 interface RemoteState {
@@ -156,11 +197,14 @@ function writeRemoteState(root: string, state: RemoteState): void {
   atomicWriteFileSync(join(remoteDirOf(root), 'state.json'), JSON.stringify(state));
 }
 
-type Answer = { status: 202 } | { status: 413 } | { status: 429; retryAfterS: number } | { status: 'failed' };
+type Answer = { status: 202 | 400 | 413 | 422 } | { status: 429; retryAfterS: number } | { status: 'failed' };
 
-async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch): Promise<Answer> {
+// One request, bounded by the request timeout and by what is left of the capture budget.
+async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<Answer> {
+  const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
+  if (timeoutMs <= 0) return { status: 'failed' };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchImpl(`${config.origin}/api/hooks/ingest`, {
       method: 'POST',
@@ -175,9 +219,9 @@ async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: type
       signal: controller.signal,
     });
     await response.text().catch(() => '');
-    if (response.status === 202) return { status: 202 };
-    if (response.status === 413) return { status: 413 };
-    if (response.status === 429) {
+    const status = response.status;
+    if (status === 202 || status === 400 || status === 413 || status === 422) return { status };
+    if (status === 429) {
       const seconds = Number(response.headers.get('retry-after'));
       return { status: 429, retryAfterS: Number.isFinite(seconds) && seconds > 0 ? seconds : RETRY_AFTER_DEFAULT_S };
     }
@@ -190,42 +234,42 @@ async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: type
 }
 
 interface SendResult {
-  /** The leading envelopes that are done (accepted, or dropped as too large): they leave the spool. */
+  /** The leading envelopes that are done (accepted, or dropped because the service refuses them): they leave the spool. */
   done: number;
   /** Set when sending must stop: a failure, or a wait the service asked for. */
   stop: { retryAfterS?: number } | null;
 }
 
-// A batch the service refuses as too large is split in halves, down to one envelope. The envelopes of a batch are sent in
-// order, so the done part is always a prefix.
-async function sendBatch(root: string, config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch): Promise<SendResult> {
-  const answer = await post(config, lines, fetchImpl);
+// A batch the service refuses as too large, or with 400 or 422 (a malformed envelope), is split in halves, down to one
+// envelope, which is dropped with a row. The envelopes of a batch are sent in order, so the done part is always a prefix.
+async function sendBatch(root: string, config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<SendResult> {
+  const answer = await post(config, lines, fetchImpl, deadline);
   if (answer.status === 202) return { done: lines.length, stop: null };
   if (answer.status === 429) return { done: 0, stop: { retryAfterS: answer.retryAfterS } };
   if (answer.status === 'failed') return { done: 0, stop: {} };
   if (lines.length === 1) {
-    appendRow(root, { ts: new Date().toISOString(), event: 'remote_dropped', reason: 'too_large' });
+    appendRow(root, { ts: new Date().toISOString(), event: 'remote_dropped', reason: answer.status === 413 ? 'too_large' : 'rejected', http_status: answer.status });
     return { done: 1, stop: null };
   }
   const middle = Math.ceil(lines.length / 2);
-  const left = await sendBatch(root, config, lines.slice(0, middle), fetchImpl);
+  const left = await sendBatch(root, config, lines.slice(0, middle), fetchImpl, deadline);
   if (left.stop) return { done: left.done, stop: left.stop };
-  const right = await sendBatch(root, config, lines.slice(middle), fetchImpl);
+  const right = await sendBatch(root, config, lines.slice(middle), fetchImpl, deadline);
   return { done: left.done + right.done, stop: right.stop };
 }
 
 /**
- * Sends the spool, oldest first, in batches, within FLUSH_BUDGET_MS. An accepted batch leaves the spool. A wait from a 429
- * answer is kept in the state file: nothing is sent before it ends.
+ * Sends the spool, oldest first, in batches, until the deadline. An accepted batch leaves the spool. A wait from a 429
+ * answer is kept in the state file: nothing is sent before it ends. Caller holds the spool lock.
  */
-export async function flushRemoteSpool(root: string, config: RemoteIngestConfig, now: number, fetchImpl: typeof fetch): Promise<void> {
-  const started = Date.now();
+export async function flushRemoteSpool(root: string, config: RemoteIngestConfig, now: number, fetchImpl: typeof fetch, deadline: number): Promise<void> {
+  mergeInbox(root);
   if (readRemoteState(root).retryAfter > now) return;
-  while (Date.now() - started < FLUSH_BUDGET_MS) {
+  while (Date.now() < deadline) {
     const pending = readSpool(root);
     if (pending.length === 0) return;
-    const result = await sendBatch(root, config, pending.slice(0, BATCH_ENVELOPES), fetchImpl);
-    if (result.done > 0) writeSpool(root, readSpool(root).slice(result.done));
+    const result = await sendBatch(root, config, pending.slice(0, BATCH_ENVELOPES), fetchImpl, deadline);
+    if (result.done > 0) writeSpool(root, pending.slice(result.done));
     if (result.stop) {
       if (result.stop.retryAfterS !== undefined) {
         writeRemoteState(root, { retryAfter: now + result.stop.retryAfterS * 1000 });
@@ -236,8 +280,8 @@ export async function flushRemoteSpool(root: string, config: RemoteIngestConfig,
 }
 
 /**
- * One captured tool call: appended to the spool and sent as far as the budget allows. Off-record sessions and an envelope
- * over ENVELOPE_BYTES write nothing. Never throws.
+ * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
+ * Off-record sessions and an envelope over ENVELOPE_BYTES write nothing. Never throws.
  */
 export async function captureRemoteEvent(input: {
   payload: unknown;
@@ -250,18 +294,31 @@ export async function captureRemoteEvent(input: {
     const config = loadRemoteIngestConfig(input.env ?? process.env);
     if (config === null) return;
     const now = input.now ?? Date.now();
-    const envelope = remoteEnvelopeOf(input.payload, input.root, now);
+    const deadline = Date.now() + CAPTURE_BUDGET_MS;
+    // The project is the git top level of the directory, as the state root is: a hook run in a subdirectory writes to the
+    // spool of the repository and names the same project.
+    const root = getWorktreeRoot(input.root) ?? input.root;
+    const envelope = remoteEnvelopeOf(input.payload, root, now);
     if (envelope === null) return;
     // An off-record session (OMC_OFF_RECORD=1 and its marker) sends nothing.
     if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
-      appendRow(input.root, { ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' });
+      appendRow(root, { ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' });
       return;
     }
-    mkdirSync(remoteDirOf(input.root), { recursive: true });
-    appendFileSync(remoteSpoolPath(input.root), `${line}\n`);
-    await flushRemoteSpool(input.root, config, now, input.fetchImpl ?? fetch);
+    queueEnvelope(root, line);
+    const lock = acquireFileLockSync(lockPathFor(remoteSpoolPath(root)), {
+      timeoutMs: Math.max(0, deadline - Date.now()),
+      staleLockMs: LOCK_STALE_MS,
+    });
+    // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
+    if (lock === null) return;
+    try {
+      await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline);
+    } finally {
+      releaseFileLockSync(lock);
+    }
   } catch {
     // The capture never fails: a broken spool or a refused send leaves the tool call untouched.
   }
