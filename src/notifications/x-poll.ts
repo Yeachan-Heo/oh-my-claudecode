@@ -34,6 +34,8 @@ export interface XPollOptions {
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
   now: () => Date;
+  /** Receives why an agent run failed. The daemon's stdout and stderr are discarded, so this is the only record. */
+  log: (message: string) => void;
 }
 
 interface XPollState {
@@ -81,6 +83,9 @@ const OWN_POSTS_LIMIT = 500;
 // Flags of an isolated run, the set the repo's isolated call uses (scripts/provider/lib/claude-child.cjs): no built-in
 // tools (--allowedTools would only skip the permission prompt and leave the owner's settings in place), no MCP servers,
 // no settings, no slash commands, no session written to disk.
+// Environment variables of the Anthropic provider that send requests to another address or add headers to them.
+const REDIRECT_ENV = /^ANTHROPIC_(.*_)?(BASE_URL|CUSTOM_HEADERS)$/;
+
 const ISOLATED_ARGS = [
   "-p",
   "--output-format",
@@ -193,10 +198,14 @@ function neutralize(prompt: string): string {
   return prompt.replace(/@/g, "＠");
 }
 
-/** The environment of an isolated run: the caller's, without the provider variables, with the OMC hooks off. */
+/**
+ * The environment of an isolated run: the caller's, with the OMC hooks off. The provider credentials stay, as the run
+ * cannot log in without them. The variables that send its requests to another address (base URLs, custom headers) go,
+ * so the credentials are not sent anywhere the owner did not set.
+ */
 function isolatedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_OMC: "1", CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1" };
-  for (const key of Object.keys(env)) if (key.startsWith("ANTHROPIC_")) delete env[key];
+  for (const key of Object.keys(env)) if (REDIRECT_ENV.test(key)) delete env[key];
   return env;
 }
 
@@ -225,23 +234,23 @@ function callClaude(
 }
 
 /** The result text of a run, or undefined after logging why it failed. The log holds no prompt, output or token. */
-function answerOf(run: ClaudeRun): string | undefined {
-  if (run.failure !== undefined) return failed(run.failure);
+function answerOf(run: ClaudeRun, log: XPollOptions["log"]): string | undefined {
+  if (run.failure !== undefined) return failed(log, run.failure);
   let parsed: unknown;
   try {
     parsed = JSON.parse(run.stdout);
   } catch {
-    return failed("unreadable output");
+    return failed(log, "unreadable output");
   }
   const result = parsed as { is_error?: unknown; result?: unknown } | null;
   if (result === null || typeof result !== "object" || result.is_error === true || typeof result.result !== "string") {
-    return failed("no result text");
+    return failed(log, "no result text");
   }
   return result.result.trim();
 }
 
-function failed(reason: string): undefined {
-  console.error(`[x-poll] agent run failed: ${reason}`);
+function failed(log: XPollOptions["log"], reason: string): undefined {
+  log(`[x-poll] agent run failed: ${reason}`);
   return undefined;
 }
 
@@ -262,7 +271,7 @@ async function runAgent(
     const cwd = mkdtempSync(join(tmpdir(), "omc-x-isolated-"));
     try {
       const run = await callClaude(options.claudeCommand, ISOLATED_ARGS, isolatedEnv(), cwd, neutralize(prompt));
-      return answerOf(run) ?? "";
+      return answerOf(run, options.log) ?? "";
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -272,7 +281,7 @@ async function runAgent(
   state.sessions[authorId] = sessionId;
   const sessionArgs = known === undefined ? ["--session-id", sessionId] : ["--resume", sessionId];
   const run = await callClaude(options.claudeCommand, ["-p", "--output-format", "json", ...sessionArgs], undefined, options.ownerCwd, prompt);
-  const answer = answerOf(run);
+  const answer = answerOf(run, options.log);
   // A failed run drops the stored session: a session that never started, or one that cannot be resumed, would fail
   // every later mention of this author.
   if (answer === undefined) delete state.sessions[authorId];

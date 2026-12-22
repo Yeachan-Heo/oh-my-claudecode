@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync } from "fs";
+import { mkdirSync, readFileSync } from "fs";
+import { join } from "path";
 import { hostname } from "os";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
   deliverRoutedMessages,
   pollDiscord,
+  resetBotIdentitiesForTests,
   pollTelegram,
   routeInbound,
   type ReplyListenerDaemonConfig,
@@ -16,7 +18,7 @@ import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
 // One fake Telegram endpoint: getUpdates returns the queued updates once, getMe returns @omc_bot (id 999), sendMessage is accepted.
-const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
+const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-reply-routes-${process.pid}` }));
 
 vi.mock("https", async () => {
@@ -33,7 +35,7 @@ vi.mock("https", async () => {
       req.end = () => {
         setImmediate(() => {
           const res = new EventEmitter() as EventEmitter & { statusCode?: number };
-          res.statusCode = 200;
+          res.statusCode = telegram.meFails && String(options.path).endsWith("/getMe") ? 500 : 200;
           callback(res);
           const path = String(options.path);
           const body = path.includes("/getUpdates")
@@ -123,6 +125,8 @@ beforeAll(() => {
 beforeEach(() => {
   vi.clearAllMocks();
   telegram.updates.length = 0;
+  telegram.meFails = false;
+  resetBotIdentitiesForTests();
   process.env.OMC_REPLY_ROUTES = "1";
 });
 
@@ -335,6 +339,86 @@ describe("mentions and replies on Telegram", () => {
   });
 });
 
+describe("bot identity failures", () => {
+  const registerSession = (platform: "telegram" | "discord-bot", messageId: string, pane: string) =>
+    registerMessage({
+      platform,
+      messageId,
+      sessionId: `sess-identity-${messageId}`,
+      tmuxPaneId: pane,
+      tmuxSessionName: "omc",
+      event: "ask-user-question",
+      createdAt: new Date().toISOString(),
+    });
+  // The outage line is written once per outage; the log file is shared by the cases, so the count is taken as a difference.
+  const outageLines = (): number => {
+    try {
+      return (readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8").match(/telegram bot identity unavailable/g) ?? []).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps replies to sessions flowing while getMe fails, logs the skip once, and routes once getMe succeeds", async () => {
+    telegram.meFails = true;
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%70" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    registerSession("telegram", "5200", "%71");
+    const state = daemonState();
+    const before = outageLines();
+
+    telegram.updates.push(
+      withFields(update(20, 530, "answer", 42, -1), { reply_to_message: { message_id: 5200, from: BOT_ACCOUNT, text: "question" } }),
+      update(21, 531, "run tests", 42),
+    );
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledWith("%71", expect.stringContaining("answer"), expect.anything());
+    expect(sendToPane).not.toHaveBeenCalledWith("%70", expect.anything(), expect.anything());
+    expect(state.telegramLastUpdateId).toBe(21);
+    expect(outageLines() - before).toBe(1);
+
+    telegram.meFails = false;
+    telegram.updates.push(update(22, 532, "run tests", 42));
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledWith("%70", expect.stringContaining("run tests"), expect.anything());
+    expect(outageLines() - before).toBe(1);
+  });
+
+  it("keeps replies to sessions flowing on Discord while users/@me fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "https://discord.com/api/v10/users/@me") return new Response("", { status: 500 });
+        if (url.startsWith("https://discord.com/api/v10/channels/806/messages")) {
+          return jsonResponse([
+            discordMessage("806", snowflakeAt(Date.now()), "discord reply to session", { id: "9100", authorId: DISCORD_BOT }),
+          ]);
+        }
+        throw new Error(`unexpected request: ${url}`);
+      }),
+    );
+    registerSession("discord-bot", "9100", "%91");
+    const config = discordConfig("806", "%92", "always");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledWith("%91", expect.stringContaining("discord reply to session"), expect.anything());
+    expect(sendToPane).not.toHaveBeenCalledWith("%92", expect.anything(), expect.anything());
+  });
+});
+
 describe("reply priority over routes", () => {
   it("does not send a reply to a registered notification to the route that covers its chat", async () => {
     registerMessage({
@@ -359,6 +443,32 @@ describe("reply priority over routes", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalledWith("%41", expect.anything(), expect.anything());
+  });
+
+  it("injects a reply to a registered notification into its own pane when a route also covers the message", async () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "5151",
+      sessionId: "sess-priority-positive",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "omc",
+      event: "ask-user-question",
+      createdAt: new Date().toISOString(),
+    });
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%43" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    telegram.updates.push(
+      withFields(update(14, 519, "answer", 42, -1), { reply_to_message: { message_id: 5151, from: BOT_ACCOUNT, text: "question" } }),
+    );
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledWith("%42", expect.stringContaining("answer"), expect.anything());
+    expect(sendToPane).not.toHaveBeenCalledWith("%43", expect.anything(), expect.anything());
   });
 });
 

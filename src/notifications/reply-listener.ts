@@ -591,12 +591,48 @@ export function routeInbound(
 ): boolean {
   // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
   if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
-  if (process.env.OMC_REPLY_ROUTES !== "1" || !config.routes || config.routes.length === 0) return false;
+  if (!routesEnabled(config)) return false;
   if (message.text === "") return false;
   const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
   chatRouting().batcher.push(message, match);
   return true;
+}
+
+/** True when chat routes can route a message: the switch is on and at least one route is configured. */
+function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
+  return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
+}
+
+/** Platforms whose bot identity read is failing; a platform leaves the set on its next successful read. */
+const identityOutage = new Set<string>();
+
+/**
+ * Read the bot identity that chat routes and the mention check need. A failed read returns null, so the poll goes on
+ * without the routes and replies to sessions are not affected. The failure is logged once per outage; the next poll
+ * reads the identity again.
+ */
+async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promise<T | null> {
+  try {
+    const identity = await read();
+    identityOutage.delete(platform);
+    return identity;
+  } catch (error) {
+    if (!identityOutage.has(platform)) {
+      identityOutage.add(platform);
+      log(
+        `WARN: ${platform} bot identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+    return null;
+  }
+}
+
+/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
+export function resetBotIdentitiesForTests(): void {
+  telegramBotIdentity = null;
+  discordBotUserId = null;
+  identityOutage.clear();
 }
 
 const DISCORD_EPOCH_MS = 1420070400000;
@@ -674,6 +710,7 @@ function startXPolling(x: XReplyConfig): void {
         allowFrom: x.allowFrom,
         dailyReadLimit: x.dailyReadLimit,
         guests: x.guests,
+        log,
         stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
         ownerCwd: homedir(),
         claudeCommand: "claude",
@@ -1193,7 +1230,10 @@ export async function pollDiscord(
   }
 
   try {
-    const botId = await discordBotAccountId(config.discordBotToken);
+    // The bot identity is read only for the routes; without it the routes are skipped and the replies go on.
+    const botId = routesEnabled(config)
+      ? await routeIdentity("discord", () => discordBotAccountId(config.discordBotToken))
+      : null;
     const after = state.discordLastMessageId
       ? `?after=${state.discordLastMessageId}&limit=10`
       : "?limit=10";
@@ -1244,6 +1284,7 @@ export async function pollDiscord(
         : null;
       if (
         !repliedTo &&
+        botId !== null &&
         routeInbound(
           {
             platform: "discord-bot",
@@ -1420,13 +1461,16 @@ export async function pollTelegram(
   }
 
   try {
-    const bot = await telegramBotAccount(config.telegramBotToken);
     const offset = state.telegramLastUpdateId
       ? state.telegramLastUpdateId + 1
       : 0;
     const path = `/bot${config.telegramBotToken}/getUpdates?offset=${offset}&timeout=0`;
 
     const updates: any[] = (await telegramGet(path)) || [];
+    // The bot identity is read only for the routes and the mention check; without it they are skipped and the replies go on.
+    const bot = routesEnabled(config)
+      ? await routeIdentity("telegram", () => telegramBotAccount(config.telegramBotToken))
+      : null;
 
     const cutoff = routeCutoff(state.telegramLastUpdateId === null, state);
     for (const update of updates) {
@@ -1442,7 +1486,7 @@ export async function pollTelegram(
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (!repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
+      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;

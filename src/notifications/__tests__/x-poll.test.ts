@@ -15,6 +15,7 @@ interface FakeTweet {
 }
 
 interface StubRun {
+  env: Record<string, string | null>;
   argv: string[];
   cwd: string;
   prompt: string;
@@ -31,7 +32,7 @@ let prompt = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => { prompt += chunk; });
 process.stdin.on("end", () => {
-  appendFileSync(process.env.STUB_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), prompt }) + "\\n");
+  appendFileSync(process.env.STUB_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), prompt, env: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null } }) + "\\n");
   if (process.env.STUB_FAIL === "1") { process.stderr.write("boom"); process.exit(1); }
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: process.env.STUB_ANSWER ?? "stub answer" }));
 });
@@ -144,6 +145,7 @@ function options(overrides: Partial<XPollOptions> = {}): XPollOptions {
     guests: { enabled: false, perAuthorPerDay: 5 },
     stateFile: join(dir, "x-state.json"),
     ownerCwd: dir,
+    log: () => {},
     claudeCommand: join(dir, "claude"),
     now: () => new Date("2026-12-18T12:00:00Z"),
     ...overrides,
@@ -220,6 +222,22 @@ describe("X mention adapter", () => {
     expect(run.prompt).not.toContain("@/home");
   });
 
+  it("keeps the provider key in an isolated run and removes the variables that redirect its requests", async () => {
+    process.env.ANTHROPIC_API_KEY = "sk-test";
+    process.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:9";
+    try {
+      mentions = [mention("990", "222", "@bot hello")];
+
+      await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
+
+      const [run] = runs();
+      expect(run.env).toEqual({ ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: null });
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.ANTHROPIC_BASE_URL;
+    }
+  });
+
   it("counts a failed mentions read against the daily limit, because X charges every read", async () => {
     failReads = true;
 
@@ -253,10 +271,10 @@ describe("X mention adapter", () => {
 
   it("logs why an agent run failed and answers nothing, without the prompt or the token", async () => {
     process.env.STUB_FAIL = "1";
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.fn();
     mentions = [mention("995", "111", "@bot fail")];
 
-    await pollXMentions(options());
+    await pollXMentions(options({ log }));
 
     expect(posts).toEqual([]);
     expect(log).toHaveBeenCalledWith("[x-poll] agent run failed: exit 1");
