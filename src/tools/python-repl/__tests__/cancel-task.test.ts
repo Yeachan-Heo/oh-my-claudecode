@@ -2,7 +2,7 @@
  * A python_repl call that runs as an MCP task is cancelled through its abort signal. These cases run the real bridge,
  * so they run on Unix only, where the bridge serves a Unix socket.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import { tmpdir } from 'os';
 import * as path from 'path';
@@ -10,6 +10,31 @@ import * as path from 'path';
 import { findLiveBridge, killBridgeWithEscalation } from '../bridge-manager.js';
 import { getBridgeSocketPath } from '../paths.js';
 import { pythonReplHandler } from '../tool.js';
+
+// Records when a bridge starts and when an interrupt escalation ends. A test can hold the end back after the real
+// escalation returns, so a call that starts before the interrupt has finished is seen before 'interrupt-end'.
+const events = vi.hoisted(() => [] as string[]);
+const hold = vi.hoisted(() => ({ afterEscalationMs: 0 }));
+
+vi.mock('../bridge-manager.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../bridge-manager.js')>();
+  return {
+    ...actual,
+    ensureBridge: (...args: Parameters<typeof actual.ensureBridge>) => {
+      events.push('bridge-start');
+      return actual.ensureBridge(...args);
+    },
+    killBridgeWithEscalation: async (...args: Parameters<typeof actual.killBridgeWithEscalation>) => {
+      events.push('interrupt-start');
+      const result = await actual.killBridgeWithEscalation(...args);
+      if (hold.afterEscalationMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, hold.afterEscalationMs));
+      }
+      events.push('interrupt-end');
+      return result;
+    },
+  };
+});
 
 const itUnixSocket = it.skipIf(process.platform === 'win32');
 
@@ -61,8 +86,8 @@ describe('python_repl calls cancelled through their signal', () => {
     sessions.push(sessionId);
     expectSocketPathFits(sessionId);
     const runController = new AbortController();
-    // Never ends on its own, and runs past the 5 s an interrupt waits before it escalates to signals. An interrupt sent
-    // for the queued call would stop it, and the race below would see it finish.
+    // Never ends on its own. An interrupt sent for the queued call would stop it only after the whole escalation, which
+    // reaches SIGKILL at 12.5 s (5 s socket wait, 5 s SIGINT, 2.5 s SIGTERM), so the 15 s window below would see it finish.
     const running = pythonReplHandler(
       { action: 'execute', researchSessionID: sessionId, code: 'while True: pass' },
       { signal: runController.signal },
@@ -80,7 +105,7 @@ describe('python_repl calls cancelled through their signal', () => {
       controller.abort();
 
       expect(await queued).toContain('Status: cancelled');
-      const outcome = await Promise.race([running.then(() => 'finished'), sleep(6000).then(() => 'still running')]);
+      const outcome = await Promise.race([running.then(() => 'finished'), sleep(15000).then(() => 'still running')]);
       expect(outcome).toBe('still running');
     } finally {
       runController.abort();
@@ -125,5 +150,37 @@ describe('python_repl calls cancelled through their signal', () => {
       code: "try:\n  kept\n  print('kept present')\nexcept NameError:\n  print('kept absent')",
     });
     expect(next).toContain('kept absent');
+  }, 90_000);
+
+  itUnixSocket('a call that starts after a cancel waits for the interrupt to finish', async () => {
+    const sessionId = 'cancel-interrupt-wait';
+    sessions.push(sessionId);
+    expectSocketPathFits(sessionId);
+    events.length = 0;
+    hold.afterEscalationMs = 1000;
+    try {
+      const controller = new AbortController();
+      const running = pythonReplHandler(
+        { action: 'execute', researchSessionID: sessionId, code: 'while True: pass' },
+        { signal: controller.signal },
+      );
+      await waitForBridge(sessionId);
+      await sleep(1000);
+      controller.abort();
+
+      expect(await running).toContain('Status: cancelled');
+      const next = await pythonReplHandler({
+        action: 'execute',
+        researchSessionID: sessionId,
+        code: "print('after-cancel')",
+      });
+
+      expect(next).toContain('after-cancel');
+      const interruptEnd = events.indexOf('interrupt-end');
+      expect(interruptEnd).toBeGreaterThan(-1);
+      expect(events.lastIndexOf('bridge-start')).toBeGreaterThan(interruptEnd);
+    } finally {
+      hold.afterEscalationMs = 0;
+    }
   }, 90_000);
 });

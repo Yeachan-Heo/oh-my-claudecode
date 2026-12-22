@@ -666,6 +666,8 @@ export async function pythonReplHandler(
     return formatGeneralError(error as Error, sessionId, action);
   }
 
+  // The interrupt a cancel starts for this call's execute. The lock is released only after it has finished.
+  let stopping: Promise<unknown> | undefined;
   try {
     // A call cancelled after it took the lock neither starts a bridge nor runs its code.
     if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
@@ -704,7 +706,7 @@ export async function pythonReplHandler(
         // Only this call's own execute is stopped by a cancel. The interrupt is sent here, not by the task store, so it
         // never reaches the code of another call. It is added right before the request, so no other request is in between.
         const stopBridge = (): void => {
-          void handleInterrupt(sessionId, meta.socketPath).catch(() => undefined);
+          stopping = handleInterrupt(sessionId, meta.socketPath).catch(() => undefined);
         };
         signal?.addEventListener('abort', stopBridge, { once: true });
         try {
@@ -772,7 +774,9 @@ export async function pythonReplHandler(
         ].join('\n');
     }
   } finally {
-    // Step 7: Always release lock
+    // Step 7: Always release lock. After a cancel, that waits for the interrupt to finish, including signal escalation
+    // and removal of the old bridge's socket, so the next call never binds a new bridge to a path still being cleaned up.
+    if (stopping) await stopping;
     await lock.release();
   }
 }
