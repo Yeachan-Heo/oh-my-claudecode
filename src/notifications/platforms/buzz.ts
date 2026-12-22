@@ -13,7 +13,8 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -186,6 +187,8 @@ function readBuzzState(file: string): BuzzState {
  * within the limits.
  */
 function updateBuzzState(file: string, change: (state: BuzzState) => void): void {
+  // The lock creates the directory with the default mode, so it is made owner-only first.
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   withFileLockSync(
     lockPathFor(file),
     () => {
@@ -288,8 +291,15 @@ function parseObjects(stdout: string): CliObject[] {
   }
 }
 
-/** Publish the payload to the home channel. A reply anchor is resolved to its thread root when it is known. */
-export async function sendBuzz(payload: NotificationPayload, env: NodeJS.ProcessEnv = process.env): Promise<NotificationResult> {
+/**
+ * Publish the payload to the home channel. A reply anchor is resolved to its thread root when it is known. Once the CLI returns
+ * the event id the relay has accepted the message: a state write that fails after that is logged, and the send still succeeds.
+ */
+export async function sendBuzz(
+  payload: NotificationPayload,
+  env: NodeJS.ProcessEnv = process.env,
+  log: (message: string) => void = (message) => process.stderr.write(`${message}\n`),
+): Promise<NotificationResult> {
   const settings = buzzSettings(env);
   if (!settings) return { platform: "buzz", success: false, error: "OMC_BUZZ_RELAY_URL and OMC_BUZZ_PRIVATE_KEY must be set" };
   if (!settings.homeChannel) return { platform: "buzz", success: false, error: "OMC_BUZZ_HOME_CHANNEL is not set" };
@@ -315,7 +325,11 @@ export async function sendBuzz(payload: NotificationPayload, env: NodeJS.Process
     return { platform: "buzz", success: false, error: "buzz messages send returned no accepted event" };
   }
   const id = eventId.trim();
-  recordOwnEvent(buzzStatePath(), id);
+  try {
+    recordOwnEvent(buzzStatePath(), id);
+  } catch (error) {
+    log(`WARN: buzz could not save the sent event id: ${String(error)}`);
+  }
   return { platform: "buzz", success: true, messageId: id };
 }
 

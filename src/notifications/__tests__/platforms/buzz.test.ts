@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import { buzzSettings, delay, nip10Parent, nip10Root, runBuzzInbound, sendBuzz }
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
+import { getGlobalOmcStatePath } from "../../../utils/paths.js";
 
 const SECRET = "3f0c9d2e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d";
 const SELF = "1".repeat(64);
@@ -204,6 +205,23 @@ describe("buzz send", () => {
     const log = readFileSync(fake.log, "utf-8");
     expect(log).toContain("messages send --channel chan-home --content -");
     expect(log).not.toContain("--reply-to");
+  });
+
+  it("keeps a sent message a success when its state cannot be written, and sends it only once", async () => {
+    const fake = fakeBuzz();
+    // A directory where the state file goes makes the state write fail after the relay has accepted the message.
+    mkdirSync(getGlobalOmcStatePath("notify", "buzz-state.json"), { recursive: true });
+    const warnings: string[] = [];
+    const result = await sendBuzz(payload, env(fake), (message) => warnings.push(message));
+    expect(result).toEqual({ platform: "buzz", success: true, messageId: "sent-1" });
+    expect(readFileSync(fake.log, "utf-8").split("\n").filter((line) => line.startsWith("messages send"))).toHaveLength(1);
+    expect(warnings.filter((message) => message.startsWith("WARN: buzz could not save the sent event id"))).toHaveLength(1);
+  });
+
+  it("creates the state directory owner-only before the first state write", async () => {
+    const fake = fakeBuzz();
+    await sendBuzz(payload, env(fake));
+    expect(statSync(getGlobalOmcStatePath("notify")).mode & 0o777).toBe(0o700);
   });
 
   it("reports an error without a home channel, and when the CLI cannot start", async () => {
