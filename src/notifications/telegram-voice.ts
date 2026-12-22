@@ -49,6 +49,7 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
     const child = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
       env: engineEnv(env),
       stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
     });
     let stderr = "";
     child.stderr.setEncoding("utf8");

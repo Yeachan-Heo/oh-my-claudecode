@@ -176,6 +176,28 @@ describe("transcribe", () => {
     expect(sent).toEqual(["pl", "en", "de"]);
   });
 
+  it("refuses a command template without {audio_path} before the recognizer runs", async () => {
+    const marker = join(dir, "ran");
+    const env = { ...process.env, OMC_VOICE_STT_CMD: `touch ${marker}` };
+
+    await expect(transcribe(audio, { env })).rejects.toThrow(/OMC_VOICE_STT_CMD has no \{audio_path\}/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("passes a path with $ sequences to the recognizer unchanged", async () => {
+    const odd = join(dir, "a$&$$.wav");
+    writeFileSync(odd, "RIFF");
+    const env = { ...process.env, OMC_VOICE_STT_CMD: fakeRecognizer('echo "$1"') };
+
+    await expect(transcribe(odd, { env })).resolves.toEqual({ text: odd });
+  });
+
+  it("names OMC_VOICE_STT_CMD when its quote is unclosed", async () => {
+    const env = { ...process.env, OMC_VOICE_STT_CMD: 'whisper "{audio_path}' };
+
+    await expect(transcribe(audio, { env })).rejects.toThrow("OMC_VOICE_STT_CMD has an unclosed quote");
+  });
+
   it("refuses to run without a recognizer", async () => {
     await expect(transcribe(audio, { env: { ...process.env } })).rejects.toThrow(/OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL/);
   });

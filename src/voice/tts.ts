@@ -92,7 +92,7 @@ export function engineEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** Splits an argv template on whitespace; single and double quotes group a token. */
-export function splitArgv(template: string): string[] {
+export function splitArgv(template: string, variable: string): string[] {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
@@ -113,7 +113,7 @@ export function splitArgv(template: string): string[] {
       inToken = true;
     }
   }
-  if (quote) throw new Error("OMC_VOICE_TTS_CMD has an unclosed quote");
+  if (quote) throw new Error(`${variable} has an unclosed quote`);
   if (inToken) tokens.push(current);
   return tokens;
 }
@@ -128,7 +128,7 @@ function fill(token: string, values: Record<string, string>): string {
  */
 function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string, synth = false): string[] {
   const configured = (synth ? env.OMC_VOICE_TTS_WAV_CMD : env.OMC_VOICE_TTS_CMD)?.trim();
-  if (configured) return splitArgv(configured);
+  if (configured) return splitArgv(configured, synth ? "OMC_VOICE_TTS_WAV_CMD" : "OMC_VOICE_TTS_CMD");
   const voiceArgs = voice ? ["-v", "{voice}"] : [];
   if (platform === "darwin") {
     return synth
@@ -605,7 +605,15 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
 
   return new Promise((resolve, reject) => {
     const cleanup = () => rmSync(workDir, { recursive: true, force: true });
-    const child = spawn(cmd, args, { stdio: "ignore", windowsHide: true, env: engineEnv(env) });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, args, { stdio: "ignore", windowsHide: true, env: engineEnv(env) });
+    } catch (error) {
+      // A synchronous spawn failure (EINVAL for a .cmd file without a shell, for example) must not leave the text directory behind.
+      cleanup();
+      reject(new Error(`voice engine ${cmd} failed to start: ${error instanceof Error ? error.message : String(error)}`));
+      return;
+    }
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       cleanup();

@@ -679,10 +679,31 @@ describe("speak", () => {
   });
 });
 
+describe("synthesizeToFile when the engine cannot be started", () => {
+  it("removes its text directory when spawn throws synchronously", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "omc-tts-cleanup-"));
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = tmp;
+    try {
+      // A NUL byte in an argument makes spawn throw before any process starts.
+      await expect(
+        synthesizeToFile("hi", join(tmp, "out.wav"), {
+          env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "fake\u0000 {text_path} {audio_path}" },
+        }),
+      ).rejects.toThrow(/failed to start/);
+      expect(readdirSync(tmp)).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("splitArgv, engineEnv and describeEngine", () => {
   it("groups quoted tokens and refuses an unclosed quote", () => {
     expect(splitArgv(`say -v "Zosia Premium" -f '{text_path}'`)).toEqual(["say", "-v", "Zosia Premium", "-f", "{text_path}"]);
-    expect(() => splitArgv('say "unclosed')).toThrow("unclosed quote");
+    expect(() => splitArgv('say "unclosed', "OMC_VOICE_TTS_CMD")).toThrow("OMC_VOICE_TTS_CMD has an unclosed quote");
   });
 
   it("drops OMC_* variables and credential-looking names, and keeps ordinary ones", () => {

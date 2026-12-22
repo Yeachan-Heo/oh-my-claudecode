@@ -58,7 +58,12 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   const timeoutMs = options.timeoutMs ?? TRANSCRIBE_TIMEOUT_MS;
   const command = sttCommand(env);
   if (command) {
-    const [cmd, ...args] = splitArgv(command).map((token) => token.replace("{audio_path}", audioPath));
+    const template = splitArgv(command, "OMC_VOICE_STT_CMD");
+    // Checked before the recognizer runs: without the placeholder it would never get the recording.
+    if (!template.some((token) => token.includes("{audio_path}"))) {
+      throw new Error("OMC_VOICE_STT_CMD has no {audio_path}, so the recognizer would not get the recording");
+    }
+    const [cmd, ...args] = template.map((token) => token.replaceAll("{audio_path}", () => audioPath));
     return { text: dropSilence(await runCommand(cmd, args, engineEnv(env), timeoutMs)) };
   }
   const url = sttUrl(env);
