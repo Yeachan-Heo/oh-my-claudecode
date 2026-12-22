@@ -30,7 +30,7 @@ describe('LspClientManager discovery teardown', () => {
     const connect = vi.spyOn(LspClient.prototype, 'connect').mockResolvedValue();
 
     const pending = manager.getClientForFile('/tmp/a.ts');
-    const rejection = expect(pending).rejects.toThrow('shut down during container discovery');
+    const rejection = expect(pending).rejects.toThrow('shut down during connection');
     await vi.waitFor(() => expect(resolveMock).toHaveBeenCalled());
 
     await manager.disconnectAll();
@@ -48,7 +48,7 @@ describe('LspClientManager discovery teardown', () => {
     const connect = vi.spyOn(LspClient.prototype, 'connect').mockResolvedValue();
 
     const lease = manager.runWithClientLease('/tmp/a.ts', async () => undefined);
-    const rejection = expect(lease).rejects.toThrow('shut down during container discovery');
+    const rejection = expect(lease).rejects.toThrow('shut down during connection');
     await vi.waitFor(() => expect(resolveMock).toHaveBeenCalled());
 
     await manager.disconnectAll();

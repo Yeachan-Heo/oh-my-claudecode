@@ -13,7 +13,7 @@ import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
-import { readPidRecord } from './server.js';
+import { readPidRecord, withPidClaimLock } from './server.js';
 
 /** How long a client waits for another client's start to finish. */
 const LOCK_TIMEOUT_MS = 10_000;
@@ -79,22 +79,39 @@ function normalizeLspDaemonPathEnv(pathEnv: string): string {
 
 /**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
- * the OMC_LSP_*, OMC_PYTHON_LSP and OMC_DEVCONTAINER* settings, plus the executable search path (PATH and PATHEXT) that the
- * daemon uses to resolve and launch language servers. Users on one host do not share a daemon directory, and clients with
- * different settings or server search paths use different daemons.
+ * the settings read by the LSP tools (OMC_LSP_*, OMC_DEVCONTAINER* and OMC_PYTHON_LSP) plus the executable-search environment,
+ * with PATH resolved against the working directory. Users on one host do not share a daemon directory, and clients with
+ * different settings or search paths use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
+  const executableEnvKeys = new Set(['PATH', 'PATHEXT', 'COMSPEC']);
   const settings = Object.keys(process.env)
-    .filter((key) => key.startsWith('OMC_LSP_') || key === 'OMC_PYTHON_LSP' || key.startsWith('OMC_DEVCONTAINER'))
+    .filter((key) =>
+      key.startsWith('OMC_LSP_') ||
+      key.startsWith('OMC_DEVCONTAINER') ||
+      key === 'OMC_PYTHON_LSP' ||
+      executableEnvKeys.has(key.toUpperCase()))
     .sort()
-    .map((key) => `${key}=${process.env[key] ?? ''}`);
+    .map((key) => {
+      const value = process.env[key] ?? '';
+      return `${key}=${key.toUpperCase() === 'PATH' ? normalizeLspDaemonPathEnv(value) : value}`;
+    });
   const owner = ownerOf();
-  const serverPath = [normalizeLspDaemonPathEnv(process.env.PATH ?? ''), process.env.PATHEXT ?? ''];
-  const hash = createHash('sha256').update(JSON.stringify([owner, settings, serverPath])).digest('hex').slice(0, 8);
-  const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
-  const pidPath = path.join(dir, `${hash}.pid`);
-  return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath };
+  const safeOwner = owner.replace(/[^A-Za-z0-9_.-]/g, '_');
+  const runtimeDir = getRuntimeDir();
+  // Include the runtime root so long-XDG fallback paths stay distinct for clients whose locks live under different roots.
+  const hash = createHash('sha256').update(JSON.stringify([owner, runtimeDir, settings])).digest('hex').slice(0, 8);
+  let dir = path.join(runtimeDir, `lsp-daemon-${safeOwner}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  const socketPath = () => path.join(dir, `${hash}.sock`);
+  if (process.platform !== 'win32' && Buffer.byteLength(socketPath(), 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
+    // A valid XDG_RUNTIME_DIR can be long enough to push the socket path past sockaddr_un. Use a short per-user location.
+    dir = path.join('/tmp', `omc-${safeOwner}`, 'lsp', `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  }
+  return { dir, socketPath: socketPath(), pidPath: path.join(dir, `${hash}.pid`) };
 }
+
+/** Keep the socket pathname below the Unix-domain limit (104 bytes including the terminator on macOS). */
+const MAX_UNIX_SOCKET_PATH_BYTES = 100;
 
 /** A named pipe for one daemon start. The random name keeps another local user from creating the pipe before the daemon does. */
 export function newPipeName(): string {
@@ -140,16 +157,22 @@ async function tryAttach(
 }
 
 /**
- * Refuses the start while the recorded pid is alive: a second daemon next to it would split the language servers again.
- * The files of a daemon that is gone stay in place. The new daemon takes them over, and the pid file is the only record of
- * a staging socket that a crashed daemon left behind. A record marked failed is taken over even while its process lives: the
- * daemon keeps that mark when its start failed, so the next start can reclaim the staging entry.
+ * Removes the files of a daemon that is gone. A live pid that does not answer on its socket is left alone:
+ * starting a second daemon next to it would split the language servers again. A record marked failed is taken over even while
+ * its process lives: the daemon keeps that mark when its start failed.
  */
-async function refuseLiveDaemon(paths: LspDaemonPaths): Promise<void> {
-  const record = readPidRecord(paths.pidPath);
-  if (record && !record.failed && (await isProcessAlive(record.pid, record.startTime))) {
-    throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
-  }
+async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
+  // Hold the same gate a direct daemon start uses to claim the pid file, so a live daemon cannot publish its pid file and
+  // start listening between this snapshot and the unlinks below.
+  await withPidClaimLock(paths.pidPath, async () => {
+    const record = readPidRecord(paths.pidPath);
+    if (record && !record.failed && (await isProcessAlive(record.pid, record.startTime))) {
+      throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
+    }
+    if (!pipe) fs.rmSync(paths.socketPath, { force: true });
+    // A record that names staging sockets stays: the next start reads it to remove them.
+    if (!record?.staging && !record?.retained) fs.rmSync(paths.pidPath, { force: true });
+  });
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {
@@ -166,13 +189,20 @@ function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: strin
 
 async function waitForDaemon(
   endpoint: string,
+  pidPath: string,
   checkSocketOwner: (socketPath: string) => void,
   pipe: boolean,
 ): Promise<LspDaemonConnection> {
   const deadline = Date.now() + START_TIMEOUT_MS;
   for (;;) {
-    const connection = await tryAttach(endpoint, checkSocketOwner, pipe);
-    if (connection) return connection;
+    // On a pipe, a direct start can win the pid file with its own endpoint while the spawned daemon loses. Follow the
+    // endpoint recorded by the winner so this caller still attaches to the reachable daemon.
+    const endpoints = pipe ? [readPidRecord(pidPath)?.socketPath, endpoint] : [endpoint];
+    for (const candidate of new Set(endpoints)) {
+      if (!candidate) continue;
+      const connection = await tryAttach(candidate, checkSocketOwner, pipe);
+      if (connection) return connection;
+    }
     if (Date.now() >= deadline) {
       throw new LspDaemonUnavailableError(`LSP daemon did not accept connections within ${START_TIMEOUT_MS} ms`);
     }
@@ -221,11 +251,11 @@ async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnectio
     // Another client may have started the daemon while this one waited for the lock.
     const raced = await attachRunning();
     if (raced) return raced;
-    await refuseLiveDaemon(paths);
+    await removeStaleDaemon(paths, pipe);
     ensurePrivateDir(paths.dir);
     const endpoint = nextPipeName ? nextPipeName() : paths.socketPath;
     (options.spawnDaemon ?? ((started: string) => spawnDetachedDaemon(options.entryPath, started, paths.pidPath)))(endpoint);
-    return await waitForDaemon(endpoint, checkSocketOwner, pipe);
+    return await waitForDaemon(endpoint, paths.pidPath, checkSocketOwner, pipe);
   } finally {
     await lock.release();
   }
@@ -250,6 +280,8 @@ const RETRY_AFTER_FAILURE_MS = 60_000;
 export class SharedLspDaemon {
   private sharedConnection: LspDaemonConnection | null = null;
   private connecting: Promise<LspDaemonConnection> | null = null;
+  // Bumped whenever close() supersedes in-flight starts, so an old start cannot publish a connection over a newer one.
+  private generation = 0;
   // The last failed start, and the time before which the daemon is not tried again.
   private failure: LspDaemonUnavailableError | null = null;
   private retryAt = 0;
@@ -263,7 +295,8 @@ export class SharedLspDaemon {
     if (this.sharedConnection && !this.sharedConnection.isClosed) return Promise.resolve(this.sharedConnection);
     if (this.failure && this.now() < this.retryAt) return Promise.reject(this.failure);
     if (this.connecting) return this.connecting;
-    const attempt = this.open();
+    const generation = this.generation;
+    const attempt = this.open(generation);
     this.connecting = attempt;
     // Clears only its own attempt: close() or a newer connect() may have replaced it while it ran.
     const clear = (): void => {
@@ -273,16 +306,22 @@ export class SharedLspDaemon {
     return attempt;
   }
 
-  private async open(): Promise<LspDaemonConnection> {
+  private async open(generation: number): Promise<LspDaemonConnection> {
     try {
       const connection = await ensureLspDaemonConnection(this.options());
+      if (generation !== this.generation) {
+        connection.close();
+        throw new LspDaemonUnavailableError('LSP daemon start was superseded by close');
+      }
       this.sharedConnection = connection;
       this.failure = null;
       return connection;
     } catch (error) {
       const unavailable = error instanceof LspDaemonUnavailableError ? error : new LspDaemonUnavailableError(messageOf(error));
-      this.failure = unavailable;
-      this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
+      if (generation === this.generation) {
+        this.failure = unavailable;
+        this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
+      }
       throw unavailable;
     }
   }
@@ -300,6 +339,7 @@ export class SharedLspDaemon {
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
   async close(): Promise<void> {
+    this.generation += 1;
     const pending = this.connecting;
     this.connecting = null;
     const connection = this.sharedConnection;

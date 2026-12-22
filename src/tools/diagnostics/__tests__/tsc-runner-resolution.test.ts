@@ -5,32 +5,30 @@ import { join } from 'node:path';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  return { ...actual, execFile: vi.fn(), execFileSync: vi.fn() };
+  return { ...actual, execFile: vi.fn() };
 });
 
-import { execFile, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import { runTscDiagnostics } from '../tsc-runner.js';
 
-type ExecCallback = (error: Error | null, stdout?: string, stderr?: string) => void;
-type ExecFileImpl = (
-  file: string,
-  args: string[],
-  options: Record<string, unknown>,
-  callback: ExecCallback,
-) => void;
-
 const execFileMock = vi.mocked(execFile);
-const execFileSyncMock = vi.mocked(execFileSync);
 const originalPlatform = process.platform;
 const originalComspec = process.env.COMSPEC;
 const fixtures: string[] = [];
 
-function mockExecFile(impl: ExecFileImpl): void {
-  execFileMock.mockImplementation(impl as unknown as typeof execFile);
-}
+type ExecCallback = (error: Error | null, stdout?: string, stderr?: string) => void;
+type ExecOutcome = { error?: Error | null; stdout?: string; stderr?: string };
 
-function calls(): Array<[string, string[], Record<string, unknown>]> {
-  return execFileMock.mock.calls as unknown as Array<[string, string[], Record<string, unknown>]>;
+function mockExec(handler: (file: string) => ExecOutcome): void {
+  execFileMock.mockImplementation(((
+    file: string,
+    _args: string[],
+    _options: Record<string, unknown>,
+    callback: ExecCallback,
+  ) => {
+    const outcome = handler(file);
+    callback(outcome.error ?? null, outcome.stdout ?? '', outcome.stderr ?? '');
+  }) as unknown as typeof execFile);
 }
 
 function project(withLocalTypescript: boolean): string {
@@ -46,7 +44,7 @@ function project(withLocalTypescript: boolean): string {
 }
 
 function spawnError(code: string, extra: Record<string, unknown> = {}): Error {
-  return Object.assign(new Error(`spawnSync tsc ${code}`), { code, ...extra });
+  return Object.assign(new Error(`spawnSync tsc ${code}`), { code, stdout: '', stderr: '', ...extra });
 }
 
 function setPlatform(platform: NodeJS.Platform): void {
@@ -55,7 +53,6 @@ function setPlatform(platform: NodeJS.Platform): void {
 
 beforeEach(() => {
   execFileMock.mockReset();
-  execFileSyncMock.mockReset();
 });
 
 afterEach(() => {
@@ -69,14 +66,14 @@ describe('tsc executable resolution', () => {
   it('runs the project-local TypeScript with node on win32, where a bare `tsc` (tsc.cmd) cannot be spawned', async () => {
     setPlatform('win32');
     const directory = project(true);
-    mockExecFile((_file, _args, _options, callback) => callback(null, '', ''));
+    // Node cannot spawn the tsc.cmd shim without a shell, so a bare `tsc` is ENOENT on win32.
+    mockExec((file) => (file === 'tsc' ? { error: spawnError('ENOENT') } : {}));
 
     const result = await runTscDiagnostics(directory);
 
     expect(result).toMatchObject({ success: true, errorCount: 0 });
-    expect(execFileSyncMock).not.toHaveBeenCalled();
     expect(execFileMock).toHaveBeenCalledTimes(1);
-    const [file, args, options] = calls()[0];
+    const [file, args, options] = execFileMock.mock.calls[0] as unknown as [string, string[], Record<string, unknown>];
     expect(file).toBe(process.execPath);
     expect(args).toEqual([join(directory, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit', '--pretty', 'false']);
     expect(options).toMatchObject({ cwd: directory, windowsHide: true });
@@ -86,21 +83,21 @@ describe('tsc executable resolution', () => {
   it('runs the project-local TypeScript with node on POSIX even when tsc is not on PATH', async () => {
     setPlatform('linux');
     const directory = project(true);
-    mockExecFile((_file, _args, _options, callback) => callback(null, '', ''));
+    mockExec((file) => (file === 'tsc' ? { error: spawnError('ENOENT') } : {}));
 
-    await expect(runTscDiagnostics(directory)).resolves.toMatchObject({ success: true, errorCount: 0 });
-    expect(calls()[0][0]).toBe(process.execPath);
+    expect(await runTscDiagnostics(directory)).toMatchObject({ success: true, errorCount: 0 });
+    expect(execFileMock.mock.calls[0][0]).toBe(process.execPath);
   });
 
   it('falls back to a PATH tsc through cmd.exe with a fixed command line on win32', async () => {
     setPlatform('win32');
     process.env.COMSPEC = 'C:\\Windows\\System32\\cmd.exe';
     const directory = project(false);
-    mockExecFile((_file, _args, _options, callback) => callback(null, '', ''));
+    mockExec(() => ({}));
 
-    await expect(runTscDiagnostics(directory)).resolves.toMatchObject({ success: true, errorCount: 0 });
-    expect(calls()[0].slice(0, 2)).toEqual(['where.exe', ['tsc']]);
-    const [file, args, options] = calls()[1];
+    expect(await runTscDiagnostics(directory)).toMatchObject({ success: true, errorCount: 0 });
+    expect(execFileMock.mock.calls[0].slice(0, 2)).toEqual(['where.exe', ['tsc']]);
+    const [file, args, options] = execFileMock.mock.calls[1] as unknown as [string, string[], Record<string, unknown>];
     expect(file).toBe('C:\\Windows\\System32\\cmd.exe');
     expect(args).toEqual(['/d', '/s', '/c', 'tsc --noEmit --pretty false']);
     expect(options).toMatchObject({ cwd: directory, windowsVerbatimArguments: true });
@@ -109,13 +106,12 @@ describe('tsc executable resolution', () => {
   it('reports tsc not found (not a clean project) when tsc is not on PATH on win32', async () => {
     setPlatform('win32');
     const directory = project(false);
-    mockExecFile((file, _args, _options, callback) => {
+    mockExec((file) => {
       // where.exe exits 1 when nothing matches; cmd.exe would also exit 1, indistinguishable from a type error.
       if (file === 'where.exe') {
-        callback(Object.assign(new Error('Command failed: where.exe tsc'), { status: 1 }));
-        return;
+        return { error: Object.assign(new Error('Command failed: where.exe tsc'), { status: 1 }) };
       }
-      throw new Error(`unexpected spawn: ${file}`);
+      throw new Error(`unexpected spawn: ${String(file)}`);
     });
 
     const result = await runTscDiagnostics(directory);
@@ -129,7 +125,7 @@ describe('tsc executable resolution', () => {
   it('reports tsc not found when no local TypeScript exists and tsc is not on PATH on POSIX', async () => {
     setPlatform('linux');
     const directory = project(false);
-    mockExecFile((_file, _args, _options, callback) => callback(spawnError('ENOENT')));
+    mockExec(() => ({ error: spawnError('ENOENT') }));
 
     const result = await runTscDiagnostics(directory);
 
@@ -142,10 +138,13 @@ describe('tsc executable resolution', () => {
   it('still parses file-position diagnostics from the local compiler', async () => {
     setPlatform('win32');
     const directory = project(true);
-    const output = "input.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
-    mockExecFile((_file, _args, _options, callback) =>
-      callback(Object.assign(new Error('Command failed'), { status: 2 }), output, ''),
-    );
+    mockExec(() => ({
+      error: Object.assign(new Error('Command failed'), {
+        status: 2,
+        stdout: "input.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+        stderr: '',
+      }),
+    }));
 
     const result = await runTscDiagnostics(directory);
 
@@ -153,26 +152,5 @@ describe('tsc executable resolution', () => {
     expect(result.diagnostics).toEqual([
       expect.objectContaining({ file: 'input.ts', line: 1, column: 7, code: 'TS2322' }),
     ]);
-  });
-
-  it('runs the compiler without blocking the event loop', async () => {
-    setPlatform('linux');
-    const directory = project(true);
-    mockExecFile((_file, _args, _options, callback) => {
-      setTimeout(() => callback(null, '', ''), 30);
-    });
-
-    const pending = runTscDiagnostics(directory);
-    let timerFired = false;
-    await new Promise<void>((resolve) => {
-      setTimeout(() => {
-        timerFired = true;
-        resolve();
-      }, 5);
-    });
-
-    expect(timerFired).toBe(true);
-    await expect(pending).resolves.toMatchObject({ success: true, errorCount: 0 });
-    expect(execFileSyncMock).not.toHaveBeenCalled();
   });
 });

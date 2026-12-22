@@ -30,37 +30,28 @@ export interface TscResult {
 }
 
 
-
-interface ExecOptions {
-  cwd?: string;
-  windowsHide?: boolean;
-  windowsVerbatimArguments?: boolean;
-}
-
-interface ExecFailure extends Error {
-  code?: string | number;
-  stdout?: string;
-  stderr?: string;
-}
-
-/** Runs a child process without blocking this process's event loop. */
-function execFileUtf8(
-  file: string,
-  args: string[],
-  options: ExecOptions,
-): Promise<{ stdout: string; stderr: string }> {
+function execFileCapture(file: string, args: string[], options: Record<string, unknown>): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { ...options, encoding: 'utf8' }, (error, stdout, stderr) => {
+    execFile(file, args, { encoding: 'utf-8', windowsHide: true, ...options }, (error, stdout, stderr) => {
       if (error) {
-        const failure = error as ExecFailure;
-        failure.stdout = stdout;
-        failure.stderr = stderr;
+        const failure = error as Error & { stdout?: string; stderr?: string };
+        if (failure.stdout === undefined) failure.stdout = stdout;
+        if (failure.stderr === undefined) failure.stderr = stderr;
         reject(failure);
         return;
       }
       resolve({ stdout, stderr });
     });
   });
+}
+
+async function isOnWindowsPath(command: string): Promise<boolean> {
+  try {
+    await execFileCapture('where.exe', [command], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -98,9 +89,8 @@ export async function runTscDiagnostics(directory: string): Promise<TscResult> {
       : ['tsc', TSC_ARGS];
 
   try {
-    await execFileUtf8(file, args, {
+    await execFileCapture(file, args, {
       cwd: directory,
-      windowsHide: true,
       ...(viaCmd ? { windowsVerbatimArguments: true } : {}),
     });
     return {
@@ -121,15 +111,6 @@ export async function runTscDiagnostics(directory: string): Promise<TscResult> {
       errorCount: Math.max(1, result.errorCount),
       ...(result.diagnostics.length === 0 ? { error: output.trim() || error.message } : {}),
     };
-  }
-}
-
-async function isOnWindowsPath(command: string): Promise<boolean> {
-  try {
-    await execFileUtf8('where.exe', [command], { windowsHide: true });
-    return true;
-  } catch {
-    return false;
   }
 }
 

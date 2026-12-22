@@ -17,7 +17,7 @@ import {
 } from './devcontainer.js';
 import type { DevContainerContext } from './devcontainer.js';
 import type { LspServerConfig } from './servers.js';
-import { getServerForFile, commandExists } from './servers.js';
+import { getServerForFile, commandExistsAsync } from './servers.js';
 
 /** Decimal magnitude whose integrality can be decided from the text. */
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
@@ -342,12 +342,16 @@ export class LspClient {
 
     const spawnCommand = this.devContainerContext ? 'docker' : this.serverConfig.command;
 
-    if (!commandExists(spawnCommand)) {
+    if (!(await commandExistsAsync(spawnCommand))) {
       throw new Error(
         this.devContainerContext
           ? `Docker CLI not found. Required to start '${this.serverConfig.command}' inside container ${this.devContainerContext.containerId}.`
           : `Language server '${this.serverConfig.command}' not found.\nInstall with: ${this.serverConfig.installHint}`
       );
+    }
+
+    if (this.connectionGeneration !== connectionGeneration || this.disconnected) {
+      throw new Error('LSP client disconnected during server discovery');
     }
 
     return new Promise((resolve, reject) => {
@@ -1704,9 +1708,7 @@ export class LspClientManager {
     if (teardown) await teardown;
     const generation = this.clientGeneration;
     const devContainerContext = await resolveDevContainerContext(workspaceRoot);
-    if (generation !== this.clientGeneration || this.disconnecting) {
-      throw new Error('LSP client manager shut down during container discovery');
-    }
+    this.assertNotSuperseded(generation);
     return devContainerContext;
   }
 
@@ -1858,6 +1860,12 @@ export class LspClientManager {
         this.inFlightCount.set(key, (this.inFlightCount.get(key) || 0) + 1);
         return client;
       }
+    }
+  }
+
+  private assertNotSuperseded(generation: number): void {
+    if (generation !== this.clientGeneration || this.disconnecting) {
+      throw new Error('LSP client manager shut down during connection');
     }
   }
 

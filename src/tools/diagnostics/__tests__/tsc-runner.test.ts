@@ -111,6 +111,23 @@ describe('tsc-runner', () => {
     writeFileSync(join(testDir, 'empty.ts'), '');
     
     // This should not throw an error
-    await expect(runTscDiagnostics(testDir)).resolves.toBeDefined();
+    const result = await runTscDiagnostics(testDir);
+    expect(result).toBeDefined();
+  });
+
+  it('runs tsc asynchronously without blocking the event loop', async () => {
+    writeFileSync(join(testDir, 'tsconfig.json'), '{}');
+    mkdirSync(join(testDir, 'node_modules', 'typescript', 'bin'), { recursive: true });
+    writeFileSync(join(testDir, 'node_modules', 'typescript', 'package.json'), '{"name":"typescript","version":"5.9.3"}');
+    writeFileSync(join(testDir, 'node_modules', 'typescript', 'bin', 'tsc'), 'setTimeout(() => process.exit(0), 200);');
+
+    let settled = false;
+    const pending = runTscDiagnostics(testDir).finally(() => {
+      settled = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    await expect(pending).resolves.toMatchObject({ success: true, errorCount: 0 });
   });
 });

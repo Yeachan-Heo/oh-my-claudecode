@@ -202,11 +202,11 @@ interface StagingRecord {
   ino?: number;
 }
 
-interface PidRecord {
+export interface PidRecord {
   pid: number;
   startTime?: number;
   protocol?: number;
-  /** The endpoint the daemon listens on. Clients read the name of a Windows pipe from here. */
+  /** The endpoint the daemon listens on, as the daemon recorded it when it started. */
   socketPath?: string;
   staging?: StagingRecord;
   retained?: StagingRecord[];
@@ -289,6 +289,11 @@ async function reclaimStaleStaging(stale: PidRecord | null): Promise<StagingReco
   return unresolved;
 }
 
+/** Serializes every claim and every cleanup of one pid file, across processes. */
+export function withPidClaimLock<T>(pidPath: string, run: () => Promise<T>): Promise<T> {
+  return withProcessIdentityFileLock(`${pidPath}.claim`, run);
+}
+
 /**
  * Creates the pid file exclusively. A file left by a daemon that is no longer running (after a crash or SIGKILL) is stale: it is
  * replaced once. A file that names a live daemon fails the start. A short-lived process-identity lock serializes stale takeover,
@@ -296,7 +301,7 @@ async function reclaimStaleStaging(stale: PidRecord | null): Promise<StagingReco
  */
 async function claimPidFile(pidPath: string, record: PidRecord): Promise<PidRecord | null> {
   const content = JSON.stringify(record);
-  return withProcessIdentityFileLock(`${pidPath}.claim`, async () => {
+  return withPidClaimLock(pidPath, async () => {
     try {
       fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
       return null;
