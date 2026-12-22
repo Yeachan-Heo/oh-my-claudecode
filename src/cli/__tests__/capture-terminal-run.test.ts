@@ -274,6 +274,19 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(readFileSync(join(out, RAW_FILE), 'utf8')).not.toContain('abc123secret99');
   });
 
+  it('masks a secret that a control character or a charset escape splits, in every run file', async () => {
+    const { out } = installTools('ready\n', 'token\x0f=\x1b(Babc123secret99\n');
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, out })).toBe(0);
+
+    for (const file of RUN_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abc123secret99');
+    }
+    const raw = readFileSync(join(out, RAW_FILE), 'utf8');
+    expect(raw).not.toContain('\x0f');
+    expect(raw).not.toContain('\x1b(B');
+  });
+
   it('redacts a secret that an escape sequence splits in the pane stream', async () => {
     const { out } = installTools('hunter2\n', '\x1b[1mhun\x1b[0mter2\n');
 

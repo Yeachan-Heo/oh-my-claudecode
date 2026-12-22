@@ -472,8 +472,12 @@ function writeMetadata(out: string, capture: TerminalCapture, extra: Record<stri
   atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
-/** The escape sequences stripAnsi removes: they are not text for the masking. */
-const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+/**
+ * An escape sequence or a C0 control character other than tab, newline and carriage return, as one split pattern. SGR colour
+ * and style codes come first, so a split keeps them; every other match is removed before masking.
+ */
+const ESCAPE_OR_CONTROL =
+  /(\x1b\[[0-9;]*m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]*[0-~]|[\x00-\x08\x0b\x0c\x0e-\x1f])/;
 
 /** The only escape sequences the sanitized ANSI evidence keeps: SGR colour and style codes. */
 const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
@@ -481,23 +485,21 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 type TextSanitizer = (text: string) => string;
 
 /**
- * Sanitizes ANSI text in two passes: each text piece between the escape sequences, where an escape is a word boundary for the
- * patterns (so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits would
- * pass), and then the text with the sequences removed, where a secret split by an escape is joined. The result is never weaker
- * than either pass: `text` is the sanitized plain text, and `ansi` is the input when neither pass changes any text
- * (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split. A preserved `ansi`
- * keeps only the SGR sequences: the payload of any other escape (an OSC 8 hyperlink URL, for example) is not part of the
- * plain text that the patterns see and could carry a credential into the evidence.
+ * Sanitizes ANSI text in three steps. First every escape sequence other than SGR, and every C0 control character other than tab,
+ * newline and carriage return, is removed, so a secret that one of them splits is joined. Then each text piece between the SGR
+ * sequences is sanitized, where an SGR sequence is a word boundary for the patterns (sanitizing the whole text would turn
+ * `\x1b[31mWORD` into `\x1b[***`). Then the text with the SGR sequences removed is sanitized, which joins a secret that an SGR
+ * splits. The result is never weaker than either pass: `text` is the sanitized plain text, and `ansi` is the cleaned input when
+ * no step changes any text (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split.
  */
 function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; text: string; preserved: boolean } {
-  const parts = ansi.split(ESCAPE_SEQUENCE);
-  const segmented = parts
-    .map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part))
-    .join('');
-  const text = sanitizeText(stripAnsi(segmented));
-  const preserved = segmented === ansi && text === stripAnsi(ansi);
-  if (!preserved) return { ansi: text, text, preserved };
-  return { ansi: parts.filter((part, index) => index % 2 === 0 || SGR_SEQUENCE.test(part)).join(''), text, preserved };
+  // Odd parts are the matched sequences and controls: SGR is kept, anything else is dropped.
+  const parts = ansi.split(ESCAPE_OR_CONTROL).map((part, index) => (index % 2 === 0 || SGR_SEQUENCE.test(part) ? part : ''));
+  const cleaned = parts.join('');
+  const segmented = parts.map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part)).join('');
+  const text = sanitizeText(stripAnsi(cleaned));
+  const preserved = segmented === cleaned && text === stripAnsi(cleaned);
+  return preserved ? { ansi: cleaned, text, preserved } : { ansi: text, text, preserved };
 }
 
 /**

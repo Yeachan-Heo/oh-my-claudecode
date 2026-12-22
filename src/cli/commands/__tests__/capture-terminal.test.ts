@@ -183,6 +183,19 @@ describe('captureTerminalCommand --from-file', () => {
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
   });
 
+  it('masks a secret that a control character or a charset escape splits, in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'token\x0f=\x1b(Babc123secret99\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abc123secret99');
+    }
+  });
+
   // The escape sequences split the text. The stripped text joins `Key` and the secret, which no rule masks; the text between the
   // sequences shows the whole secret, which the masking finds. No evidence file may keep it.
   it.each([['sk-123456789012'], ['ghp_1234567890abcd'], ['AKIAIOSFODNN7EXAMPLE']])(
