@@ -179,6 +179,12 @@ describe('refreshMcpHealth', () => {
     expect(existsSync(join(root, 'state', 'omc', 'mcp-health'))).toBe(false);
   });
 
+  it('stores an empty record when claude says no MCP server is configured', () => {
+    const bin = fakeClaude(root, 'bin-no-servers', "printf '%s\\n' 'No MCP servers configured. Use `claude mcp add` to add a server.'\nexit 0");
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+
   it('stores an empty record when the output is only the progress header', () => {
     const bin = fakeClaude(root, 'bin-header-only', "printf '%s\\n' 'Checking MCP server health...'\nexit 0");
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);

@@ -37,6 +37,8 @@ const STATUS_PHRASES = [
 const ROW = /^(\S+?):\s+(.*)$/;
 // The progress line that `claude mcp list` prints before its rows.
 const LIST_HEADER = /^Checking MCP server health\b/;
+// The line that `claude mcp list` prints instead of rows when no server is configured (its exit status is 0).
+const LIST_EMPTY = /^No MCP servers configured\b/;
 // A row ends with ` - <status>`: the status is read from the text after the last separator only, not from the command or URL.
 const STATUS_SEPARATOR = ' - ';
 const NAME_LIMIT = 100;
@@ -71,11 +73,11 @@ export function parseMcpList(text) {
   return servers;
 }
 
-// True when the output holds anything beyond blank lines and the progress header.
+// True when the output holds anything beyond blank lines, the progress header and the empty-list line.
 function hasListBody(text) {
   return String(text ?? '').split(/\r?\n/).some((line) => {
     const trimmed = line.trim();
-    return trimmed !== '' && !LIST_HEADER.test(trimmed);
+    return trimmed !== '' && !LIST_HEADER.test(trimmed) && !LIST_EMPTY.test(trimmed);
   });
 }
 
