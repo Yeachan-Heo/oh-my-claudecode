@@ -83,14 +83,23 @@ export function claimsCompletion(message, { finalize = false } = {}) {
 // A declaration in the same clause keeps it a claim: "Should be fixed now, can you
 // retry?" and "Have implemented all of it, want me to push?" are claims.
 // Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. A question opening with "want" is a question whatever follows. A question
-// opening with a wh-word (What, Which, How, Why, When, Where, Who) is a question only when an auxiliary follows its opener or "be"
-// comes before the completion word (see isEnglishQuestion): "What still needs to be done?" is not a claim, while
-// "Done, want me to push?" opens with the claim and stays one.
+// opening with a wh-word (What, Which, How, Why, When, Where, Who) is a question too, unless a statement with a subject comes
+// before a comma and a separate question with an auxiliary follows it (see declaresBeforeQuestion): "When all tests passed I
+// marked it done, shall I push?" is a claim, while "What still needs to be done?" is a question.
 const WH_OPENERS = new Set(['how', 'what', 'when', 'where', 'which', 'who', 'why']);
 // Words skipped before the opener: "OK, which bug should be fixed first?" is a question.
 const QUESTION_FILLERS = new Set(['and', 'also', 'now', 'ok', 'okay', 'so', 'but']);
-// "be" right before the completion word: "What's left to be done?", "Which bug should be fixed first?".
-const BE_COMPLETION_RE = new RegExp(String.raw`\bbe\s+(?:(?:still|yet|now|also)\s+)?${ENGLISH_COMPLETION_WORD}`, 'iu');
+// A subject pronoun marks the text before a comma as a statement: "I marked it done" in "When all tests passed I marked it done, shall I push?".
+const SUBJECT_PRONOUN_RE = /\b(?:i|we|you|he|she|it|they)\b/iu;
+// True when a comma is followed by a question that opens with an auxiliary and the text before that comma has a subject pronoun.
+function declaresBeforeQuestion(clause) {
+  const parts = clause.split(',');
+  for (let i = 1; i < parts.length; i++) {
+    const [first = ''] = parts[i].replace(/^[\s("'“‘\[*_~]+/u, '').split(/\s+/u);
+    if (ACTION_AUXILIARIES.has(first.toLowerCase()) && SUBJECT_PRONOUN_RE.test(parts.slice(0, i).join(','))) return true;
+  }
+  return false;
+}
 function isEnglishQuestion(clause) {
   if (!QUESTION_END_RE.test(clause)) return false;
   // Lower case, apostrophe endings dropped ("What's" is "what", "What’s" too).
@@ -100,9 +109,9 @@ function isEnglishQuestion(clause) {
   while (QUESTION_FILLERS.has(words[0])) words.shift();
   const [opener = '', second = ''] = words;
   if (opener === 'want') return true;
-  // A wh-question is asked about the completion only when an auxiliary follows the opener or "be" comes before the completion
-  // word. "When all tests passed I marked it done, shall I push?" declares a completion before its question, so it is a claim.
-  if (WH_OPENERS.has(opener)) return ACTION_AUXILIARIES.has(second) || BE_COMPLETION_RE.test(clause);
+  // A wh-question is a question, unless a declaration comes before its final question: "When all tests passed I marked it done,
+  // shall I push?" is a claim.
+  if (WH_OPENERS.has(opener)) return !declaresBeforeQuestion(clause);
   if (!ACTION_AUXILIARIES.has(opener)) return false;
   return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }

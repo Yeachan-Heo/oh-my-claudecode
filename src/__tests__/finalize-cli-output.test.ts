@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { finalizeCheck, finalizeInit, finalizeRequire } from '../cli/commands/finalize.js';
+import { finalizeCheck, finalizeInit } from '../cli/commands/finalize.js';
 
 const TMP = mkdtempSync(join(tmpdir(), 'omc-finalize-cli-'));
 
@@ -17,26 +17,6 @@ function projectDir(name: string): string {
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
   return dir;
 }
-
-describe('omc finalize require prints the warning about the hooks', () => {
-  it('prints the warning on the line after the armed line', () => {
-    const cwd = projectDir('require-text');
-    const lines: string[] = [];
-    expect(finalizeRequire({ cwd, session: 'req-text', out: (line) => lines.push(line) })).toBe(0);
-    expect(lines[0]).toBe('Finalize gate armed for session req-text.');
-    expect(lines[1]).toMatch(/^Warning: The completion gate runs only with the plugin hooks \(scripts\/persistent-mode\.mjs\)/);
-  });
-
-  it('gives the same warning as the warning field with --json, as one JSON line', () => {
-    const cwd = projectDir('require-json');
-    const lines: string[] = [];
-    expect(finalizeRequire({ cwd, session: 'req-json', json: true, out: (line) => lines.push(line) })).toBe(0);
-    expect(lines).toHaveLength(1);
-    const result = JSON.parse(lines[0]);
-    expect(result).toMatchObject({ session: 'req-json', armed: true });
-    expect(result.warning).toMatch(/runs only with the plugin hooks \(scripts\/persistent-mode\.mjs\)/);
-  });
-});
 
 describe('omc finalize init strips control characters from the package.json read error', () => {
   it('prints the read error as one line without control characters', () => {

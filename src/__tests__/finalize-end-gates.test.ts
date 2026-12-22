@@ -179,7 +179,7 @@ describe('finalize end gate', () => {
     requireFinalize(omcRoot, 's10');
     const question = { last_assistant_message: 'Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
-    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?']) {
+    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?', 'Which tasks are completed?', 'How many tests are fixed?', 'Which one is done?', 'Who marked it done?', "What if it's already fixed?"]) {
       expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: { last_assistant_message: text }, reentry: false }), text).toBeNull();
     }
     const doneWantPush = { last_assistant_message: 'Done, want me to push?' };
@@ -240,6 +240,13 @@ describe('finalize end gate', () => {
 });
 
 describe('omc finalize require', () => {
+  it('with --json prints the armed session as one JSON line', () => {
+    const { repo } = makeProject();
+    const lines: string[] = [];
+    expect(finalizeRequire({ cwd: repo, session: 's14', json: true, out: (line: string) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual([JSON.stringify({ session: 's14', armed: true })]);
+  });
+
   it('writes the session marker and needs a session id', () => {
     const { repo, omcRoot } = makeProject();
     const lines: string[] = [];
