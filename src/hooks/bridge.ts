@@ -1117,7 +1117,7 @@ function isOpaqueWord(word: string): boolean {
 /**
  * Splits a Bash command into simple commands with the shared shell parser and returns each one's words with quotes,
  * escapes and line continuations removed, so `"tmux"`, `t''mux`, `$'tmux'`, `t\<newline>mux` and `\tmux` name the same
- * command as `tmux`. A word with a command substitution is `SUBSTITUTED_WORD`: its value is only known when the command runs.
+ * command as `tmux`. A word with a command substitution is `SUBSTITUTED_WORD` (see `substitutedWord`).
  */
 function bashSimpleCommands(command: string): string[][] {
   const commands: string[][] = [];
@@ -1139,7 +1139,7 @@ function collectSimpleCommands(tokens: Token[], src: string, commands: string[][
       if (token.target) collectSubstitutions(token.target.parts, src, commands);
     } else if (token.type === "word") {
       words.push(
-        collectSubstitutions(token.parts, src, commands) ? SUBSTITUTED_WORD : (decodedWordValue(token, src) ?? UNREADABLE_WORD),
+        collectSubstitutions(token.parts, src, commands) ? substitutedWord(token.parts) : (decodedWordValue(token, src) ?? UNREADABLE_WORD),
       );
     }
   }
@@ -1147,17 +1147,37 @@ function collectSimpleCommands(tokens: Token[], src: string, commands: string[][
 }
 
 /**
- * Adds the simple commands of the `$(...)` and `<(...)` substitutions in `parts` to `commands`. Returns true when `parts`
- * hold a substitution (command, process or backtick). Parts inside a substitution are read by the substitution, not here.
+ * Adds the simple commands of the `$(...)`, `<(...)` and backtick substitutions in `parts` to `commands`. Returns true when
+ * `parts` hold a substitution (command, process or backtick). Parts inside a substitution are read by the substitution, not here.
  */
 function collectSubstitutions(parts: Part[], src: string, commands: string[][]): boolean {
   let substitutes = false;
   walkParts(parts, (part, ancestors) => {
     if (ancestors.some((ancestor) => ancestor.kind === "cmdsub" || ancestor.kind === "procsub" || ancestor.kind === "backtick")) return;
     if (part.kind === "cmdsub" || part.kind === "procsub") collectSimpleCommands(part.tokens, src, commands);
+    // The tokens of a backtick text are offsets into the text with \` \\ and \$ unescaped, as the parser reads it.
+    if (part.kind === "backtick") collectSimpleCommands(part.tokens, part.text.replace(/\\([`\\$])/g, "$1"), commands);
     if (part.kind === "cmdsub" || part.kind === "procsub" || part.kind === "backtick") substitutes = true;
   });
   return substitutes;
+}
+
+/**
+ * The value of a word with a substitution: unknown, but a leading `NAME=` stays, so the word is still read as an
+ * assignment and the word after it is still read as the command name.
+ */
+function substitutedWord(parts: Part[]): string {
+  const first = parts[0];
+  const assignment = first?.kind === "lit" ? /^[A-Za-z_][A-Za-z0-9_]*=/.exec(first.text) : null;
+  return (assignment?.[0] ?? "") + SUBSTITUTED_WORD;
+}
+
+/**
+ * Text of a quoted word that a command may run. Once its quotes, escapes and substitutions are read it may spell tmux, or it
+ * holds an ANSI-C quote whose value this guard does not read.
+ */
+function quotedTextMayRunTmux(text: string): boolean {
+  return /tmux/i.test(text.replace(/["'\\\s]/g, "")) || text.includes("$'");
 }
 
 /**
@@ -1273,25 +1293,53 @@ function bashSubstitutionBodies(command: string): string[] {
   return bodies;
 }
 
-function workerBashBlockReason(command: string): string | null {
+const WORKER_BASH_MAX_DEPTH = 8;
+
+/**
+ * Returns why the team worker may not run `command`, or null. `depth` counts the texts this command is nested in. `quotedWord`
+ * marks text read from a quoted word (`watch 'CMD'`, `git commit -m "TEXT"`): it may be data, so a command with an unknown
+ * name in it is refused only when its text could spell tmux. Commands that a shell runs (`sh -c`, `eval`, substitutions) are
+ * checked in full.
+ */
+function workerBashBlockReason(command: string, depth = 0, quotedWord = false): string | null {
   if (!command.trim()) return null;
-  const simpleCommands = bashSimpleCommands(command)
+  if (depth > WORKER_BASH_MAX_DEPTH) {
+    return "Team worker cannot run a command nested this deeply; the guard cannot read it.";
+  }
+  const commands = bashSimpleCommands(command);
+  const simpleCommands = commands
     .map(bashCommandWords)
     .filter((words) => words.length > 0);
-  if (simpleCommands.some((words) => words[0].includes(UNREADABLE_WORD))) {
+  if (
+    simpleCommands.some((words) => words[0].includes(UNREADABLE_WORD))
+    && (!quotedWord || quotedTextMayRunTmux(command))
+  ) {
     return "Team worker cannot run a command whose name this guard cannot read (quoting, escapes, substitution or env -S).";
   }
   const hasBareTmux = simpleCommands.some(
     (words) => (words[0].split("/").pop() ?? "").toLowerCase() === "tmux",
   );
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command) || hasBareTmux) {
+  // The raw patterns read the command text and each simple command's words joined by a space, so `flock l "tmux" kill-server`
+  // reads as `flock l tmux kill-server`, as it does unquoted.
+  const joined = commands.map((words) => words.join(" "));
+  const matches = (pattern: RegExp): boolean => pattern.test(command) || joined.some((text) => pattern.test(text));
+  if (matches(WORKER_BLOCKED_TMUX_PATTERN) || hasBareTmux) {
     return "Team worker cannot run tmux pane/session orchestration commands.";
   }
-  if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command) || simpleCommands.some(isWorkerBlockedTeamSpawn)) {
+  if (matches(WORKER_BLOCKED_TEAM_CLI_PATTERN) || simpleCommands.some(isWorkerBlockedTeamSpawn)) {
     return `Team worker cannot run team orchestration commands. Use only \`${formatOmcCliInvocation("team api ... --json")}\`.`;
   }
-  if (WORKER_BLOCKED_SKILL_PATTERN.test(command)) {
+  if (matches(WORKER_BLOCKED_SKILL_PATTERN)) {
     return "Team worker cannot invoke orchestration skills (`$team`, `$autopilot`, `$ralph`).";
+  }
+  // A word with whitespace is text that a command may run (`watch`, `su -c`) or data (a commit message): it is checked as a
+  // command of its own.
+  for (const words of commands) {
+    for (const word of words) {
+      if (isOpaqueWord(word) || !/\s/.test(word)) continue;
+      const reason = workerBashBlockReason(word, depth + 1, true);
+      if (reason) return reason;
+    }
   }
   // Commands run through `sh -c`, `eval` and `$(...)` are checked as commands of their own.
   const nested = [
@@ -1299,7 +1347,7 @@ function workerBashBlockReason(command: string): string | null {
     ...bashSubstitutionBodies(command),
   ];
   for (const body of nested) {
-    const reason = workerBashBlockReason(body);
+    const reason = workerBashBlockReason(body, depth + 1);
     if (reason) return reason;
   }
   return null;
