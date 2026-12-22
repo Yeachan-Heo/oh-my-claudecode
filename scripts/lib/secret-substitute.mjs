@@ -72,6 +72,11 @@ function quotingAt(command, index) {
   return state;
 }
 
+// The shell variable that holds the value of a 1Password item for one command.
+function opVariable(name) {
+  return `OMC_OP_${name}`;
+}
+
 // The decision of a 1Password item's policy at `now`: allow, or deny / pending with the reason the audit log keeps.
 function opVerdict(entry, now) {
   if (entry.policy === 'deny') return { decision: 'deny', reason: 'policy deny' };
@@ -117,6 +122,9 @@ function refuseOp(dir, name, decision, reason, message, now) {
  * protected marker becomes the variable `${NAME}`, and the whole command runs under
  * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
  * applies to env secrets and 1Password items only: the proxy checks the host of every request for a protected secret.
+ *
+ * A 1Password item is read before the command, into its variable: `OMC_OP_NAME="$(omc secret get NAME --nonce N)" && { <command> }`.
+ * A read that fails stops the command; an empty substitution would run it with an empty value.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
@@ -163,13 +171,19 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
     }
   }
   const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
+  const opNames = names.filter((name) => entries.get(name).source === 'op');
   const replaced = command.replace(MARKER, (_, name, offset, whole) => {
+    if (entries.get(name).source === 'op') {
+      return quotingAt(whole, offset) === 'double' ? `\${${opVariable(name)}}` : `"\${${opVariable(name)}}"`;
+    }
     if (entries.get(name).kind === 'protected') return `\${${name}}`;
     const read = `$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})`;
     return quotingAt(whole, offset) === 'double' ? read : `"${read}"`;
   });
-  if (protectedNames.length === 0) return { command: replaced };
-  return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
+  const reads = opNames.map((name) => `${opVariable(name)}="$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`);
+  const body = reads.length === 0 ? replaced : `${reads.join(' && ')} && {\n${replaced}\n}`;
+  if (protectedNames.length === 0) return { command: body };
+  return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(body)}` };
 }
 
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.

@@ -14,7 +14,8 @@ export const NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 export const KINDS = ['protected', 'env'];
 // A 1Password item: the store keeps its reference and policy, never its value (the value is read by `op read` at execution).
 export const POLICIES = ['auto', 'approve', 'deny'];
-const OP_REFERENCE = /^op:\/\/\S+$/;
+// Vault, item and field names may contain spaces (scripts/lib/onepassword.mjs has the same rule).
+const OP_REFERENCE = /^op:\/\/[^\p{Cc}]+$/u;
 const MAX_GRANT_TTL_HOURS = 720;
 // A nonce lets one `omc secret get` read one value, once, within this window: the hook issues it before the person approves the
 // command that holds it, so the window is ten minutes.

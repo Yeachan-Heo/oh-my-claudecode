@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +26,7 @@ const T0 = Date.parse('2026-12-19T10:00:00Z');
 const MINUTE = 60_000;
 const REF = 'op://V/I/deploy';
 const IS_WINDOWS = process.platform === 'win32';
+const POST_TOOL_VERIFIER = join(import.meta.dirname, '../../../scripts/post-tool-verifier.mjs');
 
 let home: string;
 let dir: string;
@@ -57,13 +59,57 @@ function fakeOpOnPath(): void {
   const bin = join(home, 'bin');
   mkdirSync(bin, { recursive: true });
   const op = join(bin, 'op');
-  writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && process.argv[3] === 'op://V/I/f') process.stdout.write('123:ABC\\n');\nelse process.exit(2);\n`);
+  writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && ['op://V/I/f', 'op://V/Deploy Keys/f'].includes(process.argv[3])) process.stdout.write('123:ABC\\n');\nelse process.exit(2);\n`);
   chmodSync(op, 0o755);
   mkdirSync(dir, { recursive: true });
   const tokenFile = join(dir, 'op-token');
   writeFileSync(tokenFile, 'ops_test_service_token\n');
   chmodSync(tokenFile, 0o600);
   vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+}
+
+/** The PostToolUse hook for a Bash command whose output is `response`; the hook returns JSON. */
+function postToolUse(command: string, response: string): { hookSpecificOutput?: { additionalContext?: string; updatedToolOutput?: unknown } } {
+  const raw = execFileSync('node', [POST_TOOL_VERIFIER], {
+    cwd: home,
+    input: JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command },
+      tool_response: { stdout: response, stderr: '' },
+      session_id: 'sess-op-mask',
+      cwd: home,
+    }),
+    encoding: 'utf8',
+    env: {
+      ...(process.env as Record<string, string>),
+      HOME: home,
+      USERPROFILE: home,
+      OMC_HOME: join(home, 'omc'),
+      OMC_STATE_DIR: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+      OMC_ENABLE_TOOLS: 'secrets',
+    },
+    timeout: 20_000,
+  });
+  return JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string; updatedToolOutput?: unknown } };
+}
+
+/** Runs a rewritten command under bash, with an `omc` on PATH that runs `stub`; returns the exit status. */
+function runWithStubOmc(command: string, stub: string): number | null {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const omc = join(bin, 'omc');
+  writeFileSync(omc, `#!/bin/sh\n${stub}\n`);
+  chmodSync(omc, 0o755);
+  const result = spawnSync('bash', ['-c', command], {
+    cwd: home,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+  });
+  return result.status;
 }
 
 function auditRowsRaw(): Record<string, unknown>[] {
@@ -184,5 +230,57 @@ describe('1Password items in the secrets store', () => {
     expect(written.join('')).toBe('123:ABC');
     expect(readAudit(dir).map((row) => row.decision)).toEqual(['read']);
     expect(JSON.stringify(auditRowsRaw())).not.toContain('123:ABC');
+  });
+
+  it.skipIf(IS_WINDOWS)('accepts a reference with spaces in its names, and reads it as one argument', async () => {
+    fakeOpOnPath();
+    setTerminal(true);
+    await secretCommand().parseAsync(['node', 'secret', 'op', 'DEPLOY', '--ref', 'op://V/Deploy Keys/f', '--policy', 'auto'], { from: 'node' });
+    expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', kind: 'op', policy: 'auto' })]);
+    const nonce = store.issueNonce(dir, 'DEPLOY');
+    const written: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    });
+    await secretCommand().parseAsync(['node', 'secret', 'get', 'DEPLOY', '--nonce', nonce], { from: 'node' });
+    expect(written.join('')).toBe('123:ABC');
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.skipIf(IS_WINDOWS)('a failed 1Password read stops the command; a read that works runs it with the value', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto' }, T0);
+    const command = rewriteSecretCommand('echo {{omc-secret:DEPLOY}} > out.txt', { dir, now: T0 })?.command ?? '';
+    expect(command).toMatch(/^OMC_OP_DEPLOY="\$\(omc secret get DEPLOY --nonce [A-Za-z0-9_-]+\)" && \{/);
+    expect(runWithStubOmc(command, "echo 'read failed' >&2; exit 1")).not.toBe(0);
+    expect(existsSync(join(home, 'out.txt'))).toBe(false);
+    expect(runWithStubOmc(command, "printf '%s' '123:ABC'")).toBe(0);
+    expect(readFileSync(join(home, 'out.txt'), 'utf8')).toBe('123:ABC\n');
+  });
+
+  it.skipIf(IS_WINDOWS)('masks the value of an item in the output of the command that used it, read again in memory', () => {
+    fakeOpOnPath();
+    store.setOpItem(dir, { name: 'DEPLOY', ref: 'op://V/I/f', policy: 'auto' }, T0);
+    const command = rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 })?.command ?? '';
+    const out = postToolUse(command, 'out 123:ABC');
+    expect(JSON.stringify(out)).not.toContain('123:ABC');
+    expect(JSON.stringify(out.hookSpecificOutput?.updatedToolOutput)).toContain('[REDACTED]');
+    expect(readAudit(dir).map((row) => row.decision)).toContain('read');
+  });
+
+  it.skipIf(IS_WINDOWS)('says so when the value of an item cannot be read to mask it', () => {
+    fakeOpOnPath();
+    store.setOpItem(dir, { name: 'OTHER', ref: 'op://V/I/missing', policy: 'auto' }, T0);
+    const out = postToolUse('omc secret get OTHER --nonce abc', 'out 123:ABC');
+    expect(out.hookSpecificOutput?.additionalContext).toMatch(/OTHER could not be read to mask it/);
+  });
+
+  it.each(['op-probe.mjs', 'probe-github-identity.mjs'])('%s imports hardenWindowsExeSearch and calls it before its first child starts', (file) => {
+    const source = readFileSync(join(import.meta.dirname, '../../../scripts', file), 'utf8');
+    expect(source).toContain("import { hardenWindowsExeSearch } from './lib/windows-search.mjs';");
+    const call = source.indexOf('hardenWindowsExeSearch();');
+    const firstChild = file === 'op-probe.mjs' ? 'opRead(ref, {' : 'const gh = (args)';
+    expect(call).toBeGreaterThan(-1);
+    expect(call).toBeLessThan(source.indexOf(firstChild));
   });
 });

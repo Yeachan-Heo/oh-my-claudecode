@@ -1291,17 +1291,46 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * once the text is part of the message.
  */
 // The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
-// be read gives none: no value can be known from it.
-async function loadSecretLiterals() {
-  if (!process.env.OMC_ENABLE_TOOLS) return [];
+// be read gives none: no value can be known from it. A 1Password item keeps no value in the store: when the command names it, its
+// value is read again here, in memory only, and masked like an env value. Each such read is audited. A read that fails leaves that
+// value unmasked, and `notice` names the item.
+const OP_MASK_READ_DEADLINE_MS = 5_000;
+// The secret a command uses: the marker the model wrote, or the nonce read that the hook wrote in its place.
+const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce\b/g;
+
+async function loadSecretLiterals(toolInput) {
+  const none = { literals: [], notice: '' };
+  if (!process.env.OMC_ENABLE_TOOLS) return none;
   try {
     const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
-    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return none;
     const store = await import('./lib/secret-store.mjs');
     const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
-    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+    const entries = store.loadEntries(store.secretsDir());
+    const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+    const named = new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]));
+    const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.has(entry.name));
+    if (items.length === 0) return { literals: secretMaskLiterals(entries), notice: '' };
+    const { opRead } = await import('./lib/onepassword.mjs');
+    const { recordAudit } = await import('./lib/secret-audit.mjs');
+    const values = [];
+    const unread = [];
+    for (const item of items) {
+      const read = opRead(item.ref, { deadlineMs: OP_MASK_READ_DEADLINE_MS });
+      try {
+        recordAudit(store.secretsDir(), { name: item.name, decision: read.ok ? 'read' : 'read-failed', reason: 'output masking' });
+      } catch {
+        // The value is only used for masking: a row that cannot be written does not stop the masking.
+      }
+      if (read.ok) values.push({ value: read.value });
+      else unread.push(item.name);
+    }
+    return {
+      literals: secretMaskLiterals([...entries, ...values]),
+      notice: unread.map((name) => `[REDACT] the 1Password value of ${name} could not be read to mask it: the output is not masked for it`).join(' | '),
+    };
   } catch {
-    return [];
+    return none;
   }
 }
 
@@ -1627,15 +1656,17 @@ async function main() {
             - 1024,
         )
       : Infinity;
+    const secretMasking = await loadSecretLiterals(toolInput);
     const composed = composeToolOutput(
       data,
       combineMessages(
         baseMessage,
+        secretMasking.notice,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
       ),
-      { contentRules, literals: await loadSecretLiterals() },
+      { contentRules, literals: secretMasking.literals },
     );
 
     const response = { continue: true };
