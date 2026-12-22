@@ -13,6 +13,33 @@ const processUtils = vi.hoisted(() => ({
 const manifest = vi.hoisted(() => ({ markSessionEndActionRunner: vi.fn(() => ({})) }));
 
 vi.mock('child_process', () => childProcess);
+
+// notify() sends Telegram through https.request (dispatcher.ts); every request is recorded with its host and body.
+const httpsWrites = vi.hoisted(() => [] as Array<{ host: string; body: string }>);
+vi.mock('https', () => {
+  const EventEmitter = require('events');
+  return {
+    request: vi.fn((options: { hostname?: string; host?: string }, callback: (res: unknown) => void) => {
+      const req = new EventEmitter();
+      const host = options.hostname ?? options.host ?? '';
+      req.write = vi.fn((chunk: string | Buffer) => {
+        httpsWrites.push({ host, body: String(chunk) });
+      });
+      req.end = vi.fn(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = vi.fn();
+        callback(res);
+        setImmediate(() => {
+          res.emit('data', Buffer.from('{"ok":true,"result":{"message_id":1}}'));
+          res.emit('end');
+        });
+      });
+      req.destroy = vi.fn();
+      return req;
+    }),
+  };
+});
 vi.mock('../../../platform/process-utils.js', () => processUtils);
 vi.mock('../cleanup-manifest.js', async () => {
   const actual = await vi.importActual<typeof import('../cleanup-manifest.js')>('../cleanup-manifest.js');
@@ -40,6 +67,20 @@ async function platformsDecidedBy(env: NodeJS.ProcessEnv): Promise<string[]> {
   }
 }
 
+/** Runs fn with process.env replaced by env, as the action child sees it, and restores the environment after. */
+async function withEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise<T> {
+  const saved = { ...process.env };
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+  try {
+    vi.resetModules();
+    return await fn();
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+}
+
 function context(directory: string, actionName: 'foreground-cleanup' | 'callback' | 'notification' | 'openclaw' = 'foreground-cleanup') {
   return {
     directory,
@@ -57,6 +98,7 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -132,21 +174,53 @@ describe('SessionEnd action runner', () => {
     { layout: 'legacy telegram block with the telegram and ntfy switches', legacy: true, env: { OMC_TELEGRAM: '1', OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['telegram', 'ntfy'] },
     { layout: 'legacy telegram block without a chat adapter', legacy: true, env: { OMC_TELEGRAM: '1' }, sent: [] as string[] },
     { layout: 'ntfy switch alone', legacy: false, env: { OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['ntfy'] },
-  ])('sends a session-end notification once per platform: $layout', async ({ legacy, env, sent }) => {
+  ])('sends one session-end message per platform, tagged as the legacy callback tags it: $layout', async ({ legacy, env, sent }) => {
     const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-'));
     directories.push(configDir);
-    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify(legacy ? { stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42' } } } : {}));
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify(legacy ? { stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42', tagList: ['@alice', 'bob'] } } } : {}));
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-env-'));
     directories.push(directory);
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      fetchCalls.push({ url: String(url), body: String(init?.body ?? '') });
+      return new Response('{"ok":true}', { status: 200 });
+    }));
+    httpsWrites.length = 0;
     const callbackEnv = runnerEnvironment(context(directory, 'callback'));
     const notificationEnv = runnerEnvironment(context(directory, 'notification'));
 
-    // notify() sends to these platforms; the legacy callback skips exactly the ones it covers, so it must decide from the same platforms.
+    // The notification action: notify() sends to the platforms of the migrated config. The parent runs it only with an explicit
+    // configuration (session-end/index.ts), so the row without one has nothing to notify.
     const notified = await platformsDecidedBy(notificationEnv);
     expect(notified).toEqual(sent);
-    expect(await platformsDecidedBy(callbackEnv)).toEqual(notified);
+    if (sent.length > 0) {
+      await withEnv(notificationEnv, async () => {
+        const { notify } = await import('../../../notifications/index.js');
+        await notify('session-end', { sessionId: 'fast-exit', projectPath: directory, durationMs: 1_000, timestamp: new Date().toISOString() });
+      });
+    }
+
+    // The callback action: the legacy callback skips the platforms notify() covers, as the parent passes them (session-end/index.ts).
+    await withEnv(callbackEnv, async () => {
+      const { triggerStopCallbacks } = await import('../callbacks.js');
+      // formatSessionSummary reads every field below; a partial object would fail inside the callback and send nothing.
+      const metrics = { session_id: 'fast-exit', duration_ms: 1_000, reason: 'other', agents_spawned: 0, agents_completed: 0, modes_used: [], started_at: '', ended_at: new Date().toISOString() };
+      await triggerStopCallbacks(metrics as never, { session_id: 'fast-exit', cwd: directory }, {
+        skipPlatforms: notified.filter((platform): platform is 'telegram' | 'discord' | 'slack' => platform === 'telegram' || platform === 'discord' || platform === 'slack'),
+      });
+    });
+
+    const telegramTexts = [
+      ...httpsWrites.filter((write) => write.host === 'api.telegram.org').map((write) => JSON.parse(write.body).text as string),
+      ...fetchCalls.filter((call) => call.url.startsWith('https://api.telegram.org/')).map((call) => JSON.parse(call.body).text as string),
+    ];
+    expect(telegramTexts).toHaveLength(legacy ? 1 : 0);
+    for (const text of telegramTexts) expect(text.startsWith('@alice @bob\n')).toBe(true);
+    expect(fetchCalls.filter((call) => call.url.startsWith('https://ntfy.sh/'))).toHaveLength(sent.includes('ntfy') ? 1 : 0);
+    // The callback action never gets the ntfy topic: only the notification action delivers to ntfy.
+    expect(callbackEnv.OMC_NTFY_TOPIC).toBeUndefined();
   });
 
   it('passes model-provider auth and gh auth context to spawn-next without forwarding ambient AFK settings', async () => {

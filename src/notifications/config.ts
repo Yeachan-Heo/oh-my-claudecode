@@ -44,6 +44,13 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
+/** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
+function legacyTagList(block: Record<string, unknown>): { tagList?: string[] } {
+  return Array.isArray(block.tagList)
+    ? { tagList: block.tagList.filter((tag): tag is string => typeof tag === "string") }
+    : {};
+}
+
 /**
  * Migrate old stopHookCallbacks config to new notification format.
  * This provides backward compatibility for existing users.
@@ -70,6 +77,7 @@ function migrateStopHookCallbacks(
       enabled: true,
       botToken: (telegram.botToken as string) || "",
       chatId: (telegram.chatId as string) || "",
+      ...legacyTagList(telegram),
     };
     config.telegram = telegramConfig;
   }
@@ -80,6 +88,7 @@ function migrateStopHookCallbacks(
     const discordConfig: DiscordNotificationConfig = {
       enabled: true,
       webhookUrl: (discord.webhookUrl as string) || "",
+      ...legacyTagList(discord),
     };
     config.discord = discordConfig;
   }

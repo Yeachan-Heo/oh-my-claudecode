@@ -256,6 +256,46 @@ function telegramRequestOptions(
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
 
+/** Normalized Discord tags as the legacy stop callback sends them: `role:ID` becomes `<@&ID>`, a bare numeric id `<@ID>`. */
+export function normalizeDiscordTagList(tagList?: string[]): string[] {
+  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => {
+    if (tag === "@here" || tag === "@everyone") return tag;
+    const roleMatch = tag.match(/^role:(\d+)$/);
+    if (roleMatch) return `<@&${roleMatch[1]}>`;
+    return /^\d+$/.test(tag) ? `<@${tag}>` : tag;
+  });
+}
+
+/** Telegram tags as the legacy stop callback sends them: each with a leading `@`. */
+export function normalizeTelegramTagList(tagList?: string[]): string[] {
+  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => (tag.startsWith("@") ? tag : `@${tag}`));
+}
+
+/** Puts the tags on their own line above the message, as the legacy stop callback does. */
+export function prefixMessageWithTags(message: string, tags: string[]): string {
+  return tags.length === 0 ? message : `${tags.join(" ")}\n${message}`;
+}
+
+/** Discord allowed_mentions extended by what the tags ping: @here and @everyone through parse, `<@ID>` users, `<@&ID>` roles. */
+function addTagMentions(
+  allowed: { parse: string[]; users?: string[]; roles?: string[] },
+  tags: string[],
+): { parse: string[]; users?: string[]; roles?: string[] } {
+  if (tags.length === 0) return allowed;
+  const ids = (pattern: RegExp): string[] =>
+    tags.flatMap((tag) => {
+      const match = tag.match(pattern);
+      return match ? [match[1]] : [];
+    });
+  const users = [...(allowed.users ?? []), ...ids(/^<@!?(\d+)>$/)];
+  const roles = [...(allowed.roles ?? []), ...ids(/^<@&(\d+)>$/)];
+  return {
+    parse: tags.some((tag) => tag === "@here" || tag === "@everyone") ? ["everyone"] : allowed.parse,
+    users: users.length > 0 ? users : undefined,
+    roles: roles.length > 0 ? roles : undefined,
+  };
+}
+
 /**
  * Compose Discord message content with mention prefix.
  * Enforces the 2000-char Discord content limit by truncating the message body.
@@ -373,11 +413,12 @@ export async function sendDiscord(
   }
 
   try {
+    const tags = normalizeDiscordTagList(config.tagList);
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      prefixMessageWithTags(payload.message, tags),
       config.mention,
     );
-    const body: Record<string, unknown> = { content, allowed_mentions };
+    const body: Record<string, unknown> = { content, allowed_mentions: addTagMentions(allowed_mentions, tags) };
     if (config.username) {
       body.username = config.username;
     }
@@ -558,7 +599,7 @@ export async function sendTelegram(
 
   try {
     const parseMode = config.parseMode || "Markdown";
-    const message = { chat_id: config.chatId, text: payload.message };
+    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, normalizeTelegramTagList(config.tagList)) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
