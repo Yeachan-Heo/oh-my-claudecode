@@ -7,8 +7,9 @@
  * The private key reaches the CLI only through the child process environment, never through argv or logs.
  * Own event ids and reply roots live in the global state file (buzz-state.json), not in memory: the process that sends
  * a notification and the reply listener that reads the replies are different processes. The read position of each channel
- * (its cursor and the events read in the overlap before it) lives there too, so a restart neither misses a message sent
- * while the listener was down nor delivers an event twice.
+ * (its cursor and the events read in the overlap before it) lives there too, so a restart delivers a message sent while
+ * the listener was down, and never delivers an event twice. A resume fetches up to RESUME_FETCH_LIMIT events of a channel
+ * in one call; a longer backlog is logged, not fetched.
  */
 
 import { spawn } from "node:child_process";
@@ -26,6 +27,11 @@ const POLL_INTERVAL_MS = 4000;
 const DM_REFRESH_EVERY = 5;
 /** Events requested from one `messages get` call. */
 const FETCH_LIMIT = 50;
+/**
+ * Events requested from the first `messages get` of a channel after a restart. The CLI is called without pages, so the
+ * backlog comes in one call; a call that returns this many events is logged, because the rest of the backlog is not fetched.
+ */
+const RESUME_FETCH_LIMIT = 500;
 /** A CLI call that takes longer is killed. */
 const CLI_TIMEOUT_MS = 30_000;
 const SEEN_LIMIT = 5000;
@@ -390,15 +396,21 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
         cursors.set(channel, cursor);
         storeRead(delivery, channel, cursor);
       }
-      // A stored cursor is resumed one overlap before it; a live cursor never reaches back before the daemon's start.
-      const since = resuming.has(channel) ? cursor - CURSOR_OVERLAP_S : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
-      const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(FETCH_LIMIT), "--since", String(since)], env);
+      // A stored cursor is resumed one overlap before it, with the resume limit; a live cursor never reaches back before the daemon's start.
+      const resumed = resuming.has(channel);
+      const since = resumed ? cursor - CURSOR_OVERLAP_S : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
+      const limit = resumed ? RESUME_FETCH_LIMIT : FETCH_LIMIT;
+      const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(limit), "--since", String(since)], env);
       if (result.code !== 0) {
         log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
         continue;
       }
       resuming.delete(channel);
-      for (const event of parseObjects(result.stdout)) {
+      const events = parseObjects(result.stdout);
+      if (resumed && events.length >= RESUME_FETCH_LIMIT) {
+        log(`WARN: buzz resume of ${channel} returned ${events.length} events, the resume limit; the rest of the backlog is not fetched`);
+      }
+      for (const event of events) {
         deliver(event, channel, directMessages.has(channel), delivery);
       }
     }

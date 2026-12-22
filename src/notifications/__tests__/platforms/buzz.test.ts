@@ -377,6 +377,57 @@ describe("buzz restart", () => {
   });
 });
 
+describe("buzz backlog after a restart", () => {
+  /** Events addressed to this identity, all stamped 30 s ago: sent while the listener was down, inside the resume window. */
+  function backlog(count: number): Record<string, unknown>[] {
+    const stamp = Math.floor(Date.now() / 1000) - 30;
+    return Array.from({ length: count }, (_, i) => ({
+      ...chatEvent(`backlog-${i}`, ALICE, addressedToSelf, `message ${i}`),
+      created_at: stamp,
+    }));
+  }
+
+  /** The --limit of each `messages get` call on the home channel, in the order the CLI was called. */
+  function homeLimits(fake: FakeBuzz): number[] {
+    return readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--limit (\d+)/.exec(line)?.[1]));
+  }
+
+  it("fetches a backlog longer than the live limit of 50 in one resume call, and delivers all of it", async () => {
+    const fake = fakeBuzz();
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(120)));
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 1, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    expect(resumed.messages).toHaveLength(120);
+    expect(logs.filter((message) => message.startsWith("WARN"))).toEqual([]);
+    expect(homeLimits(fake)).toEqual([50, 500]);
+  });
+
+  it("logs a WARN when the resume returns as many events as its limit, because the rest of the backlog is not fetched", async () => {
+    const fake = fakeBuzz();
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(500)));
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 1, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    expect(resumed.messages).toHaveLength(500);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 500 events"))).toHaveLength(1);
+    expect(homeLimits(fake)).toEqual([50, 500]);
+  }, 30_000);
+});
+
 describe("buzz registration", () => {
   it("is a built-in adapter whose switch is OMC_BUZZ", () => {
     expect(platformAdapter("buzz")?.id).toBe("buzz");
