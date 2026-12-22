@@ -6,7 +6,7 @@
 // Usage: node document-renderer.mjs --format pptx|docx|xlsx|pdf [--available-skill NAME]... [--renderer NAME]
 //          [--template FILE] [--config FILE] [--out FILE] <file.md>
 // Exit codes: 0 selected (JSON on stdout), 1 error, 2 several advertised renderers need a choice.
-import { statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -28,7 +28,7 @@ const CONFIG_MAX_BYTES = 64 * 1024;
 
 // Control characters are shown escaped, so a message never carries raw terminal sequences or file content.
 function printable(text) {
-  return text.replace(/[\u0000-\u001f\u007f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 class RendererError extends Error {
@@ -80,9 +80,14 @@ function parseArgs(argv) {
   };
 }
 
+// The forms resolvePath expands to the home directory: '~', '~/' and, on Windows, '~\'.
+function namesHome(value) {
+  return value === '~' || value.startsWith('~/') || (process.platform === 'win32' && value.startsWith('~\\'));
+}
+
 function resolvePath(value) {
   if (value === '~') return homedir();
-  if (value.startsWith('~/') || (process.platform === 'win32' && value.startsWith('~\\'))) return resolve(homedir(), value.slice(2));
+  if (namesHome(value)) return resolve(homedir(), value.slice(2));
   return resolve(value);
 }
 
@@ -93,12 +98,22 @@ async function defaultConfigPath() {
   return join(await resolveOmcStateRoot(process.cwd()), 'document-renderers.json');
 }
 
+// A default configuration path that is a symbolic link to a missing file: the link exists, so the file is broken, not absent.
+function isDanglingLink(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 // Returns the saved entry for the format, or null. A malformed file is an error; the caller skips it for an explicit renderer.
-// A missing default file is no configuration. A file named by --config that is missing, and any other read error, is an error.
+// A missing default file is no configuration, unless the default path is a broken symbolic link. A file named by --config that is missing, and any other read error, is an error.
 // The file is a regular file of at most 64 KB; its message never quotes the content.
 function readEntry(configPath, format, explicit) {
   let text;
@@ -107,7 +122,7 @@ function readEntry(configPath, format, explicit) {
     text = readRegularFile(configPath);
   } catch (error) {
     if (error instanceof RendererError) throw error;
-    if (error.code === 'ENOENT' && !explicit) return null;
+    if (error.code === 'ENOENT' && !explicit && !isDanglingLink(configPath)) return null;
     throw new RendererError(`Renderer config ${printable(configPath)} cannot be read (${error.code ?? 'error'})`);
   }
   let config;
@@ -147,7 +162,7 @@ function chooseSkill(format, available, renderer, entry) {
 function resolveTemplate(value, fromConfig) {
   if (value === undefined) return null;
   if (typeof value !== 'string' || value.trim() === '') throw new RendererError('Template must be a nonempty file path');
-  if (fromConfig && !isAbsolute(value) && !value.startsWith('~')) {
+  if (fromConfig && !isAbsolute(value) && !namesHome(value)) {
     throw new RendererError(`Template in the saved choice must be an absolute path: ${printable(value)}`);
   }
   const path = resolvePath(value);

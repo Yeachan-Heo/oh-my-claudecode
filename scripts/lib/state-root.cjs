@@ -12,7 +12,7 @@
 'use strict';
 
 const { join, basename, dirname, resolve, sep } = require('path');
-const { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } = require('fs');
+const { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } = require('fs');
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
 const { homedir, tmpdir } = require('os');
@@ -97,13 +97,23 @@ function sensitiveAbsoluteRoots() {
   return roots;
 }
 
-// Mirrors isSensitiveStateLocation (without its realpath step). The walk up to the filesystem root ends it and does not refuse
-// it: a workspace is unsafe only at home or the filesystem root itself, under a dot directory (except .omc), under a sensitive
-// directory name, or under the temp directory or a system root.
+// Mirrors isSensitiveStateLocation in src/lib/worktree-paths.ts, realpath step included: the candidate, home and the roots are
+// compared by their real paths, and a path that does not resolve keeps its lexical form. The walk up to the filesystem root ends
+// it and does not refuse it: a workspace is unsafe at home, at the filesystem root, at /tmp or /private/tmp (whatever tmpdir()
+// says), under a dot directory (except .omc), under a sensitive directory name, or under the temp directory or a system root.
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function isSafeWorkspaceRoot(workspaceRoot) {
-  const home = resolve(homedir());
-  const candidate = resolve(workspaceRoot);
+  const home = canonicalPath(homedir());
+  const candidate = canonicalPath(workspaceRoot);
   if (candidate === home || dirname(candidate) === candidate) return false;
+  if (candidate === '/tmp' || candidate === '/private/tmp') return false;
   let cursor = candidate;
   while (true) {
     const name = basename(cursor).toLowerCase();
@@ -115,7 +125,7 @@ function isSafeWorkspaceRoot(workspaceRoot) {
   const fold = (path) => (process.platform === 'win32' ? path.toLowerCase() : path);
   const target = fold(candidate);
   return !sensitiveAbsoluteRoots().some((root) => {
-    const base = fold(resolve(root));
+    const base = fold(canonicalPath(root));
     return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
   });
 }
