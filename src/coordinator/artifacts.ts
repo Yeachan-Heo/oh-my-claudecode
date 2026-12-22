@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot } from '../lib/worktree-paths.js';
 import { CoordinatorError } from './envelope.js';
 import { readAllEvents } from './events.js';
 import { entryOf } from './turns.js';
@@ -23,7 +23,12 @@ function sessionCwd(key: string, fallback: string): string {
 }
 
 function rootOf(key: string, fallback: string): string {
-  return getOmcRoot(resolveToWorktreeRoot(sessionCwd(key, fallback)));
+  const dir = sessionCwd(key, fallback);
+  if (dir === '' || !existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new CoordinatorError('cwd_not_found', 'the directory of the session is not there, so its artifacts cannot be read');
+  }
+  // Outside a repository the directory is its own root: the repository of the server is never read in its place.
+  return getOmcRoot(getWorktreeRoot(dir) ?? dir);
 }
 
 function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
@@ -40,7 +45,8 @@ function walk(root: string, relativeDir: string, out: Array<{ path: string; byte
 }
 
 /** Resolves a relative path inside the OMC root, or refuses it (path_not_allowed). Symbolic links are followed. */
-function resolveInside(root: string, path: string): string {
+/** Resolves a path under artifacts or plans of the OMC root (for delegate_execute too), or refuses it (path_not_allowed, file_not_found). */
+export function resolveArtifactFile(root: string, path: string): string {
   if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) {
     throw new CoordinatorError('path_not_allowed', 'the path must be relative and may not climb with ..');
   }
@@ -67,7 +73,7 @@ export function readArtifacts(session: string, path: string | undefined): Record
     for (const dir of ARTIFACT_DIRECTORIES) walk(root, dir, files);
     return { files };
   }
-  const file = resolveInside(root, path);
+  const file = resolveArtifactFile(root, path);
   const info = statSync(file);
   if (info.size > MAX_FILE_BYTES) throw new CoordinatorError('file_too_large', `${path} is larger than 256 KiB`);
   return { path, content: maskSecrets(readFileSync(file, 'utf8')) };
