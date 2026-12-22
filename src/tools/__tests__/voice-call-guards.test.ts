@@ -23,6 +23,7 @@ interface FakeOptions {
 /** A runtime whose manager answers from a small state; the tests check which calls reach it. */
 function fakeRuntime(options: FakeOptions = {}) {
   let state = options.state ?? 'answered';
+  let reportedAt: string | undefined;
   const current = () => ({
     callId: 'c1',
     to: TO,
@@ -32,6 +33,7 @@ function fakeRuntime(options: FakeOptions = {}) {
     state,
     transcript: [],
     notes: [],
+    reportedAt,
   });
   const manager = {
     initiate: vi.fn(async () => ({ callId: 'c1', mode: options.mode ?? 'classic', policy: 'owner' })),
@@ -43,8 +45,11 @@ function fakeRuntime(options: FakeOptions = {}) {
       state = 'completed';
       return current();
     }),
+    markReported: vi.fn(() => {
+      reportedAt = '2026-12-22T10:00:00.000Z';
+    }),
   };
-  const report = vi.fn(async () => [] as string[]);
+  const report = vi.fn(async () => ({ delivered: true, notes: [] as string[] }));
   const runtime = {
     config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none' },
     manager,
@@ -98,6 +103,27 @@ describe('voice_call refusals', () => {
     const second = await handler({ action: 'end_call', callId: 'c1' });
     expect(report).toHaveBeenCalledTimes(1);
     expect(second.isError).toBeUndefined();
+  });
+
+  it('two overlapping end_calls hang up once and give the report once', async () => {
+    const { runtime, manager, report } = fakeRuntime({});
+    let release: () => void = () => undefined;
+    report.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { delivered: true, notes: [] };
+    });
+    const handler = voiceCallHandler(() => runtime);
+    const first = handler({ action: 'end_call', callId: 'c1' });
+    const second = handler({ action: 'end_call', callId: 'c1' });
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(manager.end).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(a.isError).toBeUndefined();
+    expect(b.content[0].text).toBe(a.content[0].text);
   });
 });
 

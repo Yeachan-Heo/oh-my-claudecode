@@ -185,21 +185,18 @@ describe('realtime voice bridge', () => {
     await waitUntil(() => rig?.manager.get(record.callId).state === 'completed');
   });
 
+  it('refuses the media stream of a realtime call with policy none, so no session opens', async () => {
+    rig = await startRig(root, async () => 'nie powinno się pojawić');
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
+    await expect(rig.start(record)).rejects.toThrow();
+    expect(rig.modelMessages).toEqual([]);
+    expect(rig.manager.get(record.callId).state).toBe('initiated');
+  });
+
   it('refuses agent_consult when the call policy is none', async () => {
     rig = await startRig(root, async () => 'nie powinno się pojawić');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
-    await rig.start(record);
-    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'session.start') ?? false);
-    rig.modelSend({
-      type: 'response.event',
-      event: {
-        type: 'response.output_item.done',
-        item: { type: 'function_call', name: 'agent_consult', call_id: 'call_2', arguments: '{"question":"Ile?"}' },
-      },
-    });
-    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'response.item.create') ?? false);
-    const result = rig.modelMessages.find((event) => event.type === 'response.item.create') as { item: { output: string } };
-    expect(JSON.parse(result.item.output)).toEqual({ error: 'agent_consult is refused: the call policy is none' });
+    await expect(rig.manager.consult(record.callId, 'Ile?')).rejects.toThrow('agent_consult is refused: the call policy is none');
   });
 
   it('closes the session that finishes connecting after the media stream has ended', async () => {

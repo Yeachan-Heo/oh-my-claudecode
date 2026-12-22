@@ -113,6 +113,8 @@ interface Turn {
 /** What a webhook finds of a call's turn. A ready or failed turn is taken once, so its line is spoken once. */
 export type TurnState =
   | { state: 'none' }
+  /** The webhook waited for a turn that another webhook took, or that owner speech dropped. The webhook starts no turn for it. */
+  | { state: 'gone' }
   | { state: 'running' }
   | { state: 'ready'; spoken: string }
   | { state: 'failed'; error: string };
@@ -258,8 +260,8 @@ export class CallManager {
     const turn = this.turns.get(callId);
     if (turn === undefined) return { state: 'none' };
     if (turn.outcome === undefined) await settleWithin(turn.done, waitMs);
-    // The turn was taken or dropped while this webhook waited: it is no longer this call's turn.
-    if (this.turns.get(callId) !== turn) return { state: 'none' };
+    // The turn was taken or dropped while this webhook waited: it is no longer this call's turn, and its line is not ours to speak.
+    if (this.turns.get(callId) !== turn) return { state: 'gone' };
     if (turn.outcome === undefined) return { state: 'running' };
     this.turns.delete(callId);
     if ('error' in turn.outcome) return { state: 'failed', error: turn.outcome.error };
