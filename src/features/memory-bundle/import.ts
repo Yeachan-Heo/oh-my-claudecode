@@ -390,6 +390,21 @@ async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): 
 }
 
 /**
+ * Why a bundle cannot be read as elements: a malformed concept, a skill location outside the skill folders, or a wiki page without
+ * frontmatter. Undefined when it can be read. The sync checks this before it writes any conflict copy.
+ */
+export function unreadableReason(files: Map<string, string>): string | undefined {
+  try {
+    const elements = elementsOf(files);
+    for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
+    const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
+    return unframed ? `wiki page ${unframed.id} has no frontmatter` : undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/**
  * Imports a bundle into the project. Returns the report; the CLI prints it. Every check that can refuse the bundle, or part of it, runs
  * before the first write, so a refused import leaves the project as it was.
  */
@@ -403,21 +418,26 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     return { ...empty, code: 2, refused: `bundle refused by lint: ${critical.join('; ')}` };
   }
 
-  let elements: BundleElement[];
-  try {
-    elements = elementsOf(files);
-    for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
-  } catch (error) {
-    return { ...empty, code: 2, refused: `bundle unreadable: ${(error as Error).message}` };
-  }
-  const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
-  if (unframed) return { ...empty, code: 2, refused: `bundle unreadable: wiki page ${unframed.id} has no frontmatter` };
+  const unreadable = unreadableReason(files);
+  if (unreadable !== undefined) return { ...empty, code: 2, refused: `bundle unreadable: ${unreadable}` };
+  const elements = elementsOf(files);
 
   const root = rootIndexData(files);
   const bundleId = typeof root?.bundle_id === 'string' ? root.bundle_id : '';
   const omcRoot = getOmcRoot(projectRoot);
   const warnings: string[] = [];
-  const byKind = (kinds: string[]) => elements.filter((element) => kinds.includes(element.kind));
+  // A skill whose location goes through a symbolic link is skipped with a warning before anything is written; the rest of the bundle imports.
+  const writable = elements.filter((element) => {
+    if (element.kind !== 'skill') return true;
+    try {
+      skillPathOf(projectRoot, element.meta.location);
+      return true;
+    } catch (error) {
+      warnings.push(`skill ${String(element.meta.location)} was not imported: ${(error as Error).message}`);
+      return false;
+    }
+  });
+  const byKind = (kinds: string[]) => writable.filter((element) => kinds.includes(element.kind));
 
   const outcome = new Map<string, Outcome>();
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun);
