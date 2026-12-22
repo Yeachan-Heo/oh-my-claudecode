@@ -11,9 +11,22 @@ const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
-/** A shell command that can replace, remove or redirect content. Used only together with a protected path. */
+/**
+ * A shell command that can replace, remove or redirect content. Used only together with a protected path. The PowerShell
+ * names move-item, rename-item and tee-object also match through their verb (move, rename, tee).
+ */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy|copy-item|add-content|clear-content|move-item|rename-item|tee-object|dd|install|ln|rsync)\b|>>?)/i;
+/**
+ * The short PowerShell write aliases. They count only in command position (after the start or an operator), so a bare word
+ * `ac` or `sc` in a PowerShell argument or in a Bash command is not a write.
+ */
+const POWERSHELL_WRITE_ALIAS = /(?:^|[;|&(){}\r\n])\s*(?:cpi|ac|sc|ni|mi|ri|clc|rni)\b/i;
+
+/** Whether a shell command has a write verb: the shared names anywhere, the PowerShell aliases only in command position. */
+function hasWriteVerb(toolName, command) {
+  return WRITE_OR_REMOVE.test(command) || (toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command));
+}
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */
 function canonicalPath(path) {
@@ -79,7 +92,8 @@ function mentionsJournal(command, effectsDir, baseDir) {
   const stateDir = dirname(effects);
   const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
   for (const token of shellTokens(command)) {
-    const target = resolve(baseDir, token);
+    // A Windows path separates with `\`; dd names its output as `of=PATH`.
+    const target = resolve(baseDir, token.replace(/\\/g, '/').replace(/^of=/, ''));
     if (roots.has(target) || isWithin(effects, target)) return true;
   }
   return false;
@@ -136,7 +150,7 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    if (mentionsJournal(input.command, effectsDir, baseDir) && WRITE_OR_REMOVE.test(input.command)) {
+    if (mentionsJournal(input.command, effectsDir, baseDir) && hasWriteVerb(toolName, input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
   }
@@ -167,7 +181,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && targetName !== EFFECT_ACCEPT_RULES_FILE) {
-    if (input.command.toLowerCase().includes(targetName) && WRITE_OR_REMOVE.test(input.command)) {
+    if (input.command.toLowerCase().includes(targetName) && hasWriteVerb(toolName, input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed.`;
     }
   }
