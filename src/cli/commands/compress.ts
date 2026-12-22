@@ -13,7 +13,7 @@
 import { Buffer } from 'node:buffer';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'readline/promises';
-import { getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
   findCompressRule,
@@ -216,11 +216,13 @@ export interface CompressCommandOptions {
   cwd?: string;
 }
 
-// The rules file of a call is the one the hook reads: the state root of the git worktree that holds the directory, as the hook
-// takes it (scripts/lib/state-root.mjs calls getWorktreeRoot too). A call from a subdirectory finds the file of the root.
+// The rules file of a call is the one the hook reads (scripts/lib/state-root.mjs resolveDistStateRoot): the git toplevel of the
+// directory under OMC_STATE_DIR, else its worktree root, which is the superproject of a submodule. A call from a subdirectory
+// finds the file of the root.
 function pathsFor(options: CompressCommandOptions): RuleFilePaths {
   const cwd = options.cwd ?? process.cwd();
-  return ruleFilePaths({ stateRoot: getOmcRoot(getWorktreeRoot(cwd) ?? cwd) });
+  const root = process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd);
+  return ruleFilePaths({ stateRoot: getOmcRoot(root ?? cwd) });
 }
 
 /** `omc compress rules validate`: checks each rules file that exists. Returns 1 when one does not check. */

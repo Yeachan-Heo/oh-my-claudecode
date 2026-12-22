@@ -61,6 +61,7 @@ const saved: Record<string, string | undefined> = {
   XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
   OMC_COMPRESS_OUTPUT: process.env.OMC_COMPRESS_OUTPUT,
   OMC_OUTPUT_INDEX: process.env.OMC_OUTPUT_INDEX,
+  OMC_STATE_DIR: process.env.OMC_STATE_DIR,
   USERPROFILE: process.env.USERPROFILE,
 };
 
@@ -111,6 +112,7 @@ beforeEach(() => {
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_COMPRESS_OUTPUT;
   delete process.env.OMC_OUTPUT_INDEX;
+  delete process.env.OMC_STATE_DIR;
   readlineMock.answers.length = 0;
   stateRoot = getOmcRoot(project);
 });
@@ -330,6 +332,30 @@ describe('compress rules: validate, explain and trust commands', () => {
     const { resolveOmcStateRoot } = await import(STATE_ROOT);
     const hookStateRoot = await resolveOmcStateRoot(sub);
     const composed = composeToolOutput({ ...bashData('s-git-subdir', makeTest()), cwd: sub }, '', { stateRoot: hookStateRoot });
+    expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1' });
+  });
+
+  it('trust from a submodule under OMC_STATE_DIR trusts the rules of the submodule, and the hook applies them', async () => {
+    const source = join(root, 'source');
+    const superproject = join(root, 'super');
+    const sub = join(superproject, 'libs', 'sub');
+    mkdirSync(source);
+    mkdirSync(superproject);
+    const identity = ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid'];
+    const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, stdio: 'ignore', windowsHide: true });
+    git(source, ['init', '--quiet']);
+    git(source, [...identity, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    git(superproject, ['init', '--quiet']);
+    git(superproject, [...identity, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    git(superproject, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', source, 'libs/sub']);
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    writeRules(join(getOmcRoot(sub), 'compress-rules.json'), [MAKE_RULE]);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await compressTrustCommand({ cwd: sub, interactive: true, answer: () => 'yes' })).toBe(0);
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    const { resolveOmcStateRoot } = await import(STATE_ROOT);
+    const hookStateRoot = await resolveOmcStateRoot(sub);
+    const composed = composeToolOutput({ ...bashData('s-submodule', makeTest()), cwd: sub }, '', { stateRoot: hookStateRoot });
     expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1' });
   });
 });
