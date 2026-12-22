@@ -8,6 +8,7 @@ import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import type { CliHome } from '../shared/types.js';
 import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
@@ -75,6 +76,8 @@ export interface WorkerLaunchConfig {
   role?: string;
   /** Team state root; a guarded worker may write its state there. */
   stateRoot?: string;
+  /** CLI account of the worker; a Codex probe reads the policy from its CLI home. */
+  cliHome?: CliHome;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -520,9 +523,11 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
   const permission = resolveWorkerPermission({
     agentType,
     role: config.role,
+    workerName: config.workerName,
     cwd: config.cwd,
     stateRoot: config.stateRoot,
     outputFile: config.output_file,
+    cliHome: config.cliHome,
   });
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
 import { buildLaunchArgs, buildValidatedWorkerLaunchDescriptor, getContract } from '../model-contract.js';
@@ -247,13 +247,17 @@ describe('read profile for roles without Write and Edit', () => {
         'Grep',
         'Glob',
         'Bash(omc team api:*)',
+        'Edit(//s/workers/w/**)',
+        '--disallowedTools',
+        'Write',
+        'NotebookEdit',
         '--add-dir',
         '/s',
       ]);
     });
   });
 
-  it('claude critic with a verdict file may edit that file only', () => {
+  it('claude critic: edits only its own worker directory under the state root, never the verdict file', () => {
     withEnv(GUARDED_ENV, () => {
       const args = buildLaunchArgs('claude', {
         teamName: 't',
@@ -261,10 +265,9 @@ describe('read profile for roles without Write and Edit', () => {
         cwd: '/tmp',
         role: 'critic',
         stateRoot: '/s',
-        output_file: '/s/out/w.json',
       });
       expect(args).toContain('dontAsk');
-      expect(args.filter((arg) => arg.startsWith('Edit'))).toEqual(['Edit(//s/out/w.json)']);
+      expect(args.filter((arg) => arg.startsWith('Edit'))).toEqual(['Edit(//s/workers/w/**)']);
     });
   });
 
@@ -401,6 +404,53 @@ describe('probe profile', () => {
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+  });
+});
+
+describe('codex probe reads the worker account and TOML keys', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  // A temporary CODEX_HOME under the home directory, so the state stays with the user.
+  const codexHome = (toml: string): string => {
+    const dir = mkdtempSync(join(homedir(), 'omc-probe-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'config.toml'), toml);
+    return dir;
+  };
+
+  it('reads config.toml of the worker account, not the host CODEX_HOME', () => {
+    const account = codexHome('approval_policy = "on-request"\n');
+    const host = codexHome('model = "gpt"\n');
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: host },
+      cwd: '/tmp',
+      stateRoot: '/s',
+      cliHome: { account: 'a', variable: 'CODEX_HOME', dir: account },
+    });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual(['--add-dir', '/s']);
+  });
+
+  it('reads dotted, quoted and multi-line top-level keys as TOML', () => {
+    const cases: [string, 'native' | 'bypass'][] = [
+      ['a.b = 1\napproval_policy = "never"\n', 'native'],
+      ['"x" = 1\nsandbox_mode = "read-only"\n', 'native'],
+      ['list = [\n  "a",\n  "b",\n]\napproval_policy = "on-request"\n', 'native'],
+      ['model = "gpt"\n', 'bypass'],
+    ];
+    for (const [toml, mode] of cases) {
+      const permission = resolveWorkerPermission({
+        agentType: 'codex',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe' },
+        cwd: '/tmp',
+        cliHome: { account: 'a', variable: 'CODEX_HOME', dir: codexHome(toml) },
+      });
+      expect(permission.mode, toml).toBe(mode);
+    }
   });
 });
 

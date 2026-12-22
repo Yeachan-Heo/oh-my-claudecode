@@ -925,13 +925,18 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
 }
 
 /**
- * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
- * repository, so only the user config may define accounts.
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME, and `team.workerAllow` widens a
+ * worker's tools. The project file is part of the repository, so only the user config may define either.
  */
 function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   const team = (projectConfig as Record<string, unknown>).team;
-  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+  if (!team || typeof team !== "object") return;
+  const teamRecord = team as Record<string, unknown>;
+  if (teamRecord.accounts !== undefined) {
     throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+  if (teamRecord.workerAllow !== undefined) {
+    throw new Error("[OMC] project team.workerAllow: not allowed in .claude/omc.jsonc; define worker tool rules in the user config");
   }
 }
 

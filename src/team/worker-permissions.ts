@@ -14,17 +14,22 @@ import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
-import { CONTRACT_ROLES } from './cli-worker-contract.js';
+import type { CliHome } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
 
 export type WorkerPermissionSwitch = 'bypass' | 'guarded' | 'probe';
 
 export interface WorkerPermissionRequest {
   agentType: CliAgentType;
+  /** Role of the worker, set only when the task names it explicitly. A role guessed from the task text never selects a profile. */
   role?: string;
+  /** Worker name; the read profile lets the worker write its protocol files in `<stateRoot>/workers/<workerName>`. */
+  workerName?: string;
   cwd?: string;
   stateRoot?: string;
   outputFile?: string;
+  /** CLI account of the worker. Its CLI home holds the policy that the probe reads. */
+  cliHome?: CliHome;
   env?: NodeJS.ProcessEnv;
   omcAvailable?: boolean;
   /** Where the probe reads the Claude Code settings from; the defaults are the platform and config directory locations. */
@@ -52,6 +57,15 @@ const CLAUDE_PERMISSION_PATHS: readonly (readonly string[])[] = [
   ['permissions', 'ask'],
   ['permissions', 'defaultMode'],
 ];
+
+/** Codex top-level keys that configure a policy. */
+const CODEX_POLICY_KEYS: ReadonlySet<string> = new Set(['approval_policy', 'sandbox_mode', 'profile']);
+
+/**
+ * Tools the read profile denies. Edit and Bash are not denied: a deny rule beats an allow rule, so denying them would
+ * also block the team API rule and the protocol write. Host allow rules for Edit and Bash therefore still apply.
+ */
+const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit'];
 
 /** The CLI name that `resolveOmcCliPrefix` returns when the `omc` binary is the team API command. */
 const OMC_CLI_BINARY = 'omc';
@@ -138,14 +152,22 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
 
 function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[]): WorkerPermission {
   const allowed = ['Read', 'Grep', 'Glob', `Bash(${OMC_CLI_BINARY} team api:*)`];
-  // A contract role writes its verdict to one file and may edit that file only.
-  if (request.outputFile && (CONTRACT_ROLES as ReadonlySet<string>).has(request.role ?? '')) {
-    allowed.push(`Edit(/${resolve(request.outputFile)})`);
+  // The worker writes its protocol files (ready marker, status, heartbeat, shutdown ack) in its own directory only.
+  if (request.stateRoot && request.workerName) {
+    allowed.push(`Edit(/${resolve(request.stateRoot, 'workers', request.workerName)}/**)`);
   }
   return {
     mode: 'profile',
-    flags: ['--permission-mode', 'dontAsk', '--allowedTools', ...allowed, ...addDir],
-    reason: 'read profile claude worker: dontAsk, read tools and team api only',
+    flags: [
+      '--permission-mode',
+      'dontAsk',
+      '--allowedTools',
+      ...allowed,
+      '--disallowedTools',
+      ...READ_PROFILE_DENIED_TOOLS,
+      ...addDir,
+    ],
+    reason: 'read profile claude worker: dontAsk, read tools, team api and the own worker directory only',
   };
 }
 
@@ -159,7 +181,7 @@ type ProbeOutcome =
  * keeps the host's mode, with denied prompts for Claude. An unreadable policy gives no bypass and one log line.
  */
 function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
-  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env);
+  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(codexHome(request, env));
   if (outcome.status === 'unreadable') {
     logUnreadablePolicy(request, outcome.reason);
     return {
@@ -179,13 +201,13 @@ function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv):
 }
 
 /**
- * Flags of a native launch. The host mode stays, so the flags only deny prompts and let a Claude worker reach the
- * team API and its state root. Codex gets no flag: its approval policy is the host's.
+ * Flags of a native launch. The host mode stays, so the flags only deny prompts and let a worker reach the team API
+ * and its state root. Codex gets only the state root: its approval policy is the host's.
  */
 function nativeFlags(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): string[] {
-  if (request.agentType !== 'claude') return [];
-  const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
   const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
+  if (request.agentType !== 'claude') return addDir;
+  const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
   return ['--settings', DENY_INSTEAD_OF_PROMPTING_SETTINGS, ...addDir, '--allowedTools', `Bash(${prefix} team api:*)`];
 }
 
@@ -200,16 +222,102 @@ function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
   }
 }
 
+/**
+ * The Codex home of the worker: its account's CLI home when the role names one (the worker runs with that
+ * CODEX_HOME), else the host's CODEX_HOME, else ~/.codex.
+ */
+function codexHome(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): string {
+  if (request.cliHome?.variable === 'CODEX_HOME') return request.cliHome.dir;
+  return env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+}
+
 /** A TOML table header such as `[profiles.review]` or `[[mcp]]`, with an optional comment. */
 const TOML_TABLE_HEADER = /^\[\[?[^[\]]+\]\]?\s*(#.*)?$/;
 
+/** A key path (`key`, `a.b`, `"a"`, `'a'`) followed by `=`. */
+const TOML_KEY_PATH = /^(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+))*\s*=/;
+
+/** The first segment of a key path: the top-level key. Group 1 is a double-quoted key, 2 a literal one, 3 a bare one. */
+const TOML_FIRST_KEY = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))/;
+
+/** State of a value that continues onto the next line: an open array or inline table, or a multi-line string. */
+interface TomlValueState {
+  depth: number;
+  multiline?: string;
+}
+
+/** Advances the value state over one line. Brackets inside strings do not count, and a comment ends the line. */
+function advanceTomlValue(line: string, state: TomlValueState): void {
+  let i = 0;
+  while (i < line.length) {
+    if (state.multiline !== undefined) {
+      const end = line.indexOf(state.multiline, i);
+      if (end === -1) return;
+      i = end + 3;
+      state.multiline = undefined;
+      continue;
+    }
+    const ch = line[i]!;
+    if (ch === '#') return;
+    if (ch === '"' || ch === "'") {
+      const triple = ch.repeat(3);
+      if (line.startsWith(triple, i)) {
+        state.multiline = triple;
+        i += 3;
+        continue;
+      }
+      let j = i + 1;
+      while (j < line.length && line[j] !== ch) {
+        if (ch === '"' && line[j] === '\\') j++;
+        j++;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === '[' || ch === '{') state.depth++;
+    else if (ch === ']' || ch === '}') state.depth--;
+    i++;
+  }
+}
+
 /**
- * Reads the top-level keys of `$CODEX_HOME/config.toml`. Tables are skipped, so an approval key in a profile table does
- * not count, but a top-level `profile` selects one of those tables, so it counts as configured. A line that is neither
- * a comment, a table header nor a `key = value` line makes the file unreadable here.
+ * Top-level keys of a TOML document, the keys before the first table header. A value may span lines (an array, an
+ * inline table or a multi-line string), and its continuation lines are not read as keys. Returns undefined when a
+ * line is neither a comment, a table header nor a `key = value` line.
  */
-function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
-  const home = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+function readTopLevelTomlKeys(text: string): Set<string> | undefined {
+  const keys = new Set<string>();
+  const value: TomlValueState = { depth: 0 };
+  let topLevel = true;
+  for (const raw of text.split(/\r?\n/)) {
+    if (value.depth > 0 || value.multiline !== undefined) {
+      advanceTomlValue(raw, value);
+      continue;
+    }
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      if (!TOML_TABLE_HEADER.test(line)) return undefined;
+      topLevel = false;
+      continue;
+    }
+    const path = TOML_KEY_PATH.exec(line);
+    if (path === null) return undefined;
+    if (topLevel) {
+      const first = TOML_FIRST_KEY.exec(line);
+      const key = first?.[1] ?? first?.[2] ?? first?.[3];
+      if (key !== undefined) keys.add(key);
+    }
+    advanceTomlValue(line.slice(path[0].length), value);
+  }
+  return keys;
+}
+
+/**
+ * Reads the top-level keys of the Codex config.toml in `home`. Tables are skipped, so an approval key in a profile
+ * table does not count, but a top-level `profile` selects one of those tables, so it counts as configured.
+ */
+function probeCodexConfig(home: string): ProbeOutcome {
   const file = join(home, 'config.toml');
   if (!existsSync(file)) return { status: 'unconfigured' };
   let text: string;
@@ -218,20 +326,10 @@ function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
   } catch {
     return { status: 'unreadable', reason: 'codex config.toml could not be read' };
   }
-  let topLevel = true;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line === '' || line.startsWith('#')) continue;
-    if (line.startsWith('[')) {
-      // Any other line that starts with `[` is an item of a multi-line array; it is not read past, so a key after it is not missed.
-      if (!TOML_TABLE_HEADER.test(line)) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
-      topLevel = false;
-      continue;
-    }
-    if (!topLevel) continue;
-    const key = /^([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1];
-    if (key === undefined) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
-    if (key === 'approval_policy' || key === 'sandbox_mode' || key === 'profile') return { status: 'configured' };
+  const keys = readTopLevelTomlKeys(text);
+  if (keys === undefined) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
+  for (const key of keys) {
+    if (CODEX_POLICY_KEYS.has(key)) return { status: 'configured' };
   }
   return { status: 'unconfigured' };
 }
@@ -242,10 +340,14 @@ function logUnreadablePolicy(request: WorkerPermissionRequest, reason: string): 
   appendFileSync(join(request.stateRoot, PERMISSION_PROBE_LOG), `${new Date().toISOString()} ${request.agentType} ${reason.slice(0, 200)}\n`);
 }
 
+/**
+ * The `team.workerAllow` rules of the user config. The loader rejects the key in a project file, so the rules come
+ * only from the user. A rule that starts with `-` is a flag, not a tool rule, and is dropped.
+ */
 function readWorkerAllow(cwd: string | undefined): string[] {
   const configured: unknown[] = loadConfig(cwd).team?.workerAllow ?? [];
   return configured
     .filter((rule): rule is string => typeof rule === 'string')
     .map((rule) => rule.trim())
-    .filter((rule) => rule.length > 0);
+    .filter((rule) => rule.length > 0 && !rule.startsWith('-'));
 }

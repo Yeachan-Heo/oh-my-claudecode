@@ -7995,6 +7995,8 @@ interface StartupAssignment {
   model?: string;
   reasoningEffort?: string;
   role?: CanonicalTeamRole;
+  /** The role only when the task names it (task.role); it alone selects the read permission profile. */
+  permissionRole?: CanonicalTeamRole;
   cliHome?: CliHome;
 }
 
@@ -8278,6 +8280,9 @@ export function resolveTeamStartupPlan(
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
       ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
+      ...(taskIndex !== undefined && resolvedAssignment.role && config.tasks[taskIndex]!.role
+        ? { permissionRole: resolvedAssignment.role }
+        : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
@@ -8569,7 +8574,9 @@ export async function startTeamV2(
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
-            ...(assignment.role ? { role: assignment.role } : {}),
+            ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
+            workerName,
+            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
             ...(outputFile ? { output_file: outputFile } : {}),
             stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
