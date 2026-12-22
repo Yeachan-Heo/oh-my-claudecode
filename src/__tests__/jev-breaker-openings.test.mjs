@@ -1,4 +1,3 @@
-/* global process */
 /**
  * Tests for the breaker's quiet short outages and its openings log under
  * OMC_JEV_BREAKER_TIMEOUT_LOW=1 (scripts/lib/jev-breaker.mjs): the notice of
