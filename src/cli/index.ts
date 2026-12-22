@@ -2707,7 +2707,6 @@ program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(mcpCommand());
 program.addCommand(webchatCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
