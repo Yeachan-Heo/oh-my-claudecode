@@ -57,6 +57,9 @@ function dispatchedPayload(): { tmuxPaneId?: string } {
 
 beforeEach(() => {
   vi.stubEnv("TMUX_PANE", "%4");
+  // A platform sends only when its OMC_* switch is set (config.ts isPlatformActivated); without it
+  // isEventEnabled is false and notify returns before dispatch.
+  vi.stubEnv("OMC_WEBHOOK", "1");
   mockConfig = CONFIG;
   mockDispatchNotifications.mockReset();
   mockDispatchNotifications.mockResolvedValue({
