@@ -78,7 +78,6 @@ const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
 /** Point "simplifier-trigger" (ticket 12): Noul over one change. */
 const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
 
-
 export interface JudgmentPointDefinition {
   /** Resolver key (the `point` argument) - also the registry key. */
   name: string;
