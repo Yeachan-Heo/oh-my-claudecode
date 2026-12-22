@@ -107,6 +107,55 @@ describe('generate_image: gif', () => {
     expect(textOf(result)).toContain('saved at');
   });
 
+  it('cuts the cells in reading order, each with its own colour, and keeps the frame duration the caller set', async () => {
+    const colours = Array.from({ length: 9 }, (_, k) => [k * 25, 255 - k * 25, 100 + k]);
+    const data = new Uint8Array(3 * 3 * 4);
+    colours.forEach((colour, k) => data.set([...colour, 255], ((Math.floor(k / 3) * 3) + (k % 3)) * 4));
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [{ b64_json: encodePng({ width: 3, height: 3, data }).toString('base64') }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_duration_ms: 100 } });
+    expect(result.isError).toBeUndefined();
+
+    const path = textOf(result).match(/\/\S*artifacts\/images\/[0-9a-f]{16}\.gif/)?.[0];
+    const decoded = decodeGif(readFileSync(path!));
+    expect(decoded.frames.map((frame) => [frame.image.data[0], frame.image.data[1], frame.image.data[2]])).toEqual(colours);
+    expect(decoded.frames.map((frame) => frame.delayMs)).toEqual(Array(9).fill(100));
+  });
+
+  it('refuses a tall sheet whose one-row grid makes cells over 1024 pixels, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 3 }, aspect_ratio: '9:16' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1024x1536 sheet of 3 frames in a 3 by 1 grid');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses background transparent with gif, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: {}, background: 'transparent' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('background transparent');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a sheet that cannot be cut, and names its path in the error', async () => {
+    const sheet = encodePng({ width: 1, height: 1, data: new Uint8Array(4).fill(10) });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [{ b64_json: sheet.toString('base64') }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: {} });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('smaller than its grid');
+    const path = textOf(result).match(/\/\S*artifacts\/images\/[0-9a-f]{16}\.png/)?.[0];
+    expect(path).toBeDefined();
+    expect(readFileSync(path!).equals(sheet)).toBe(true);
+  });
+
   it('refuses a frame_count above 16, before any request', async () => {
     const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 17 } });
     expect(result.isError).toBe(true);
