@@ -38,15 +38,24 @@ const GH_TEXT_FLAGS = new Set(['--body', '-b', '--title', '-t', '--notes', '-n']
 const GH_FILE_FLAGS = new Set(['--body-file', '-F', '--notes-file']);
 const GH_CLOSE_TEXT_FLAGS = new Set(['--comment', '-c']);
 const GH_GIST_TEXT_FLAGS = new Set(['--desc', '-d']);
-// The flag of `gh gist` whose value is a file name, not a file to read.
-const GH_GIST_NAME_FLAGS = new Set(['--filename', '-f']);
+// The flags of `gh gist` whose value is a name, not a file to read: the file name, and the file that `gh gist edit` removes.
+const GH_GIST_NAME_FLAGS = new Set(['--filename', '-f', '--remove']);
+// The flags of `gh gist` whose value is a file to read: the file that `gh gist edit` adds.
+const GH_GIST_FILE_FLAGS = new Set(['--add', '-a']);
+// Short flags that are switches in the write commands of gh (where no value flag of the command has the letter): a short
+// cluster goes past them. Any other letter that is no value flag ends the cluster.
+const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-p', '-w']);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
 const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g']);
 // `timeout [option] duration command`: the options that take a value; the duration follows the options.
 const TIMEOUT_VALUE_OPTIONS = new Set(['-s', '-k', '--signal', '--kill-after']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--namespace']);
+// The git option that names the repository git works in: `--git-dir=<dir>` or `--git-dir <dir>`, and the same for --work-tree.
+const GIT_REPO_OPTION = /^--(?:git-dir|work-tree)(?:=|$)/;
+// The body of `$(cat <<'DELIM' ... DELIM)` with a quoted delimiter, when it is alone in a word.
+const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \t]*\2[ \t]*\s*\)$/;
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
 // backquote, a PowerShell variable). Its text is not known, so a text or file argument with it refuses the write.
 const UNKNOWN_WORD = '\u0000';
@@ -221,27 +230,55 @@ function git(cwd, args, maxBuffer) {
   }
 }
 
-// Whether a word holds a part that a shell expansion may change.
-function hasExpansion(parts) {
-  return parts.some((part) => EXPANSION_PARTS.has(part.kind) || (part.kind === 'double' && hasExpansion(part.parts)));
+// Whether a part is one that a shell expansion may change (a double-quoted part, when one of its parts is).
+function isExpansionPart(part) {
+  return EXPANSION_PARTS.has(part.kind) || (part.kind === 'double' && part.parts.some(isExpansionPart));
 }
 
-// The words of each simple command of a shell line (operators separate the commands). A word that a shell expansion may
-// change starts with UNKNOWN_WORD.
+// The simple commands of a shell line (operators separate them), each with its words and the offsets of its first and last
+// word. A word is read by wordTextOf; in an argument (not in command position) a word that is only a quoted here-document
+// in a command substitution is the body of that here-document.
 function simpleCommands(command) {
   const commands = [];
   let words = [];
+  let start = 0;
+  let end = 0;
   for (const token of tokenizeBash(command).tokens) {
     if (token.type === 'word') {
-      const value = wordValue(token, command);
-      words.push(hasExpansion(token.parts) ? UNKNOWN_WORD + value : value);
+      if (words.length === 0) start = token.start;
+      // In command position the body stays unknown, as any other expansion there does.
+      const body = words.length > 0 ? quotedHeredocBody(token.parts, command) : null;
+      words.push(body ?? wordTextOf(token, command));
+      end = token.end;
     } else if (words.length > 0) {
-      commands.push(words);
+      commands.push({ words, start, end });
       words = [];
     }
   }
-  if (words.length > 0) commands.push(words);
+  if (words.length > 0) commands.push({ words, start, end });
   return commands;
+}
+
+// The text of a word. From the first part that a shell expansion may change, the rest of the word is marked UNKNOWN_WORD;
+// the literal text before it stays, so a flag written with its value in the same word (`--body="$X"`) keeps its name.
+function wordTextOf(word, command) {
+  const first = word.parts.findIndex(isExpansionPart);
+  if (first < 0) return wordValue(word, command);
+  const literal = first === 0 ? '' : wordValue({ parts: word.parts.slice(0, first) }, command);
+  return literal + UNKNOWN_WORD + wordValue({ parts: word.parts.slice(first) }, command);
+}
+
+// The body of a word that is only `$(cat <<'DELIM' ... DELIM)` (possibly in double quotes) with a quoted delimiter: no
+// expansion changes it, so it is the text of the word. Null for any other word, and when a line of the body repeats the
+// delimiter (the commands after that line would run as well).
+function quotedHeredocBody(parts, command) {
+  if (parts.length !== 1) return null;
+  const part = parts[0].kind === 'double' && parts[0].parts.length === 1 ? parts[0].parts[0] : parts[0];
+  if (part.kind !== 'cmdsub' || !part.closed) return null;
+  const match = CAT_HEREDOC.exec(command.slice(part.start, part.end));
+  if (match === null) return null;
+  const [, , delimiter, body] = match;
+  return body.split('\n').some((line) => line.trim() === delimiter) ? null : body;
 }
 
 // The words of each simple command of a PowerShell line: code split on white space and on `;`, `|` and `&`. A quoted
@@ -272,12 +309,20 @@ function powerShellCommands(command) {
       add(segment.closed ? segment.text.slice(1, -1).replace(/''/g, "'") : '', !segment.closed);
     } else if (segment.kind === 'double') {
       add(segment.closed ? segment.text.slice(1, -1).replace(/`(.)/gs, '$1') : '', !segment.closed || segment.text.includes('$'));
+    } else if (segment.kind === 'here-single' && segment.closed) {
+      // A closed @'...'@ is not expanded: its body is the text of the word.
+      add(segment.text.slice(2, -3).replace(/^\r?\n/, ''), false);
     } else if (segment.kind !== 'code') {
       add('', true);
     } else {
       for (let k = 0; k < segment.text.length; k += 1) {
         const char = segment.text[k];
-        if (/\s/.test(char)) endWord();
+        // A backtick before a line break continues the command on the next line; a bare line break ends it.
+        if (char === '`' && (segment.text[k + 1] === '\n' || (segment.text[k + 1] === '\r' && segment.text[k + 2] === '\n'))) {
+          endWord();
+          k = segment.text.indexOf('\n', k);
+        } else if (char === '\n') endCommand();
+        else if (/\s/.test(char)) endWord();
         else if (char === ';' || char === '|' || char === '&') endCommand();
         else add(char, char === '$' || (char === '@' && /[({]/.test(segment.text[k + 1] ?? '')));
       }
@@ -338,7 +383,13 @@ function gitInvocation(argv, cwd) {
   let dir = cwd;
   for (let i = 1; i < argv.length; i += 1) {
     const word = argv[i];
-    if (GIT_VALUE_OPTIONS.has(word)) {
+    if (GIT_REPO_OPTION.test(word)) {
+      // The repository git works in: an unknown value makes the repository, and so the directory, unknown.
+      const attached = word.includes('=');
+      const value = attached ? word : (argv[i + 1] ?? '');
+      if (!attached) i += 1;
+      if (value.includes(UNKNOWN_WORD)) dir = null;
+    } else if (GIT_VALUE_OPTIONS.has(word)) {
       if (word === '-C') dir = directoryOf(dir, argv[i + 1] ?? '.');
       i += 1;
     } else if (!word.startsWith('-')) {
@@ -368,13 +419,15 @@ function ghValueFlags(group, action) {
   if (group === 'gist') {
     for (const flag of GH_GIST_TEXT_FLAGS) kinds.set(flag, 'text');
     for (const flag of GH_GIST_NAME_FLAGS) kinds.set(flag, 'name');
+    for (const flag of GH_GIST_FILE_FLAGS) kinds.set(flag, 'file');
   }
   return kinds;
 }
 
 // The value flag that an argument names, with its value and the number of arguments after it that the value uses:
 // `--flag=value`, `--flag value`, `-Xvalue`, `-X value`, or a short cluster such as `-dF file`, where the first letter
-// that takes a value takes the rest of the cluster or the next argument. Null when the argument is no value flag here.
+// that takes a value takes the rest of the cluster or the next argument; a letter that is neither a value flag nor a known
+// switch ends the cluster, so the arguments after it are not its value. Null when the argument is no value flag here.
 function valueFlag(arg, next, kinds) {
   if (arg.startsWith('--')) {
     const equals = arg.indexOf('=');
@@ -384,8 +437,13 @@ function valueFlag(arg, next, kinds) {
   }
   if (!arg.startsWith('-')) return null;
   for (let k = 1; k < arg.length; k += 1) {
-    const kind = kinds.get(`-${arg[k]}`);
-    if (kind === undefined) continue;
+    const flag = `-${arg[k]}`;
+    const kind = kinds.get(flag);
+    if (kind === undefined) {
+      // `-Bmain` ends at `B` (a value flag this list does not have), so `m`, `a`, `i`, `n` are not read as flags.
+      if (GH_SWITCH_FLAGS.has(flag)) continue;
+      return null;
+    }
     const rest = arg.slice(k + 1);
     if (rest === '') return { kind, value: next, used: 1 };
     return { kind, value: k === 1 && rest.startsWith('=') ? rest.slice(1) : rest, used: 0 };
@@ -414,6 +472,8 @@ function ghWriteTexts(argv, cwd, powershell) {
   const [, group, action, ...rest] = argv;
   const kinds = ghValueFlags(group, action);
   const texts = [];
+  // `gh gist edit` takes the id of the gist before its files; the id is not a file.
+  let gistIdSeen = !(group === 'gist' && action === 'edit');
   for (let i = 0; i < rest.length; i += 1) {
     const found = valueFlag(rest[i], rest[i + 1], kinds);
     if (found !== null) {
@@ -421,19 +481,41 @@ function ghWriteTexts(argv, cwd, powershell) {
       if (found.value === undefined) continue;
       if (found.kind === 'text') texts.push(textEntry('gh argument', found.value));
       else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell));
+    } else if (flagNameUnknown(rest[i])) {
+      // A flag whose name a shell expansion may change: the argument after it may be its value, which is not known.
+      texts.push({ where: 'gh argument', unreadable: true });
     } else if (group === 'gist' && (rest[i] === '-' || !rest[i].startsWith('-'))) {
-      texts.push(fileEntry('gist file', rest[i], cwd, powershell));
+      if (gistIdSeen) texts.push(fileEntry('gist file', rest[i], cwd, powershell));
+      else gistIdSeen = true;
     }
   }
   return texts;
 }
 
-// The bodies of the here-documents of a command: the text that the standard input of a gh write reads. Null for a body
-// that does not end, or an unquoted one that a shell expansion may change.
-function heredocTexts(command) {
-  return tokenizeBash(command).heredocs.map((heredoc) =>
-    !heredoc.terminated || heredoc.unread || (!heredoc.quoted && /[$`]/.test(heredoc.body)) ? null : heredoc.body,
-  );
+// Whether a flag's name holds a part that a shell expansion may change: the marker comes before any `=`.
+function flagNameUnknown(arg) {
+  const marker = arg.indexOf(UNKNOWN_WORD);
+  return arg.startsWith('-') && marker >= 0 && (arg.indexOf('=') < 0 || marker < arg.indexOf('='));
+}
+
+// The bodies of the here-documents that start at or after `from` and before `to`. Null for a body that does not end, or an
+// unquoted one that a shell expansion may change.
+function heredocBodiesBetween(heredocs, from, to) {
+  return heredocs
+    .filter((heredoc) => heredoc.redirStart >= from && heredoc.redirStart < to)
+    .map((heredoc) => (!heredoc.terminated || heredoc.unread || (!heredoc.quoted && /[$`]/.test(heredoc.body)) ? null : heredoc.body));
+}
+
+// The bodies that feed the standard input of the simple command at `index`: those it redirects, and those of a `cat` that
+// the line pipes into it. A here-document of another command on the line is not its input.
+function stdinHeredocs(commands, index, heredocs, command) {
+  if (heredocs.length === 0) return [];
+  const current = commands[index];
+  const next = commands[index + 1];
+  const own = heredocBodiesBetween(heredocs, current.start, next === undefined ? command.length : next.start);
+  const prev = commands[index - 1];
+  const piped = prev !== undefined && commandName(prev.words[0]) === 'cat' && /(^|[^|])\|([^|]|$)/.test(command.slice(prev.end, current.start));
+  return piped ? [...heredocBodiesBetween(heredocs, prev.start, current.start), ...own] : own;
 }
 
 // The entries to scan for a gh write: its texts, and for its standard input each here-document of the command. With no
@@ -475,7 +557,7 @@ function remoteMatches(url, patterns) {
 // are `HEAD` without the remote-tracking refs of the remote the push names. A push to a remote that publicRemotes does
 // not name, or a push without an upstream, has no text here. When the range cannot be read, the result is one
 // `unreadable` entry, and the push is refused.
-function pushTexts(argv, cwd, settings) {
+function pushTexts(argv, cwd, settings, afterChange) {
   const { index, dir } = gitInvocation(argv, cwd);
   if (dir === null) return [{ unreadable: true }];
   const remote = pushRemote(argv.slice(index + 1), dir);
@@ -485,6 +567,7 @@ function pushTexts(argv, cwd, settings) {
   const pushUrls = git(dir, ['remote', 'get-url', '--push', '--all', remote]);
   const addresses = pushUrls === null ? [remote] : pushUrls.split('\n').map((line) => line.trim()).filter((line) => line !== '');
   if (!addresses.some((address) => remoteMatches(address, settings.publicRemotes))) return [];
+  if (afterChange) return [{ refused: COMMIT_BEFORE_PUSH_DENIAL }];
   if (git(dir, ['rev-parse', '--verify', '--quiet', '@{push}']) === null) return [];
   const range = ['HEAD', '--not', `--remotes=${remote}`];
   const diff = git(dir, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
@@ -498,18 +581,19 @@ function pushTexts(argv, cwd, settings) {
 
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
 // known) and whether a commit or a branch change comes before it on the line.
-function shellSends(command, cwd, powershell) {
+function shellSends(command, cwd, powershell, heredocs) {
   const sends = [];
   let dir = cwd;
   let changed = false;
-  for (const words of powershell ? powerShellCommands(command) : simpleCommands(command)) {
-    const argv = unwrapped(words);
+  const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
+  for (let index = 0; index < commands.length; index += 1) {
+    const argv = unwrapped(commands[index].words);
     if (argv.length === 0) continue;
     if (commandName(argv[0]) === 'cd') {
       dir = cdTarget(argv, dir);
       continue;
     }
-    if (sendsText(argv, dir)) sends.push({ argv, dir, afterChange: changed });
+    if (sendsText(argv, dir)) sends.push({ argv, dir, afterChange: changed, stdin: stdinHeredocs(commands, index, heredocs, command) });
     if (commandName(argv[0]) === 'git' && COMMIT_MAKERS.has(gitInvocation(argv, dir).subcommand)) changed = true;
   }
   return sends;
@@ -538,7 +622,8 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
   if (!isShell && !isMcpWrite) return null;
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
   const command = isShell && typeof toolInput.command === 'string' ? toolInput.command : '';
-  const sends = isMcpWrite ? [] : shellSends(command, cwd, powershell);
+  const heredocs = powershell ? [] : tokenizeBash(command).heredocs;
+  const sends = isMcpWrite ? [] : shellSends(command, cwd, powershell, heredocs);
   if (!isMcpWrite && sends.length === 0) return null;
   let settings;
   try {
@@ -552,12 +637,11 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
     }
     return null;
   }
-  const heredocs = powershell ? [] : heredocTexts(command);
-  for (const { argv, dir, afterChange } of sends) {
+  for (const { argv, dir, afterChange, stdin } of sends) {
     if (dir === null) return UNREADABLE_DENIAL;
-    if (afterChange && commandName(argv[0]) === 'git') return COMMIT_BEFORE_PUSH_DENIAL;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, heredocs, powershell) : pushTexts(argv, dir, settings);
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange);
     for (const entry of entries) {
+      if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;
       for (const hit of scanLines(entry.lines, settings)) return denialFor({ ...hit, where: entry.where });
     }

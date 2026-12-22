@@ -348,6 +348,34 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('gh issue create --title t --body "$BODY"'))).toContain('cannot be read');
   });
 
+  it('reads a body given with a flag and its value in one word, and refuses an unknown value', () => {
+    expect(reasonOf(bash('gh issue create --title t --body="$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t -b"$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh pr create --title t --body-file="$F"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t -$F "see docs"'))).toContain('cannot be read');
+  });
+
+  it('reads the body of a quoted here-document given as a command substitution', () => {
+    expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nsee docs\nEOF\n)"`))).toBeNull();
+    expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nlog in /home/ala/proj\nEOF\n)"`))).toContain('local_path');
+  });
+
+  it('ends a short-flag cluster at a letter that is not a switch, so the body after it is read', () => {
+    expect(reasonOf(bash('gh pr create -Bmain --body "log in /home/ala/proj"'))).toContain('local_path');
+  });
+
+  it('does not read the gist id or the name given with --remove as files, and reads the file given with --add', () => {
+    expect(reasonOf(bash('gh gist edit abc123 --remove /home/ala/x'))).toBeNull();
+    const added = join(tmp, 'added.md');
+    writeFileSync(added, 'log in /home/ala/proj\n');
+    expect(reasonOf(bash(`gh gist edit abc123 --add ${added}`))).toContain('local_path');
+  });
+
+  it('reads standard input only from a here-document of its own command or of a cat piped into it', () => {
+    expect(reasonOf(bash("cat > clean.txt <<'EOF'\nsee docs\nEOF\ncat private.txt | gh issue comment 1 -F -"))).toContain('cannot be read');
+    expect(reasonOf(bash("cat <<'EOF' | gh issue create --title t -F -\nlog in /home/ala/proj\nEOF"))).toContain('local_path');
+  });
+
   it('scans the here-document that feeds a gh write from standard input', () => {
     expect(reasonOf(bash("gh issue create --title t --body-file - <<'EOF'\nlog in /home/ala/proj\nEOF"))).toContain('local_path');
   });
@@ -358,6 +386,16 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
 
   it('refuses a body file that does not exist when the check runs', () => {
     expect(reasonOf(bash(`gh pr create --title t --body-file ${join(tmp, 'missing.md')}`))).toContain('cannot be read');
+  });
+
+  it('ends a PowerShell command at a line break, and a backtick before the break continues it', () => {
+    expect(reasonOf(runHook('PowerShell', { command: "$b = 1\ngh issue create --title t --body '/home/ala/x'" }))).toContain('local_path');
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t `\n--body '/home/ala/x'" }))).toContain('local_path');
+  });
+
+  it('reads a single-quoted PowerShell here-string as text, and scans it', () => {
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t --body @'\nsee docs\n'@" }))).toBeNull();
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t --body @'\nlog in /home/ala/proj\n'@" }))).toContain('local_path');
   });
 
   it('reads a PowerShell body file given with a backslash path', () => {
@@ -378,8 +416,8 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
 
   it('reads the directory set by a cd before the command', () => {
     mkdirSync(join(repo, 'docs'), { recursive: true });
-    writeFileSync(join(repo, 'docs', 'body.md'), 'log in /home/ala/x\n');
-    expect(reasonOf(bash('cd docs && gh pr create --title t -F body.md'))).toContain('local_path');
+    writeFileSync(join(repo, 'docs', 'only-here.md'), 'log in /home/ala/x\n');
+    expect(reasonOf(bash('cd docs && gh pr create --title t -F only-here.md'))).toContain('local_path');
   });
 
   it('reads the directory of git -C given with a home path', () => {
@@ -418,6 +456,15 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     } finally {
       git(['remote', 'remove', 'public']);
     }
+  });
+
+  it('refuses a push whose repository is set by an unknown --git-dir value', () => {
+    expect(reasonOf(bash(`git --git-dir="$D" push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('checks a commit before a push only when the remote is one publicRemotes names', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash(`git add notes.md && git commit -q -m notes && git push origin ${branch}`))).toBeNull();
   });
 
   it('refuses a push whose commits cannot be read', () => {
