@@ -1,20 +1,26 @@
 /**
- * The mail trigger runs on top of the mailbox source: it takes the envelopes that the source already listed, admits each new
- * mail (see admit.ts), and either starts one isolated claude run or hands the envelope to the session (inject). The push
- * route takes the same path for mail that a relay posts. The state lives under the claude config dir, in `.omc/mail/`.
+ * The mail trigger runs on top of the mailbox source. It takes every envelope that the source lists, and each new mail is
+ * either refused (the cursor moves past it, with a log line) or delivered: one isolated claude run, or one envelope to the
+ * session (inject). The push route takes the same path for mail that a relay posts. The state lives under the claude
+ * config dir, in `.omc/mail/`.
+ *
+ * Work runs in a queue per mailbox, one job at a time, outside the poll and outside the lock that the push route waits on.
+ * A job either returns (the mail is handled or refused) or throws (the mail may pass later). A thrown job is retried up to
+ * MAX_MAIL_ATTEMPTS times, then given up with a log line. The cursor moves past a UID only when its job ends, so a retry
+ * never skips the mail behind it.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
 import type { ChannelEvent } from '../mcp/channel-sources.js';
-import { bodyText, headerValue, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
+import { bodyText, dropReason, headerValue, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import type { NotificationPayload, NotificationResult } from '../notifications/types.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { admitMail, type AdmitConfig, type TrustLevel } from './admit.js';
-import { cursorFile, markHandled, planPoll, readCursor, SEEN_LIMIT, writeCursor, writeJsonFile, type MailCursor } from './cursor.js';
+import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, writeCursor, writeJsonFile } from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
 type RunHimalaya = (args: readonly string[]) => Promise<string>;
@@ -22,6 +28,11 @@ type RunHimalaya = (args: readonly string[]) => Promise<string>;
 const TRUST_LEVELS: readonly TrustLevel[] = ['unverified', 'asserted', 'verified'];
 const SAFE_ACCOUNT = /^[a-z0-9._+-]+@[a-z0-9.-]+$/;
 const MAX_PUSH_MESSAGES = 20;
+/** A job that throws is tried this many times in all, then given up. Same bound as MAX_READ_FAILURES in email.ts. */
+const MAX_MAIL_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 30_000;
+/** Telegram refuses a message of more than 4096 characters. */
+const TELEGRAM_TEXT_LIMIT = 4096;
 
 export interface TriggerConfig {
   admit: AdmitConfig;
@@ -34,7 +45,7 @@ export interface TriggerConfig {
 }
 
 export interface MailTrigger {
-  /** Lowercase address of the mailbox. It names the cursor file. */
+  /** Lowercase address of the mailbox. It names the state files, and it is the own address that is never admitted. */
   account: string;
   /** `<claude config dir>/.omc/mail`. */
   stateDir: string;
@@ -42,6 +53,8 @@ export interface MailTrigger {
   emit: (event: ChannelEvent) => Promise<boolean>;
   notify: (text: string) => Promise<void>;
   log: (line: string) => void;
+  /** Wait between two attempts of a failed job. Absent: RETRY_DELAY_MS. */
+  retryDelayMs?: number;
 }
 
 export function mailStateDir(): string {
@@ -101,56 +114,153 @@ function readIngress(value: unknown): TriggerConfig['ingress'] {
   return { port, token: ingress.token };
 }
 
+/** The state of one job across its attempts: the reply of an isolated run, and how many notifications were sent. */
+interface JobState {
+  reply?: string;
+  sent: number;
+}
+
+interface MailJob {
+  /** `uid:<n>` for a poll, the dedupe key for a push. A second job with the same id waits for nothing: it is not queued. */
+  id: string;
+  /** Set for a poll job. The cursor moves to it when the job ends, unless the queue was reset meanwhile. */
+  uid: number | undefined;
+  /** The queue epoch when the job was queued. A cursor reset bumps the epoch. */
+  epoch: number;
+  /** One attempt. Resolves to the key to record as handled, or undefined. Throws when the mail may pass on a later attempt. */
+  run: (state: JobState) => Promise<string | undefined>;
+}
+
+interface MailQueue {
+  jobs: MailJob[];
+  epoch: number;
+  draining: boolean;
+}
+
+const queues = new Map<string, MailQueue>();
+
+function queueOf(trigger: MailTrigger): MailQueue {
+  const key = cursorFile(trigger.stateDir, trigger.account);
+  let queue = queues.get(key);
+  if (queue === undefined) {
+    queue = { jobs: [], epoch: 0, draining: false };
+    queues.set(key, queue);
+  }
+  return queue;
+}
+
+function enqueue(queue: MailQueue, job: Omit<MailJob, 'epoch'>): void {
+  if (queue.jobs.some((queued) => queued.id === job.id)) return;
+  queue.jobs.push({ ...job, epoch: queue.epoch });
+}
+
 /**
- * One pass over the envelopes of a poll. The cursor moves past each mail after it is handled, and a failed mail is logged
- * and skipped, so one bad mail does not hold the mailbox.
+ * One poll of the mailbox. The cursor moves only on a renumbering; each UID above it is queued. The poll returns before
+ * any mail runs, so a claude run never holds the tick or the account lock.
  */
-export async function runTriggerPoll(
-  trigger: MailTrigger,
-  envelopes: readonly EmailEnvelope[],
-  run: RunHimalaya,
-): Promise<void> {
+export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<void> {
   assertSafeAccount(trigger.account);
+  const queue = queueOf(trigger);
   await withAccountLock(trigger.account, async () => {
     const file = cursorFile(trigger.stateDir, trigger.account);
     const stored = readCursor(file);
-    const plan = planPoll(envelopes, stored, trigger.account);
+    const plan = planPoll(envelopes, stored);
+    if (plan.renumbered) {
+      trigger.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
+      queue.epoch += 1;
+      // The running job (index 0) keeps its place; queued poll jobs have UIDs of the old numbering and are dropped.
+      queue.jobs = queue.jobs.filter((job, index) => index === 0 || job.uid === undefined);
+    }
     if (plan.base !== stored) writeCursor(file, plan.base);
-    let cursor: MailCursor = plan.base;
-    for (const item of plan.fresh) {
-      try {
-        await handleMail(trigger, run, item.uid, item.key);
-      } catch (error) {
-        trigger.log(`mail ${item.uid} failed: ${errorMessage(error)}`);
-      }
-      cursor = markHandled(cursor, item);
-      writeCursor(file, cursor);
+    for (const uid of plan.fresh) {
+      enqueue(queue, { id: `uid:${uid}`, uid, run: (state) => pollMail(trigger, run, uid, state) });
     }
   });
+  kick(trigger, queue);
 }
 
-/** Admits one mail by its UID and delivers it. The account lock holds until an isolated run ends. */
-async function handleMail(trigger: MailTrigger, run: RunHimalaya, uid: number, key: string): Promise<void> {
+async function pollMail(trigger: MailTrigger, run: RunHimalaya, uid: number, state: JobState): Promise<string | undefined> {
   const raw = await run(['message', 'export', String(uid), '--full']);
-  const decision = await admitMail(raw, trigger.config.admit, Date.now());
-  if (!decision.admitted) {
-    trigger.log(`mail ${uid} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-    return;
-  }
-  const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-  await deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key);
+  return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${uid}`, label: `mail ${uid}` }, state);
 }
 
-/** Hands one admitted mail, already wrapped in the envelope, to the configured delivery. */
-export async function deliverMail(trigger: MailTrigger, envelope: string, key: string): Promise<void> {
+interface RawMail {
+  raw: string;
+  /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
+  eventKey: string;
+  label: string;
+}
+
+/**
+ * Handles one raw mail. A mail already handled, a mail that the trigger does not take, and a mail that admission or the
+ * sender gate refuses all return normally and are logged: that is a refusal, and the cursor moves past it. Only a failure
+ * that may pass on a later attempt throws. Returns the key to record as handled.
+ */
+async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string> {
+  const message = parseMessage(mail.raw);
+  const messageId = headerValue(message.headers, 'message-id');
+  const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
+  if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
+    trigger.log(`${mail.label} dropped: already handled`);
+    return recorded;
+  }
+  const reason = dropReason(message.headers, trigger.account);
+  if (reason !== undefined) {
+    trigger.log(`${mail.label} dropped: ${reason}`);
+    return recorded;
+  }
+  const decision = await admitMail(mail.raw, trigger.config.admit, Date.now());
+  if (!decision.admitted) {
+    trigger.log(`${mail.label} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
+    return recorded;
+  }
+  const subject = headerValue(message.headers, 'subject') ?? '';
+  const envelope = mailEnvelopeText({ from: decision.sender, subject, body: bodyText(mail.raw) });
+  await deliver(trigger, { sender: decision.sender, envelope, eventKey: mail.eventKey, label: mail.label }, state);
+  return recorded;
+}
+
+/**
+ * Hands one admitted mail, already wrapped in the envelope, to the configured delivery. Inject goes through the channel
+ * gate with the sender of the admission: a `false` from the gate is a refusal, logged with the entry to add. Isolated
+ * keeps the reply of its run in `state`, so a failed notification retries without a second claude run.
+ */
+async function deliver(
+  trigger: MailTrigger,
+  mail: { sender: string; envelope: string; eventKey: string; label: string },
+  state: JobState,
+): Promise<void> {
   if (trigger.config.delivery === 'inject') {
-    await trigger.emit({ content: redactTokens(envelope), eventId: key });
+    const accepted = await trigger.emit({ content: redactTokens(mail.envelope), eventId: mail.eventKey, sender: mail.sender });
+    if (!accepted) {
+      trigger.log(`${mail.label} refused by the channel gate: list email:${mail.sender} in OMC_CHANNEL_ALLOWED_SENDERS`);
+    }
     return;
   }
-  const file = await runIsolated({ key, prompt: mailPrompt(envelope), outDir: join(trigger.stateDir, 'out') });
-  if (trigger.config.deliver) {
-    await trigger.notify(redactTokens(readFileSync(file, 'utf8').trimEnd()));
+  if (state.reply === undefined) {
+    state.reply = await runIsolated({ key: mail.eventKey, prompt: mailPrompt(mail.envelope), outDir: join(trigger.stateDir, 'out') });
   }
+  if (!trigger.config.deliver) return;
+  const text = redactTokens(readFileSync(state.reply, 'utf8').trimEnd());
+  for (const chunk of splitReply(text, TELEGRAM_TEXT_LIMIT).slice(state.sent)) {
+    await trigger.notify(chunk);
+    state.sent += 1;
+  }
+}
+
+/** Cuts a text into pieces of at most `limit` UTF-16 units, never inside a character. Empty text gives no piece. */
+export function splitReply(text: string, limit: number): string[] {
+  const pieces: string[] = [];
+  let current = '';
+  for (const character of text) {
+    if (current.length + character.length > limit) {
+      pieces.push(current);
+      current = '';
+    }
+    current += character;
+  }
+  if (current !== '') pieces.push(current);
+  return pieces;
 }
 
 /** Sends a text to the owner over the enabled Telegram and Discord bot channels. Throws when none is enabled. */
@@ -184,8 +294,8 @@ interface PushMessage {
 }
 
 /**
- * Takes the mail of one push. A mail id seen before answers 200 and runs nothing. New mail answers 202 and is admitted and
- * delivered in the background. The ids live in their own file, so a push never creates the mailbox cursor.
+ * Takes the mail of one push. A mail already handled, or already queued, answers 200 and runs nothing. New mail is queued
+ * and answers 202; it is admitted and delivered in the queue, and only then recorded as handled.
  */
 export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<IngressResult> {
   let messages: PushMessage[];
@@ -196,42 +306,87 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     return { status: 400 };
   }
   assertSafeAccount(trigger.account);
-  const fresh = await withAccountLock(trigger.account, async () => {
-    const file = pushSeenFile(trigger.stateDir, trigger.account);
-    let seen = readPushSeen(file);
-    const items: Array<{ key: string; message: PushMessage }> = [];
-    for (const message of messages) {
-      const key = `mail:${trigger.account}:push:${message.id}`;
-      if (seen.includes(key)) continue;
-      seen = [...seen, key].slice(-SEEN_LIMIT);
-      items.push({ key, message });
-    }
-    if (items.length > 0) writeJsonFile(file, { seen });
-    return items;
-  });
-  if (fresh.length === 0) return { status: 200 };
-  void processPush(trigger, fresh).catch((error: unknown) => {
-    trigger.log(`push failed: ${errorMessage(error)}`);
-  });
+  const queue = queueOf(trigger);
+  const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
+  let accepted = false;
+  for (const message of messages) {
+    // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
+    const raw = message.raw ?? syntheticMail(message, Date.now());
+    const eventKey = `mail:${trigger.account}:push:${message.id}`;
+    const messageId = headerValue(parseMessage(raw).headers, 'message-id');
+    const id = messageId === undefined ? eventKey : `mid:${messageId}`;
+    if (handled.includes(id) || queue.jobs.some((job) => job.id === id)) continue;
+    enqueue(queue, {
+      id,
+      uid: undefined,
+      run: (state) => handleRaw(trigger, { raw, eventKey, label: `push ${message.id}` }, state),
+    });
+    accepted = true;
+  }
+  if (!accepted) return { status: 200 };
+  kick(trigger, queue);
   return { status: 202 };
 }
 
-async function processPush(trigger: MailTrigger, items: Array<{ key: string; message: PushMessage }>): Promise<void> {
-  for (const { key, message } of items) {
+function kick(trigger: MailTrigger, queue: MailQueue): void {
+  drain(trigger, queue).catch((error: unknown) => {
+    trigger.log(`mail queue stopped: ${errorMessage(error)}`);
+  });
+}
+
+/** Runs the queued jobs one by one. Only one drain runs per queue; a job added meanwhile is picked up by the same loop. */
+async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
+  if (queue.draining) return;
+  queue.draining = true;
+  try {
+    for (let job = queue.jobs[0]; job !== undefined; job = queue.jobs[0]) {
+      const recorded = await attempt(trigger, job);
+      await commit(trigger, queue, job, recorded);
+      queue.jobs.shift();
+    }
+  } finally {
+    queue.draining = false;
+  }
+}
+
+/** Runs one job until it returns or its attempts are used up. A job given up returns undefined and records nothing. */
+async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | undefined> {
+  const state: JobState = { sent: 0 };
+  for (let tries = 1; ; tries += 1) {
     try {
-      // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-      const raw = message.raw ?? syntheticMail(message, Date.now());
-      const decision = await admitMail(raw, trigger.config.admit, Date.now());
-      if (!decision.admitted) {
-        trigger.log(`push ${message.id} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-        continue;
-      }
-      const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-      await deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key);
+      return await job.run(state);
     } catch (error) {
-      trigger.log(`push ${message.id} failed: ${errorMessage(error)}`);
+      if (tries >= MAX_MAIL_ATTEMPTS) {
+        trigger.log(`${job.id} given up after ${tries} failed attempts: ${errorMessage(error)}`);
+        return undefined;
+      }
+      trigger.log(`${job.id} failed, attempt ${tries} of ${MAX_MAIL_ATTEMPTS}, will retry: ${errorMessage(error)}`);
+      await sleep(trigger.retryDelayMs ?? RETRY_DELAY_MS);
     }
   }
+}
+
+/** Moves the cursor past a poll job and records the handled key. A cursor reset since the job was queued skips the move. */
+async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, recorded: string | undefined): Promise<void> {
+  try {
+    await withAccountLock(trigger.account, async () => {
+      if (recorded !== undefined) {
+        const file = handledFile(trigger.stateDir, trigger.account);
+        writeJsonFile(file, { seen: markSeen(readHandled(file), recorded) });
+      }
+      if (job.uid !== undefined && job.epoch === queue.epoch) {
+        const file = cursorFile(trigger.stateDir, trigger.account);
+        const cursor = readCursor(file) ?? { lastUid: 0 };
+        if (job.uid > cursor.lastUid) writeCursor(file, { lastUid: job.uid });
+      }
+    });
+  } catch (error) {
+    trigger.log(`${job.id} state not saved: ${errorMessage(error)}`);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** A mail built from the fields of a push that carries no raw message. Each header value stays on one line. */
@@ -273,23 +428,13 @@ function parsePush(body: unknown): PushMessage[] {
   });
 }
 
-function pushSeenFile(stateDir: string, account: string): string {
-  return join(stateDir, 'push', `${account}.json`);
-}
-
-function readPushSeen(file: string): string[] {
-  if (!existsSync(file)) return [];
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as { seen?: unknown };
-  return Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
-}
-
 function assertSafeAccount(account: string): void {
   if (!SAFE_ACCOUNT.test(account)) throw new Error('the mailbox address cannot name a state file');
 }
 
 const locks = new Map<string, Promise<unknown>>();
 
-/** Serializes the work of one account: the poll and the push route share its state files. */
+/** Serializes the short state-file updates of one account. A mail run never holds it. */
 export function withAccountLock<T>(account: string, task: () => Promise<T>): Promise<T> {
   const next = (locks.get(account) ?? Promise.resolve()).then(task);
   locks.set(

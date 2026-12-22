@@ -118,7 +118,7 @@ export interface MailboxPoll {
   run: HimalayaRunner;
   emit: ChannelSourceContext['emit'];
   log: (line: string) => void;
-  /** The mail trigger, on when OMC_MAIL_TRIGGER=1 and trigger.json exists. It reads the same envelope list. */
+  /** The mail trigger, on when OMC_MAIL_TRIGGER=1 and trigger.json exists. It takes the whole mailbox while it is on. */
   trigger?: MailTrigger;
 }
 
@@ -133,17 +133,15 @@ interface EmailState {
  * given up; a failed list leaves it where it was, so the next poll retries.
  */
 export async function pollMailbox(poll: MailboxPoll): Promise<void> {
-  const statePath = join(poll.omcRoot, 'email', 'state.json');
   const envelopes = parseEnvelopeList(
     await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
   );
+  // While the trigger is on it takes every envelope of the mailbox: one mail, one handler. Nothing goes to the session here.
   if (poll.trigger !== undefined) {
-    try {
-      await runTriggerPoll(poll.trigger, envelopes, poll.run);
-    } catch (error) {
-      poll.log(`mail trigger failed: ${errorMessage(error)}`);
-    }
+    await runTriggerPoll(poll.trigger, envelopes, poll.run);
+    return;
   }
+  const statePath = join(poll.omcRoot, 'email', 'state.json');
   const state = readState(statePath);
   if (state === undefined) {
     writeState(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
