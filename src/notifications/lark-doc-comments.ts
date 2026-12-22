@@ -87,6 +87,25 @@ export async function replyDocCommentVerified(options: {
 }
 
 /**
+ * Whether a reply with this id is on the comment now. A failed read throws: the caller then sends nothing, so a reply
+ * that may be there is never sent twice.
+ */
+export async function docCommentReplyVisible(options: {
+  domain: FeishuDomain;
+  token: string;
+  fileToken: string;
+  fileType: string;
+  commentId: string;
+  replyId: string;
+}): Promise<boolean> {
+  const comments = await listDocComments({ domain: options.domain, token: options.token, fileToken: options.fileToken, fileType: options.fileType });
+  return comments.some(
+    (comment) =>
+      comment.comment_id === options.commentId && (comment.reply_list?.replies ?? []).some((reply) => reply.reply_id === options.replyId),
+  );
+}
+
+/**
  * Replies to the comment of a doc_comment item. The item moves captured -> processing -> replied and becomes acked once
  * the reply reads back. An item whose reply was sent but not verified stays replied, and a second reply to it is refused.
  */
@@ -105,7 +124,23 @@ export async function replyDocItem(options: {
   if (existing.kind !== "doc_comment" || existing.commentId === undefined) {
     throw new Error(`inbox item ${messageId} is a ${existing.kind}; only doc_comment items get a comment reply`);
   }
-  const item = existing.state === "captured" ? markProcessing(stateDir, route, messageId) : existing;
+  let item: LarkInboxItem;
+  if (existing.state === "replied" && existing.replyMessageId !== undefined) {
+    // The reply was sent but did not read back: it is looked for first, so a reply that is there is acked, not sent again
+    const visible = await docCommentReplyVisible({
+      domain,
+      token,
+      fileToken: existing.chatId,
+      fileType,
+      commentId: existing.commentId,
+      replyId: existing.replyMessageId,
+    });
+    if (visible) return advanceItem(stateDir, route, messageId, "replied", "acked");
+    // It is not there: the item goes back to processing and the reply is sent again
+    item = advanceItem(stateDir, route, messageId, "replied", "processing");
+  } else {
+    item = existing.state === "captured" ? markProcessing(stateDir, route, messageId) : existing;
+  }
   if (item.state !== "processing") throw new Error(`inbox item ${messageId} is ${item.state}; reply needs processing`);
 
   const result = await replyDocCommentVerified({

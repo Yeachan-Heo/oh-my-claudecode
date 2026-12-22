@@ -112,6 +112,25 @@ describe("Lark document comments", () => {
     expect(unverified.verified).toBe(false);
   });
 
+  it("sends the reply again only when the earlier one is not on the comment, and acks it once it is", async () => {
+    installComments({ replyVisible: false });
+    const args = { stateDir, route: "docs", domain: "lark" as const, token: TOKEN, fileToken: DOC, fileType: "docx", authorizedOpenIds: ["ou_owner"] };
+    await syncDocComments(args);
+    const [item] = listItems(stateDir, "docs");
+    const replyArgs = { stateDir, route: "docs", messageId: item.messageId, domain: "lark" as const, token: TOKEN, fileType: "docx", text: "done" };
+    const replies = () =>
+      vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).includes("/comments/c-1/replies") && init?.method === "POST").length;
+
+    await expect(replyDocItem(replyArgs)).rejects.toThrow("did not read back");
+    expect(listItems(stateDir, "docs")[0].state).toBe("replied");
+    expect(replies()).toBe(1);
+
+    // The retry finds the reply on the comment: the item is acked and nothing is sent again
+    installComments({ replyVisible: true });
+    expect((await replyDocItem(replyArgs)).state).toBe("acked");
+    expect(replies()).toBe(0);
+  });
+
   it("replies to the comment id that inbox list shows, and acks the item once the reply reads back", async () => {
     installComments({ replyVisible: true });
     const args = { stateDir, route: "docs", domain: "lark" as const, token: TOKEN, fileToken: DOC, fileType: "docx", authorizedOpenIds: ["ou_owner"] };
