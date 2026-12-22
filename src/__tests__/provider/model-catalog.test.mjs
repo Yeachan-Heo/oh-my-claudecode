@@ -364,7 +364,7 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
 
     it('a stamp of a failed attempt that is ahead of the clock does not block the refresh', async () => {
       const dir = join(tmp.dir, 'future-attempt');
-      mkdirSync(dir, { recursive: true });
+      mkdirSync(join(dir, 'catalog'), { recursive: true });
       writeFileSync(catalog.attemptFile(dir), JSON.stringify({ attemptedAt: new Date(T0 + 100 * HOUR).toISOString() }));
       const after = fakeFetch(ok(UPSTREAM));
       expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: after.fetchImpl, now: T0 })).toMatchObject({ status: 'updated' });
