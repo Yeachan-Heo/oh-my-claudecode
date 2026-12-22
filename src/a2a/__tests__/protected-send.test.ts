@@ -166,6 +166,16 @@ describe('protected A2A channel', () => {
     expect(after.content[0]!.text).toContain('canceled');
   });
 
+  it('reports the canceled state when a replay follows a cancel, not the old reply', async () => {
+    core.mockImplementation(async () => ({ text: 'need an owner decision', inputRequired: true }));
+    expect((await sendTool().handler({ peer: 'bravo', text: 'deploy?', idempotency_key: 'k12' })).isError).toBeFalsy();
+    expect((await cancelTool().handler({ agent: 'bravo', idempotency_key: 'k12' })).content[0]!.text).toContain('canceled');
+    const replay = await sendTool().handler({ peer: 'bravo', text: 'deploy?', idempotency_key: 'k12' });
+    expect(replay.isError).toBeFalsy();
+    expect(replay.content[0]!.text).toContain('canceled');
+    expect(sendCalls()).toBe(1);
+  });
+
   it('clips the text of a2a_status to 4096 bytes', async () => {
     core.mockImplementation(async () => ({ text: 'y'.repeat(6000), inputRequired: true }));
     expect((await sendTool().handler({ peer: 'bravo', text: 'long?', idempotency_key: 'k5' })).isError).toBeFalsy();

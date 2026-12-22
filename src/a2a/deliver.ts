@@ -101,11 +101,16 @@ const REMOTE_STATUS = new Map<string, DeliverStatus>([
 
 const COMPLETED_STATES = new Set(['completed', 'TASK_STATE_COMPLETED']);
 
+/** A task id from a registry agent, in the accepted form of a peer's id: no remote text reaches the tool output through it. */
+const TASK_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
 export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   const env = input.env ?? process.env;
   const target = await cardEndpoint(input.agent, env);
   if (!target) return { status: 'a2a_url_not_https' };
 
+  // The card's methods come first: a card that cannot be read must leave no record behind.
+  const methods = rpcMethods(target.card);
   const scope = scopeOf(input.agent);
   const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
   const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
@@ -115,7 +120,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   const delivery: Delivery = {
     agent: input.agent,
     endpoint: target.endpoint.href,
-    methods: rpcMethods(target.card),
+    methods,
     env,
     stateDir: input.stateDir,
     scope,
@@ -124,8 +129,15 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   };
   const storedTaskId = begun.record.receipt?.receipt_id;
   if (storedTaskId) return readStoredTask(delivery, storedTaskId);
+  const messageId = sha256Hex(input.idempotencyKey);
+  if (begun.record.state === 'intent') {
+    // Nothing has left for the remote agent under an intent record: it is written before the send. This call claims it,
+    // and a call that loses the claim does not send.
+    if (!claimIntent(delivery)) return { status: 'outcome_unknown' };
+    return sendMessage(delivery, messageId, input.message, input.contextId, true);
+  }
   if (begun.status === 'existing' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
-  return sendMessage(delivery, sha256Hex(input.idempotencyKey), input.message, input.contextId);
+  return sendMessage(delivery, messageId, input.message, input.contextId, false);
 }
 
 /** The status of the task stored under a key, read from the remote agent. Never sends the message. */
@@ -192,13 +204,17 @@ async function cardEndpoint(
   return isAllowedEndpoint(endpoint) ? { card, endpoint } : undefined;
 }
 
+/**
+ * One send. `fresh` is true when this call holds the record in intent, so no earlier call has dispatched the key; only a
+ * fresh send may settle the key as rejected.
+ */
 async function sendMessage(
   delivery: Delivery,
   messageId: string,
   text: string,
   contextId: string | undefined,
+  fresh: boolean,
 ): Promise<DeliverResult> {
-  markDispatched(delivery);
   let envelope: RpcEnvelope;
   try {
     envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId));
@@ -208,6 +224,8 @@ async function sendMessage(
     return { status: 'outcome_unknown' };
   }
   if (envelope.error !== undefined) {
+    // A replay keeps the outcome unknown: the peer may have taken the earlier message, and this error may be its answer to it.
+    if (!fresh) return { status: 'outcome_unknown' };
     transitionEffect({
       stateDir: delivery.stateDir,
       scope: delivery.scope,
@@ -261,8 +279,23 @@ function statusOf(task: RemoteTask): DeliverStatus {
   return REMOTE_STATUS.get(task.state) ?? 'outcome_unknown';
 }
 
-function markDispatched(delivery: Delivery): void {
-  advance(delivery, 'intent', 'dispatched');
+/**
+ * Moves an intent record to dispatched under the record lock, before the send. False when the record has already left
+ * intent: another call holds the claim, so this call must not send.
+ */
+function claimIntent(delivery: Delivery): boolean {
+  try {
+    return transitionEffect({
+      stateDir: delivery.stateDir,
+      scope: delivery.scope,
+      key: delivery.key,
+      bindingSha256: delivery.bindingSha256,
+      to: 'dispatched',
+    }).changed;
+  } catch (error) {
+    if (readEffectRecord(delivery.stateDir, delivery.scope, delivery.key)?.state === 'intent') throw error;
+    return false;
+  }
 }
 
 function markOutcomeUnknown(delivery: Delivery): void {
@@ -329,7 +362,7 @@ function declaresMessageIdIdempotency(card: Record<string, unknown>): boolean {
 }
 
 function taskOf(result: unknown): RemoteTask | undefined {
-  if (!isRecord(result) || typeof result.id !== 'string') return undefined;
+  if (!isRecord(result) || typeof result.id !== 'string' || !TASK_ID.test(result.id)) return undefined;
   if (!isRecord(result.status) || typeof result.status.state !== 'string') return undefined;
   const artifactCount = Array.isArray(result.artifacts) ? result.artifacts.length : 0;
   return { id: result.id, state: result.status.state, artifactCount };

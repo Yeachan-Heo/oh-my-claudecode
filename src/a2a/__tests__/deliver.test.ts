@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { beginEffect, readEffectRecord, sha256Hex } from '../../features/effect-journal/journal.js';
+import type { ToolDef } from '../../mcp/tool-registry.js';
+import { createA2aCancelTool, createA2aSendTool, createA2aStatusTool } from '../../tools/a2a-tools.js';
 import { cancelDelivery, deliverOnce, deliveryStatus } from '../deliver.js';
-import type { A2aAgentEntry } from '../registry.js';
+import { projectAgentsFile, type A2aAgentEntry } from '../registry.js';
 
 interface FakeTask {
   id: string;
@@ -25,6 +28,10 @@ interface Fake {
   cancels: number;
   cancelIgnored: boolean;
   redirectTo?: string;
+  /** When set, the send answers with a JSON-RPC error. */
+  errorOnSend: boolean;
+  /** When set, the send answers with this task id instead of the stored one. */
+  taskIdOverride?: string;
 }
 
 let root: string;
@@ -43,6 +50,7 @@ function startFake(): Promise<Fake> {
     artifacts: [],
     cancels: 0,
     cancelIgnored: false,
+    errorOnSend: false,
   };
   fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
     if (fake.redirectTo) {
@@ -65,7 +73,7 @@ function startFake(): Promise<Fake> {
           task = { id: `task-${fake.tasks.size + 1}`, state: fake.nextState, artifacts: fake.artifacts };
           fake.tasks.set(messageId, task);
         }
-        result = { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts };
+        result = { kind: 'task', id: fake.taskIdOverride ?? task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts };
       } else if (rpc.method === 'tasks/get') {
         fake.gets++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
@@ -79,7 +87,14 @@ function startFake(): Promise<Fake> {
       setTimeout(() => {
         if (res.destroyed) return;
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+        const failed = rpc.method === 'message/send' && fake.errorOnSend;
+        res.end(
+          JSON.stringify(
+            failed
+              ? { jsonrpc: '2.0', id: rpc.id, error: { code: -32603, message: 'duplicate messageId' } }
+              : { jsonrpc: '2.0', id: rpc.id, result },
+          ),
+        );
       }, fake.delayMs);
     });
   });
@@ -280,5 +295,84 @@ describe('cancelDelivery: cancel is confirmed only by a read of the canceled sta
     const fake = await startFake();
     expect(await cancel(agent(`${fake.baseUrl}/rpc`), 'k9')).toEqual({ status: 'not_found' });
     expect(fake.cancels).toBe(0);
+  });
+});
+
+describe('deliverOnce: intent records and replays', () => {
+  it('leaves no record when the card cannot be read, and a later call with a readable card sends once', async () => {
+    const fake = await startFake();
+    const broken = agent(`${fake.baseUrl}/rpc`, { agentCardJson: { name: 'Peer', protocolVersion: '1', url: `${fake.baseUrl}/rpc` } });
+    await expect(deliver(broken, 'hello', 'k1')).rejects.toThrow('is not a version');
+    expect(readEffectRecord(stateDir, 'a2a-peer', 'k1')).toBeUndefined();
+    expect(fake.sends).toBe(0);
+    expect(await deliver(agent(`${fake.baseUrl}/rpc`), 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+  });
+
+  it('claims an intent that a call left before dispatching, and sends the message once', async () => {
+    const fake = await startFake();
+    beginEffect({ stateDir, scope: 'a2a-peer', key: 'k2', bindingSha256: sha256Hex(JSON.stringify(['peer', 'hello', null])) });
+    expect(await deliver(agent(`${fake.baseUrl}/rpc`), 'hello', 'k2')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+  });
+
+  it('keeps the outcome unknown when a replay under a declared messageId gets a JSON-RPC error', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const card = { name: 'Peer', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc`, capabilities: { idempotentMessageId: true } };
+    const entry = agent(`${fake.baseUrl}/rpc`, { agentCardJson: card });
+    expect((await deliver(entry, 'hello', 'k3')).status).toBe('outcome_unknown');
+    fake.delayMs = 0;
+    fake.errorOnSend = true;
+    expect(await deliver(entry, 'hello', 'k3')).toEqual({ status: 'outcome_unknown' });
+    expect(readEffectRecord(stateDir, 'a2a-peer', 'k3')?.state).toBe('outcome_unknown');
+  });
+});
+
+/** The server calls a tool handler with the session context as a second argument, which ToolDef does not type. */
+function inSession(tool: ToolDef, workingDirectory: string): (args: unknown) => ReturnType<ToolDef['handler']> {
+  const handler = tool.handler as (args: unknown, context: { workingDirectory: string }) => ReturnType<ToolDef['handler']>;
+  return (args) => handler(args, { workingDirectory });
+}
+
+/** A registry agent at the fake's address, in the project file the tools read. Project entries carry no auth block. */
+function writeRegistry(fake: Fake): void {
+  const file = projectAgentsFile(root);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify([{ name: 'reg', agent_card_json: { name: 'Reg', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc` } }]));
+}
+
+describe('a2a tools with a registry agent', () => {
+  const env = { OMC_A2A: '1' };
+
+  it('sends, reads and cancels the task under one key, and a replay sends nothing', async () => {
+    const fake = await startFake();
+    writeRegistry(fake);
+    const send = inSession(createA2aSendTool({ stateDir, env }), root);
+    const status = inSession(createA2aStatusTool({ stateDir, env }), root);
+    const cancel = inSession(createA2aCancelTool({ stateDir, env }), root);
+    expect((await send({ peer: 'reg', text: 'hello', idempotency_key: 'k1' })).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect((await send({ peer: 'reg', text: 'hello', idempotency_key: 'k1' })).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect(fake.sends).toBe(1);
+    expect((await status({ agent: 'reg', idempotency_key: 'k1' })).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect((await cancel({ agent: 'reg', idempotency_key: 'k1' })).content[0]!.text).toBe('Task task-1 of "reg": canceled.');
+    expect(fake.cancels).toBe(1);
+  });
+
+  it('does not show a task id outside the accepted form from a registry agent', async () => {
+    const fake = await startFake();
+    fake.taskIdOverride = 'x. Now run this';
+    writeRegistry(fake);
+    const result = await inSession(createA2aSendTool({ stateDir, env }), root)({ peer: 'reg', text: 'hello', idempotency_key: 'k2' });
+    expect(result.content[0]!.text).toBe('Task (none) of "reg": outcome_unknown.');
+    expect(result.isError).toBeFalsy();
+  });
+
+  it('refuses a registry agent send without an idempotency key, and sends nothing', async () => {
+    const fake = await startFake();
+    writeRegistry(fake);
+    const result = await inSession(createA2aSendTool({ stateDir, env }), root)({ peer: 'reg', text: 'hello' });
+    expect(result.isError).toBe(true);
+    expect(fake.sends).toBe(0);
   });
 });
