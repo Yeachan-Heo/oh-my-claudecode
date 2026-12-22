@@ -56,7 +56,7 @@ import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POI
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
-import { jevEnvWithProfile, jevRegistryText, resolveJevProfile } from "./lib/jev-profile.mjs";
+import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, resolveJevProfile } from "./lib/jev-profile.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -556,11 +556,12 @@ export function jevSessionStrict(env = process.env) {
 }
 
 /**
- * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none. Mirror of
- * isJevEnabled in src/hooks/jev/config.ts (the master switch is read by parseJevEnv).
+ * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none, of the endpoint profile
+ * when one is named (jevSelectionMayAsk), else of the environment. Mirror of isJevEnabled in src/hooks/jev/config.ts (the master
+ * switch is read by parseJevEnv).
  */
 export function jevMayAsk(env = process.env) {
-  return Boolean(env.TYPESAFE_API_KEY) || isLoopbackJevEndpoint(resolveJevEndpoint(env));
+  return jevSelectionMayAsk(env);
 }
 
 /** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
@@ -699,11 +700,13 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
 async function withEndpointProfile(env) {
   const hasPrimary = String(env.OMC_JEV_ENDPOINT_PROFILE ?? "").trim() !== "";
   const hasFallback = String(env.OMC_JEV_FALLBACK_PROFILE ?? "").trim() !== "";
-  if (!hasPrimary && !hasFallback) return env;
+  if (!hasPrimary && !hasFallback) return { env, unusable: false };
   const registryText = jevRegistryText(env);
   let chosen = resolveJevProfile(env, registryText, false);
   if (hasFallback && (await primaryBreakerOpen(env, chosen))) chosen = resolveJevProfile(env, registryText, true);
-  return chosen.profile || chosen.reason ? jevEnvWithProfile(env, chosen) : env;
+  // A named profile that cannot be used: the request is off, whatever the mode asks for (a spawn mode included).
+  if (chosen.reason) return { env: jevEnvWithProfile(env, chosen), unusable: true };
+  return { env: chosen.profile ? jevEnvWithProfile(env, chosen) : env, unusable: false };
 }
 
 async function primaryBreakerOpen(env, primary) {
@@ -726,8 +729,9 @@ export async function resolveRequest(
   fetchFn = fetch,
 ) {
   const startedAt = Date.now();
-  env = await withEndpointProfile(env);
-  const mode = request.spawnMode ?? parseJevEnv(request.point, env, request.permissionMode);
+  const profiled = await withEndpointProfile(env);
+  env = profiled.env;
+  const mode = profiled.unusable ? "off" : request.spawnMode ?? parseJevEnv(request.point, env, request.permissionMode);
   if (mode === "off") {
     return { mode, answer: null, answers: null, confidence: undefined, durationMs: 0 };
   }

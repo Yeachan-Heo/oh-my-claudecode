@@ -9,6 +9,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { endpointProfilesFilePath, keysFor, registryProfile } from './endpoint-profiles.mjs';
+import { isLoopbackJevEndpoint } from './jev-endpoint.mjs';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 export const JEV_DEFAULT_MODEL = 'jev-latest';
@@ -52,25 +53,45 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
   const primary = nonEmpty(env.OMC_JEV_ENDPOINT_PROFILE);
   const fallback = nonEmpty(env.OMC_JEV_FALLBACK_PROFILE);
   if (!primary && !fallback) return base;
+  let fallbackReason;
   if (breakerOpen && fallback) {
     const chosen = pick(env, registryText, fallback, 'fallback');
     if (chosen.profile) return chosen;
+    fallbackReason = chosen.reason;
   }
-  if (!primary) return base;
+  // With no primary, a fallback that cannot be used is the only named profile: its failure is reported, the default address gets nothing.
+  if (!primary) return fallbackReason ? { ...base, key: undefined, reason: fallbackReason } : base;
   const chosen = pick(env, registryText, primary, 'primary');
   // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
   return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
 }
 
 /** The variables of a chosen profile for the rest of a request: the address, the model and the key. */
+// A profile that cannot be used turns Jev off (OMC_JEV=off, no key): a text meant for the profile never goes to the default address.
 export function jevEnvWithProfile(env, chosen) {
-  return { ...env, OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
+  if (chosen.reason) return { ...env, OMC_JEV: 'off', TYPESAFE_API_KEY: '' };
+  // The profile names are cleared: the request reads the chosen address and key as its own, and the gate does not read the registry again.
+  return { ...env, OMC_JEV_ENDPOINT_PROFILE: '', OMC_JEV_FALLBACK_PROFILE: '', OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
 }
 
 /** Text of the registry file, or undefined when it does not exist. */
 export function jevRegistryText(env) {
   const path = endpointProfilesFilePath(env);
   return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+}
+
+/**
+ * Whether a request may be sent with these variables. The primary (shared breaker closed) and the fallback (open) are both tried,
+ * as the resolver tries them: a usable selection needs a key, or a literal loopback address, which needs none. Without profile
+ * variables this is the environment's own key or loopback endpoint.
+ */
+export function jevSelectionMayAsk(env) {
+  const needsFile = Boolean(nonEmpty(env.OMC_JEV_ENDPOINT_PROFILE) || nonEmpty(env.OMC_JEV_FALLBACK_PROFILE));
+  const registryText = needsFile ? jevRegistryText(env) : undefined;
+  return [false, true].some((breakerOpen) => {
+    const chosen = resolveJevProfile(env, registryText, breakerOpen);
+    return !chosen.reason && Boolean(chosen.key || isLoopbackJevEndpoint(chosen.endpoint));
+  });
 }
 
 /** The selection without the breaker (the TypeScript side, which reads no shared breaker). */
