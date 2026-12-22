@@ -18,12 +18,10 @@ const HOST_PATTERN = /^\w[\w.-]*$/;
 const TOKEN_VARIABLES = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN'] as const;
 const HOST_VARIABLES = ['GITLAB_HOST', 'GITLAB_URI', 'GITLAB_URL', 'GL_HOST'] as const;
 
-/** Where a request goes. `project` is group/.../name; `host` is where the request is trusted to go. */
+/** Where a request goes: `project` is group/.../name, and `host` is the one host of the request, given to glab each time. */
 export interface GitlabTarget {
   project: string;
   host: string;
-  /** The host the request names; glab gets it as --hostname only then, else its own default applies. */
-  namedHost?: string;
 }
 
 /** The environment and the time limit of one process run. */
@@ -33,13 +31,12 @@ export interface ProcessOptions {
 }
 
 /**
- * The environment of git calls: git and ssh never wait for a password or a host key on the terminal of the MCP host. A
- * missing credential fails the call instead.
+ * The environment of git calls: git never waits for a password on the terminal of the MCP host. A missing credential
+ * fails the call instead. The ssh command is set by the worktree code, which keeps the user's own one.
  */
 export const GIT_ENV: NodeJS.ProcessEnv = {
   GIT_TERMINAL_PROMPT: '0',
   GIT_ASKPASS: 'true',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
 };
 
 /** Runs a process without a shell. The text of `input` goes to its stdin; the error text is redacted. */
@@ -87,12 +84,34 @@ export async function glabJson<T = unknown>(
   endpoint: string,
   options: { method?: 'POST' | 'PUT'; body?: unknown } = {},
 ): Promise<T> {
-  const text = await glabApi(endpoint, { ...options, host: target.namedHost });
+  const text = await glabApi(endpoint, { ...options, host: target.host });
   try {
     return JSON.parse(text) as T;
   } catch {
     throw new Error(`glab api ${endpoint} did not return JSON`);
   }
+}
+
+/** The page size of a list call: the largest GitLab gives. A list is read for at most MAX_PAGES pages. */
+const PAGE_SIZE = 100;
+const MAX_PAGES = 20;
+export const LIST_LIMIT = PAGE_SIZE * MAX_PAGES;
+
+/** The entries of a GitLab list, page by page up to LIST_LIMIT; `complete` is false when the limit cut the list short. */
+export async function glabPages<T>(target: GitlabTarget, endpoint: string): Promise<{ items: T[]; complete: boolean }> {
+  const items: T[] = [];
+  const joiner = endpoint.includes('?') ? '&' : '?';
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const batch = await glabJson<T[]>(target, `${endpoint}${joiner}per_page=${PAGE_SIZE}&page=${page}`);
+    items.push(...batch);
+    if (batch.length < PAGE_SIZE) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+
+/** The line that says a list is incomplete, so that no reader takes a cut list for the whole of it. */
+export function listIncomplete(what: string): string {
+  return `${what} list incomplete: only the first ${LIST_LIMIT} entries are read`;
 }
 
 /** A project path: group segments and a name, none of them `.` or `..` (a worktree path is built from it). */
@@ -135,13 +154,13 @@ function envHost(value: string | undefined): string | undefined {
   return match ? match[1].toLowerCase() : undefined;
 }
 
-/** The host of the environment, else gitlab.com: where a request goes when it names no host and the remote is not used. */
-export function defaultHost(): string {
+/** The host the environment names (GITLAB_HOST and its siblings), if any. */
+export function environmentHost(): string | undefined {
   for (const name of HOST_VARIABLES) {
     const host = envHost(process.env[name]);
     if (host) return host;
   }
-  return 'gitlab.com';
+  return undefined;
 }
 
 /** The hosts that glab's config.yml lists under `hosts:`; the file is read for its host names only. */
@@ -201,7 +220,7 @@ export function assertHostTrusted(host: string, remoteHost?: string): void {
 
 /** The credential parts of glab in use: the host, the token variables and glab's config file; undefined when there is none. */
 export function credentialParts(): string[] | undefined {
-  const parts = [`host:${defaultHost()}`];
+  const parts = [`host:${environmentHost() ?? 'gitlab.com'}`];
   let found = false;
   for (const name of TOKEN_VARIABLES) {
     const value = process.env[name];
@@ -232,12 +251,20 @@ export async function resolveTarget(
   if (input.host !== undefined && !HOST_PATTERN.test(input.host)) {
     throw new Error('host must be a host name such as gitlab.com');
   }
-  const remote = input.project === undefined ? await originRemote() : undefined;
+  const remote = await originRemote();
   if (input.project === undefined && remote === undefined && options.needProject !== false) {
     throw new Error('project is not given and the origin remote is not a GitLab project; pass project as group/project');
   }
   const project = input.project ?? remote?.project ?? '';
-  const host = input.host ?? (remote ? remote.host : defaultHost());
+  // The host is fixed here, once: the request's own host; else the host of the origin remote when the project is taken
+  // from it; else the host of the environment; else the host of the origin remote; else gitlab.com.
+  const host = (
+    input.host ??
+    (input.project === undefined ? remote?.host : undefined) ??
+    environmentHost() ??
+    remote?.host ??
+    'gitlab.com'
+  ).toLowerCase();
   assertHostTrusted(host, remote?.host);
-  return { project, host, namedHost: input.host };
+  return { project, host };
 }

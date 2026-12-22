@@ -44,9 +44,9 @@ function required<T>(value: T | undefined, name: string, op: string): T {
   return value;
 }
 
-/** The project as glab takes it with --repo: host-qualified when the request names a host. */
+/** The project as glab takes it with --repo: host-qualified, so glab uses the host of the request. */
 function repoArg(target: GitlabTarget): string {
-  return target.namedHost ? `${target.namedHost}/${target.project}` : target.project;
+  return `${target.host}/${target.project}`;
 }
 
 /** The id of a discussion of a merge request, found by the prefix the caller gives; the prefix must match only one. */
@@ -70,25 +70,42 @@ async function discussionId(target: GitlabTarget, iid: number, prefix: string): 
   return matches[0];
 }
 
+/** Sets the description of a merge request through the API; the text goes to stdin as JSON. */
+async function setDescription(target: GitlabTarget, iid: number, description: string): Promise<void> {
+  await glabJson(target, `${projectEndpoint(target.project)}/merge_requests/${iid}`, { method: 'PUT', body: { description } });
+}
+
+/**
+ * Creates the merge request with glab, then sets its description through the API: glab releases before 1.115.0 have no
+ * --description-file flag. The number of the new merge request is the one in the URL that glab prints.
+ */
 async function createMergeRequest(target: GitlabTarget, input: WriteInput): Promise<string> {
   const args = ['mr', 'create', '--push=false', '--yes', '--repo', repoArg(target)];
   args.push('--title', required(input.title, 'title', 'mr_create'));
   if (input.source_branch !== undefined) args.push('--source-branch', input.source_branch);
   if (input.target_branch !== undefined) args.push('--target-branch', input.target_branch);
   if (input.draft === true) args.push('--draft');
-  if (input.body !== undefined) args.push('--description-file', '-');
-  return (await runProcess('glab', args, input.body ?? '')).trim();
+  const output = (await runProcess('glab', args)).trim();
+  if (input.body === undefined) return output;
+  const iid = /\/merge_requests\/(\d+)/.exec(output)?.[1];
+  if (iid === undefined) throw new Error('merge request created, but its description is not set: glab printed no merge request URL');
+  await setDescription(target, Number(iid), input.body);
+  return output;
 }
 
 async function updateMergeRequest(target: GitlabTarget, input: WriteInput): Promise<string> {
   const iid = required(input.iid, 'iid', 'mr_update');
-  const args = ['mr', 'update', String(iid), '--yes', '--repo', repoArg(target)];
-  if (input.title !== undefined) args.push('--title', input.title);
-  if (input.target_branch !== undefined) args.push('--target-branch', input.target_branch);
-  if (input.draft === true) args.push('--draft');
-  else if (input.draft === false) args.push('--ready');
-  if (input.body !== undefined) args.push('--description-file', '-');
-  return (await runProcess('glab', args, input.body ?? '')).trim() || `merge request ${iid} updated`;
+  const flags: string[] = [];
+  if (input.title !== undefined) flags.push('--title', input.title);
+  if (input.target_branch !== undefined) flags.push('--target-branch', input.target_branch);
+  if (input.draft === true) flags.push('--draft');
+  else if (input.draft === false) flags.push('--ready');
+  const output =
+    flags.length === 0
+      ? ''
+      : (await runProcess('glab', ['mr', 'update', String(iid), '--yes', '--repo', repoArg(target), ...flags])).trim();
+  if (input.body !== undefined) await setDescription(target, iid, input.body);
+  return output || `merge request ${iid} updated`;
 }
 
 /**
@@ -100,10 +117,14 @@ async function addNote(target: GitlabTarget, input: WriteInput): Promise<string>
   const body = required(input.body, 'body', 'mr_note');
   const base = `${projectEndpoint(target.project)}/merge_requests/${iid}`;
   if (input.discussion_id !== undefined) {
+    // The reply endpoint takes no internal flag, so GitLab would publish the reply: it is refused before anything is sent.
+    if (input.internal === true) {
+      throw new Error('internal cannot be set on a reply to a discussion: GitLab would publish it; post a general note with internal instead');
+    }
     const id = await discussionId(target, iid, input.discussion_id);
     const reply = await glabJson<{ id: number }>(target, `${base}/discussions/${id}/notes`, {
       method: 'POST',
-      body: input.internal === true ? { body, internal: true } : { body },
+      body: { body },
     });
     return `note ${reply.id} added to discussion ${id.slice(0, 8)}`;
   }

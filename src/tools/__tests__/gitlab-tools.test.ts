@@ -60,6 +60,12 @@ const TOUCHED_ENV = [
   'FAKE_GIT_LOG',
   'FAKE_GIT_REAL',
   'FAKE_GIT_REMOTE',
+  'FAKE_GIT_FETCH_HEAD',
+  'FAKE_GIT_WT_HEAD',
+  'FAKE_GIT_ANCESTOR',
+  'FAKE_GIT_CORE_SSH',
+  'FAKE_GIT_LOCAL_BRANCH',
+  'GIT_SSH_COMMAND',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -87,10 +93,21 @@ const { spawnSync } = require('child_process');
 let args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GIT_LOG, JSON.stringify(args) + '\\n');
 fs.appendFileSync(process.env.FAKE_GIT_LOG + '.env', String(process.env.GIT_TERMINAL_PROMPT ?? '') + '\\n');
+fs.appendFileSync(process.env.FAKE_GIT_LOG + '.ssh', String(process.env.GIT_SSH_COMMAND ?? '') + '\\n');
+const dir = args[0] === '-C' ? args[1] : process.cwd();
 if (args[0] === '-C') args = args.slice(2);
 if (args[0] === 'remote' && args[1] === 'get-url') { process.stdout.write((process.env.FAKE_GIT_REMOTE || '') + '\\n'); process.exit(0); }
-if (args[0] === 'worktree' && args[1] === 'add') { fs.mkdirSync(args[4], { recursive: true }); process.exit(0); }
-if (args[0] === 'fetch' || args[0] === 'push') process.exit(0);
+if (args[0] === 'worktree' && args[1] === 'add') { fs.mkdirSync(args[args.length - 2], { recursive: true }); process.exit(0); }
+if (args[0] === 'fetch' || args[0] === 'push' || args[0] === 'merge') process.exit(0);
+if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') { process.stdout.write(dir + '\\n'); process.exit(0); }
+if (args[0] === 'rev-parse' && args[1] === '--verify') process.exit(process.env.FAKE_GIT_LOCAL_BRANCH === 'yes' ? 0 : 1);
+if (args[0] === 'rev-parse' && args[1] === 'FETCH_HEAD') { process.stdout.write((process.env.FAKE_GIT_FETCH_HEAD || 'a'.repeat(40)) + '\\n'); process.exit(0); }
+if (args[0] === 'rev-parse' && args[1] === 'HEAD') { process.stdout.write((process.env.FAKE_GIT_WT_HEAD || 'a'.repeat(40)) + '\\n'); process.exit(0); }
+if (args[0] === 'merge-base') process.exit(process.env.FAKE_GIT_ANCESTOR === 'yes' ? 0 : 1);
+if (args[0] === 'config') {
+  if (process.env.FAKE_GIT_CORE_SSH) { process.stdout.write(process.env.FAKE_GIT_CORE_SSH + '\\n'); process.exit(0); }
+  process.exit(1);
+}
 const real = spawnSync(process.env.FAKE_GIT_REAL, process.argv.slice(2), { stdio: ['ignore', 'pipe', 'pipe'] });
 process.stdout.write(real.stdout);
 process.stderr.write(real.stderr);
@@ -168,6 +185,12 @@ function clearEnv(): void {
     'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
     'OMC_GITHUB_CACHE_HARD_TTL_SEC',
     'FAKE_GIT_REMOTE',
+    'FAKE_GIT_FETCH_HEAD',
+    'FAKE_GIT_WT_HEAD',
+    'FAKE_GIT_ANCESTOR',
+    'FAKE_GIT_CORE_SSH',
+    'FAKE_GIT_LOCAL_BRANCH',
+    'GIT_SSH_COMMAND',
   ]) {
     delete process.env[name];
   }
@@ -395,7 +418,9 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('creates a merge request with --push=false and --yes, and the body only on stdin', async () => {
-    setRoutes([{ re: '^mr create', out: 'https://gitlab.com/g/s/p/-/merge_requests/9\n' }]);
+    setRoutes([
+      { re: `^projects/${PROJECT}/merge_requests/9$`, method: 'PUT', out: json(MR) },
+      { re: '^mr create', out: 'https://gitlab.com/g/s/p/-/merge_requests/9\n' }]);
     const result = await tool.handler({
       op: 'mr_create',
       project: 'g/s/p',
@@ -409,7 +434,9 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(call.args).toContain('--push=false');
     expect(call.args).toContain('--yes');
     expect(call.args.join(' ')).not.toContain('secret-body-text');
-    expect(call.stdin).toBe('secret-body-text');
+    const [, put] = glabCalls();
+    expect(put.args).toEqual(expect.arrayContaining(['--method', 'PUT']));
+    expect(JSON.parse(put.stdin)).toEqual({ description: 'secret-body-text' });
   });
 
   it('replies to a discussion by the prefix of its id, with the JSON body on stdin', async () => {
@@ -487,7 +514,10 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('updates a merge request through glab with the flags it was given and the description only on stdin', async () => {
-    setRoutes([{ re: '^mr update', out: '' }]);
+    setRoutes([
+      { re: '^mr update', out: '' },
+      { re: `^projects/${PROJECT}/merge_requests/5$`, method: 'PUT', out: json(MR) },
+    ]);
     const result = await tool.handler({
       op: 'mr_update',
       project: 'g/s/p',
@@ -500,11 +530,13 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(result.isError).toBeFalsy();
     expect(textOf(result)).toContain('merge request 5 updated');
     const [call] = glabCalls();
-    expect(call.args.slice(0, 6)).toEqual(['mr', 'update', '5', '--yes', '--repo', 'g/s/p']);
-    expect(call.args).toEqual(expect.arrayContaining(['--title', 'New title', '--target-branch', 'dev', '--ready', '--description-file', '-']));
+    expect(call.args.slice(0, 6)).toEqual(['mr', 'update', '5', '--yes', '--repo', 'gitlab.com/g/s/p']);
+    expect(call.args).toEqual(expect.arrayContaining(['--title', 'New title', '--target-branch', 'dev', '--ready']));
     expect(call.args).not.toContain('--draft');
     expect(call.args.join(' ')).not.toContain('secret-update-text');
-    expect(call.stdin).toBe('secret-update-text');
+    const put = glabCalls()[1];
+    expect(put.args).toEqual(expect.arrayContaining(['--method', 'PUT']));
+    expect(JSON.parse(put.stdin)).toEqual({ description: 'secret-update-text' });
   });
 
   it('marks a merge request as a draft on mr_update with draft true, and refuses mr_update without iid', async () => {
@@ -646,6 +678,158 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   it('is a destructive tool and has no read-only hint', () => {
     expect(tool.annotations?.destructiveHint).toBe(true);
     expect(tool.annotations?.readOnlyHint).toBeFalsy();
+  });
+});
+
+describe.skipIf(IS_WINDOWS)('gitlab_write, notes and merge request worktrees', () => {
+  beforeEach(async () => {
+    tool = await loadWriteTool();
+  });
+
+  it('refuses an internal reply to a discussion before anything is sent', async () => {
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/merge_requests/5/discussions\\?`, out: json([{ id: 'abcdef0123456789' }]) },
+    ]);
+    const result = await tool.handler({
+      op: 'mr_note',
+      project: 'g/s/p',
+      iid: 5,
+      discussion_id: 'abcdef01',
+      body: 'internal-reply-text',
+      internal: true,
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('internal cannot be set on a reply to a discussion');
+    expect(glabArgs()).toEqual([]);
+  });
+
+  it('fetches the head of the merge request and adds the worktree with full arguments, detached when a local branch has the source name', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    process.env.FAKE_GIT_LOCAL_BRANCH = 'yes';
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    const path = join(work, '.omc', 'state', 'gitlab-worktrees', 'gitlab.com', 'g', 's', 'p', '5');
+    expect(gitCalls().some((args) => args.includes('fetch') && args.includes('merge-requests/5/head'))).toBe(true);
+    const add = gitCalls().find((args) => args.includes('worktree'));
+    expect(add?.slice(-3)).toEqual(['--detach', path, 'FETCH_HEAD']);
+    expect(add).not.toContain('-b');
+    expect(textOf(result)).toContain('detached');
+  });
+
+  it('checks out the branch of a fork detached, and pushes it only to the fork', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    setRoutes([
+      { re: `^projects/${PROJECT}/merge_requests/5$`, out: json({ ...MR, source_project_id: 3 }) },
+      { re: '^projects/3$', out: json({ id: 3, path_with_namespace: 'u/fork' }) },
+    ]);
+    const checkout = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(checkout.isError).toBeFalsy();
+    const add = gitCalls().find((args) => args.includes('worktree'));
+    expect(add).toContain('--detach');
+    expect(add).not.toContain('-b');
+    const toTarget = await tool.handler({ op: 'mr_push', project: 'g/s/p', iid: 5 });
+    expect(toTarget.isError).toBe(true);
+    expect(gitCalls().some((args) => args.includes('push'))).toBe(false);
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:u/fork.git';
+    const toFork = await tool.handler({ op: 'mr_push', project: 'g/s/p', iid: 5 });
+    expect(toFork.isError).toBeFalsy();
+    expect(gitCalls().find((args) => args.includes('push'))).toContain(`HEAD:${SOURCE_BRANCH}`);
+  });
+
+  it('moves an existing worktree to the merge request head by fast forward only', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    setRoutes(baseRoutes());
+    await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    process.env.FAKE_GIT_WT_HEAD = 'b'.repeat(40);
+    process.env.FAKE_GIT_FETCH_HEAD = 'c'.repeat(40);
+    process.env.FAKE_GIT_ANCESTOR = 'yes';
+    const moved = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(moved.isError).toBeFalsy();
+    expect(textOf(moved)).toContain('moved to the merge request head');
+    expect(gitCalls().filter((args) => args.includes('merge') && args.includes('--ff-only'))).toHaveLength(1);
+    process.env.FAKE_GIT_ANCESTOR = 'no';
+    const diverged = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(diverged.isError).toBeFalsy();
+    expect(textOf(diverged)).toContain('diverged');
+    expect(gitCalls().filter((args) => args.includes('merge') && args.includes('--ff-only'))).toHaveLength(1);
+  });
+
+  it('keeps the ssh command of the user and adds batch mode to it', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    process.env.GIT_SSH_COMMAND = 'ssh -i /keys/work';
+    setRoutes(baseRoutes());
+    await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(readFileSync(`${gitLog}.ssh`, 'utf8')).toContain('ssh -i /keys/work -o BatchMode=yes');
+  });
+
+  it('takes core.sshCommand, with batch mode, when GIT_SSH_COMMAND is not set', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    delete process.env.GIT_SSH_COMMAND;
+    process.env.FAKE_GIT_CORE_SSH = 'ssh -i /keys/core';
+    setRoutes(baseRoutes());
+    await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(readFileSync(`${gitLog}.ssh`, 'utf8')).toContain('ssh -i /keys/core -o BatchMode=yes');
+  });
+});
+
+describe('gitlab_view, hosts, pages and diff limits', () => {
+  beforeEach(async () => {
+    tool = await loadTool();
+  });
+
+  it('gives glab the host of the origin remote when the project is taken from it', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.internal.example:g/s/p.git';
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(glabArgs()[0]).toEqual(expect.arrayContaining(['--hostname', 'gitlab.internal.example']));
+  });
+
+  it('takes the environment host for a project named in the request, not the host of the origin remote', async () => {
+    process.env.GITLAB_HOST = 'gitlab.corp.example';
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(glabArgs()[0]).toEqual(expect.arrayContaining(['--hostname', 'gitlab.corp.example']));
+  });
+
+  it('reads the second page of the discussions of a merge request', async () => {
+    const firstPage = Array.from({ length: 100 }, (_, i) => ({
+      id: `first${String(i).padStart(11, '0')}`,
+      notes: [{ id: i, body: `older ${i}`, author: { username: 'ann' } }],
+    }));
+    setRoutes([
+      { re: `^projects/${PROJECT}/merge_requests/5/discussions\\?per_page=100&page=1$`, out: json(firstPage) },
+      {
+        re: `^projects/${PROJECT}/merge_requests/5/discussions\\?per_page=100&page=2$`,
+        out: json([{ id: 'newest0000000000', notes: [{ id: 999, body: 'newest reviewer note', author: { username: 'bob' } }] }]),
+      },
+    ]);
+    const result = await tool.handler({ op: 'mr_discussions', project: 'g/s/p', iid: 5 });
+    expect(textOf(result)).toContain('newest reviewer note');
+  });
+
+  it('names the files of a merge request diff that GitLab leaves out, and says when its limits were reached', async () => {
+    setRoutes([
+      ...baseRoutes(),
+      {
+        re: `^projects/${PROJECT}/merge_requests/5/changes$`,
+        out: json({
+          overflow: true,
+          changes: [
+            { old_path: 'big.lock', new_path: 'big.lock', diff: '', too_large: true },
+            { old_path: 'a.ts', new_path: 'a.ts', diff: '@@ -1 +1 @@\n+x\n' },
+          ],
+        }),
+      },
+    ]);
+    const result = await tool.handler({ op: 'mr_diff', project: 'g/s/p', iid: 5 });
+    expect(textOf(result)).toContain('big.lock');
+    expect(textOf(result)).toContain('not shown');
+    expect(textOf(result)).toContain('diff incomplete');
   });
 });
 
