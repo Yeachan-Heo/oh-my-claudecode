@@ -12,6 +12,7 @@ import { joinSlackHuddle } from '../../meetings/slack-huddle.js';
 import {
   appendUtterance,
   isEnded,
+  listMeetings,
   markEnded,
   meetingsDir,
   notesPath,
@@ -55,6 +56,18 @@ export function registerMeetCommand(program: Command): void {
         requireEnabled();
         appendUtterance(id, speaker, text.join(' '));
         console.log(`added to ${id}`);
+      }),
+    );
+
+  transcript
+    .command('list')
+    .description('Meetings with a transcript, newest first, each running or ended: a running meeting is recorded by its id')
+    .action(() =>
+      runAction(async () => {
+        requireEnabled();
+        const meetings = listMeetings();
+        if (meetings.length === 0) console.log('no meetings');
+        for (const meeting of meetings) console.log(`${meeting.id}\t${meeting.ended ? 'ended' : 'running'}`);
       }),
     );
 

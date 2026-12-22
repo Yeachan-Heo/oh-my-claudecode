@@ -2,7 +2,7 @@
  * Discord voice channel for meetings. One gateway shard carries the bot's voice state and the /vc application command.
  * Each joined guild gets a voice connection whose adapter is fed from the VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE
  * dispatches. The speech of the followed users is decoded from Opus, written as one WAV file, recognised with the
- * speech-to-text of src/voice, and appended to the meeting transcript (transcript.ts) under the id discord-<channel id>.
+ * speech-to-text of src/voice, and appended to the meeting transcript (transcript.ts) under the meeting id that /vc join and /vc status report.
  *
  * Off unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. The Discord libraries and the speech modules load only after that
  * check, so with the switch unset nothing is imported. One shard serves bots in fewer than 2500 guilds.
@@ -88,7 +88,7 @@ export interface JoinOptions {
 /** One voice connection, narrowed to what the channel uses. */
 export interface VoiceConn {
   onSpeakingStart(listener: (userId: string) => void): void;
-  listen(userId: string, onPacket: (packet: Buffer) => void, onEnd: () => void): void;
+  listen(userId: string, onPacket: (packet: Buffer) => void, onEnd: () => void, onError: (message: string) => void): void;
   destroy(): void;
 }
 
@@ -131,7 +131,7 @@ export interface DiscordVoiceConfig {
 }
 
 export type JoinResult =
-  | { status: 'joined'; guildId: string; channelId: string }
+  | { status: 'joined'; guildId: string; channelId: string; meetingId: string }
   | { status: 'refused'; reason: 'gateway-not-ready' | 'channel-not-allowed' | 'join-failed' };
 
 export interface VoiceConnectionInfo {
@@ -217,7 +217,7 @@ interface InteractionPayload {
 }
 
 function joinText(result: JoinResult): string {
-  if (result.status === 'joined') return `Joined voice channel ${result.channelId}.`;
+  if (result.status === 'joined') return `Joined voice channel ${result.channelId}. Meeting id: ${result.meetingId}.`;
   switch (result.reason) {
     case 'gateway-not-ready':
       return 'The voice channel is not ready yet. Try again shortly.';
@@ -326,6 +326,7 @@ export async function startDiscordVoice(
           cut();
           decoder.destroy();
         },
+        (message) => deps.log(`discord voice receive failed: ${message}`),
       );
     });
   }
@@ -361,7 +362,8 @@ export async function startDiscordVoice(
       const meetingId = `${meetingIdFor(channelId)}-${Date.now().toString(36)}-${connectionSeq.toString(36)}`;
       connections.set(guildId, { channelId, meetingId, conn });
       listenForSpeech(conn, meetingId);
-      return { status: 'joined', guildId, channelId };
+      deps.log(`discord voice joined channel ${channelId} in guild ${guildId}; meeting id ${meetingId}`);
+      return { status: 'joined', guildId, channelId, meetingId };
     } catch (error) {
       adapters.delete(guildId);
       deps.log(`discord voice join failed in guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -420,7 +422,7 @@ export async function startDiscordVoice(
     const sub = interaction.data?.options?.[0]?.name;
     if (sub === 'status') {
       const entry = connections.get(guildId);
-      return answer(entry ? `Connected to voice channel ${entry.channelId}.` : 'Not in a voice channel.');
+      return answer(entry ? `Connected to voice channel ${entry.channelId}. Meeting id: ${entry.meetingId}.` : 'Not in a voice channel.');
     }
     if (sub === 'leave') {
       const entry = connections.get(guildId);
@@ -587,7 +589,7 @@ export async function loadDiscordLibs(makeRequest?: RestTransport): Promise<Disc
           onSpeakingStart: (listener) => {
             connection.receiver.speaking.on('start', listener);
           },
-          listen: (userId, onPacket, onEnd) => {
+          listen: (userId, onPacket, onEnd, onError) => {
             const stream = connection.receiver.subscribe(userId, {
               end: { behavior: voice.EndBehaviorType.AfterSilence, duration: SILENCE_END_MS },
             });
@@ -602,7 +604,7 @@ export async function loadDiscordLibs(makeRequest?: RestTransport): Promise<Disc
             stream.once('end', finish);
             stream.once('close', finish);
             stream.on('error', (error: Error) => {
-              process.stderr.write(`discord voice receive failed: ${error.message}\n`);
+              onError(error.message);
               finish();
             });
           },

@@ -49,6 +49,9 @@ describe('omc meet switch and arguments', () => {
   it('refuses every transcript command while OMC_MEETINGS is unset', async () => {
     expect(await meet('transcript', 'add', 'm1', 'Ana', 'hi')).toBe(1);
     expect(await meet('transcript', 'stop', 'm1')).toBe(1);
+    expect(await meet('transcript', 'start', 'm1')).toBe(1);
+    expect(await meet('transcript', 'status', 'm1')).toBe(1);
+    expect(await meet('transcript', 'list')).toBe(1);
     expect(readUtterances('m1')).toEqual([]);
     expect(isEnded('m1')).toBe(false);
   });
@@ -71,6 +74,18 @@ describe('omc meet switch and arguments', () => {
     process.env.OMC_MEETINGS = '1';
     expect(await meet('transcript', 'start', 'm1', '--notes-interval', '0')).toBe(1);
     expect(await meet('transcript', 'start', 'm1', '--notes-interval', 'soon')).toBe(1);
+  });
+
+  it('lists the meetings with a transcript and whether each one ended, while OMC_MEETINGS=1', async () => {
+    process.env.OMC_MEETINGS = '1';
+    expect(await meet('transcript', 'list')).toBe(0);
+    expect(console.log).toHaveBeenCalledWith('no meetings');
+    expect(await meet('transcript', 'add', 'discord-c1-a', 'Ana', 'hello')).toBe(0);
+    expect(await meet('transcript', 'add', 'discord-c1-b', 'Ana', 'hi')).toBe(0);
+    expect(await meet('transcript', 'stop', 'discord-c1-b')).toBe(0);
+    expect(await meet('transcript', 'list')).toBe(0);
+    expect(console.log).toHaveBeenCalledWith('discord-c1-a\trunning');
+    expect(console.log).toHaveBeenCalledWith('discord-c1-b\tended');
   });
 
   it('adds a line and stops the meeting while OMC_MEETINGS=1', async () => {

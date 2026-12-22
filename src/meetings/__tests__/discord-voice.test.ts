@@ -54,6 +54,23 @@ const voiceLib = vi.hoisted(() => async () => {
 });
 vi.mock('@discordjs/voice', async () => voiceLib());
 
+/** Opus decoders the production adapter has freed. */
+const opusFreed = vi.hoisted(() => ({ count: 0 }));
+vi.mock('opusscript', () => {
+  class FakeOpus {
+    static Application = { AUDIO: 2 };
+    decode(): Buffer {
+      return Buffer.alloc(0);
+    }
+    delete(): void {
+      opusFreed.count += 1;
+    }
+  }
+  return { default: FakeOpus };
+});
+const transcribeWav = vi.hoisted(() => vi.fn(async (_path: string, _options: { lang: string }) => ({ text: 'hola' })));
+vi.mock('../../voice/stt.js', () => ({ transcribe: transcribeWav }));
+
 const BOT = 'bot-1';
 const APP = 'app-1';
 const GUILD = 'g1';
@@ -150,7 +167,8 @@ class FakeVoice implements VoiceLib {
 
 // Stands in for the Discord REST client: records every request and answers with nothing.
 class FakeRest implements DiscordRest {
-  calls: Array<{ method: string; path: string; body: unknown }> = [];
+  /** `bot` is true for a request authorised with the bot token, false for an interaction answer, undefined otherwise. */
+  calls: Array<{ method: string; path: string; body: unknown; bot?: boolean }> = [];
 
   put(path: string, body: unknown): Promise<unknown> {
     this.calls.push({ method: 'PUT', path, body });
@@ -158,12 +176,12 @@ class FakeRest implements DiscordRest {
   }
 
   postAsBot(path: string, body: unknown): Promise<unknown> {
-    this.calls.push({ method: 'POST', path, body });
+    this.calls.push({ method: 'POST', path, body, bot: true });
     return Promise.resolve(undefined);
   }
 
   post(path: string, body: unknown): Promise<unknown> {
-    this.calls.push({ method: 'POST', path, body });
+    this.calls.push({ method: 'POST', path, body, bot: false });
     return Promise.resolve(undefined);
   }
 
@@ -332,7 +350,7 @@ describe('Discord voice channel join', () => {
   it('sends the join through the shard and forwards the bot voice updates to the adapter', async () => {
     const h = harness();
     const session = await startWith(CONFIG, h);
-    expect(await session?.joinChannel(GUILD, CHANNEL)).toEqual({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
+    expect(await session?.joinChannel(GUILD, CHANNEL)).toMatchObject({ status: 'joined', guildId: GUILD, channelId: CHANNEL, meetingId: expect.stringMatching(/^discord-c1-/) });
     expect(h.shard.sent).toEqual([
       {
         shardId: 0,
@@ -382,7 +400,7 @@ describe('Discord voice channel join', () => {
     const session = await startWith({ ...CONFIG, autoJoin: true, allowedChannels: [CHANNEL, 'c2'] }, h);
     h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
     await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
-    expect(await session?.joinChannel(GUILD, 'c2')).toEqual({ status: 'joined', guildId: GUILD, channelId: 'c2' });
+    expect(await session?.joinChannel(GUILD, 'c2')).toMatchObject({ status: 'joined', guildId: GUILD, channelId: 'c2', meetingId: expect.stringMatching(/^discord-c2-/) });
     // Alice mutes: still in c1, which is not the channel the bot holds.
     h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
     await settle();
@@ -408,8 +426,8 @@ describe('Discord voice channel join', () => {
     const h = harness();
     const session = await startWith(CONFIG, h);
     const [first, second] = await Promise.all([session?.joinChannel(GUILD, CHANNEL), session?.joinChannel(GUILD, CHANNEL)]);
-    expect(first).toEqual({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
-    expect(second).toEqual({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
+    expect(first).toMatchObject({ status: 'joined', guildId: GUILD, channelId: CHANNEL, meetingId: expect.stringMatching(/^discord-c1-/) });
+    expect(second).toMatchObject({ status: 'joined', guildId: GUILD, channelId: CHANNEL, meetingId: expect.stringMatching(/^discord-c1-/) });
     expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
     expect(h.voice.conns[0].destroyed).toBe(true);
     expect(h.voice.conns[1].destroyed).toBe(false);
@@ -443,7 +461,7 @@ describe('Discord voice channel /vc command', () => {
     h.shard.emit('GUILD_CREATE', { id: GUILD });
     await vi.waitFor(() => expect(h.rest.calls).toHaveLength(1));
     // One command by name (POST), not a bulk PUT that would replace the other commands of the application.
-    expect(h.rest.calls[0]).toMatchObject({ method: 'POST', path: `/applications/${APP}/guilds/${GUILD}/commands` });
+    expect(h.rest.calls[0]).toMatchObject({ method: 'POST', bot: true, path: `/applications/${APP}/guilds/${GUILD}/commands` });
     const body = h.rest.calls[0].body as { name: string; options: Array<{ name: string }> };
     expect(body.name).toBe('vc');
     expect(body.options.map((option) => option.name)).toEqual(['join', 'leave', 'status']);
@@ -459,7 +477,7 @@ describe('Discord voice channel /vc command', () => {
 
   it('joins the voice channel of the invoking user and edits the deferred reply', async () => {
     const h = harness();
-    await startWith(CONFIG, h);
+    const session = await startWith(CONFIG, h);
     h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's1' });
     interaction(h, ALICE, 'join');
     await vi.waitFor(() => expect(h.rest.calls.some((call) => call.method === 'PATCH')).toBe(true));
@@ -468,7 +486,28 @@ describe('Discord voice channel /vc command', () => {
     expect(h.rest.calls.find((call) => call.method === 'PATCH')).toEqual({
       method: 'PATCH',
       path: `/webhooks/${APP}/tok1/messages/@original`,
-      body: { content: 'Joined voice channel c1.' },
+      body: { content: `Joined voice channel c1. Meeting id: ${session?.meetingId(GUILD)}.` },
+    });
+  });
+
+  it('shows the meeting id of the connection in /vc status, the same id the join reply gave', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's1' });
+    interaction(h, ALICE, 'join');
+    await vi.waitFor(() => expect(h.rest.calls.some((call) => call.method === 'PATCH')).toBe(true));
+    const meetingId = session?.meetingId(GUILD);
+    expect(meetingId).toMatch(/^discord-c1-[0-9a-z]+-[0-9a-z]+$/);
+    expect(h.rest.calls.find((call) => call.method === 'PATCH')?.body).toEqual({
+      content: `Joined voice channel c1. Meeting id: ${meetingId}.`,
+    });
+    // The interaction answers go out with the interaction token, never the bot token.
+    expect(h.rest.calls.find((call) => call.path.startsWith('/interactions/'))).toMatchObject({ bot: false });
+    interaction(h, ALICE, 'status');
+    await vi.waitFor(() => expect(callbacks(h)).toHaveLength(2));
+    expect(callbacks(h)[1].body).toEqual({
+      type: 4,
+      data: { content: `Connected to voice channel c1. Meeting id: ${meetingId}.`, flags: 64 },
     });
   });
 
@@ -754,6 +793,21 @@ describe('Discord voice channel REST client', () => {
   });
 });
 
+describe('Discord voice channel production adapters', () => {
+  it('frees the Opus decoder through the library when the utterance ends', async () => {
+    opusFreed.count = 0;
+    const decoder = (await loadDiscordLibs()).createDecoder();
+    expect(opusFreed.count).toBe(0);
+    decoder.destroy();
+    expect(opusFreed.count).toBe(1);
+  });
+
+  it('passes the meeting language to the speech-to-text', async () => {
+    expect(await productionDeps().transcribe('/tmp/utterance.wav', 'pl')).toBe('hola');
+    expect(transcribeWav).toHaveBeenCalledWith('/tmp/utterance.wav', { lang: 'pl' });
+  });
+});
+
 describe('Discord voice channel receive path', () => {
   it('forwards speech start, audio, end and close of the real receiver to the listener', async () => {
     receiveStreams.length = 0;
@@ -771,21 +825,35 @@ describe('Discord voice channel receive path', () => {
     expect(onStart).toHaveBeenCalledWith(ALICE);
     const onPacket = vi.fn();
     const onEnd = vi.fn();
-    conn.listen(ALICE, onPacket, onEnd);
+    conn.listen(ALICE, onPacket, onEnd, () => undefined);
     const stream = receiveStreams[0];
     const packet = Buffer.from([1, 2, 3, 4]);
     stream?.emit('data', packet);
     expect(onPacket).toHaveBeenCalledWith(packet);
     stream?.emit('end');
-    stream?.emit('close');
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends the utterance when the stream closes without an end event', async () => {
+    receiveStreams.length = 0;
+    speakingEmitters.length = 0;
+    const libs = await productionDeps().loadLibs();
+    const conn = await libs.voice.join({
+      guildId: GUILD,
+      channelId: CHANNEL,
+      adapterCreator: () => ({ sendPayload: () => true, destroy: () => undefined }),
+      readyTimeoutMs: 1_000,
+    });
+    const onEnd = vi.fn();
+    conn.listen(ALICE, () => undefined, onEnd, () => undefined);
+    receiveStreams[0]?.emit('close');
     expect(onEnd).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('Discord voice channel receive errors', () => {
-  it('ends the receive stream once when it fails, and logs the error instead of crashing', async () => {
+  it('hands the receive error to the listener and ends the stream once', async () => {
     receiveStreams.length = 0;
-    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
       const libs = await productionDeps().loadLibs();
       const conn = await libs.voice.join({
@@ -795,15 +863,16 @@ describe('Discord voice channel receive errors', () => {
         readyTimeoutMs: 1_000,
       });
       const onEnd = vi.fn();
-      conn.listen(ALICE, () => undefined, onEnd);
+      const onError = vi.fn();
+      conn.listen(ALICE, () => undefined, onEnd, onError);
       const stream = receiveStreams[0];
       expect(stream).toBeDefined();
       stream?.emit('error', new Error('receive failed'));
       stream?.emit('end');
       expect(onEnd).toHaveBeenCalledTimes(1);
-      expect(write).toHaveBeenCalledWith(expect.stringContaining('receive failed'));
+      expect(onError).toHaveBeenCalledWith('receive failed');
     } finally {
-      write.mockRestore();
+      receiveStreams.length = 0;
     }
   });
 });

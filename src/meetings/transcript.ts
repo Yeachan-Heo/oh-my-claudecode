@@ -4,7 +4,7 @@
  * Meeting ids are plain names, so an id never names a path outside the meetings directory.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { runIsolatedClaude } from '../lib/isolated-claude.js';
@@ -106,6 +106,17 @@ export function readUtterances(id: string): Utterance[] {
 
 export function isEnded(id: string): boolean {
   return existsSync(endedPath(id));
+}
+
+/** The meetings with a transcript file, newest first, each with whether it ended. */
+export function listMeetings(): Array<{ id: string; ended: boolean }> {
+  const dir = meetingsDir();
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((name) => name.endsWith('.jsonl') && MEETING_ID_PATTERN.test(name.slice(0, -'.jsonl'.length)))
+    .map((name) => ({ id: name.slice(0, -'.jsonl'.length), modified: statSync(join(dir, name)).mtimeMs }))
+    .sort((a, b) => b.modified - a.modified)
+    .map(({ id }) => ({ id, ended: isEnded(id) }));
 }
 
 /** Writes the end marker of a meeting. Stopping a stopped meeting changes nothing. */
