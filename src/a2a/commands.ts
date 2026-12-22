@@ -137,13 +137,21 @@ export async function loginAgent(ctx: A2aCommandContext, name: string): Promise<
   }
   try {
     // The card is read only for what the entry does not set. There is no token yet, so it is fetched without credentials.
-    const needsCard = !(auth.authorization_url && auth.token_url && auth.scopes);
-    const card = needsCard ? await fetchAgentCard(agent, ctx.env, { withCredentials: false }) : undefined;
+    // When the entry sets both endpoints, the card only supplies the scopes: a card that cannot give them is a warning, and
+    // the login goes on without scopes.
+    const endpointsInEntry = Boolean(auth.authorization_url && auth.token_url);
     let flow: Record<string, unknown> = {};
-    if (card !== undefined) {
-      // Endpoints from a card are trusted only when the card came over https or loopback.
-      if (agent.agentCardUrl) requireSecureEndpoint(agent.agentCardUrl);
-      flow = cardAuthorizationCodeFlow(card, name);
+    if (!endpointsInEntry || auth.scopes === undefined) {
+      try {
+        const card = await fetchAgentCard(agent, ctx.env, { withCredentials: false });
+        // Endpoints from a card are trusted only when the card came over https or loopback.
+        if (agent.agentCardUrl) requireSecureEndpoint(agent.agentCardUrl);
+        flow = cardAuthorizationCodeFlow(card, name);
+      } catch (error) {
+        if (!endpointsInEntry) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        ctx.err(`warning: could not read scopes from the agent card of "${name}" (${reason}); logging in without scopes`);
+      }
     }
     const tokens = await runAuthorizationCodeFlow({
       name,

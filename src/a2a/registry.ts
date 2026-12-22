@@ -279,8 +279,9 @@ export function setAgentEnabled(
 ): { ok: true; file: string } | { ok: false; reason: string } {
   const agent = findAgent(registry, name);
   if (!agent) return { ok: false, reason: `no agent named "${name}"` };
-  const raw = JSON.parse(readFileSync(agent.file, 'utf8')) as Array<Record<string, unknown>>;
-  const matches = raw.filter((item) => item.name === name);
+  // The loader drops a null element and keeps the others, so a null must not stop the search.
+  const raw = JSON.parse(readFileSync(agent.file, 'utf8')) as Array<Record<string, unknown> | null>;
+  const matches = raw.filter((item): item is Record<string, unknown> => item?.name === name);
   if (matches.length === 0) return { ok: false, reason: `"${name}" is not in ${agent.file}` };
   // The loader drops a name that occurs twice, so which copy would change is ambiguous: refuse instead of picking one.
   if (matches.length > 1) {
