@@ -189,7 +189,8 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 // for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
 // the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
 function configDirOf(env, home) {
-  return env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const configured = (env.CLAUDE_CONFIG_DIR ?? '').trim() || (env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
+  return configured || join(home, '.claude');
 }
 
 // The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
