@@ -207,10 +207,13 @@ Parse `{{ARGUMENTS}}` to determine:
      precheck_rc=0
      precheck_json=$(node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-safety-precheck.mjs" <pr_number> --repo <repo> --json) || precheck_rc=$?
      head_sha=$(jq -r '.head_sha' <<< "$precheck_json")
+     echo "precheck_rc=$precheck_rc"
+     echo "head_sha=$head_sha"
+     echo "$precheck_json"
    fi
    ```
 
-   Exit 2 means the precheck could not run: stop the review. Exit 3 means `manual_required`: stop the review unless `OMC_PSM_REVIEW_ACK=1`. Exit 3 is set when the PR changes the authority surface (`.github/`, `.claude/` at any depth, `.claude-plugin/`, `.husky/`, `.omc/`, `hooks/`, `scripts/`, `skills/`, `agents/`, `templates/`, `commands/`, `bridge/`, `bin/`, or a context, manifest or settings file, matched in any letter case, `CLAUDE.local.md` included) or when another reason code is set. The reason codes are printed under `Reasons:`: `protected_path:authority_surface`; `sensitive_diff:*` and `secret_value:*` (a secret in the diff); `prompt_injection:*` (text aimed at the agent); `ambient_credential:*` (a read of the environment or of cloud metadata); `input:*` (`input:metadata_unavailable` when the author or the permission could not be read, `input:diff_truncated` or `input:diff_unavailable` when the diff is cut or missing, `input:missing_head_sha`). They are signals for a person, not proof that the PR is safe. Keep `head_sha` for step 4. An author with admin, maintain or write permission on the repository is trusted: the precheck allows the PR without reading its diff, so such a PR is not stopped whatever it changes. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
+   The block prints the exit code, `head_sha` and the JSON. Exit 0 means `allow_triage`: go on. Exit 3 means `manual_required`: stop the review unless `OMC_PSM_REVIEW_ACK=1`. Any other exit code stops the review, exit 2 (the precheck could not run) included, because it gives no verdict. Exit 3 is set when the PR changes the authority surface (`.github/`, `.claude/` at any depth, `.claude-plugin/`, `.husky/`, `.omc/`, `hooks/`, `scripts/`, `skills/`, `agents/`, `templates/`, `commands/`, `bridge/`, `bin/`, or a context, manifest or settings file, matched in any letter case, `CLAUDE.local.md` included) or when another reason code is set. Without `--json` the reason codes are printed under `Reasons:`; with `--json` they are the `reason_codes` array of the printed JSON: `protected_path:authority_surface`; `sensitive_diff:*` and `secret_value:*` (a secret in the diff); `prompt_injection:*` (text aimed at the agent); `ambient_credential:*` (a read of the environment or of cloud metadata); `input:*` (`input:metadata_unavailable` when the author or the permission could not be read, `input:diff_truncated` or `input:diff_unavailable` when the diff is cut or missing, `input:missing_head_sha`). They are signals for a person, not proof that the PR is safe. Step 4 takes `head_sha` as a literal value: the shell of step 2 does not carry over to later calls. An author with admin, maintain or write permission on the repository is trusted: the precheck allows the PR without reading its diff, so such a PR is not stopped whatever it changes. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
 
 3. **Ensure local repo exists**:
    ```bash
@@ -227,7 +230,10 @@ Parse `{{ARGUMENTS}}` to determine:
    # Fetch PR branch
    cd "$local_path"
    git fetch origin "pull/$pr_number/head:pr-$pr_number-review"
-   # With the precheck on, the fetched head must be the commit it assessed. If `[[ "$(git rev-parse "pr-$pr_number-review^{commit}")" == "$head_sha" ]]` is false, stop the review: the PR head moved after the precheck.
+   # With the precheck on, the fetched head must be the commit it assessed. Replace <head_sha> with the value printed in step 2.
+   if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
+     [[ "$(git rev-parse "pr-$pr_number-review^{commit}")" == "<head_sha>" ]] || { echo "PR head moved after the precheck: stop the review"; exit 1; }
+   fi
 
    # Create worktree
    git worktree add "$worktree_path" "pr-$pr_number-review"
