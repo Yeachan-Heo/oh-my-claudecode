@@ -38,6 +38,9 @@ export function budgetCommand(program: Command): void {
     .option('--paused', 'pause the plan: every goal is held until the plan is written again')
     .action(async (options: { total: string; window?: string; goal: Record<string, number>; paused?: boolean }) => {
       try {
+        if (Object.keys(options.goal).length === 0 && options.paused !== true) {
+          throw new Error('a plan needs at least one --goal <goalId>=<share>: without one it limits nothing (--paused is the only goal-less plan)');
+        }
         const plan = await writeBudgetPlanOf(getOmcRoot(process.cwd()), {
           total: Number(options.total),
           window: options.window ?? null,
@@ -60,7 +63,7 @@ export function budgetCommand(program: Command): void {
         const plan = await readBudgetPlanOf(stateRoot);
         if (!plan) {
           if (options.json) printJson({ plan: null });
-          else console.log('omc budget: no plan (run omc budget plan --total <tokens>)');
+          else console.log('omc budget: no plan (run omc budget plan --total <tokens> --goal <goalId>=<share>)');
           return;
         }
         const decision = await decideBudgetPlanOf(stateRoot);
