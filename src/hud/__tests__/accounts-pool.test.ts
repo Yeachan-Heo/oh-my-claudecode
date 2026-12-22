@@ -85,7 +85,7 @@ describe('accountPoolView and renderAccountPool', () => {
       gatewayDown: false,
     });
     expect(renderAccountPool(view)).toBe(
-      `pool: b · pinned (soft) · benched (billing) until ${formatTime(T0 + 3_600_000)} · last: a -> b (limit, reset ${formatTime(T0 + 1_800_000)})`,
+      `pool: b · pinned (soft) | benched (billing) until ${formatTime(T0 + 3_600_000)} · last: a -> b (limit, reset ${formatTime(T0 + 1_800_000)})`,
     );
   });
 
@@ -95,7 +95,7 @@ describe('accountPoolView and renderAccountPool', () => {
     writeJournal([]);
     const view = accountPoolView(accounts, 'fresh', T0, { OMC_ACCOUNT_POOL: 'anthropic' });
     expect(view).toEqual({ accountId: null, mode: 'auto', benched: null, lastChange: null, notice: null, gatewayDown: true });
-    expect(renderAccountPool(view)).toBe('pool: no account yet · auto · account gateway down');
+    expect(renderAccountPool(view)).toBe('pool: no account yet · auto | account gateway down');
   });
 
   it('shows the global pin for a session that has no pin of its own, soft or strict', () => {
@@ -163,8 +163,8 @@ describe('accountPoolView and renderAccountPool', () => {
     writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command });
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
     expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command });
-    // The line shows the command the notice carries, which runs as written (not a bare launcher name).
-    expect(renderAccountPool(view)).toBe(`pool: a · auto · limit on a, continue: ${command}`);
+    // The line names the free account and the notice file that holds the command; the command itself is not on the status line.
+    expect(renderAccountPool(view)).toBe('pool: a · auto | limit on a, free account: b | full command: notices/s2.json');
     writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'node\u0007 --resume-on b' });
     expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: null });
   });
@@ -173,7 +173,7 @@ describe('accountPoolView and renderAccountPool', () => {
     writeState({ sessions: { s3: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeNotice('s3', { t: new Date(T0).toISOString(), session_id: 's3', error: 'rate_limit', account: 'a', next: null, command: null });
     const view = accountPoolView(accounts, 's3', T0, {});
-    expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, no free account');
+    expect(renderAccountPool(view)).toBe('pool: a · auto | limit on a, no free account');
   });
 
   it('drops a notice older than an hour and one for another session', () => {
@@ -204,6 +204,6 @@ describe('accountPoolView and renderAccountPool', () => {
       notice: null,
       gatewayDown: false,
     };
-    expect(renderAccountPool(view)).toBe('pool: a · auto · last: b -> a');
+    expect(renderAccountPool(view)).toBe('pool: a · auto | last: b -> a');
   });
 });

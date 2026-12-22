@@ -33,7 +33,7 @@ const WORKER_ID_MAX = 200;
 const ERROR_CODE_RE = /^[a-z_]{1,40}$/;
 const CURSOR_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]{8,16}Z$/;
 const TERMINAL_TEXT = 'Account session stopped on an API error. Continue after the account reset.';
-const RESUME_TEXT = 'OMC: account limit reached, continue with the command in the status line';
+const RESUME_TEXT = 'OMC: account limit reached, the status line names the free account and the file with the resume command';
 
 const nonEmpty = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
@@ -173,7 +173,7 @@ function benchLimited(accounts, env, notice, session, now) {
 }
 
 // The terminal sequences of the StopFailure output: OSC 777 (Ghostty, Warp), OSC 9 (iTerm2, WezTerm) and BEL. Without a resume command the
-// text is the fixed one; with one, the notification says the command is in the status line and the window title (OSC 2) carries the command.
+// text is the fixed one; with one, the notification names the free account and the notice file, and the window title (OSC 2) carries the command.
 function terminalSequence(command) {
   const text = command === null ? TERMINAL_TEXT : RESUME_TEXT;
   const title = command === null ? '' : `\x1b]2;${command}\x07`;
