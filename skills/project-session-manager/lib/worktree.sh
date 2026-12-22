@@ -263,6 +263,12 @@ psm_remove_worktree() {
     return 0
 }
 
+# Prints a directory's path with symlinks resolved (pwd -P); the path as given when it is missing.
+# Usage: psm_resolve_dir <dir>
+psm_resolve_dir() {
+    (cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
 # Remove a worktree that the current call created and then refused to use. Call it
 # only for a worktree this call created: the refusal happens before any write, so the
 # checkout and the node_modules link from psm_bootstrap_review_dependencies are all
@@ -277,16 +283,25 @@ psm_discard_new_worktree() {
 
     cd "$local_repo" || return 1
     if ! git worktree remove --force "$worktree_path" >/dev/null 2>&1; then
-        rm -rf -- "$worktree_path" || return 1
-        # Forget only this worktree's administrative entry. `git worktree prune` would also
-        # drop the entries of other worktrees whose directories are temporarily missing.
-        local admin_dir
+        # Match the administrative entries while the worktree directory still exists, so both
+        # sides of the comparison are resolved with pwd -P. Entries of other worktrees stay.
+        # `git worktree prune` is not used: it would also drop the entries of worktrees whose
+        # directories are temporarily missing.
+        local wanted_gitdir admin_dir recorded dir
+        local -a stale_admin=()
+        wanted_gitdir="$(psm_resolve_dir "$worktree_path")/.git"
         for admin_dir in "$(git rev-parse --git-common-dir)"/worktrees/*; do
             [[ -f "$admin_dir/gitdir" ]] || continue
-            if [[ "$(<"$admin_dir/gitdir")" == "${worktree_path}/.git" ]]; then
-                rm -rf -- "$admin_dir"
+            recorded="$(<"$admin_dir/gitdir")"
+            dir="$(psm_resolve_dir "$(dirname -- "$recorded")")"
+            if [[ "$dir/.git" == "$wanted_gitdir" ]]; then
+                stale_admin+=("$admin_dir")
             fi
         done
+        rm -rf -- "$worktree_path" || return 1
+        if (( ${#stale_admin[@]} )); then
+            rm -rf -- "${stale_admin[@]}"
+        fi
     fi
 
     echo "removed|$worktree_path"

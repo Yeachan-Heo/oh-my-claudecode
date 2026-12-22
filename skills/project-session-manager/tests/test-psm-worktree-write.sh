@@ -397,12 +397,22 @@ run_context_block() {
     local case_dir="$1" home="$2" repo="$3"
     local skill_md="${SCRIPT_DIR}/../SKILL.md"
     local script="${case_dir}/review-block.sh"
+    jq -n --arg title "${CTX_TITLE:-Fixture}" --arg author "${CTX_AUTHOR:-fixture}" --arg head "${CTX_HEAD:-pr}" \
+        '{number: 1, title: $title, author: {login: $author}, headRefName: $head, baseRefName: "main", url: "https://github.com/example/demo/pull/1"}' \
+        > "${case_dir}/pr.json"
     {
         echo "project_alias=demo"
         echo "pr_number=1"
         echo "local_path=\"${repo}\""
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
+        # The same jq reads as step 2 of SKILL.md: PR fields come from the saved gh JSON.
+        echo "pr_json=\"${case_dir}/pr.json\""
+        echo 'pr_title=$(jq -r ".title" "$pr_json")'
+        echo 'pr_author=$(jq -r ".author.login" "$pr_json")'
+        echo 'pr_url=$(jq -r ".url" "$pr_json")'
+        echo 'head_branch=$(jq -r ".headRefName" "$pr_json")'
+        echo 'base_branch=$(jq -r ".baseRefName" "$pr_json")'
         awk '
             /^ *<!-- psm-review-context -->$/ { armed = 1; next }
             armed && /^ *```bash$/ { inside = 1; armed = 0; next }
@@ -412,7 +422,7 @@ run_context_block() {
         echo 'exit "$rc"'
     } > "$script"
     BLOCK_RC=0
-    BLOCK_OUT="$(HOME="$home" bash "$script" 2>&1)" || BLOCK_RC=$?
+    BLOCK_OUT="$(HOME="$home" PATH="${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
 }
 
 echo ""
@@ -460,6 +470,61 @@ assert_equals "refused new worktree: block returns 3" "3" "$BLOCK_RC"
 assert_equals "refused new worktree is removed" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-1")"
 assert_contains "refused new worktree: discard reports removal" "removed|" "$BLOCK_OUT"
 assert_contains "missing other worktree keeps its registration" "$other" "$(git -C "$repo" worktree list --porcelain)"
+
+echo ""
+echo "=== review block: PR text is stored as data and never run ==="
+
+case_dir="$(new_case "context-hostile-metadata")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+hostile_title='$(touch PWN-ONE) `touch PWN-TWO` "quoted" '"'"'single'"'"' $HOME'$'\n''line two'
+hostile_author='$(touch PWN-THREE)'
+hostile_branch='$(touch PWN-FOUR)'
+
+CTX_TITLE="$hostile_title" CTX_AUTHOR="$hostile_author" CTX_HEAD="$hostile_branch" \
+    run_context_block "$case_dir" "$home" "$repo"
+meta="${home}/.psm/worktrees/demo/pr-1/.psm-session.json"
+assert_equals "hostile metadata: block succeeds" "0" "$BLOCK_RC"
+assert_equals "hostile title is stored verbatim" "$hostile_title" "$(jq -r '.github.pr_title' "$meta")"
+assert_equals "hostile author is stored verbatim" "$hostile_author" "$(jq -r '.github.pr_author' "$meta")"
+assert_equals "hostile branch is stored verbatim" "$hostile_branch" "$(jq -r '.branch' "$meta")"
+assert_equals "hostile metadata: no injected command ran" "0" "$(find "$case_dir" -name 'PWN-*' | wc -l)"
+
+echo ""
+echo "=== review block: a refused worktree is deleted by hand when git worktree remove fails ==="
+
+case_dir="$(new_case "context-discard-remove-fails")"
+home="${case_dir}/home"
+home_link="${case_dir}/home-link"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+ln -s "$home" "$home_link"
+other="${home}/.psm/worktrees/demo/other"
+git -C "$repo" worktree add -q "$other" -b other-work
+rm -rf "$other"
+
+# A git that refuses only `worktree remove`, so psm_discard_new_worktree takes its fallback.
+stub_bin="${case_dir}/bin"
+mkdir -p "$stub_bin"
+real_git="$(command -v git)"
+cat > "${stub_bin}/git" << EOF
+#!/usr/bin/env bash
+if [[ "\$1" == worktree && "\$2" == remove ]]; then
+    echo "stub: worktree remove refused" >&2
+    exit 1
+fi
+exec "${real_git}" "\$@"
+EOF
+chmod +x "${stub_bin}/git"
+
+# HOME is a symlink, so the recorded gitdir and the path from HOME can differ.
+BLOCK_PATH_PREFIX="$stub_bin" run_context_block "$case_dir" "$home_link" "$repo"
+assert_equals "remove refused: block returns 3" "3" "$BLOCK_RC"
+assert_equals "remove refused: worktree directory is deleted" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-1")"
+assert_contains "remove refused: discard reports removal" "removed|" "$BLOCK_OUT"
+assert_equals "remove refused: own registration is forgotten" "0" "$(git -C "$repo" worktree list --porcelain | grep -c 'worktrees/demo/pr-1$' || true)"
+assert_contains "remove refused: missing other worktree keeps its registration" "$other" "$(git -C "$repo" worktree list --porcelain)"
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
