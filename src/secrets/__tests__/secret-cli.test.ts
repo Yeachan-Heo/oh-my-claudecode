@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
-import { secretCommand } from '../../cli/commands/secret.js';
+import { commandLaunch, runCommand, secretCommand, valueFromFile } from '../../cli/commands/secret.js';
+import { resolveCliBinaryPath } from '../../team/model-contract.js';
 
 let home: string;
 let savedEnv: Record<string, string | undefined>;
@@ -82,5 +83,66 @@ describe('omc secret', () => {
     logged = [];
     await run(['list']);
     expect(logged.join('\n')).not.toContain('ABC_KEY');
+  });
+
+  it('set --value-file drops a UTF-8 byte order mark and refuses UTF-16 text', () => {
+    const bom = join(home, 'bom.txt');
+    writeFileSync(bom, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('sk-bom-123456\n')]));
+    expect(valueFromFile(bom)).toBe('sk-bom-123456');
+    const utf16 = join(home, 'utf16.txt');
+    writeFileSync(utf16, Buffer.from('\uFEFFsk-utf16-123456\n', 'utf16le'));
+    expect(() => valueFromFile(utf16)).toThrow(/UTF-8/);
+  });
+
+  it('list prints the bidi, format and line separator characters of a request reason as ?', async () => {
+    store.requestSecret(store.secretsDir(), { name: 'BIDI_KEY', reason: 'pay\u202eexe\u2028next\u009b2J', allowedHosts: ['api.example.com'] });
+    logged = [];
+    await run(['list']);
+    const output = logged.join('\n');
+    expect(output).toContain('BIDI_KEY');
+    expect(output).not.toMatch(/[\u202e\u2028\u009b]/);
+  });
+});
+
+describe('omc secret proxy command', () => {
+  const fixed = (path: string) => () => path;
+
+  it('runs a Windows .cmd shim through cmd.exe, with each argument quoted for cmd', () => {
+    expect(commandLaunch(['npm', 'run', 'build'], 'win32', fixed('C:\\Program Files\\nodejs\\npm.cmd'))).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', '""C:\\Program Files\\nodejs\\npm.cmd" run build"'],
+      windowsVerbatimArguments: true,
+    });
+  });
+
+  it('runs a Windows .exe directly, with its arguments unchanged', () => {
+    expect(commandLaunch(['node', '-v'], 'win32', fixed('C:\\tools\\node.exe'))).toEqual({
+      command: 'C:\\tools\\node.exe',
+      args: ['-v'],
+    });
+  });
+
+  it('runs the command as given outside Windows, without resolving it', () => {
+    const resolve = (): string => {
+      throw new Error('not resolved');
+    };
+    expect(commandLaunch(['npm', '-v'], 'linux', resolve)).toEqual({ command: 'npm', args: ['-v'] });
+  });
+
+  it('refuses an empty command, and a name on Windows that is not a valid command name', () => {
+    expect(() => commandLaunch([], 'linux', fixed('x'))).toThrow('needs a command after --');
+    expect(() => commandLaunch(['  '], 'win32', fixed('x'))).toThrow('needs a command after --');
+    expect(() => commandLaunch(['../evil'], 'win32', resolveCliBinaryPath)).toThrow('Invalid CLI binary name');
+  });
+
+  it.skipIf(process.platform === 'win32')('passes SIGTERM to the command and removes its listeners once it has exited', async () => {
+    const on = vi.spyOn(process, 'on');
+    const pending = runCommand({ command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] }, process.env);
+    const forward = on.mock.calls.find((call) => call[0] === 'SIGTERM')?.[1] as unknown as (signal: NodeJS.Signals) => void;
+    expect(forward).toBeTypeOf('function');
+    forward('SIGTERM');
+    // A command ended by a signal resolves with 128, as the exit code of a shell does.
+    await expect(pending).resolves.toBe(128);
+    expect(process.listeners('SIGTERM')).not.toContain(forward);
   });
 });

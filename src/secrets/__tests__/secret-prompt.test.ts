@@ -78,6 +78,22 @@ describe('readHiddenValue with keys that are not text', () => {
   });
 });
 
+describe('readHiddenValue with a value pasted over several lines', () => {
+  it('refuses the paste and says to pass a multi-line value with --value-file, instead of keeping its first line', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('-----BEGIN PRIVATE KEY-----\rMIIEvQ\r');
+    await expect(pending).rejects.toThrow('--value-file');
+  });
+
+  it('accepts a line end that arrives as CR and LF in one data event', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-123\r\n');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+});
+
 describe('readHiddenValue with a character split across data events', () => {
   it('keeps multibyte characters whose bytes arrive one data event at a time', async () => {
     const tty = new FakeTty();

@@ -2,7 +2,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 /**
  * Reads one line typed on a terminal without echo. Raw mode is on before the label is written, so a typed character is never
- * shown. Rejects when stdin is not a terminal (the caller then asks for --value-file), on Ctrl-C, and when the terminal ends or
+ * shown. Rejects when stdin is not a terminal (the caller then asks for --value-file), on Ctrl-C, on a value of more than one line, and when the terminal ends or
  * fails before the line does.
  */
 export function readHiddenValue(
@@ -43,7 +43,9 @@ export function readHiddenValue(
     const onError = (error: Error): void => finish(error);
     const onData = (chunk: Buffer | string): void => {
       const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
-      for (const character of text) {
+      const characters = Array.from(text);
+      for (let index = 0; index < characters.length; index += 1) {
+        const character = characters[index];
         if (sequence === 'esc') {
           if (character === '[') {
             sequence = 'csi';
@@ -67,7 +69,12 @@ export function readHiddenValue(
           sequence = 'esc';
           continue;
         }
-        if (character === '\r' || character === '\n' || character === '\u0004') return finish();
+        if (character === '\r' || character === '\n' || character === '\u0004') {
+          // The line ends here. Only the \n of a \r\n pair may follow it in the same data event: more text is a multi-line value.
+          let rest = characters.slice(index + 1).join('');
+          if (character === '\r' && rest.startsWith('\n')) rest = rest.slice(1);
+          return finish(rest === '' ? undefined : new Error('the value has more than one line: pass a multi-line value with --value-file'));
+        }
         if (character === '\u0003') return finish(new Error('cancelled'));
         if (character === '\u007f' || character === '\b') {
           value = Array.from(value).slice(0, -1).join('');

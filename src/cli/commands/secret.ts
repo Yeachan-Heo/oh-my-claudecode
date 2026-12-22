@@ -4,6 +4,7 @@ import { Command } from 'commander';
 import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { readHiddenValue } from '../../secrets/prompt.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 /** The secrets commands run only while the secrets group is enabled: OMC_ENABLE_TOOLS names it and OMC_DISABLE_TOOLS does not. */
 export function assertSecretsEnabled(env: NodeJS.ProcessEnv = process.env): void {
@@ -16,28 +17,82 @@ function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
 
-/** The value of a file, without the one line end that an editor adds. */
-function valueFromFile(file: string): string {
-  return readFileSync(file, 'utf8').replace(/\r?\n$/, '');
+/**
+ * The value of a file, without the one line end that an editor adds and without the UTF-8 byte order mark that PowerShell writes.
+ * UTF-16 text and any file with a NUL byte are refused: they are not the value the file holds once read as UTF-8.
+ */
+export function valueFromFile(file: string): string {
+  const bytes = readFileSync(file);
+  const utf16 = bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff));
+  if (utf16 || bytes.includes(0)) throw new Error(`${file} is not UTF-8 text: save the value as UTF-8 without a byte order mark`);
+  return bytes.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n$/, '');
 }
 
-/** Runs the command with the given environment and resolves with its exit code. */
-function runCommand(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
+/** What `omc secret proxy` starts: the program and its arguments, or for a Windows shim the cmd.exe line that runs it. */
+export interface CommandLaunch {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * The launch of `omc secret proxy -- <command>`. On Windows npm installs commands such as npm, npx and wrangler as .cmd shims,
+ * which CreateProcess cannot start: the name is resolved on PATH (an empty or invalid name throws) and a .cmd or .bat runs through
+ * cmd.exe with every argument quoted for cmd. Elsewhere the command runs as given.
+ */
+export function commandLaunch(argv: string[], platform: NodeJS.Platform, resolve: (name: string) => string): CommandLaunch {
+  const [name, ...args] = argv;
+  if (name === undefined || name.trim() === '') throw new Error('omc secret proxy needs a command after --');
+  if (platform !== 'win32') return { command: name, args };
+  const program = resolve(name);
+  if (!/\.(cmd|bat)$/i.test(program)) return { command: program, args };
+  return {
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${[program, ...args].map(quoteForCmd).join(' ')}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGHUP'];
+
+/**
+ * Runs the launch with the given environment and resolves with its exit code. A SIGTERM or SIGHUP to omc goes to the command too,
+ * so stopping omc stops the command; the listeners are removed once the command has exited.
+ */
+export function runCommand(launch: CommandLaunch, env: NodeJS.ProcessEnv): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit', windowsHide: true });
-    child.on('error', reject);
-    child.on('exit', (code, signal) => resolve(code ?? (signal ? 128 : 1)));
+    const child = spawn(launch.command, launch.args, {
+      env,
+      stdio: 'inherit',
+      windowsHide: true,
+      ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+    const forward = (signal: NodeJS.Signals): void => {
+      child.kill(signal);
+    };
+    const release = (): void => {
+      for (const signal of FORWARDED_SIGNALS) process.off(signal, forward);
+    };
+    for (const signal of FORWARDED_SIGNALS) process.on(signal, forward);
+    child.on('error', (error) => {
+      release();
+      reject(error);
+    });
+    child.on('exit', (code, signal) => {
+      release();
+      resolve(code ?? (signal ? 128 : 1));
+    });
   });
 }
 
 /**
- * The stored secrets, then the pending requests of the agent. A request's reason is the agent's text: its control characters print
+ * The stored secrets, then the pending requests of the agent. A request's reason is the agent's text: its control and format characters print
  * as `?`, so the terminal takes no escape sequence from it.
  */
 function formatList(rows: store.SecretMetadata[], requests: store.SecretRequest[]): string {
   const lines = rows.map((row) => `${row.name}  ${row.kind}  ${row.allowedHosts.join(',') || '-'}  ${row.updatedAt}`);
   for (const request of requests) {
-    const reason = request.reason.replace(/\p{Cc}/gu, '?');
+    const reason = request.reason.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
     lines.push(`pending  ${request.name}  ${request.allowedHosts.join(',') || '-'}  ${request.requestedAt}  ${reason}`);
   }
   return lines.length === 0 ? 'no secrets stored' : lines.join('\n');
@@ -117,12 +172,14 @@ export function secretCommand(): Command {
       assertSecretsEnabled();
       const names = (options.names ?? '').split(',').map((name) => name.trim()).filter(Boolean);
       if (names.length === 0) throw new Error('omc secret proxy needs --names with the protected secrets the command uses');
-      if (commandArgs.length === 0) throw new Error('omc secret proxy needs a command after --');
+      // The launch is checked before the proxy starts, so a bad command name fails here and not after the proxy is listening.
+      const { resolveCliBinaryPath } = await import('../../team/model-contract.js');
+      const launch = commandLaunch(commandArgs, process.platform, resolveCliBinaryPath);
       // The proxy loads only here: the other commands do not start TLS and HTTP clients.
       const { startEgressProxy } = await import('../../../scripts/lib/secret-egress-proxy.mjs');
       const session = await startEgressProxy({ dir: store.secretsDir(), names });
       try {
-        process.exitCode = await runCommand(commandArgs, { ...process.env, ...session.env });
+        process.exitCode = await runCommand(launch, { ...process.env, ...session.env });
       } finally {
         await session.close();
       }

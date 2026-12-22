@@ -3,7 +3,7 @@
  * checks of the contract, the sort order, and the opt-in registration (OMC_ENABLE_TOOLS=review).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildOptInTools } from '../opt-in-tools.js';
@@ -126,6 +126,34 @@ describe('report_findings', () => {
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toContain('summary');
     expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
+  });
+
+  it('refuses a C1 control character in summary and writes no file', async () => {
+    const reply = await call({ findings: [{ ...lib, summary: 'x\u009b2J' }] });
+
+    expect(reply.isError).toBe(true);
+    expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
+  });
+
+  it('keeps the report path that save-artifact attached when the findings are saved again', async () => {
+    await call({ findings: [lib] });
+    const file = join(reviewsDir, 'sess-1.json');
+    writeFileSync(file, JSON.stringify({ ...saved(), reportPath: '/repo/report.md' }));
+
+    const reply = await call({ findings: [high] });
+
+    expect(reply.isError).toBeUndefined();
+    expect(JSON.parse(readFileSync(file, 'utf8')).reportPath).toBe('/repo/report.md');
+  });
+
+  it('refuses to save over a damaged review file and leaves it unchanged', async () => {
+    mkdirSync(reviewsDir, { recursive: true });
+    writeFileSync(join(reviewsDir, 'sess-1.json'), '{"broken"');
+
+    const reply = await call({ findings: [lib] });
+
+    expect(reply.isError).toBe(true);
+    expect(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')).toBe('{"broken"');
   });
 
   it('refuses a CRITICAL or HIGH finding without confidence', async () => {
