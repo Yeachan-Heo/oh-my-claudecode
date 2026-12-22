@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -152,7 +152,11 @@ describe("LINE webhook", () => {
     let port = 0;
     running = runLineInbound({
       settings: { ...lineSettings(env), accessToken: TOKEN, channelSecret: SECRET, slowResponseMs: 60000, allowedGroups: ["C1"] },
-      onMessage: (message) => received.push(message),
+      // The daemon accepts the message into a route of session s1, which is the session of the answer below.
+      onMessage: (message) => {
+        received.push(message);
+        return { accepted: true, sessionId: "s1" };
+      },
       signal: controller.signal,
       log: () => {},
       senderAllowed: (senderId) => senderId === OWNER,
@@ -328,6 +332,38 @@ describe("LINE webhook", () => {
     expect(line.calls.some((call) => textOf(call) === "the answer")).toBe(false);
     expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.g6.state).toBe("READY");
   });
+
+  it("does not hand the answer of one session to a message routed to another, and answers the waiting session", async () => {
+    const { line, stateFile, post } = await start({ onMessage: () => ({ accepted: true, sessionId: "sA" }) });
+    await post([userMessage("mA", "rtA", "for session A")]);
+    await until(() => existsSync(stateFile) && JSON.parse(readFileSync(stateFile, "utf-8")).entries.mA !== undefined);
+    // Session B finishes first. It has no waiting message, so its notice goes home and leaves the entry of A alone.
+    await sendLine({ ...answer, sessionId: "sB", message: "B is done" }, env, line.fetchImpl, stateFile);
+    expect(line.calls).toHaveLength(1);
+    expect(line.calls[0].body.to).toBe("Uhome");
+    expect(textOf(line.calls[0])).toBe("B is done");
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.mA.state).toBe("PENDING");
+    // Session A finishes: its answer goes to the waiting message, through its reply token.
+    await sendLine({ ...answer, sessionId: "sA", message: "A is done" }, env, line.fetchImpl, stateFile);
+    await until(() => line.calls.some((call) => textOf(call) === "A is done"));
+    expect(line.calls.find((call) => textOf(call) === "A is done")?.body.replyToken).toBe("rtA");
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.mA.state).toBe("DELIVERED");
+  });
+
+  it("leaves no waiting entry for a message no route takes, so the next session notice goes home", async () => {
+    const seen: string[] = [];
+    const { line, stateFile, post } = await start({
+      onMessage: (message) => {
+        seen.push(message.messageId);
+        return { accepted: false };
+      },
+    });
+    await post([userMessage("mN", "rtN", "no route")]);
+    await until(() => seen.length === 1);
+    expect(existsSync(stateFile)).toBe(false);
+    await sendLine(answer, env, line.fetchImpl, stateFile);
+    expect(line.calls.map((call) => call.body.to)).toEqual(["Uhome"]);
+  });
 });
 
 describe("sendLine", () => {
@@ -371,7 +407,7 @@ describe("sendLine", () => {
     const line = fakeLine();
     const file = join(dir, "e.json");
     const t0 = 1_000_000;
-    writeFileSync(file, JSON.stringify({ entries: { m5: { to: OWNER, createdAt: t0, state: "PENDING", buttonShown: false } } }));
+    writeFileSync(file, JSON.stringify({ entries: { m5: { to: OWNER, sessionId: "s1", createdAt: t0, state: "PENDING", buttonShown: false } } }));
     await sendLine(answer, env, line.fetchImpl, file, () => t0 + 60_000);
     expect(line.calls).toHaveLength(1);
     expect(line.calls[0].path).toBe("/v2/bot/message/push");
@@ -383,7 +419,7 @@ describe("sendLine", () => {
     const line = fakeLine();
     const file = join(dir, "e.json");
     const t0 = 1_000_000;
-    writeFileSync(file, JSON.stringify({ entries: { m6: { to: OWNER, createdAt: t0, state: "PENDING", buttonShown: false } } }));
+    writeFileSync(file, JSON.stringify({ entries: { m6: { to: OWNER, sessionId: "s1", createdAt: t0, state: "PENDING", buttonShown: false } } }));
     const statesDuringPush: string[] = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
       if (String(url).endsWith("/push")) statesDuringPush.push(JSON.parse(readFileSync(file, "utf-8")).entries.m6.state);
@@ -398,7 +434,7 @@ describe("sendLine", () => {
     const line = fakeLine();
     const file = join(dir, "e.json");
     const t0 = 1_000_000;
-    writeFileSync(file, JSON.stringify({ entries: { m10: { to: OWNER, createdAt: t0, updatedAt: t0, state: "PENDING", buttonShown } } }));
+    writeFileSync(file, JSON.stringify({ entries: { m10: { to: OWNER, sessionId: "s1", createdAt: t0, updatedAt: t0, state: "PENDING", buttonShown } } }));
     const result = await sendLine(answer, env, line.fetchImpl, file, () => t0 + 2 * 60 * 60 * 1000);
     expect(result).toEqual({ platform: "line", success: true });
     expect(line.calls).toHaveLength(1);
@@ -444,7 +480,10 @@ describe("lineAdapter.startInbound", () => {
     const received: InboundMessage[] = [];
     const controller = new AbortController();
     const running = lineAdapter.startInbound!(
-      (message) => received.push(message),
+      (message) => {
+        received.push(message);
+        return { accepted: true, sessionId: "s1" };
+      },
       controller.signal,
       (message) => logs.push(message),
     );

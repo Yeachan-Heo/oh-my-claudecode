@@ -55,6 +55,7 @@ import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js"
 import {
   lookupByMessageId,
   lookupBySessionId,
+  loadAllMappings,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
@@ -66,6 +67,7 @@ import {
   InboundBatcher,
   resolveRoute,
   type InboundMessage,
+  type RouteMatch,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
 import {
@@ -77,7 +79,7 @@ import {
   senderAllowed,
   type AdapterMessageOutcome,
 } from "./platforms/inbound.js";
-import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { isAdapterActivated, platformAdapter, platformAdapters, type InboundDisposition } from "./platforms/registry.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
@@ -611,6 +613,14 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
   return true;
 }
 
+/**
+ * The session a routed message goes to: the session of a session route, or for a pane route the session of the pane's
+ * latest registry entry. Undefined when the registry names none.
+ */
+function routeSession(match: RouteMatch): string | undefined {
+  return match.route.target.session ?? loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === match.paneId)?.sessionId;
+}
+
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
@@ -629,15 +639,17 @@ export function startAdapterInbound(
     config: ReplyListenerDaemonConfig,
     state: ReplyListenerState,
     rateLimiter: RateLimiter,
-  ) => Promise<void> = handleAdapterMessage,
+  ) => Promise<InboundDisposition> = handleAdapterMessage,
 ): void {
   for (const adapter of platformAdapters()) {
     if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
     adapter
       .startInbound(
         (message) => {
-          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+          // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
+          return handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+            return { accepted: false };
           });
         },
         signal,
@@ -657,7 +669,7 @@ async function handleAdapterMessage(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
-): Promise<void> {
+): Promise<InboundDisposition> {
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
@@ -667,9 +679,10 @@ async function handleAdapterMessage(
   });
   // Remembered only when its action did not fail, so a redelivered message whose injection failed is tried again.
   let outcome: AdapterMessageOutcome = "handled";
+  let disposition: InboundDisposition = { accepted: false };
   switch (decision.action) {
     case "drop":
-      if (decision.reason === "duplicate") return;
+      if (decision.reason === "duplicate") return { accepted: false };
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
       if (decision.reason === "sender-not-allowed") {
         const adapter = platformAdapter(message.platform);
@@ -684,7 +697,13 @@ async function handleAdapterMessage(
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
     case "route":
-      if (!routeInbound(message, config)) {
+      if (routeInbound(message, config)) {
+        const sessionId = routeSession(decision.match);
+        if (sessionId === undefined) {
+          log(`WARN: ${message.platform} route ${decision.match.key} names no session in the registry; its answers are not bound to one`);
+        }
+        disposition = { accepted: true, sessionId };
+      } else {
         log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
         outcome = "failed";
       }
@@ -692,6 +711,7 @@ async function handleAdapterMessage(
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
+        disposition = { accepted: true, sessionId: mapping.sessionId };
         if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
           log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
         }
@@ -704,8 +724,10 @@ async function handleAdapterMessage(
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
-      if (success) state.messagesInjected++;
-      else {
+      if (success) {
+        state.messagesInjected++;
+        disposition = { accepted: true, sessionId: mapping.sessionId };
+      } else {
         state.errors++;
         outcome = "failed";
       }
@@ -714,6 +736,7 @@ async function handleAdapterMessage(
     }
   }
   recordAdapterMessage(adapterDeduper, message, outcome);
+  return disposition;
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {

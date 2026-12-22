@@ -419,7 +419,7 @@ describe("chat adapters that take input start with the daemon", () => {
     registerPlatform({ id: "test-inbound", send: unusedSend, startInbound });
     registerPlatform({ id: "test-idle", send: unusedSend, startInbound: idleStartInbound });
     process.env.OMC_TEST_INBOUND = "1";
-    const handle = vi.fn(async (_message: InboundMessage, _config: unknown, _state: unknown, _limiter: unknown) => {});
+    const handle = vi.fn(async (_message: InboundMessage, _config: unknown, _state: unknown, _limiter: unknown) => ({ accepted: false }));
     const abort = new AbortController();
 
     startAdapterInbound({} as ReplyListenerDaemonConfig, {} as ReplyListenerState, new RateLimiter(10), abort.signal, vi.fn(), handle);
