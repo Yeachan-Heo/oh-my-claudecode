@@ -1181,7 +1181,7 @@ describe('PR fleet sweep', () => {
       const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 20 };
       // The busy entry is skipped and reported; the sweep goes on and restores the other pending entry.
       expect(sweepFleetPrs(ctx, 'o/r')).toEqual([
-        { pr: 81, action: 'skipped', reason: 'another omc fleet process is changing o/r#81; retry' },
+        { pr: 81, action: 'skipped', reason: 'another omc fleet process is changing github.com/o/r#81; retry' },
       ]);
     } finally {
       releaseFileLockSync(held!);

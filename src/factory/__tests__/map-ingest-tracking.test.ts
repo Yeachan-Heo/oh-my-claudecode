@@ -334,7 +334,7 @@ describe('defaultGhRunner tracking', () => {
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
-      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100, prLockTimeoutMs: 100,
     };
     recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
     const digest = createHash('sha256').update('github.com/o/r#12').digest('hex').slice(0, 24);
@@ -385,7 +385,7 @@ describe('defaultGhRunner tracking', () => {
       delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
 
       const blockedCalls: string[][] = [];
-      expect(() => rearmFleetPr({ ...baseCtx, gh: makeRunner(blockedCalls), stateLockTimeoutMs: 100 }, 'o/r', 12)).toThrow(/Failed to acquire file lock/);
+      expect(() => rearmFleetPr({ ...baseCtx, gh: makeRunner(blockedCalls), stateLockTimeoutMs: 100 }, 'o/r', 12)).toThrow(/another omc fleet process is changing github\.com\/o\/r#12/);
       expect(blockedCalls).toEqual([]);
       expect(isProcessAlive(childPid)).toBe(true);
 
@@ -446,7 +446,7 @@ describe('defaultGhRunner tracking', () => {
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
-      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100, prLockTimeoutMs: 100,
     };
     for (let round = 1; round <= 7; round++) {
       recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
@@ -492,7 +492,7 @@ describe('defaultGhRunner tracking', () => {
       delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
 
       const blockedCalls: string[][] = [];
-      expect(() => rearmFleetPr({ ...baseCtx, gh: makeRunner(blockedCalls), stateLockTimeoutMs: 100 }, 'o/r', 12)).toThrow(/Failed to acquire file lock/);
+      expect(() => rearmFleetPr({ ...baseCtx, gh: makeRunner(blockedCalls), stateLockTimeoutMs: 100 }, 'o/r', 12)).toThrow(/another omc fleet process is changing github\.com\/o\/r#12/);
       expect(blockedCalls).toEqual([]);
       expect(isProcessAlive(childPid)).toBe(true);
 
