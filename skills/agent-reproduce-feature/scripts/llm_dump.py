@@ -13,6 +13,7 @@ decoded when they look textual. Keep raw outputs local unless manually redacted.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -45,8 +46,9 @@ SENSITIVE_KEY_RE = re.compile(
     r"(?i)(api[-_]?key|authorization|cookie|password|secret|token|credential|"
     r"access[-_]?token|refresh[-_]?token|client[-_]?secret|session)"
 )
-# Query names that carry a credential in the URL: Gemini sends its API key as ?key=, and signed URLs use sig.
-SENSITIVE_QUERY_NAMES = frozenset({"key", "sig", "signature"})
+# Query and form names that carry a credential whatever the value: Gemini sends its API key as ?key=, signed URLs use sig,
+# and OAuth token and assertion calls send code, code_verifier or an assertion.
+SENSITIVE_QUERY_NAMES = frozenset({"key", "sig", "signature", "code", "code_verifier", "assertion", "client_assertion"})
 # Keys whose value is a map of named schemas (tool parameters, shared $defs), not a credential name.
 SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
 # JSON body keys, matched on the normalised name (lowercase, without _, - or . ). A key is sensitive when it names a
@@ -70,7 +72,7 @@ TOKEN_PATTERNS = (
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_[REDACTED]"),
     (
         re.compile(
-            r"-----BEGIN\s+[\w\s]+PRIVATE\s+KEY-----.*?-----END\s+[\w\s]+PRIVATE\s+KEY-----",
+            r"-----BEGIN\s+(?:\w+\s+)*PRIVATE\s+KEY-----.*?-----END\s+(?:\w+\s+)*PRIVATE\s+KEY-----",
             re.DOTALL,
         ),
         "-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----",
@@ -123,10 +125,11 @@ def _redact_pairs(text: str) -> str:
 
 
 def _redact_form(text: str) -> str:
-    # Form names are matched by substring, like headers: refresh_token and client_secret both match.
+    # Form names follow the URL rules: a credential name is replaced whatever its value, and any other value passes
+    # through the text rules. refresh_token and client_secret match by substring, like headers.
     pairs = parse_qsl(text, keep_blank_values=True)
     return urlencode(
-        [(key, "[REDACTED]" if SENSITIVE_KEY_RE.search(key) else value) for key, value in pairs]
+        [(key, "[REDACTED]" if _is_sensitive_query(key) else _redact_text(value)) for key, value in pairs]
     )
 
 
@@ -158,13 +161,17 @@ def _redact_json(value: Any, key: str | None = None) -> Any:
     return value
 
 
+def _is_sensitive_query(name: str) -> bool:
+    return name.lower() in SENSITIVE_QUERY_NAMES or SENSITIVE_KEY_RE.search(name) is not None
+
+
 def _redact_url(url: str) -> str:
     # The path and every query value pass through the text rules, so a credential-shaped value is caught under any name.
     # A credential-named query, and the names in SENSITIVE_QUERY_NAMES, are replaced whatever the value.
     parsed = urlparse(url)
     query = []
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key.lower() in SENSITIVE_QUERY_NAMES or SENSITIVE_KEY_RE.search(key):
+        if _is_sensitive_query(key):
             query.append((key, "[REDACTED]"))
         else:
             query.append((key, _redact_text(value)))
@@ -197,12 +204,17 @@ def _decode(content: bytes | None) -> dict[str, Any]:
             redacted_text = _redact_form(text)
         else:
             redacted_text = _redact_text(_redact_pairs(text))
-    return {
+    record: dict[str, Any] = {
         "kind": "text",
         "text": redacted_text,
         "json": parsed,
         "truncated": truncated,
     }
+    if truncated:
+        # The text stops at MAX_BODY. The digest and length of the whole body let normalize_trace see a change past the cut.
+        record["sha256"] = hashlib.sha256(content).hexdigest()
+        record["length"] = len(content)
+    return record
 
 
 def _write_record(record: dict[str, Any]) -> None:
@@ -232,9 +244,7 @@ def _interesting(flow: http.HTTPFlow) -> bool:
     )
 
 
-def response(flow: http.HTTPFlow) -> None:
-    if not _interesting(flow):
-        return
+def _record(flow: http.HTTPFlow) -> dict[str, Any]:
     record = {
         "ts": time.time(),
         "request": {
@@ -251,4 +261,20 @@ def response(flow: http.HTTPFlow) -> None:
             "headers": _headers(flow.response.headers),
             "body": _decode(flow.response.content),
         }
+    return record
+
+
+def response(flow: http.HTTPFlow) -> None:
+    if not _interesting(flow):
+        return
+    _write_record(_record(flow))
+
+
+def error(flow: http.HTTPFlow) -> None:
+    # A flow that failed before its response completed (connection error, client abort, CLI closed mid-stream). The request
+    # is kept with response null and the error text, so the trace still shows what was sent.
+    if not _interesting(flow):
+        return
+    record = _record(flow)
+    record["error"] = flow.error.msg if flow.error is not None else None
     _write_record(record)
