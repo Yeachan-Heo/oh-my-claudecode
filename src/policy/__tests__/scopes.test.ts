@@ -69,6 +69,22 @@ describe('policy file, scope validation', () => {
     expect(parsed.policy).not.toBeNull();
   });
 
+  it('rejects a scope that turns off a flag the global policy requires, at the scope flag', () => {
+    const parsed = parsePolicy(
+      JSON.stringify({
+        sandbox: { requireEnabled: true },
+        scopes: { readers: { roles: ['critic'], sandbox: { requireEnabled: false } } },
+      }),
+    );
+    expect(parsed.policy).toBeNull();
+    expect(parsed.findings).toEqual([
+      expect.objectContaining({
+        checkId: 'policy/policy-jsonc-invalid',
+        ocPath: 'policy.jsonc:scopes.readers.sandbox.requireEnabled',
+      }),
+    ]);
+  });
+
   it('accepts a role scope that narrows the profile list to read under guarded, since read is stricter', () => {
     const parsed = parsePolicy(
       JSON.stringify({
@@ -136,6 +152,14 @@ describe('effective policy of a selector', () => {
         first: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['guarded', 'read'] } } },
         second: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read', 'bypass'] } } },
       },
+    };
+    expect(effectiveDocument(policy, { role: 'critic' }).team?.workers?.allowPermissionProfiles).toEqual(['read']);
+  });
+
+  it('keeps read when the global profile list allows guarded and the role scope narrows it to read', () => {
+    const policy: PolicyDocument = {
+      team: { workers: { allowPermissionProfiles: ['guarded'] } },
+      scopes: { readers: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read'] } } } },
     };
     expect(effectiveDocument(policy, { role: 'critic' }).team?.workers?.allowPermissionProfiles).toEqual(['read']);
   });
