@@ -329,7 +329,9 @@ export function loadContentRule(
     return { skip: 'unreadable' };
   }
   const { metadata, body } = parseRuleFrontmatter(raw);
-  if (metadata.condition === undefined && metadata.when === undefined) return null;
+  // A when map that does not parse leaves no when value, but its invalid field still makes the file a content rule that is skipped.
+  const whenInvalid = metadata.invalidFields?.includes('when') ?? false;
+  if (metadata.condition === undefined && metadata.when === undefined && !whenInvalid) return null;
   if (file.hostLoaded) return { skip: 'host-loaded-dir' };
   if (metadata.invalidFields?.length) return { skip: 'invalid-field' };
   // A judge answers the call after the deny check has to be final: a deny rule must not wait on a model.
