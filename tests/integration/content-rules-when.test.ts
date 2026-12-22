@@ -296,6 +296,19 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_STATE_DIR: undefined })).not.toContain('The active goal is the parser.');
   });
 
+  it('sends the intent of the last user message to a judge rule whose when has no intent key', async () => {
+    writeRule('.omc/rules/intent-judge.md', [
+      'on: tool-output',
+      'classifier.risky: { type: noul, question: "Is this risky?" }',
+      'when: { "noul.risky": ">=0.7" }',
+    ].join('\n'), 'Judge rule with intent.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('judge-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint }, { transcript_path: transcript });
+    expect(context).toContain('Judge rule with intent.');
+    expect(judgeRequests.join('\n')).toContain('Please fix the login bug');
+  }, 60000);
+
   it('logs an invalid when value as invalid-when and never fires the rule', async () => {
     writeRule('.omc/rules/bad-when.md', ['on: tool-output', 'when: { lines: "many" }'].join('\n'), 'Never shown.');
     expect(await postAdditionalContext('make', ERROR_OUTPUT)).not.toContain('Never shown.');
