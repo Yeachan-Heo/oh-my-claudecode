@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { collectThreadEvents, checkSlackSource, SlackError, SlackSource, windowStartOf, type SlackFetch, type SlackProgress, type SlackResponse } from '../sources/slack.js';
 import { readSlackProgress, runSlackAdd, slackNotice, writeSlackProgress } from '../sources/slack-add.js';
-import { ChatObserver } from '../observer.js';
+import { ChatObserver, runSource } from '../observer.js';
 import { DEFAULT_WINDOW_OPTIONS, type ChatWindow } from '../windows.js';
 import type { ChatEvent } from '../types.js';
 
@@ -67,6 +67,97 @@ const publicChannel = (id: string, name: string, extra: Record<string, unknown> 
 });
 
 const authOk = { ok: true, user: 'omc-bot', team_id: 'T1', is_enterprise_install: false };
+
+async function until(condition: () => boolean, ms = 2000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the condition');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+describe('a live Slack source after its history read', () => {
+  it('hands a quiet window over on the wall clock while the source stays silent', async () => {
+    // The message is a minute old: once the history is read, the wall clock sees the chat quiet.
+    const messageTs = String((Date.now() - 60_000) / 1000);
+    const handled: ChatWindow[] = [];
+    let served = false;
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        // The first read has the message; every later poll is silent.
+        const messages = served ? [] : [{ ts: messageTs, user: 'U1', text: 'We ship on Friday' }];
+        served = true;
+        return { body: { ok: true, has_more: false, messages } };
+      },
+    });
+    const observer = new ChatObserver({
+      sourceId: 'slack',
+      windows: { ...DEFAULT_WINDOW_OPTIONS, quietMs: 10_000 },
+      includeDirect: false,
+      onlyChats: [],
+      handle: async window => {
+        handled.push(window);
+      },
+      log: () => {},
+    });
+    const source = new SlackSource({
+      token: BOT_TOKEN,
+      channels: [{ id: 'C1', name: 'general' }],
+      windowStart: 0,
+      pollMs: 5,
+      progress: {},
+      saveProgress: () => {},
+      fetch,
+      log: () => {},
+    });
+    const run = runSource(source, observer, { replay: true, tickMs: 5 });
+    // Checked before stop(): the window must be handed over while the source is still running.
+    await until(() => handled.length > 0);
+    expect(handled[0].chatId).toBe('C1');
+    expect(handled[0].lines).toHaveLength(1);
+    await source.stop();
+    await run;
+  });
+
+  it('keeps the progress below a message whose window was never stored', async () => {
+    const saved: SlackProgress[] = [];
+    const events: ChatEvent[] = [];
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': { body: { ok: true, has_more: false, messages: [{ ts: '1000.000000', user: 'U1', text: 'first' }, { ts: '2000.000000', user: 'U1', text: 'second' }] } },
+    });
+    const source = new SlackSource({
+      token: BOT_TOKEN,
+      channels: [{ id: 'C1', name: 'general' }],
+      windowStart: 0,
+      pollMs: 5,
+      progress: {},
+      saveProgress: progress => saved.push(progress),
+      fetch,
+      log: () => {},
+    });
+    const run = source.start(event => events.push(event));
+    await until(() => events.length >= 2);
+    await source.stop();
+    await run;
+    const window = (line: ChatEvent): ChatWindow => ({
+      key: JSON.stringify(['C1', null]),
+      chatId: 'C1',
+      chatName: 'general',
+      direct: false,
+      conversation: 1,
+      openedAt: line.ts,
+      lines: [{ id: line.id, ts: line.ts, author: line.author, kind: 'message', text: line.text }],
+    });
+    const [first, second] = events;
+    // The later window is stored first; the earlier one (its write failed) is still unstored.
+    source.markStored(window(second));
+    expect(saved[saved.length - 1].C1.top).toBe(first.ts - 1);
+    source.markStored(window(first));
+    expect(saved[saved.length - 1].C1.top).toBe(second.ts);
+  });
+});
 
 describe('Slack token and channel checks', () => {
   it('accepts a bot token with read scopes and public channels the app is in', async () => {

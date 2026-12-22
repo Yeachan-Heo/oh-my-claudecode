@@ -38,7 +38,8 @@ function windowOf(lines: ChatEvent[]): ChatWindow {
 }
 
 function observerWith(handle: (window: ChatWindow) => Promise<void>, log: (message: string) => void = () => {}, includeDirect = false, onlyChats: string[] = []) {
-  return new ChatObserver({ sourceId: 'imessage', windows: DEFAULT_WINDOW_OPTIONS, includeDirect, onlyChats, handle, log });
+  // A failed write waits before its next try; the tests do not wait for the real delay.
+  return new ChatObserver({ sourceId: 'imessage', windows: DEFAULT_WINDOW_OPTIONS, includeDirect, onlyChats, handle, log, retryBaseMs: 1 });
 }
 
 describe('replay of the two-chat fixture', () => {
