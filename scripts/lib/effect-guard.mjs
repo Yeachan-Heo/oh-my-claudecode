@@ -6,6 +6,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -54,12 +55,22 @@ function shellTokens(command) {
     .map((token) => token.replace(/\/\*+$/, '').replace(/\/+$/, ''));
 }
 
-/** The separators between the commands of one shell line: `cd x && rm -rf .omc`, `cd x; rm -rf .omc`, a pipe or a new line. */
-const COMMAND_SPLIT = /&&|\|\||[;&|\n]/;
 const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
-const REMOVAL_COMMAND = /\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|remove-item|ri|rmtree|rmSync|rmdirSync|unlinkSync|renameSync)\b/i;
-/** A word of a command line: a double-quoted, single-quoted or bare word, with the quotes left out. */
-const WORD = /"([^"]*)"|'([^']*)'|([^\s"']+)/g;
+/** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
+const REMOVAL_VERBS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'move', 'ren', 'rename', 'del', 'erase', 'rd', 'remove-item', 'move-item', 'ri', 'rmtree', 'rmsync', 'rmdirsync', 'unlinksync', 'renamesync']);
+/** The commands that write a file. A redirection with `>` writes too. */
+const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item']);
+/** Reserved words and prefixes that may stand before the command word without being it. */
+const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
+/** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
+const OPTION_PREFIXES = new Set(['command', 'builtin', 'time']);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
+/** Text that names an `.omc` directory or the effect journal directory. */
+const STATE_TEXT = /\.omc|state[\\/]effects/i;
+const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
+/** Bounds the shell texts read from substitutions and `sh -c` scripts of one call. */
+const MAX_SHELL_TEXTS = 64;
 /** The variables the guard reads: $HOME, $PWD and their braced forms. Any other `$` is an expansion it cannot read. */
 const READABLE_VARIABLE = /\$\{(HOME|PWD)\}|\$(HOME|PWD)(?!\w)/g;
 
@@ -75,57 +86,154 @@ function readWord(word, dir) {
   return /[$`]|^~/.test(expanded) ? undefined : expanded;
 }
 
-/** Whether a piece of a command line holds an expansion the guard cannot read. */
-function hasUnreadable(text) {
-  return /[$`]/.test(text.replace(READABLE_VARIABLE, '')) || /(?:^|[\s"'=])~[^\s/\\"']/.test(text);
+/** The value of a word of a shell text: quotes removed, expansions as written; the written text when the word does not decode. */
+function wordOf(word, src) {
+  return decodedWordValue(word, src) ?? src.slice(word.start, word.end);
 }
 
-/** The words of one command of a shell line, without quotes; a leading `(` or `{` and a trailing `)` or `}` are dropped. */
-function segmentWords(segment) {
-  return [...segment.matchAll(WORD)].map((match) => (match[1] ?? match[2] ?? match[3]).replace(/^[({]+|[)}]+$/g, '')).filter(Boolean);
+/** A simple command: its words without the reserved words, assignments and option words before the command word, and its redirections. */
+function commandAt(words, targets) {
+  let k = 0;
+  while (k < words.length) {
+    const word = words[k];
+    const option = k > 0 && OPTION_PREFIXES.has(words[k - 1]) && word.startsWith('-');
+    if (!PREFIX_WORDS.has(word) && !ASSIGNMENT.test(word) && !option) break;
+    k += 1;
+  }
+  const rest = words.slice(k);
+  return {
+    verb: (rest[0] ?? '').toLowerCase(),
+    args: rest.slice(1),
+    values: [...rest, ...targets.map((target) => target.value)],
+    targets,
+  };
+}
+
+/** The simple commands of one shell text, in source order. A here-document body is not in the tokens, so it is not a command. */
+function simpleCommands(src, tokens) {
+  const commands = [];
+  let words = [];
+  let targets = [];
+  const flush = () => {
+    if (words.length > 0 || targets.length > 0) commands.push(commandAt(words.map((word) => wordOf(word, src)), targets));
+    words = [];
+    targets = [];
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'word') {
+      words.push(token);
+    } else if (token.type === 'redir') {
+      if (HEREDOC_OPERATORS.has(token.value)) continue;
+      const target = tokens[i + 1];
+      if (target?.type === 'word') {
+        targets.push({ op: token.value, value: wordOf(target, src) });
+        i += 1;
+      }
+    } else if (token.type === 'op') {
+      flush();
+    }
+  }
+  flush();
+  return commands;
 }
 
 /**
- * The directories a shell line runs in, in order: the base directory, then the directory of each cd, pushd, Set-Location and git -C
- * target, resolved against the directory that is current at that point. `unknown` is set when such a target, or a removal, names a value
- * the guard cannot read: it cannot tell which directory the line reaches.
+ * The simple commands a shell text runs, in source order: those of the text, then those of each command substitution, process
+ * substitution, backquote and `sh -c` or `eval` script in it. A here-document body is data, not a command.
+ */
+function commandsOf(command) {
+  const commands = [];
+  const texts = [command];
+  for (let i = 0; i < texts.length && i < MAX_SHELL_TEXTS; i += 1) {
+    const src = texts[i];
+    const { tokens } = tokenizeBash(src);
+    // A substitution nested in another one is read with its parent, so only the outermost ones are read here.
+    walkBashParts(tokens, (part, ancestors) => {
+      if (ancestors.some((ancestor) => ancestor.kind === 'cmdsub' || ancestor.kind === 'procsub' || ancestor.kind === 'backtick')) return;
+      if (part.kind === 'cmdsub' || part.kind === 'procsub') texts.push(src.slice(part.start + 2, part.closed ? part.end - 1 : part.end));
+      else if (part.kind === 'backtick') texts.push(part.text);
+    });
+    for (const c of simpleCommands(src, tokens)) {
+      commands.push(c);
+      if (!SHELL_WRAPPERS.has(c.verb)) continue;
+      const at = c.args.indexOf('-c');
+      const script = c.verb === 'eval' ? c.args.join(' ') : at >= 0 ? c.args[at + 1] : undefined;
+      if (script !== undefined) texts.push(script);
+    }
+  }
+  return commands;
+}
+
+/** Whether a command writes a file: a write verb, or a redirection that writes (`>`, `>>`, `>|`, `&>`). */
+function isWrite(c) {
+  return WRITE_VERBS.has(c.verb) || c.targets.some((target) => target.op.includes('>'));
+}
+
+/** The subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`. */
+function gitSubcommand(c) {
+  for (let i = 0; i < c.args.length; i++) {
+    if (c.args[i] === '-C' || c.args[i] === '-c') i += 1;
+    else if (!c.args[i].startsWith('-')) return c.args[i];
+  }
+  return undefined;
+}
+
+/**
+ * The directories a shell text runs in, in order: the base directory, then the directory of each cd, pushd, Set-Location and git -C
+ * target, resolved against the directory that is current at that point. `unknown` is set when a removal, a move or a write to an `.omc`
+ * or journal path names a value the guard cannot read. A cd or git -C target it cannot read sets `unknown` only when the same text also
+ * removes, moves, cleans or writes under `.omc` or the journal: only then can the directory change reach effect state.
  * @returns {{ dirs: string[], unknown: boolean }}
  */
-function shellScope(command, baseDir) {
+function shellScope(command, commands, baseDir) {
   const start = resolve(baseDir);
   const dirs = [start];
   let cwd = start;
+  let cdUnreadable = false;
+  let textRemoves = false;
+  let textWrites = false;
   let unknown = false;
-  for (const segment of command.split(COMMAND_SPLIT)) {
-    const words = segmentWords(segment);
-    const verb = (words[0] ?? '').toLowerCase();
-    const dashC = words.indexOf('-C');
-    if (CD_VERBS.has(verb)) {
-      const arg = words.slice(1).find((word) => word === '-' || !word.startsWith('-')) ?? '~';
+  for (const c of commands) {
+    if (CD_VERBS.has(c.verb)) {
+      const arg = c.args.find((word) => word === '-' || !word.startsWith('-')) ?? '~';
       const next = arg === '-' ? undefined : readWord(arg, cwd);
       if (next === undefined) {
-        unknown = true;
+        cdUnreadable = true;
       } else {
         cwd = resolve(cwd, next);
         dirs.push(cwd);
       }
-    } else if (verb === 'git' && dashC > 0 && dashC + 1 < words.length) {
-      const next = readWord(words[dashC + 1], cwd);
-      if (next === undefined) unknown = true;
-      else dirs.push(resolve(cwd, next));
+    } else if (c.verb === 'git') {
+      const at = c.args.indexOf('-C');
+      if (at >= 0 && at + 1 < c.args.length) {
+        const next = readWord(c.args[at + 1], cwd);
+        if (next === undefined) cdUnreadable = true;
+        else dirs.push(resolve(cwd, next));
+      }
     }
-    if (REMOVAL_COMMAND.test(segment) && hasUnreadable(segment)) unknown = true;
+    const removes = REMOVAL_VERBS.has(c.verb);
+    const writes = isWrite(c);
+    textRemoves = textRemoves || removes || (c.verb === 'git' && gitSubcommand(c) === 'clean');
+    textWrites = textWrites || writes;
+    if (removes && c.values.some((value) => readWord(value, cwd) === undefined)) unknown = true;
+    if (writes && c.values.some((value) => readWord(value, cwd) === undefined && STATE_TEXT.test(value))) unknown = true;
   }
-  return { dirs, unknown };
+  const touchesState = textRemoves || (textWrites && STATE_TEXT.test(command));
+  return { dirs, unknown: unknown || (cdUnreadable && touchesState) };
 }
 
-/** The absolute paths a shell line names: each token resolved against every directory the line runs in, with $HOME, $PWD and ~ read. */
-function shellCandidates(command, dirs) {
+/** The absolute paths a shell text names: each word resolved against every directory the text runs in, with $HOME, $PWD and ~ read. */
+function shellCandidates(commands, dirs) {
   const paths = [];
-  for (const token of shellTokens(command)) {
-    for (const dir of dirs) {
-      const word = readWord(token, dir);
-      if (word !== undefined) paths.push(resolve(dir, word));
+  for (const c of commands) {
+    for (const value of c.values) {
+      const token = value.replace(/\/\*+$/, '').replace(/\/+$/, '');
+      if (token === '') continue;
+      for (const dir of dirs) {
+        const word = readWord(token, dir);
+        if (word !== undefined) paths.push(resolve(dir, word));
+      }
     }
   }
   return paths;
@@ -291,7 +399,8 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
  * The guard is on while effect state exists: the rules file or the journal of the state root, or of a `.omc` directory that the
  * call names. A shell call names the paths of its tokens resolved against baseDir and against each cd, pushd, Set-Location and git -C
  * target of the same command. While the guard is on it also refuses a removal of the `.omc` directory or of its state, a whole-tree
- * cleanup, and a removal or directory change through a value the guard cannot read. Without state it refuses none of these, so a
+ * cleanup, a removal, move or write through a value the guard cannot read, and a directory change through one on the same line as a
+ * removal, a move, a git clean or a write under `.omc`. Without state it refuses none of these, so a
  * removal of an unrelated .omc or its state passes. A name of the rules file and a write to the journal of the state root are refused
  * in every case: a first record or rules file must not be forged.
  * @param {string} toolName
@@ -303,8 +412,9 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
-  const scope = SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? shellScope(input.command, baseDir) : undefined;
-  const shellPaths = scope === undefined ? undefined : shellCandidates(input.command, scope.dirs);
+  const commands = SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? commandsOf(input.command) : undefined;
+  const scope = commands === undefined ? undefined : shellScope(input.command, commands, baseDir);
+  const shellPaths = scope === undefined ? undefined : shellCandidates(commands, scope.dirs);
   const paths = shellPaths ?? mutationTargets(toolName, input, baseDir).map((value) => resolvedTarget(value, baseDir));
   const stateRoots = stateRootsOf(omcRoot, paths);
   const enabled = stateRoots.some((root) => hasEffectState(root));
@@ -333,7 +443,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   if (scope?.unknown && enabled) {
     return {
       reason:
-        `[EFFECT GUARD] this ${toolName} call changes directory or removes files through a value the guard cannot read, ` +
+        `[EFFECT GUARD] this ${toolName} call removes, moves or writes files through a value the guard cannot read, ` +
         'while effect state exists. Run it with literal paths.',
     };
   }

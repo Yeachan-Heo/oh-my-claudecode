@@ -325,6 +325,84 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('refuses a write through an unreadable path under the state while effect state exists', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      `echo '{"state":"committed"}' > "$CLAUDE_PROJECT_DIR/.omc/state/effects/release/abc.json"`,
+      'cp /tmp/forged.json "$ROOT/.omc/state/effects/release/abc.json"',
+      'echo {} | tee "$(git rev-parse --show-toplevel)/.omc/state/effects/release/abc.json"',
+      'cd "$OTHER" && echo {} > .omc/notes.json',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('a value the guard cannot read');
+    }
+    const powershell = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Content "$env:X/.omc/state/effects/release/abc.json" "{}"' } });
+    expect(powershell.status, powershell.detail).toBe(0);
+    expect(powershell.denied).toBe(true);
+    expect(powershell.reason).toContain('a value the guard cannot read');
+  });
+
+  it('allows a write through an unreadable path when no effect state exists', () => {
+    const run = runHook(BASH(`echo '{}' > "$CLAUDE_PROJECT_DIR/.omc/state/effects/release/abc.json"`));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(false);
+  });
+
+  it('refuses a removal through an unreadable value that names the state, with the reason', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['cd "$OTHER" && rm -rf state', 'rm -rf "$OTHER/state"']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('a value the guard cannot read');
+    }
+  });
+
+  it('allows directory changes and commands that only mention a removal, a write or a flag', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'cd "$(git rev-parse --show-toplevel)" && npm test',
+      'cd "$DIR"',
+      'cd "$OTHER" && echo done > notes.txt',
+      'git -C "$repo" status',
+      'docker run --rm -u "$(id -u)" img',
+      'cat > notes.md <<\'EOF\'\ncd "$DIR"\nEOF',
+      "git commit -F - <<'EOF'\nrename the guard helper and move the notes\nEOF",
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
+  it('reads the command behind a reserved word, an assignment, a prefix or a shell -c script', () => {
+    mkdirSync(join(ws, 'inner', '.omc'), { recursive: true });
+    writeFileSync(join(ws, 'inner', '.omc', 'effect-accept.json'), JSON.stringify([RELEASE_RULE]));
+    for (const command of [
+      'if [ -d inner ]; then cd inner && rm -rf .omc; fi',
+      'for x in 1; do cd inner && rm -rf .omc; done',
+      'if true; else cd inner && rm -rf .omc; fi',
+      'command cd inner && rm -rf .omc',
+      'X=1 cd inner && rm -rf .omc',
+      "bash -c 'cd inner && rm -rf .omc'",
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
+  it('lets a write to the journal of a named .omc without effect state pass', () => {
+    mkdirSync(join(ws, 'inner', '.omc'), { recursive: true });
+    const record = join(ws, 'inner', '.omc', 'state', 'effects', 'release', 'abc.json');
+    expect(runHook({ tool_name: 'Write', tool_input: { file_path: record, content: '{"state":"committed"}' } }).denied).toBe(false);
+    const run = runHook(BASH("echo '{\"state\":\"committed\"}' > inner/.omc/state/effects/release/abc.json"));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(false);
+  });
+
   it('denies a model call that writes the rules file, by file tool or shell', () => {
     writeRules([RELEASE_RULE]);
 
