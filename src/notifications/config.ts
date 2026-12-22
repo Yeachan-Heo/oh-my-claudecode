@@ -727,8 +727,8 @@ export function getEnabledPlatforms(
   checkPlatform("feishu");
   checkPlatform("webhook");
 
-  // Chat adapters are enabled by their OMC_<ID> switch. notify() dispatches only for a configured, enabled event, so the
-  // switch alone sends nothing; an event that disables notifications turns the adapters off too.
+  // A chat adapter needs only its OMC_<ID>=1 switch to send: no platform block is read here. The top-level enabled gate
+  // above and an event with enabled: false still turn the adapters off.
   if (eventConfig?.enabled !== false) {
     for (const adapter of platformAdapters()) {
       if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
