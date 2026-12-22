@@ -57,8 +57,7 @@ const ROLES = ['coordinator', 'worker'];
 const BRIEF_MAX_BYTES = 400_000;
 const MODES = ['shadow', 'active', 'off'];
 
-// The user's own private paths (OMC_JEV_COMPACT_PRIVATE_PATHS, comma separated; a leading ~ also as the expanded home path), as the compaction module
-// treats them for its own text. A match is replaced with the marker; the pattern is linear (no run of slashes is entered in its middle). Without an
+// The user's own private paths (OMC_JEV_COMPACT_PRIVATE_PATHS, comma separated; a leading ~ also as the expanded home path), as the Jev points treat them. A match is replaced with the marker; the pattern is linear (no run of slashes is entered in its middle). Without an
 // entry there is no function.
 const PRIVATE_PATH_MARKER = "[private path]";
 function privatePathMask(env) {
