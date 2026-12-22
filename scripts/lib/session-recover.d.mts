@@ -31,6 +31,7 @@ export function appendJsonLine(path: string, row: unknown): void;
 export function recordProject(globalRoot: string, entry: { projectRoot: string; omcRoot: string; ts: string }): void;
 export function readRecoverRecord(omcRoot: string, sid: string): RecoverRecord | null;
 export function sessionDir(omcRoot: string, sid: string): string;
+export function psEnvironment(env?: Record<string, string | undefined>): Record<string, string | undefined>;
 export function processInfo(pid: number): ProcessInfo | null;
 export function isClaudeHost(args: string): boolean;
 export function hostProcess(startPid?: number, lookup?: ProcessLookup): { pid: number; start: string } | null;

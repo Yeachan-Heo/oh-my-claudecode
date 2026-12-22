@@ -26,13 +26,18 @@ A session is listed only when all three hold:
    not listed.
 2. Its mode state for that run is still `active: true`. A mode switched off by a direct write leaves no end edge, so
    this is read from the state file.
-3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another process
-   (a different start time).
+3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another program
+   (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive.
 
 A session without proof for the third point is not listed. A running session is never listed, however it was started
 (`claude`, `claude -r`, `claude --continue` or `claude --resume`). The host process is the first ancestor of the
 SessionStart hook whose command is `claude`, or `node` or `bun` running `claude-code/cli.js`. When none is found, nothing
-is recorded for the session and it is never listed. The check reads the process table with `ps` (Linux and macOS).
+is recorded for the session and it is never listed. The check reads the process table with `ps` (Linux and macOS), run with
+the C locale and the UTC zone, so the start time reads the same whatever the hook or the CLI was started with.
+
+The host process is recognized by its command line: `claude`; `node` or `bun` running `claude-code/cli.js`; the app binary
+`~/.claude/remote/ccd-cli/<version>`; and the native install `~/.local/share/claude/versions/<version>`. The remote server
+(`~/.claude/remote/srv/<hash>/server`), MCP servers and shells never match.
 
 ## Commands
 
@@ -95,7 +100,7 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 ## Limits
 
-- The host process is found by its command: a claude binary whose argv[0] is a versioned path is not found, so its
+- The host process is found by its command line, so a claude binary installed in another layout is not found, and its
   sessions are never listed. Nothing is listed on Windows, where `ps` is not used.
 - The permission mode is recorded only when the SessionStart input carries it. Whether the host sends it there is not
   verified on a live host.

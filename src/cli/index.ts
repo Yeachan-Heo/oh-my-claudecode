@@ -1299,11 +1299,11 @@ sessionCmd
  */
 const recoverCmd = program
   .command('recover')
-  .description('List and resume sessions that a restart interrupted');
+  .description('List and resume sessions with an active mode that a restart or a crash interrupted');
 
 recoverCmd
   .command('list')
-  .description('List sessions a restart interrupted')
+  .description('List sessions with an active mode that a restart or a crash interrupted')
   .option('--json', 'Output as JSON')
   .action(async (options) => {
     process.exitCode = await recoverListCommand({ json: options.json });

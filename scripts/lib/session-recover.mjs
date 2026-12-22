@@ -96,9 +96,22 @@ export function readRecoverRecord(omcRoot, sid) {
 /** How many ancestors of the hook are searched for the claude host process. */
 const HOST_SEARCH_DEPTH = 8;
 
+/** A start time that differs by at most this many seconds is the same process: `ps` rounds, and a clock step moves it. */
+const HOST_START_TOLERANCE_SECONDS = 5;
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 /**
- * The process with this pid: parent pid, start time as `ps` prints it, and command line. Null when no such process
- * exists. Throws when the process table cannot be read, so the caller can tell "gone" from "unknown".
+ * The environment of the `ps` call: a fixed locale and the UTC zone, so the start time reads the same whatever the
+ * hook or the CLI was started with.
+ */
+export function psEnvironment(env = process.env) {
+  return { ...env, LANG: 'C', LC_ALL: 'C', TZ: 'UTC' };
+}
+
+/**
+ * The process with this pid: parent pid, start time (UTC, as `ps` prints it under psEnvironment), and command line. Null
+ * when no such process exists. Throws when the process table cannot be read, so the caller can tell "gone" from "unknown".
  */
 export function processInfo(pid) {
   try {
@@ -109,17 +122,33 @@ export function processInfo(pid) {
   }
   const out = execFileSync('ps', ['-o', 'ppid=,lstart=,args=', '-p', String(pid)], {
     encoding: 'utf8',
+    env: psEnvironment(),
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 3000,
   });
-  const match = out.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/);
+  const match = out.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+[\d:]+\s+\d{4})\s+(.*)$/);
   if (!match) throw new Error(`unexpected ps output for pid ${pid}`);
   return { ppid: Number(match[1]), start: match[2].replace(/\s+/g, ' '), args: match[3] };
 }
 
-/** A command line of the claude host: `claude` itself, or node or bun running claude-code's cli.js. Shells never match. */
+/** Epoch seconds of a start time as processInfo prints it (`Tue Dec 22 09:00:00 2026`, UTC). Null for any other text. */
+function startEpochSeconds(text) {
+  const match = String(text).match(/^\w{3} (\w{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/);
+  const month = match ? MONTHS.indexOf(match[1]) : -1;
+  if (month < 0) return null;
+  return Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5])) / 1000;
+}
+
+/**
+ * A command line of the claude host: `claude` itself; node or bun running claude-code's cli.js; the app's binary under
+ * ~/.claude/remote/ccd-cli/<version>; the native install under ~/.local/share/claude/versions/<version>. Shells, MCP
+ * servers and the remote server (~/.claude/remote/srv/<hash>/server) never match.
+ */
+const CLAUDE_VERSIONED_BINARY = /(^|\/)(\.claude\/remote\/ccd-cli|\.local\/share\/claude\/versions)\/\d+\.\d+\.\d+(-[0-9a-f]+)?$/;
+
 export function isClaudeHost(args) {
   const [program = '', ...rest] = String(args).trim().split(/\s+/);
+  if (CLAUDE_VERSIONED_BINARY.test(program)) return true;
   const name = program.split('/').pop();
   if (name === 'claude') return true;
   return (name === 'node' || name === 'bun') && rest.some((token) => /(^|\/)claude-code\/cli\.js$/.test(token));
@@ -147,17 +176,23 @@ function hostOrNull(lookup) {
 
 /**
  * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
- * pid now belongs to another process. Null when no host was recorded or the process table cannot be read.
+ * pid now belongs to another process (a start time that differs beyond the tolerance). A claude host at the recorded pid
+ * is never false. Null when no host was recorded, the process table cannot be read, or a start time does not read.
  */
 export function hostAlive(record, lookup = processInfo) {
   if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
+  let info;
   try {
-    const info = lookup(record.hostPid);
-    if (!info) return false;
-    return info.start === record.hostStart;
+    info = lookup(record.hostPid);
   } catch {
     return null;
   }
+  if (!info) return false;
+  if (isClaudeHost(info.args)) return true;
+  const recorded = startEpochSeconds(record.hostStart);
+  const current = startEpochSeconds(info.start);
+  if (recorded === null || current === null) return null;
+  return Math.abs(current - recorded) <= HOST_START_TOLERANCE_SECONDS;
 }
 
 /** SessionStart: index the project and write where this session runs and which claude host runs it. A no-op unless OMC_RECOVER=1. */

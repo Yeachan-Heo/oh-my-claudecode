@@ -122,6 +122,45 @@ describe('claude host process', () => {
     expect(lib.isClaudeHost('node /home/u/.claude/plugins/omc/scripts/run.cjs claude')).toBe(false);
   });
 
+  it('isClaudeHost names the app binary under ~/.claude/remote/ccd-cli and the native install under ~/.local/share/claude/versions', async () => {
+    const lib = await loadLib();
+    expect(lib.isClaudeHost('/root/.claude/remote/ccd-cli/2.1.354-1fe26167134f --output-format stream-json --verbose')).toBe(true);
+    expect(lib.isClaudeHost('/root/.local/share/claude/versions/2.1.353 --resume abc')).toBe(true);
+  });
+
+  it('isClaudeHost rejects the remote server, an MCP server, and a shell whose argument names claude', async () => {
+    const lib = await loadLib();
+    expect(lib.isClaudeHost('/root/.claude/remote/srv/3f9a1c/server --port 7000')).toBe(false);
+    expect(lib.isClaudeHost('node /root/.claude/plugins/cache/oh-my-claudecode/5.27.0/bridge/mcp-server.cjs --stdio')).toBe(false);
+    expect(lib.isClaudeHost('/bin/bash -c claude --resume abc')).toBe(false);
+  });
+
+  it('psEnvironment fixes the locale and the zone of the ps call, whatever the caller has', async () => {
+    const lib = await loadLib();
+    const env = lib.psEnvironment({ LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', LC_TIME: 'de_DE.UTF-8', TZ: 'Europe/Warsaw', PATH: '/usr/bin' });
+    expect(env).toMatchObject({ LANG: 'C', LC_ALL: 'C', TZ: 'UTC', PATH: '/usr/bin' });
+  });
+
+  it.skipIf(process.platform === 'win32')('processInfo reads the same start time under another locale and zone, and a host recorded earlier still matches', async () => {
+    const lib = await loadLib();
+    const saved = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TZ: process.env.TZ };
+    try {
+      const plain = lib.processInfo(process.pid);
+      expect(plain?.start).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/);
+      process.env.LANG = 'de_DE.UTF-8';
+      process.env.LC_ALL = 'de_DE.UTF-8';
+      process.env.TZ = 'Europe/Warsaw';
+      const other = lib.processInfo(process.pid);
+      expect(other?.start).toBe(plain?.start);
+      expect(lib.hostAlive({ hostPid: process.pid, hostStart: plain?.start }, lib.processInfo)).toBe(true);
+    } finally {
+      for (const key of Object.keys(saved) as (keyof typeof saved)[]) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  });
+
   it('hostProcess walks from the hook up to the first ancestor that is the claude host', async () => {
     const lib = await loadLib();
     const tree: Record<number, { ppid: number; start: string; args: string }> = {
@@ -139,6 +178,33 @@ describe('claude host process', () => {
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'claude' }))).toBe(true);
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: 'bash' }))).toBe(false);
     expect(lib.hostAlive(record, () => { throw new Error('ps cannot run'); })).toBe(null);
+  });
+
+  it('hostAlive tolerates a start time one second off, which a clock step gives', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026' };
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:01 2026', args: 'bash' }))).toBe(true);
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 08:59:59 2026', args: 'bash' }))).toBe(true);
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:30 2026', args: 'bash' }))).toBe(false);
+  });
+
+  it('hostAlive is never false for a claude host at the recorded pid, whatever its start time', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026' };
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: '/root/.local/share/claude/versions/2.1.353 --resume abc' }))).toBe(true);
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: '/root/.claude/remote/ccd-cli/2.1.354-1fe26167134f --output-format stream-json' }))).toBe(true);
+  });
+
+  it('hostAlive is false when the recorded pid now runs another program that started at another time', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026' };
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 11:30:00 2026', args: '/usr/bin/vim notes.md' }))).toBe(false);
+  });
+
+  it('hostAlive is null, not false, when a start time does not read', async () => {
+    const lib = await loadLib();
+    expect(lib.hostAlive({ hostPid: 77, hostStart: 'HOST' }, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'bash' }))).toBe(null);
+    expect(lib.hostAlive({ hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026' }, () => ({ ppid: 1, start: 'Dienstag', args: 'bash' }))).toBe(null);
   });
 
   it('the SessionStart record names the claude host and the config dir when one is set', async () => {

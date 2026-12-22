@@ -50,7 +50,7 @@ function writeRecord(f: Fixture, sid: string, record: Record<string, unknown>): 
     permission_mode: 'default',
     pluginRoot: null,
     hostPid: 4242,
-    hostStart: 'HOST',
+    hostStart: HOST_START,
     ...record,
   }));
 }
@@ -76,10 +76,12 @@ function seed(
   writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', opts.rows ?? [ASSISTANT]), ...opts.record });
 }
 
-// Host process lookups. The record holds pid 4242 with start 'HOST'.
+// Host process lookups. The record holds pid 4242 with the start time ps prints under the fixed locale and zone (UTC).
+const HOST_START = 'Tue Dec 22 09:00:00 2026';
 const GONE: ProcessLookup = () => null;
-const LIVE: ProcessLookup = () => ({ ppid: 1, start: 'HOST', args: 'claude --resume abc' });
-const REUSED: ProcessLookup = () => ({ ppid: 1, start: 'OTHER', args: 'bash' });
+const LIVE: ProcessLookup = () => ({ ppid: 1, start: HOST_START, args: 'claude --resume abc' });
+const SHIFTED: ProcessLookup = () => ({ ppid: 1, start: 'Tue Dec 22 09:00:01 2026', args: 'bash' });
+const REUSED: ProcessLookup = () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: 'bash' });
 const UNREADABLE: ProcessLookup = () => {
   throw new Error('ps cannot run');
 };
@@ -111,6 +113,12 @@ describe('scanRecoverableSessions', () => {
     const f = fixture();
     seed(f);
     expect(scan(f, LIVE)).toEqual([]);
+  });
+
+  it('a host whose start time moved by one second is still alive, so it is not listed', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, SHIFTED, 1000)).toEqual([]);
   });
 
   it('a host that cannot be checked is not listed', () => {
