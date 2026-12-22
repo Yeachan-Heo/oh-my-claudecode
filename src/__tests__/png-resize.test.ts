@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -61,12 +61,13 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function runRead(toolInput: Record<string, unknown>, env: Record<string, string> = {}): Record<string, unknown> {
+  function runRead(toolInput: Record<string, unknown>, env: Record<string, string> = {}, options: { cwd?: string; permissionMode?: string } = {}): Record<string, unknown> {
     const home = join(dir, '.test-home');
+    const cwd = options.cwd ?? dir;
     mkdirSync(home, { recursive: true });
     const stdout = execFileSync(process.execPath, [HOOK_PATH], {
-      cwd: dir,
-      input: JSON.stringify({ tool_name: 'Read', toolInput, cwd: dir, session_id: 'session-image' }),
+      cwd,
+      input: JSON.stringify({ tool_name: 'Read', toolInput, cwd, session_id: 'session-image', permission_mode: options.permissionMode }),
       encoding: 'utf-8',
       timeout: 20000,
       env: {
@@ -80,6 +81,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
         OMC_SKIP_HOOKS: '',
         OMC_STATE_DIR: '',
         CLAUDE_PLUGIN_ROOT: '',
+        CLAUDE_PROJECT_DIR: '',
         OMC_QUIET: '',
         OMC_READ_BUDGET: '',
         OMC_IMAGE_DOWNSCALE: '',
@@ -156,6 +158,79 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'private') };
     expect(updatedInputOf(runRead({ file_path: source }, env))).toBeUndefined();
   });
+
+  it('leaves the read alone when a settings file has an ask rule', () => {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'settings.json'), JSON.stringify({ permissions: { ask: ['Read(./ask/**)'] } }));
+    const source = writePng('wide-ask.png', 2400, 1600);
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+  });
+
+  it('leaves every read alone when the user settings file of CLAUDE_CONFIG_DIR has a Read deny rule', () => {
+    const source = writePng('wide-user.png', 2400, 1600);
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
+    mkdirSync(join(dir, '.test-home', '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.test-home', '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+  });
+
+  it('leaves the read alone when a settings file is not valid JSON', () => {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'settings.local.json'), '{ "permissions": ');
+    const source = writePng('wide-json.png', 2400, 1600);
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+  });
+
+  it('reads the rules of the project directory when the working directory is a subdirectory of it', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
+    const source = writePng('repo/wide.png', 2400, 1600);
+    const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_PROJECT_DIR: repo, OMC_STATE_DIR: join(repo, 'state') };
+    const cwd = join(repo, 'sub');
+    expect(updatedInputOf(runRead({ file_path: source }, env, { cwd }))).toBeUndefined();
+    rmSync(join(repo, '.claude'), { recursive: true, force: true });
+    expect(updatedInputOf(runRead({ file_path: source }, env, { cwd }))).toBeDefined();
+  });
+
+  it('leaves a file outside the project directory alone, and a link inside it to a file outside', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_PROJECT_DIR: project, OMC_STATE_DIR: join(project, 'state') };
+    const inside = writePng('project/inside.png', 2400, 1600);
+    expect(updatedInputOf(runRead({ file_path: inside }, env))).toBeDefined();
+    const outside = writePng('outside.png', 2400, 1600);
+    expect(updatedInputOf(runRead({ file_path: outside }, env))).toBeUndefined();
+    if (process.platform === 'win32') return;
+    symlinkSync(outside, join(project, 'link.png'));
+    expect(updatedInputOf(runRead({ file_path: join(project, 'link.png') }, env))).toBeUndefined();
+  });
+
+  it('leaves the read alone when OMC_STATE_DIR is outside the project directory', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    const source = writePng('project/inside.png', 2400, 1600);
+    const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_PROJECT_DIR: project };
+    expect(updatedInputOf(runRead({ file_path: source }, { ...env, OMC_STATE_DIR: join(dir, 'outside-state') }))).toBeUndefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { ...env, OMC_STATE_DIR: join(project, 'state') }))).toBeDefined();
+  });
+
+  it('leaves a link to a private path alone', () => {
+    if (process.platform === 'win32') return;
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = writePng('private/wide.png', 2400, 1600);
+    symlinkSync(source, join(dir, 'alias.png'));
+    const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: realpathSync(join(dir, 'private')) };
+    expect(updatedInputOf(runRead({ file_path: join(dir, 'alias.png') }, env))).toBeUndefined();
+  });
+
+  it('leaves the read alone in auto permission mode, as the Bash rewrite does', () => {
+    const source = writePng('wide-auto.png', 2400, 1600);
+    const env = { OMC_IMAGE_DOWNSCALE: '1' };
+    expect(updatedInputOf(runRead({ file_path: source }, env))).toBeDefined();
+    expect(updatedInputOf(runRead({ file_path: source }, env, { permissionMode: 'auto' }))).toBeUndefined();
+  });
 });
 
 describe('png-resize codec', () => {
@@ -197,6 +272,22 @@ describe('png-resize codec', () => {
     const half = resizeRgba({ width: 4, height: 4, data }, 2);
     expect([...half.data.slice(0, 4)]).toEqual([0, 0, 0, 255]);
     expect([...half.data.slice(4, 8)]).toEqual([255, 255, 255, 255]);
+  });
+
+  it('averages a block of 0, 100, 200 and 100 to 100', () => {
+    const data = Uint8Array.from([0, 0, 0, 255, 100, 100, 100, 255, 200, 200, 200, 255, 100, 100, 100, 255]);
+    expect([...resizeRgba({ width: 4, height: 1, data }, 1).data]).toEqual([100, 100, 100, 255]);
+  });
+
+  it('averages the blocks of a scale that is not a whole number of pixels', () => {
+    // Five pixels into two: the first output pixel covers source pixels 0 and 1, the second covers 2, 3 and 4.
+    const data = Uint8Array.from([0, 0, 0, 255, 30, 30, 30, 255, 60, 60, 60, 255, 90, 90, 90, 255, 120, 120, 120, 255]);
+    expect([...resizeRgba({ width: 5, height: 1, data }, 2).data]).toEqual([15, 15, 15, 255, 90, 90, 90, 255]);
+  });
+
+  it('weights the colour of a downscaled pixel by alpha, so a transparent pixel adds no colour', () => {
+    expect([...resizeRgba({ width: 2, height: 1, data: Uint8Array.from([255, 0, 0, 0, 0, 0, 255, 255]) }, 1).data]).toEqual([0, 0, 255, 128]);
+    expect([...resizeRgba({ width: 2, height: 1, data: Uint8Array.from([9, 9, 9, 0, 9, 9, 9, 0]) }, 1).data]).toEqual([0, 0, 0, 0]);
   });
 
   it('leaves an image within the bound as it is', () => {
@@ -320,10 +411,47 @@ describe('downscaledReadInput on files that are not read', () => {
     expect(downscale(fifo)).toBeNull();
   });
 
-  it('does not read a regular file above the size bound', () => {
+  it('does not read a valid PNG above the size bound, its padding after IEND included', () => {
     const big = join(dir, 'big.png');
-    writeFileSync(big, Buffer.alloc(64 * 1024 * 1024 + 1));
+    writeFileSync(big, encodePng(solid(1000, 600, [30, 60, 90, 255])));
+    truncateSync(big, 64 * 1024 * 1024 + 1);
     expect(downscale(big)).toBeNull();
+  });
+
+  it('reads a valid PNG of exactly the size bound', () => {
+    const edge = join(dir, 'edge.png');
+    writeFileSync(edge, encodePng(solid(1000, 600, [30, 60, 90, 255])));
+    truncateSync(edge, 64 * 1024 * 1024);
+    expect(downscale(edge)?.to).toEqual({ width: 768, height: 461 });
+  });
+
+  it('removes its own temporary files older than seven days and leaves other files', () => {
+    const images = join(stateDir, 'images');
+    mkdirSync(images, { recursive: true });
+    const eightDaysAgo = (Date.now() - 8 * 24 * 60 * 60 * 1000) / 1000;
+    const temp = join(images, 'aaaaaaaaaaaa.png.bbbbbbbbbbbb.tmp');
+    const other = join(images, 'aaaaaaaaaaaa.tmp');
+    writeFileSync(temp, 'partial copy');
+    writeFileSync(other, 'not a copy of this module');
+    utimesSync(temp, eightDaysAgo, eightDaysAgo);
+    utimesSync(other, eightDaysAgo, eightDaysAgo);
+    const source = join(dir, 'wide.png');
+    writeFileSync(source, encodePng(solid(1000, 600, [30, 60, 90, 255])));
+    expect(downscale(source)).not.toBeNull();
+    expect(existsSync(temp)).toBe(false);
+    expect(existsSync(other)).toBe(true);
+  });
+
+  it('writes no copy into a copies directory that is a link', () => {
+    if (process.platform === 'win32') return;
+    const source = join(dir, 'wide.png');
+    writeFileSync(source, encodePng(solid(1000, 600, [30, 60, 90, 255])));
+    const decoy = join(dir, 'decoy');
+    mkdirSync(decoy);
+    mkdirSync(stateDir, { recursive: true });
+    symlinkSync(decoy, join(stateDir, 'images'));
+    expect(downscale(source)).toBeNull();
+    expect(readdirSync(decoy)).toEqual([]);
   });
 
   it('replaces a link at the copy path with a regular copy and leaves the link target alone', () => {
