@@ -206,6 +206,42 @@ describe('parseWebchatBlocks', () => {
   );
 });
 
+describe('parseWebchatBlocks: every form of a name on the line above a fence', () => {
+  // The outcome is the path that is taken, or 'refused': the line reads as a path and the answer is refused. A null (a silent skip) fails the test.
+  it.each([
+    ['package.json', 'package.json'],
+    ['config/package.json', 'config/package.json'],
+    ['`package.json`', 'package.json'],
+    ['**package.json**', 'package.json'],
+    ['- package.json', 'refused'],
+    ['* package.json', 'refused'],
+    ['+ package.json', 'refused'],
+    ['* `package.json`', 'refused'],
+    ['1. package.json', 'refused'],
+    ['1) package.json', 'refused'],
+    ['**1.** package.json', 'refused'],
+    ['> package.json', 'refused'],
+    ['> * package.json', 'refused'],
+    ['package.json (new)', 'refused'],
+    ['package.json:', 'refused'],
+    ['Makefile', 'Makefile'],
+    ['* Makefile', 'refused'],
+  ])('takes or refuses the line %s above a fence', (line, expected) => {
+    writeFileSync(join(root, 'package.json'), '{}\n');
+    writeFileSync(join(root, 'Makefile'), 'all:\n');
+    const text = `src/a.ts\n${FENCE}ts\nx\n${FENCE}\n\n${line}\n${FENCE}ts\ny\n${FENCE}\n`;
+
+    if (expected === 'refused') {
+      expect(() => parseWebchatBlocks(text, { root })).toThrow(/reads as a file path/);
+    } else {
+      expect(parseWebchatBlocks(text, { root })).toEqual([
+        { kind: 'file', path: 'src/a.ts', content: 'x\n' },
+        { kind: 'file', path: expected, content: 'y\n' },
+      ]);
+    }
+  });
+});
+
 describe('applyWebchatBlocks', () => {
   it('applies whole-file answers to paths with route brackets, parentheses and spaces', () => {
     mkdirSync(join(root, 'app', '[slug]'), { recursive: true });
@@ -417,6 +453,12 @@ describe('applyWebchatBlocks', () => {
 
   it('refuses a whole-file block cut at a bare fence, even when a blank line precedes it', () => {
     const text = `README.md\n${FENCE}\n# T\n\n${FENCE}\nnpm i\n\nnpm test\n${FENCE}\n\nmore\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('refuses the same cut with install.sh as the target, which reaches the check of the line above the bare fence (no path there)', () => {
+    const text = `install.sh\n${FENCE}\n# T\n\n${FENCE}\nnpm i\n\nnpm test\n${FENCE}\n\nmore\n${FENCE}\n`;
 
     expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
   });

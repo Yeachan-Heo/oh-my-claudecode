@@ -611,16 +611,22 @@ function redactPatterns(text) {
 // `process.env.S3_ACCESS_KEY` or `config.v2.key` has no such segment and stays. `_authToken=` and `npm_` are npm registry tokens.
 const PACKAGE_INLINE_PATTERNS = [
   [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])(?:(?!\2)[^\r\n])+\2/gi, '$1$2[REDACTED]$2'],
-  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)([\w~+/.-][\w~+/=.-]{11,})/gi, (match, name, value) => (isCredentialValue(value) ? `${name}[REDACTED]` : match)],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)([\w~+/.-][\w~+/=.-]{11,})/gi, (match, name, value) => {
+    if (!isCredentialValue(value)) return match;
+    const sentenceDots = value.match(/\.+$/);
+    return `${name}[REDACTED]${sentenceDots ? sentenceDots[0] : ''}`;
+  }],
   [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
   [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
 ];
 // The value after an API key or authorization name is a credential when it has no dot and a digit, when it is a JWT or an SG. key, or when a
 // dot-separated segment has eight characters and two digits. A code reference such as `user.session2.id` has one digit in each segment.
+// The dots that end a sentence after the value (`api_key: abcdefghijk1.`) are not part of it: they are cut before the test and kept after the mask.
 function isCredentialValue(value) {
-  if (/^(?:eyJ|SG\.)/.test(value)) return true;
-  if (!value.includes('.')) return /\d/.test(value);
-  return value.split('.').some((segment) => segment.length >= 8 && (segment.match(/\d/g) || []).length >= 2);
+  const bare = value.replace(/\.+$/, '');
+  if (/^(?:eyJ|SG\.)/.test(bare)) return true;
+  if (!bare.includes('.')) return /\d/.test(bare);
+  return bare.split('.').some((segment) => segment.length >= 8 && (segment.match(/\d/g) || []).length >= 2);
 }
 
 // The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the

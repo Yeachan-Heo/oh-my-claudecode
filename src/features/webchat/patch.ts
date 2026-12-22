@@ -32,8 +32,8 @@ const REPLACE_MARKER = '>>>>>>> REPLACE';
 const HEADER_FIRST_LINE = WEBCHAT_HEADER.split('\n')[0];
 // A heading, a list item or a quote is prose, never a path.
 const MARKDOWN_PREFIX = /^(?:#|>|[-+*]\s|\d+[.)]\s)/;
-// The prefix that a heading, a list item or a quote puts in front of a path line.
-const MARKDOWN_LEAD = /^(?:#+|>|[-+*]|\d+[.)])\s+/;
+// The prefix that a heading, a list item or a quote puts in front of a path line; emphasis marks may stand between the marker and its space (`**1.** a.ts`).
+const MARKDOWN_LEAD = /^(?:#+|>|[-+*]|\d+[.)])[`*]*\s+/;
 // A name with a space that ends in a file extension and has a directory in it (`docs/My Notes.md`, `Updated src/a.ts`). A URL is prose.
 const SPACED_PATH = /(?:^|\s)[^\s]*\/[^\n]*\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 // A Windows 8.3 short name (GIT~1, PROGRA~1.TXT). The native realpath expands one that exists; one that does not cannot be checked.
@@ -95,7 +95,8 @@ function pathName(line: string): string {
       .replace(/[`*:,;\s]+$/, '')
       .replace(/^[`*]+/, '')
       .replace(MARKDOWN_LEAD, '')
-      .replace(/\s*\([^()]*\)$/, '');
+      .replace(/\s*\([^()]*\)$/, '')
+      .trim();
     if (next === name) return name;
     name = next;
   }
