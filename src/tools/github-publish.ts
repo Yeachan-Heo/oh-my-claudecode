@@ -191,7 +191,7 @@ async function githubPublish(args: unknown, context?: GithubToolContext): Promis
   }
   try {
     const repo = repositoryOfWorkingDirectory(context?.workingDirectory ?? process.cwd());
-    const env = identityProcessEnv({ ...identityEnv(profile), GH_REPO: repo });
+    const env = identityProcessEnv(profile, { ...identityEnv(profile), GH_REPO: repo });
     const output = await runAction(input, env);
     return { content: [{ type: 'text', text: frameUntrusted(capToolText(output, RESULT_MAX_BYTES), FRAME_META) }] };
   } catch (error) {

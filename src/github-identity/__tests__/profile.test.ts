@@ -148,7 +148,7 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
     process.env.OMC_GITHUB_BOT_TOKEN = 'bot-token';
     process.env.GH_TOKEN = 'caller-token';
 
-    const bot = new GitHubProvider(identityProcessEnv(identityEnv(botProfile, claudeDir)));
+    const bot = new GitHubProvider(identityProcessEnv(botProfile, identityEnv(botProfile, claudeDir)));
     expect(bot.viewPR(1)?.title).toBe('t');
     expect(logged().at(-1)).toEqual({
       args: ['pr', 'view', '1', '--json', 'title,headRefName,baseRefName,body,url,author'],
@@ -156,7 +156,7 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
       token: 'bot-token',
     });
 
-    const oauthEnv = identityProcessEnv(identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
+    const oauthEnv = identityProcessEnv({ profileId: 'bot', kind: 'oauth' }, identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
     expect(oauthEnv.GH_TOKEN).toBeUndefined();
   });
 
@@ -164,8 +164,8 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
     const { identityEnv, identityProcessEnv } = await import('../profile.js');
     const names = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
     for (const name of names) process.env[name] = `caller-${name}`;
-    const bare = identityProcessEnv({});
-    const oauth = identityProcessEnv(identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
+    const bare = identityProcessEnv(botProfile, {});
+    const oauth = identityProcessEnv({ profileId: 'bot', kind: 'oauth' }, identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
     for (const name of names) {
       expect(bare[name], name).toBeUndefined();
       expect(oauth[name], name).toBeUndefined();

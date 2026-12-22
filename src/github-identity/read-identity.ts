@@ -13,19 +13,13 @@ import {
 } from '../lib/github-view-auth.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
-import { identityEnv, identityProcessEnv, loadGithubProfile, type GithubProfile } from './profile.js';
+import { identityEnv, identityProcessEnv, loadGithubProfile, profileHost } from './profile.js';
 
 export interface ReadIdentity {
   /** Whose credentials fetch the view (the cache key and the bound gh credential); undefined turns the view cache off. */
   auth: () => Promise<{ key: string; credential?: ViewCredential } | undefined>;
   /** The environment for a gh fetch. An app profile mints its installation token here, once per fetch. */
   env: () => Promise<NodeJS.ProcessEnv>;
-}
-
-/** The host the gh reads of a profile reach: the API base URL's host, or github.com when the profile names none. */
-function profileHost(profile: GithubProfile): string {
-  const apiBaseUrl = profile.kind === 'app-installation' ? profile.apiBaseUrl : undefined;
-  return normalizeGhHost(new URL(apiBaseUrl ?? 'https://api.github.com').host);
 }
 
 /** The host of a `host/owner/name` repository. `owner/name` has none: gh reads it on the profile's host. */
@@ -55,8 +49,8 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
     );
   }
   if (profile.kind !== 'app-installation') {
-    // gh reads the profile's own host: the caller's GH_HOST must not move the reads to another one.
-    const env = identityProcessEnv({ ...identityEnv(profile), GH_HOST: profileHost(profile) });
+    // gh reads the profile's own host: identityProcessEnv pins GH_HOST over the caller's.
+    const env = identityProcessEnv(profile, identityEnv(profile));
     return { auth: () => resolveAuth(repo, cwd, env), env: async () => env };
   }
   return {
@@ -79,7 +73,7 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
       const { GH_CONFIG_DIR } = identityEnv(profile);
       // The token goes to the variable gh reads for this host: GH_TOKEN for github.com, GH_ENTERPRISE_TOKEN otherwise.
       const apiHost = new URL(profile.apiBaseUrl ?? 'https://api.github.com').hostname;
-      return identityProcessEnv({ GH_CONFIG_DIR, [tokenVariableForHost(apiHost)]: token, GH_HOST: profileHost(profile) });
+      return identityProcessEnv(profile, { GH_CONFIG_DIR, [tokenVariableForHost(apiHost)]: token });
     },
   };
 }

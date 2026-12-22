@@ -25,6 +25,7 @@ interface Call {
   configDir: string | null;
   token: string | null;
   repo: string | null;
+  host: string | null;
 }
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -34,6 +35,7 @@ const TOUCHED_ENV = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_PLUGIN_DATA',
   'GH_CONFIG_DIR',
+  'GH_HOST',
   'GH_TOKEN',
   'GITHUB_TOKEN',
   'OMC_GITHUB_BOT_TOKEN',
@@ -59,6 +61,7 @@ fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify({
   configDir: process.env.GH_CONFIG_DIR ?? null,
   token: process.env.GH_TOKEN ?? null,
   repo: process.env.GH_REPO ?? null,
+  host: process.env.GH_HOST ?? null,
 }) + '\\n');
 const out = (text) => process.stdout.write(text);
 const [first, second] = args;
@@ -155,7 +158,7 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     process.env.CLAUDE_PLUGIN_DATA = join(root, 'plugin-data');
     process.env.OMC_GITHUB_BOT_TOKEN = 'bot-token';
     process.env.OMC_GITHUB_APP_PRIVATE_KEY = keys.privateKey;
-    for (const name of ['GH_CONFIG_DIR', 'GH_TOKEN', 'GITHUB_TOKEN', 'OMC_SECRETS_HELPER']) {
+    for (const name of ['GH_CONFIG_DIR', 'GH_HOST', 'GH_TOKEN', 'GITHUB_TOKEN', 'OMC_SECRETS_HELPER']) {
       delete process.env[name];
     }
     writeConfig(botConfig);
@@ -176,8 +179,15 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(result.isError).toBeFalsy();
     expect(textOf(result)).toContain('https://github.com/acme/widgets/issues/7#issuecomment-1');
     expect(calls()).toEqual([
-      { args: ['issue', 'comment', '7', '--body', 'ok'], configDir: profileDir(), token: 'bot-token', repo: 'acme/widgets' },
+      { args: ['issue', 'comment', '7', '--body', 'ok'], configDir: profileDir(), token: 'bot-token', repo: 'acme/widgets', host: 'github.com' },
     ]);
+  });
+
+  it('pins GH_HOST of a pat profile to github.com, whatever the caller GH_HOST names, so a write never goes to the Enterprise host', async () => {
+    process.env.GH_HOST = 'tenant.ghe.com';
+    const result = await tool('github_publish').handler({ action: 'create_comment', issueNumber: 7, body: 'ok' });
+    expect(result.isError).toBeFalsy();
+    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'comment', '7', '--body', 'ok'], host: 'github.com', token: 'bot-token' });
   });
 
   it('refuses a repository field, because the schema has none', async () => {

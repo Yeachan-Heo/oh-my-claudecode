@@ -8,7 +8,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
-import { tokenVariableForHost } from '../lib/github-view-auth.js';
+import { normalizeGhHost, tokenVariableForHost } from '../lib/github-view-auth.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
@@ -98,12 +98,20 @@ export function identityEnv(
   return { GH_CONFIG_DIR: dir, [tokenVariableForHost(PAT_HOST)]: token };
 }
 
+/** The host the gh runs of a profile reach: the API base URL's host, or github.com when the profile names none. */
+export function profileHost(profile: GithubProfile): string {
+  const apiBaseUrl = profile.kind === 'app-installation' ? profile.apiBaseUrl : undefined;
+  return normalizeGhHost(new URL(apiBaseUrl ?? 'https://api.github.com').host);
+}
+
 /**
  * The environment for a gh run under a profile: the process environment without any gh token variable, with the
- * profile's overlay added. The caller's token therefore never reaches a profile run.
+ * profile's overlay added, and GH_HOST pinned to the profile's host after both, so neither the caller's environment nor
+ * the overlay can move the run to another host. The caller's token therefore never reaches a profile run. Every gh run
+ * under a profile goes through here.
  */
-export function identityProcessEnv(overlay: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function identityProcessEnv(profile: GithubProfile, overlay: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of TOKEN_VARIABLES) delete env[name];
-  return { ...env, ...overlay };
+  return { ...env, ...overlay, GH_HOST: profileHost(profile) };
 }
