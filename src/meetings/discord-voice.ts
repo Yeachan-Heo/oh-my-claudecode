@@ -15,6 +15,7 @@ import type {
   DiscordGatewayAdapterCreator,
   DiscordGatewayAdapterLibraryMethods,
 } from '@discordjs/voice';
+import type { RESTOptions } from '@discordjs/rest';
 import { appendUtterance } from './transcript.js';
 
 /** GUILDS, bit 0: GUILD_CREATE arrives with it, and each guild gets the /vc command when it does. */
@@ -70,6 +71,9 @@ export interface GatewayShard {
 /** The REST side: application commands and interaction answers. Paths start with "/" and are relative to the API root. */
 export interface DiscordRest {
   put(path: `/${string}`, body: unknown): Promise<unknown>;
+  /** Guild command registration: authorised with the bot token. */
+  postAsBot(path: `/${string}`, body: unknown): Promise<unknown>;
+  /** Interaction answers: authorised by the interaction token, so the bot token is not sent. */
   post(path: `/${string}`, body: unknown): Promise<unknown>;
   patch(path: `/${string}`, body: unknown): Promise<unknown>;
 }
@@ -93,18 +97,24 @@ export interface VoiceLib {
   join(options: JoinOptions): Promise<VoiceConn>;
 }
 
+/** Packets in, 48 kHz stereo PCM out. destroy frees the codec, which the library does not do by itself. */
+export interface OpusDecoder {
+  decode(packet: Buffer): Buffer;
+  destroy(): void;
+}
+
 export interface DiscordLibs {
   createShard(token: string): GatewayShard;
   createRest(token: string): DiscordRest;
   voice: VoiceLib;
-  /** One Opus decoder per utterance: packets in, 48 kHz stereo PCM out. */
-  createDecoder(): (packet: Buffer) => Buffer;
+  /** One Opus decoder per utterance. */
+  createDecoder(): OpusDecoder;
 }
 
 export interface DiscordVoiceDeps {
   loadLibs: () => Promise<DiscordLibs>;
   /** Recognises one WAV file and returns its text. */
-  transcribe: (wavPath: string) => Promise<string>;
+  transcribe: (wavPath: string, lang: string) => Promise<string>;
   log: (message: string) => void;
 }
 
@@ -133,7 +143,14 @@ export interface DiscordVoiceSession {
   joinChannel(guildId: string, channelId: string): Promise<JoinResult>;
   leaveChannel(guildId: string): boolean;
   connections(): VoiceConnectionInfo[];
+  /** The transcript id of the guild's current connection: one per join, so a stop does not end the transcript for good. */
+  meetingId(guildId: string): string | null;
   stop(): void;
+}
+
+/** The recognizer language: OMC_VOICE_LANG as src/voice/listen.ts reads it, English when unset. */
+function voiceLanguage(): string {
+  return process.env.OMC_VOICE_LANG?.trim() || 'en';
 }
 
 export function discordVoiceEnabled(): boolean {
@@ -228,7 +245,7 @@ export async function startDiscordVoice(
   const allowed = new Set(config.allowedChannels);
   const authorized = new Set(config.authorizedUserIds);
   const adapters = new Map<string, DiscordGatewayAdapterLibraryMethods>();
-  const connections = new Map<string, { channelId: string; conn: VoiceConn }>();
+  const connections = new Map<string, { channelId: string; meetingId: string; conn: VoiceConn }>();
   /** guild id -> user id -> voice channel id, from VOICE_STATE_UPDATE. */
   const voiceStates = new Map<string, Map<string, string>>();
   /** guild id -> the join in flight for it: its channel, and the promise the next join for the guild waits on. */
@@ -237,6 +254,7 @@ export async function startDiscordVoice(
   let recognitions: Promise<void> = Promise.resolve();
   let botUserId: string | null = null;
   let applicationId: string | null = null;
+  let connectionSeq = 0;
 
   function adapterFor(guildId: string): AdapterCreator {
     return (methods) => {
@@ -246,22 +264,25 @@ export async function startDiscordVoice(
           adapters.delete(guildId);
         },
         sendPayload: (payload) => {
-          shard.send(0, payload);
+          // The shard send is async and rejects while the gateway reconnects; the rejection is logged, not left unhandled.
+          void Promise.resolve(shard.send(0, payload)).catch((error: unknown) => {
+            deps.log(`discord voice gateway send failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
           return true;
         },
       };
     };
   }
 
-  async function recognise(channelId: string, speaker: string, pcm: Buffer, startedAt: Date): Promise<void> {
+  async function recognise(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): Promise<void> {
     if (pcm.length === 0) return;
     const dir = mkdtempSync(join(tmpdir(), 'omc-discord-voice-'));
     try {
       const wavPath = join(dir, 'utterance.wav');
       writeFileSync(wavPath, wavFile(pcm));
-      const text = (await deps.transcribe(wavPath)).trim();
+      const text = (await deps.transcribe(wavPath, voiceLanguage())).trim();
       // The line is stamped with the time the speech started, not the time the recognizer answered.
-      if (text) appendUtterance(meetingIdFor(channelId), speaker, text, startedAt);
+      if (text) appendUtterance(meetingId, speaker, text, startedAt);
     } catch (error) {
       deps.log(`discord voice utterance not recognised: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -269,21 +290,21 @@ export async function startDiscordVoice(
     }
   }
 
-  function queueRecognition(channelId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
-    recognitions = recognitions.then(() => recognise(channelId, speaker, pcm, startedAt));
+  function queueRecognition(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
+    recognitions = recognitions.then(() => recognise(meetingId, speaker, pcm, startedAt));
   }
 
-  function listenForSpeech(conn: VoiceConn, channelId: string): void {
+  function listenForSpeech(conn: VoiceConn, meetingId: string): void {
     const active = new Set<string>();
     conn.onSpeakingStart((userId) => {
       if (!followed.has(userId) || active.has(userId)) return;
       active.add(userId);
-      const decode = libs.createDecoder();
+      const decoder = libs.createDecoder();
       let pcm: Buffer[] = [];
       let bytes = 0;
       let startedAt = new Date();
       const cut = (): void => {
-        queueRecognition(channelId, userId, Buffer.concat(pcm), startedAt);
+        queueRecognition(meetingId, userId, Buffer.concat(pcm), startedAt);
         pcm = [];
         bytes = 0;
         startedAt = new Date();
@@ -292,7 +313,7 @@ export async function startDiscordVoice(
         userId,
         (packet) => {
           try {
-            const decoded = decode(packet);
+            const decoded = decoder.decode(packet);
             pcm.push(decoded);
             bytes += decoded.length;
             if (bytes >= MAX_UTTERANCE_BYTES) cut();
@@ -303,6 +324,7 @@ export async function startDiscordVoice(
         () => {
           active.delete(userId);
           cut();
+          decoder.destroy();
         },
       );
     });
@@ -334,8 +356,11 @@ export async function startDiscordVoice(
         adapterCreator: adapterFor(guildId),
         readyTimeoutMs: READY_TIMEOUT_MS,
       });
-      connections.set(guildId, { channelId, conn });
-      listenForSpeech(conn, channelId);
+      // One meeting per connection: a later join of the same channel starts a new transcript instead of appending to this one.
+      connectionSeq += 1;
+      const meetingId = `${meetingIdFor(channelId)}-${Date.now().toString(36)}-${connectionSeq.toString(36)}`;
+      connections.set(guildId, { channelId, meetingId, conn });
+      listenForSpeech(conn, meetingId);
       return { status: 'joined', guildId, channelId };
     } catch (error) {
       adapters.delete(guildId);
@@ -345,7 +370,7 @@ export async function startDiscordVoice(
   }
 
   /** Forgets the guild's connection and destroys it. A connection the library already dropped throws; that is logged. */
-  function destroyConnection(guildId: string, entry: { channelId: string; conn: VoiceConn }): void {
+  function destroyConnection(guildId: string, entry: { channelId: string; meetingId: string; conn: VoiceConn }): void {
     connections.delete(guildId);
     adapters.delete(guildId);
     try {
@@ -375,7 +400,7 @@ export async function startDiscordVoice(
    */
   async function registerVcCommand(appId: string, guildId: string): Promise<void> {
     try {
-      await rest.post(`/applications/${appId}/guilds/${guildId}/commands`, VC_COMMAND);
+      await rest.postAsBot(`/applications/${appId}/guilds/${guildId}/commands`, VC_COMMAND);
     } catch (error) {
       deps.log(`discord voice command not registered in guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -468,6 +493,7 @@ export async function startDiscordVoice(
   return {
     joinChannel,
     leaveChannel,
+    meetingId: (guildId) => connections.get(guildId)?.meetingId ?? null,
     connections: () => [...connections].map(([guildId, entry]) => ({ guildId, channelId: entry.channelId })),
     stop: () => {
       try {
@@ -483,9 +509,9 @@ export async function startDiscordVoice(
 export function productionDeps(): DiscordVoiceDeps {
   return {
     loadLibs: loadDiscordLibs,
-    transcribe: async (wavPath) => {
+    transcribe: async (wavPath, lang) => {
       const { transcribe } = await import('../voice/stt.js');
-      return (await transcribe(wavPath)).text;
+      return (await transcribe(wavPath, { lang })).text;
     },
     log: (message) => {
       process.stderr.write(`${message}\n`);
@@ -493,11 +519,27 @@ export function productionDeps(): DiscordVoiceDeps {
   };
 }
 
-async function loadDiscordLibs(): Promise<DiscordLibs> {
+/** Transport of the REST client. Tests pass a fake; production leaves the library default in place. */
+export type RestTransport = NonNullable<Partial<RESTOptions>['makeRequest']>;
+
+/** @discordjs/voice 0.19 needs Node 22.12 or newer; npm skips the optional dependency elsewhere, so the import fails here. */
+async function importVoice() {
+  try {
+    return await import('@discordjs/voice');
+  } catch (error) {
+    throw new Error(
+      `Discord voice channel needs @discordjs/voice 0.19 on Node 22.12 or newer: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export async function loadDiscordLibs(makeRequest?: RestTransport): Promise<DiscordLibs> {
+  // The key is left out when there is no transport: an undefined value would replace the library default.
+  const restOptions = makeRequest ? { version: '10' as const, makeRequest } : { version: '10' as const };
   const [ws, rest, voice, opus] = await Promise.all([
     import('@discordjs/ws'),
     import('@discordjs/rest'),
-    import('@discordjs/voice'),
+    importVoice(),
     import('opusscript'),
   ]);
   return {
@@ -505,7 +547,7 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
       const manager = new ws.WebSocketManager({
         token,
         intents: GUILDS_INTENT | GUILD_VOICE_STATES_INTENT,
-        rest: new rest.REST({ version: '10' }).setToken(token),
+        rest: new rest.REST(restOptions).setToken(token),
       });
       return {
         connect: () => manager.connect(),
@@ -517,10 +559,11 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
       };
     },
     createRest: (token) => {
-      const client = new rest.REST({ version: '10' }).setToken(token);
+      const client = new rest.REST(restOptions).setToken(token);
       return {
         put: (path, body) => client.put(path, { body }),
         // Interaction answers and their webhook edits are authorised by the interaction token.
+        postAsBot: (path, body) => client.post(path, { body }),
         post: (path, body) => client.post(path, { body, auth: false }),
         patch: (path, body) => client.patch(path, { body, auth: false }),
       };
@@ -570,7 +613,7 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
     createDecoder: () => {
       const OpusScript = opus.default;
       const decoder = new OpusScript(SAMPLE_RATE, CHANNELS, OpusScript.Application.AUDIO);
-      return (packet) => decoder.decode(packet);
+      return { decode: (packet) => decoder.decode(packet), destroy: () => decoder.delete() };
     },
   };
 }
