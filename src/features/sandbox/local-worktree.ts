@@ -35,8 +35,15 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+/** Every git call this provider makes is bounded: a checkout hook or a lock wait must not freeze the MCP event loop. */
+const GIT_TIMEOUT_MS = 60_000;
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
+
+export interface LocalWorktreeOptions {
+  /** Bound for one git call; exposed so a test can prove a stalled checkout hook ends in an error. */
+  readonly gitTimeoutMs?: number;
+}
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   sandbox_id: 'worktree',
@@ -79,7 +86,7 @@ function isInside(parent: string, path: string): boolean {
 function git(
   cwd: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string; timeoutMs?: number } = {},
 ): string {
   // The error names the subcommand the caller asked for, not the `--git-dir` argument that precedes it.
   const argv = options.gitDir !== undefined ? ['--git-dir', options.gitDir, ...args] : args;
@@ -88,6 +95,7 @@ function git(
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
+      timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
       ...(options.env ? { env: options.env } : {}),
       ...(options.input !== undefined ? { input: options.input } : {}),
       windowsHide: true,
@@ -498,7 +506,8 @@ function assertRemovableBranchLocation(
   if (!isOwnWorktree(gitDir, realLocation)) throw unsafe('which belongs to another repository');
 }
 
-export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
+export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
+  const timeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   const root = repoToplevel(cwd);
   const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
@@ -522,6 +531,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   /** Runs one read-modify-write of the registry under its lock, so concurrent sandbox commands do not lose updates. */
   const update = <T>(mutate: (registry: SandboxRegistry) => T): T =>
     withFileLockSync(lockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
+  const runGit = (args: readonly string[]): string => git(root, args, { timeoutMs });
 
   return {
     id: 'local_worktree',
@@ -534,12 +544,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       // then register a snapshot whose commit no longer exists.
       return update((registry) => {
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
-        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const nativeRef = runGit(['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         let modulePins: ModulePin[] = [];
         try {
-          const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          const tree = runGit(['rev-parse', `${nativeRef}^{tree}`]);
           // A fork restores only the committed gitlink of a submodule, so a snapshot of a module with local changes
           // would report a filesystem it never captured.
           const dirty = dirtySubmodules(root, tree);
@@ -617,7 +627,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // The branch must hold every file the snapshot captured, so the parent's sparse patterns are not applied to
           // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
           // out of a sparse checkout here.
-          git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
+          runGit(['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
           materializeSubmodules(root, location, moduleStore(root));
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
