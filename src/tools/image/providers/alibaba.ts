@@ -31,6 +31,9 @@ function sizeClass(imageSize: ImageOptions['imageSize']): string | undefined {
 
 export const alibabaImageProvider: ImageProvider = {
   defaultBaseUrl: 'https://dashscope-intl.aliyuncs.com',
+  checkOptions(options) {
+    sizeClass(options.imageSize);
+  },
 
   async generate(call: ProviderCall, signal: AbortSignal): Promise<ProviderResult> {
     const content = [

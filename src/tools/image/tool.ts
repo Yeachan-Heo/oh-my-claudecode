@@ -110,6 +110,7 @@ export const generateImageTool: ToolDef = {
       }
       const options = resolveImageOptions(input.data);
       const provider = providerFor(config.provider);
+      provider.checkOptions?.(options);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
       const result = await provider.generate(
         {
