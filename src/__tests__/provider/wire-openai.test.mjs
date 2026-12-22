@@ -102,9 +102,11 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     return { dir, file, env, stateDir: join(dir, 'state'), keyFile };
   }
 
-  async function startProxy(c, upstream) {
+  // retryMaxAttempts is passed when a test needs a bounded retry count; the proxy default (0) retries without end.
+  async function startProxy(c, upstream, retryMaxAttempts = null) {
     const args = ['start', '--profile', 'acme', '--upstream', upstream, '--state-dir', c.stateDir, '--port', '0',
       '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    if (retryMaxAttempts !== null) args.push('--retry-max-attempts', String(retryMaxAttempts));
     const started = await run(args, c.env);
     expect(started.code, started.err).toBe(0);
     c.stop = () => run(['stop', '--state-dir', c.stateDir], c.env);
@@ -788,10 +790,11 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   it('without a pool, a final 503 answer reaches the client in the Anthropic envelope, with its retry-after', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 503, { error: { message: 'overloaded' } }, { 'retry-after': '1' }));
     const c = newCase('final-503');
-    const port = await startProxy(c, fake.url);
+    const port = await startProxy(c, fake.url, 1);
     try {
       const reply = await post(port, '/v1/messages', chatUser);
       expect(reply.status).toBe(503);
+      expect(fake.requests).toHaveLength(2);
       expect(reply.json().type).toBe('error');
       expect(reply.json().error.message).toBe('overloaded');
       expect(reply.headers['retry-after']).toBe('1');
@@ -803,10 +806,11 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   it('without a pool, a final 429 answer reaches the client in the Anthropic envelope, with its retry-after', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 429, { error: { message: 'slow down' } }, { 'retry-after': '1' }));
     const c = newCase('final-429');
-    const port = await startProxy(c, fake.url);
+    const port = await startProxy(c, fake.url, 1);
     try {
       const reply = await post(port, '/v1/messages', chatUser);
       expect(reply.status).toBe(429);
+      expect(fake.requests).toHaveLength(2);
       expect(reply.json().type).toBe('error');
       expect(reply.json().error.message).toBe('slow down');
       expect(reply.headers['retry-after']).toBe('1');
