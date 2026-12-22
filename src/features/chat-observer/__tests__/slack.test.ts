@@ -179,6 +179,19 @@ describe('Slack threads', () => {
     expect(calls.filter(call => call.startsWith('conversations.replies'))).toHaveLength(2);
   });
 
+  it('asks Slack for a thread again only when its latest reply moved', async () => {
+    const root = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 1, latest_reply: '1734516060.000100', user: 'U1', text: 'Thread' };
+    const { fetch, calls } = slackApi({
+      'conversations.history': { body: { ok: true, messages: [root] } },
+      'conversations.replies': { body: { ok: true, messages: [root, { ts: '1734516060.000100', thread_ts: root.ts, user: 'U2', text: 'Reply' }] } },
+    });
+    const progress: SlackProgress = {};
+    const input = { token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress };
+    expect((await collect(input)).map(event => event.text)).toEqual(['Thread', 'Reply']);
+    expect(await collect(input)).toEqual([]);
+    expect(calls.filter(call => call.startsWith('conversations.replies'))).toHaveLength(1);
+  });
+
   it('reads the replies of a thread whose root is a bot message, and not the root', async () => {
     const root = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 1, subtype: 'bot_message', text: 'Alert: disk full' };
     const { fetch } = slackApi({
