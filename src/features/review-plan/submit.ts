@@ -175,6 +175,18 @@ function ghJson<S extends z.ZodTypeAny>(gh: GhRunner, args: string[], schema: S,
   return result.data;
 }
 
+/** The login of the token's account. A failed read is a warning: the review is then published without reuse or dismissal. */
+function readLogin(gh: GhRunner, warn: (message: string) => void): string | undefined {
+  try {
+    return ghJson(gh, ['api', 'user'], userSchema).login.toLowerCase();
+  } catch (error) {
+    warn(
+      `warning: your account could not be read (${error instanceof Error ? error.message : String(error)}): no earlier review is reused or dismissed, and without --round the review is round 1`,
+    );
+    return undefined;
+  }
+}
+
 function readPlan(file: string): Plan {
   let parsed: unknown;
   try {
@@ -406,15 +418,16 @@ export function submitReview(options: SubmitOptions): SubmitResult {
     );
   }
 
-  const login = ghJson(gh, ['api', 'user'], userSchema).login.toLowerCase();
-  const reviews = listReviews(gh, pullPath);
+  const login = readLogin(gh, warn);
+  // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.
+  const reviews = login === undefined ? [] : listReviews(gh, pullPath);
   const coverage: SubmitResult['coverage'] = planCoversPull(plan, listPullFiles(gh, pullPath)) ? 'proven' : 'unproven';
   // OMC has no step that lowers a verdict after it is stored, so the stored verdict is the pre-downgrade base event.
   const baseEvent = saved.verdict;
   const dismissalsEligible = event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
 
-  const round = options.round ?? nextRound(reviews, login);
-  const reusedId = findPostedReview(reviews, login, headSha, report, event);
+  const round = options.round ?? (login === undefined ? 1 : nextRound(reviews, login));
+  const reusedId = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
   let reviewId: number | undefined = reusedId;
   if (reusedId === undefined && !options.dryRun) {
     const marker = `<!-- omc-review-ledger ${JSON.stringify({ round, head: headSha })} -->`;
@@ -427,7 +440,8 @@ export function submitReview(options: SubmitOptions): SubmitResult {
     ).id;
   }
 
-  const stale: DismissalPass = dismissalsEligible
+  const stale: DismissalPass =
+    login !== undefined && dismissalsEligible
     ? dismissSuperseded({
         gh,
         warn,

@@ -32,6 +32,8 @@ interface Hub {
   threadPages?: Array<{ nodes: unknown[]; hasNextPage: boolean; endCursor: string | null }>;
   /** Files of the pull request; when absent, the pull request has the one file src/a.ts. */
   prFiles?: Array<{ filename: string; previous_filename?: string }>;
+  /** The account read (GET /user) is refused, as with the token of a GitHub App installation. */
+  userFails?: boolean;
   postStatus: number;
   dismissStatus: number;
 }
@@ -46,7 +48,11 @@ function fakeGh(hub: Hub, calls: Call[]): GhRunner {
     calls.push({ args, input });
     const key = args.join(' ');
     if (key === `api repos/${REPO}/pulls/${PR}`) return reply(0, JSON.stringify({ head: { sha: HEAD } }));
-    if (key === 'api user') return reply(0, JSON.stringify({ login: BOT }));
+    if (key === 'api user') {
+      return hub.userFails
+        ? reply(1, '', 'HTTP 403: Resource not accessible by integration')
+        : reply(0, JSON.stringify({ login: BOT }));
+    }
     const reviewsPath = `api repos/${REPO}/pulls/${PR}/reviews?per_page=100&page=`;
     if (key.startsWith(reviewsPath)) {
       const pages = hub.reviewPages ?? [hub.reviews];
@@ -263,6 +269,19 @@ describe('omc review submit', () => {
 
     await expect(run({ reviewHead: null, dryRun, calls })).rejects.toThrow(/does not name its head/);
     expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('publishes with a warning when the account cannot be read, and reuses and dismisses nothing', async () => {
+    const posted = review(8, 'COMMENTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls, warnings } = await run({ hub: hubWith({ reviews: [R1, posted], userFails: true }) });
+
+    expect(result).toMatchObject({ posted: true, reused: false, reviewId: NEW_REVIEW_ID, event: 'COMMENT', staleReviewsDismissed: 0 });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('403');
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+    expect(JSON.parse(callsMatching(calls, '--method POST')[0].input ?? '{}').body.endsWith(`\n\n${ledger(1, HEAD)}`)).toBe(true);
+    expect(callsMatching(calls, `pulls/${PR}/reviews?`)).toHaveLength(0);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
   });
 
