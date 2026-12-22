@@ -120,7 +120,15 @@ import {
 import type { NotificationConfig, ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import { defaultChannelHttp } from "./channel-transports.js";
 import { runChannelAction } from "./channel-actions.js";
-import { PhaseReactor, followTurnPhases, pointerProgressPath, reactionEmoji, type ReactionPlatform } from "./phase-reactions.js";
+import {
+  INJECTION_REACTIONS,
+  POINTER_WAIT_MS,
+  PhaseReactor,
+  followTurnPhases,
+  reactionEmoji,
+  waitForPointerProgressPath,
+  type ReactionPlatform,
+} from "./phase-reactions.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -1302,6 +1310,15 @@ function enqueueInjection(payload: IngressPayload): void {
   log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
 }
 
+/**
+ * The reaction that confirms an injected Discord or Slack reply. With OMC_CHANNEL_MEDIA=1 it is the inbox emoji, which the
+ * first phase replaces; without it, the check mark.
+ */
+function injectionReaction(platform: "discord-bot" | "slack-bot"): string {
+  if (channelMediaEnabled()) return INJECTION_REACTIONS[platform];
+  return platform === "discord-bot" ? "✅" : "white_check_mark";
+}
+
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
@@ -1310,7 +1327,7 @@ async function acknowledgeDiscordInjection(
   // Send confirmation reaction (non-critical)
   try {
     await fetch(
-      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/${encodeURIComponent(injectionReaction("discord-bot"))}/@me`,
       {
         method: "PUT",
         headers: { Authorization: `Bot ${config.discordBotToken}` },
@@ -1402,7 +1419,7 @@ async function acknowledgeSlackInjection(
 ): Promise<void> {
   try {
     const { addSlackReaction } = await import("./slack-socket.js");
-    await addSlackReaction(botToken, channelId, ts);
+    await addSlackReaction(botToken, channelId, ts, injectionReaction("slack-bot"));
   } catch (e) {
     log(`WARN: Failed to add Slack reaction: ${e}`);
   }
@@ -1425,6 +1442,21 @@ async function acknowledgeIngress(
   }
 }
 
+/**
+ * Phase reactions for a reply that the ingress queue injected; the queue path has no follow of its own. Called after the
+ * confirmation, so the first phase replaces the confirmation reaction.
+ */
+function followIngressPhases(config: ReplyListenerDaemonConfig, payload: IngressPayload, injectedAt: number): void {
+  if (payload.mapping === undefined) return;
+  if (payload.platform === "telegram") {
+    followPhaseReactions(config, "telegram", payload.messageRef, payload.mapping, injectedAt);
+  } else if (payload.platform === "discord") {
+    followPhaseReactions(config, "discord-bot", payload.messageRef, payload.mapping, injectedAt);
+  } else if (config.slackBotToken && config.slackChannelId) {
+    followPhaseReactions(config, "slack-bot", payload.messageRef, payload.mapping, injectedAt);
+  }
+}
+
 /** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
 async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
@@ -1432,6 +1464,7 @@ async function drainIngressQueue(
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row) => {
     const payload = row.payload as IngressPayload;
+    const injectedAt = Date.now();
     const success = await injectReply(
       payload.paneId,
       payload.text,
@@ -1442,6 +1475,7 @@ async function drainIngressQueue(
     if (!success) return false;
     state.messagesInjected++;
     await acknowledgeIngress(config, payload);
+    followIngressPhases(config, payload, injectedAt);
     return true;
   });
   state.errors += result.failed;
@@ -1521,7 +1555,7 @@ let discordBackoffUntil = 0;
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -2031,19 +2065,34 @@ function followPhaseReactions(
   injectedAt: number,
 ): void {
   if (!channelMediaEnabled()) return;
-  const progressPath = pointerProgressPath(mapping.sessionId);
   const chat = reactionChat(config, platform);
-  if (progressPath === null || chat === null) return;
+  if (chat === null) return;
+  // Discord and Slack keep the injection confirmation until the first phase removes it; Telegram has none.
+  let shown: string | null = platform === "telegram" ? null : INJECTION_REACTIONS[platform];
+  const reactOn = (emoji: string, remove: boolean): Promise<string> =>
+    runChannelAction(
+      { action: "react", channel: platform, target: chat.target, messageId: messageRef, emoji, remove },
+      { config: chat.config, http: defaultChannelHttp },
+    );
   const reactor = new PhaseReactor(
     async (phase) => {
-      await runChannelAction(
-        { action: "react", channel: platform, target: chat.target, messageId: messageRef, emoji: reactionEmoji(platform, phase) },
-        { config: chat.config, http: defaultChannelHttp },
-      );
+      const emoji = reactionEmoji(platform, phase);
+      // Telegram replaces its whole set of reactions with each call; Discord and Slack add each one and need a removal.
+      if (platform !== "telegram" && shown !== null && shown !== emoji) {
+        const previous = shown;
+        await reactOn(previous, true).catch((error: unknown) =>
+          log(`WARN: ${platform} phase reaction removal failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+        );
+      }
+      await reactOn(emoji, false);
+      shown = emoji;
     },
     (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
   );
-  followTurnPhases({ progressPath, since: injectedAt, setPhase: (phase) => reactor.setPhase(phase) });
+  // The hook writes the pointer when the injected prompt starts its turn, so the pointer is waited for after the injection.
+  void waitForPointerProgressPath(mapping.sessionId, POINTER_WAIT_MS).then((progressPath) => {
+    if (progressPath !== null) followTurnPhases({ progressPath, since: injectedAt, setPhase: (phase) => reactor.setPhase(phase) });
+  });
 }
 
 /** The chat of a platform with the token the reaction needs, or null when the platform has no configured chat. */

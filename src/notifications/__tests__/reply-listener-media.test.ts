@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
@@ -9,7 +9,7 @@ import type { SessionMapping } from "../session-registry.js";
 // sendMessage succeeds. Every request is recorded.
 const telegram = vi.hoisted(() => ({
   batches: [] as unknown[][],
-  requests: [] as Array<{ method: string; path: string }>,
+  requests: [] as Array<{ method: string; path: string; body: string }>,
   files: {} as Record<string, { filePath: string; body: Buffer }>,
 }));
 
@@ -35,10 +35,15 @@ vi.mock("https", async () => {
       };
       const path = options.path;
       const method = options.method ?? "GET";
-      req.write = () => true;
+      let written = "";
+      req.write = (chunk: Buffer | string) => {
+        written += String(chunk);
+        return true;
+      };
       req.destroy = () => {};
-      req.end = () => {
-        telegram.requests.push({ method, path });
+      req.end = (chunk?: Buffer | string) => {
+        if (chunk !== undefined) written += String(chunk);
+        telegram.requests.push({ method, path, body: written });
         if (path.includes("/getUpdates")) {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
@@ -51,6 +56,8 @@ vi.mock("https", async () => {
           const file = Object.values(telegram.files).find((entry) => entry.filePath === filePath);
           if (!file) return answer(callback, 404, Buffer.alloc(0));
           answer(callback, 200, file.body);
+        } else if (path.includes("/setMessageReaction")) {
+          answer(callback, 200, json({ ok: true, result: true }));
         } else if (path.includes("/sendMessage")) {
           answer(callback, 200, json({ ok: true, result: { message_id: 901 } }));
         } else {
@@ -196,6 +203,86 @@ function locationUpdate(updateId: number, parts: Record<string, unknown>): Recor
     message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
   };
 }
+
+describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", () => {
+  const pointerFile = () => join(home, "state", "channel-stream", "s1.json");
+
+  /** Polls until `done` holds or five seconds pass. */
+  async function waitUntil(done: () => boolean): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    while (!done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+
+  /**
+   * The hook side of the turn that an injected reply starts. The pane receives the text, and in that same call the hook
+   * writes the pointer and the turn's rows, so the daemon has to wait for the pointer after the injection.
+   */
+  function turnStartsOnInjection(progress: string, tools: string[], finish: string): void {
+    mockSendToPane.mockImplementationOnce(() => {
+      mkdirSync(join(home, "state", "channel-stream"), { recursive: true });
+      writeFileSync(pointerFile(), JSON.stringify({ progressPath: progress }));
+      const at = new Date().toISOString();
+      const rows = [{ ts: at, kind: "start" }, ...tools.map((tool) => ({ ts: at, kind: "tool", tool })), { ts: at, kind: finish }];
+      writeFileSync(progress, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+      return true;
+    });
+  }
+
+  it("reacts on the Telegram reply with the phases of the turn it started", async () => {
+    rmSync(pointerFile(), { force: true });
+    turnStartsOnInjection(join(home, "progress-telegram.jsonl"), ["Read", "Edit"], "end");
+    telegram.batches.push([
+      { update_id: 9, message: { message_id: 909, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+    ]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+    const reactions = () => telegram.requests.filter((request) => request.path.includes("/setMessageReaction"));
+    await waitUntil(() => reactions().length >= 2);
+
+    expect(reactions().map((request) => JSON.parse(request.body).reaction[0].emoji)).toEqual(["👀", "👌"]);
+    expect(String(JSON.parse(reactions()[0].body).message_id)).toBe("909");
+  });
+
+  it("replaces the Discord confirmation with each phase and ends on the check mark", async () => {
+    rmSync(pointerFile(), { force: true });
+    registry.registerMessage({
+      platform: "discord-bot",
+      messageId: "d-88",
+      sessionId: "s1",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+      projectPath: project,
+    } satisfies SessionMapping);
+    turnStartsOnInjection(join(home, "progress-discord.jsonl"), ["Read", "Edit"], "end");
+    const messages = [
+      { id: "d-9", author: { id: "u1", username: "ala" }, content: "go on", message_reference: { message_id: "d-88" }, attachments: [] },
+    ];
+    const calls: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: { method?: string }) => {
+        calls.push({ method: init?.method ?? "GET", url });
+        const body = url.endsWith("/messages?limit=10") ? messages : {};
+        return { ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) } as unknown as Response;
+      }),
+    );
+    try {
+      const config = { ...daemonConfig(), discordBotToken: "bot-token", discordChannelId: "C1", authorizedDiscordUserIds: ["u1"] };
+      await reply.pollDiscord(config, daemonState(), new reply.RateLimiter(60));
+      const reactions = () =>
+        calls
+          .filter((call) => call.url.includes("/reactions/"))
+          .map((call) => `${call.method} ${decodeURIComponent(call.url.split("/reactions/")[1].replace("/@me", ""))}`);
+      await waitUntil(() => reactions().length >= 5);
+
+      expect(reactions()).toEqual(["PUT 📥", "DELETE 📥", "PUT 👀", "DELETE 👀", "PUT ✅"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("Telegram locations with OMC_CHANNEL_MEDIA=1", () => {
   it("injects a venue with its name and the place source in the untrusted envelope", async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PhaseReactor, followTurnPhases, phaseOfRow, reactionEmoji, type Phase } from "../phase-reactions.js";
@@ -136,7 +136,7 @@ describe("followTurnPhases", () => {
       since,
       setPhase: (phase) => phases.push(phase),
       intervalMs: 5,
-      timeoutMs: 10_000,
+      idleTimeoutMs: 10_000,
     });
 
     const at = () => new Date().toISOString();
@@ -161,10 +161,81 @@ describe("followTurnPhases", () => {
       since: Date.now(),
       setPhase: (phase) => phases.push(phase),
       intervalMs: 5,
-      timeoutMs: 100,
+      idleTimeoutMs: 100,
     });
 
     await new Promise((resolve) => setTimeout(resolve, 150));
+    stop();
+
+    expect(phases).toEqual([]);
+  });
+
+  it("takes no phase before the start row of its own turn", async () => {
+    const phases: Phase[] = [];
+    const stop = followTurnPhases({
+      progressPath: progress,
+      since: Date.now(),
+      setPhase: (phase) => phases.push(phase),
+      intervalMs: 5,
+      idleTimeoutMs: 10_000,
+    });
+
+    // A queued reply arrives while the earlier turn still runs: its rows are written after `since`, with no start row yet.
+    const at = () => new Date().toISOString();
+    appendFileSync(progress, `${JSON.stringify({ ts: at(), kind: "tool", tool: "Bash" })}\n${JSON.stringify({ ts: at(), kind: "end" })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(phases).toEqual([]);
+
+    appendFileSync(progress, `${JSON.stringify({ ts: at(), kind: "start" })}\n${JSON.stringify({ ts: at(), kind: "tool", tool: "Edit" })}\n`);
+    const deadline = Date.now() + 5_000;
+    while (!phases.includes("editing") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    stop();
+
+    expect(phases).toEqual(["editing"]);
+  });
+
+  it("keeps following a turn that keeps writing past the idle limit, up to its end row", async () => {
+    const phases: Phase[] = [];
+    const stop = followTurnPhases({
+      progressPath: progress,
+      since: Date.now(),
+      setPhase: (phase) => phases.push(phase),
+      intervalMs: 5,
+      idleTimeoutMs: 100,
+    });
+
+    const at = () => new Date().toISOString();
+    appendFileSync(progress, `${JSON.stringify({ ts: at(), kind: "start" })}\n`);
+    for (let i = 0; i < 10; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      appendFileSync(progress, `${JSON.stringify({ ts: at(), kind: "tool", tool: "Bash" })}\n`);
+    }
+    appendFileSync(progress, `${JSON.stringify({ ts: at(), kind: "end" })}\n`);
+    const deadline = Date.now() + 5_000;
+    while (!phases.includes("done") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    stop();
+
+    expect(phases[phases.length - 1]).toBe("done");
+    expect(phases.filter((phase) => phase === "running")).toHaveLength(10);
+  });
+
+  it("does not throw when the progress path cannot be read", async () => {
+    const notAFile = join(dir, "progress-dir");
+    mkdirSync(notAFile);
+    const phases: Phase[] = [];
+    const stop = followTurnPhases({
+      progressPath: notAFile,
+      since: Date.now(),
+      setPhase: (phase) => phases.push(phase),
+      intervalMs: 5,
+      idleTimeoutMs: 10_000,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
     stop();
 
     expect(phases).toEqual([]);
