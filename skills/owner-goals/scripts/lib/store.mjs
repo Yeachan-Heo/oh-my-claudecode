@@ -22,8 +22,17 @@ function existingDirOf(cwd) {
   return dir;
 }
 
+// The first entry of git worktree list is the main working tree, or the bare repository itself; null when that entry is bare.
+function mainWorktreeOf(dir) {
+  const [main = ''] = (gitIn(dir, ['worktree', 'list', '--porcelain']) ?? '').split('\n\n');
+  const lines = main.split('\n');
+  if (lines.includes('bare')) return null;
+  const path = lines.find((line) => line.startsWith('worktree '));
+  return path === undefined ? null : path.slice('worktree '.length);
+}
+
 // The git root of a working directory: the main checkout for a worktree, the working tree of a submodule (its git directory is not named
-// .git), the repository itself otherwise. Null outside git.
+// .git), the main working tree otherwise, or the bare repository itself. Null outside git.
 export function projectRootOf(cwd) {
   if (!cwd) return null;
   const dir = existingDirOf(cwd);
@@ -32,8 +41,8 @@ export function projectRootOf(cwd) {
   if (common === null) return null;
   const commonDir = resolve(dir, common);
   if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
-  // Outside a submodule the common directory is the repository itself (a bare one shared by its worktrees), so its worktrees share a store.
-  if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') return realpathSync(commonDir);
+  // Outside a submodule the main working tree is the root, so every worktree of a repository shares its store; a bare repository is its own root.
+  if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') return realpathSync(mainWorktreeOf(dir) ?? commonDir);
   const top = gitIn(dir, ['rev-parse', '--show-toplevel']);
   return top === null ? null : realpathSync(top);
 }

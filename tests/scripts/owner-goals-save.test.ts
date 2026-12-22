@@ -197,6 +197,17 @@ describe('owner-goals save-goals: store location', () => {
     expect(existsSync(join(submodule, '.omc', 'owner-goals', 'owner-goals.json'))).toBe(true);
   });
 
+  it('keeps the store in the working tree of a repository whose git directory lies apart from it', () => {
+    git(root, ['init', '-q', `--separate-git-dir=${join(root, 'separate.git')}`, project]);
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+
+    expect(runSave([]).stdout).toBe(`${realpathSync(project)}\n`);
+    runSave(['--goals', goals, '--prompts', prompts]);
+
+    expect(existsSync(storeFile())).toBe(true);
+    expect(existsSync(join(root, 'separate.git', '.omc'))).toBe(false);
+  });
+
   it('runs the Windows executable search hardening at the entry point', () => {
     const source = readFileSync(SAVE, 'utf-8');
 
