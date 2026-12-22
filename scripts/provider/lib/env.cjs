@@ -34,8 +34,10 @@ function windowOf(profile, tier) {
   return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
 }
 
-// Compaction window of the session. With the catalog switch on the compaction window is at least 100000, and the model window is set too unless the
-// default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would then be a guess.
+// Compaction window of the session. Both variables apply to every model of the session, so with the catalog switch on they take the smallest
+// window of the tiers: a subagent or /model on a smaller tier then compacts before its own limit. The compaction window is at least 100000. The model
+// window is set too unless the default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would
+// then be a guess.
 function compactWindowEnv(profile) {
   if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
   // One window for the session: the smallest window of the tiers it uses (fallback tiers count with the profile default), so no tier is sent
