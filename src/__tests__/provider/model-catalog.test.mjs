@@ -308,8 +308,11 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       mkdirSync(join(dir, 'catalog'), { recursive: true });
       writeFileSync(catalog.cacheFile(dir), JSON.stringify(fixtureCache({ 'fixture-big': { context: 1000000 } }, new Date(T0).toISOString())));
       const before = readFileSync(catalog.cacheFile(dir), 'utf8');
+      // Each refused download comes 25 h after the previous attempt, so the interval after a failure never holds it back.
+      let at = T0 + 30 * HOUR;
       const refuse = async (responder) => {
-        const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(responder).fetchImpl, now: T0 + 30 * HOUR });
+        at += 25 * HOUR;
+        const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(responder).fetchImpl, now: at });
         expect(result.status).toBe('failed');
         expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
         return result.reason;
@@ -327,6 +330,56 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(await refuse(() => Promise.resolve(new Response(null, { status: 200 })))).toMatch(/without a body/);
       // A complete payload with no usable model.
       expect(await refuse(ok({}))).toMatch(/no usable models/);
+    });
+
+    it('a conflicting key has no entry after a refresh, even when the bundled snapshot has one', async () => {
+      const dir = join(tmp.dir, 'conflict-refresh');
+      mkdirSync(dir, { recursive: true });
+      const known = Object.keys(catalog.readBundledSnapshot().models)[0];
+      expect(known).toBeDefined();
+      const payload = {
+        zai: { models: withIds({ 'glm-5': model(1000000, 131072), [known]: model(128000, 8192) }) },
+        alibaba: { models: withIds({ [known]: model(256000, 8192) }) },
+      };
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok(payload)).fetchImpl, now: T0 })).toMatchObject({ status: 'updated', models: 1 });
+      const cache = JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8'));
+      expect(cache.models).not.toHaveProperty(known);
+      expect(cache.models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+    });
+
+    it('a failed attempt starts the 24 h interval as well, also when no cache exists', async () => {
+      const dir = join(tmp.dir, 'failed-attempt');
+      mkdirSync(dir, { recursive: true });
+      const broken = fakeFetch(() => Promise.resolve(new Response('{"zai":', { status: 200 })));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: broken.fetchImpl, now: T0 })).toMatchObject({ status: 'failed' });
+      expect(broken.calls).toHaveLength(1);
+      expect(existsSync(catalog.cacheFile(dir))).toBe(false);
+
+      const next = fakeFetch(ok(UPSTREAM));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: next.fetchImpl, now: T0 + 23 * HOUR })).toMatchObject({ status: 'fresh' });
+      expect(next.calls).toHaveLength(0);
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: next.fetchImpl, now: T0 + 25 * HOUR })).toMatchObject({ status: 'updated' });
+      expect(next.calls).toHaveLength(1);
+    });
+
+    it('a stamp of a failed attempt that is ahead of the clock does not block the refresh', async () => {
+      const dir = join(tmp.dir, 'future-attempt');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(catalog.attemptFile(dir), JSON.stringify({ attemptedAt: new Date(T0 + 100 * HOUR).toISOString() }));
+      const after = fakeFetch(ok(UPSTREAM));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: after.fetchImpl, now: T0 })).toMatchObject({ status: 'updated' });
+      expect(after.calls).toHaveLength(1);
+    });
+
+    it('takes the registry address from OMC_PROVIDER_MODEL_CATALOG_URL only for a loopback http or https URL', () => {
+      expect(catalog.refreshUrl({})).toBe(catalog.MODELS_DEV_URL);
+      expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: '  ' })).toBe(catalog.MODELS_DEV_URL);
+      for (const loopback of ['http://127.0.0.1:9/api.json', 'http://localhost:9/api.json', 'https://[::1]:9/api.json']) {
+        expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: loopback })).toBe(loopback);
+      }
+      for (const foreign of ['https://example.com/api.json', 'http://127.0.0.1.example.com/api.json', 'ftp://127.0.0.1/api.json', 'not a url']) {
+        expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: foreign })).toBe(catalog.MODELS_DEV_URL);
+      }
     });
 
     it('starts nothing unless both the catalog and its refresh switch are on', () => {

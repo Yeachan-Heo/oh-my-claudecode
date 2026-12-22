@@ -1,4 +1,4 @@
-/* global process, Buffer, fetch, AbortController, setTimeout, clearTimeout, require, module, __dirname, __filename */
+/* global process, Buffer, fetch, URL, AbortController, setTimeout, clearTimeout, require, module, __dirname, __filename */
 'use strict';
 // Model metadata catalog: context, output and input token limits per model id. The source is the
 // models.dev registry: a snapshot that ships with the package (model-catalog-snapshot.json, built by
@@ -18,6 +18,8 @@ const DOWNLOAD_LIMIT_BYTES = 16 * 1024 * 1024;
 const REFRESH_TIMEOUT_MS = 10_000;
 const REFRESH_INTERVAL_MS = 24 * 3600 * 1000;
 const LIMIT_FIELDS = Object.freeze(['context', 'output', 'input']);
+// The loopback hosts of profile.cjs. profile.cjs requires this module, so the list is repeated here instead of imported.
+const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 
 // models.dev providers whose token limits feed the catalog (the list of qwen-code's models.dev registry).
 const MODELS_DEV_PROVIDERS = Object.freeze([
@@ -36,6 +38,21 @@ const MODELS_DEV_PROVIDERS = Object.freeze([
 
 const catalogEnabled = (env) => env.OMC_PROVIDER_MODEL_CATALOG === '1';
 const refreshEnabled = (env) => catalogEnabled(env) && env.OMC_PROVIDER_MODEL_CATALOG_REFRESH === '1';
+
+// The registry address of the refresh. OMC_PROVIDER_MODEL_CATALOG_URL (test only) replaces models.dev only for a loopback
+// http or https URL; any other value is ignored.
+function refreshUrl(env) {
+  const raw = typeof env.OMC_PROVIDER_MODEL_CATALOG_URL === 'string' ? env.OMC_PROVIDER_MODEL_CATALOG_URL.trim() : '';
+  if (raw === '') return MODELS_DEV_URL;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return MODELS_DEV_URL;
+  }
+  const http = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  return http && LOOPBACK_HOSTS.includes(parsed.hostname) ? raw : MODELS_DEV_URL;
+}
 
 // Key of a model id: lower case, without the provider prefix ("zai/glm-5") and without the Claude Code
 // one-million marker ("[1m]").
@@ -69,8 +86,9 @@ function limitsOf(model) {
 const sameLimits = (a, b) => LIMIT_FIELDS.every((field) => a[field] === b[field]);
 
 // Projects a models.dev api.json payload onto the catalog shape. A key that first-party providers give
-// different limits is left out, so an endpoint-specific number is never guessed.
-function trimModelsDevCatalog(api, fetchedAt, source = MODELS_DEV_URL) {
+// different limits is left out, so an endpoint-specific number is never guessed. `conflicts` lists those keys,
+// so a refresh can drop them from the bundled snapshot as well.
+function projectModelsDev(api, fetchedAt, source = MODELS_DEV_URL) {
   const candidates = new Map();
   for (const provider of MODELS_DEV_PROVIDERS) {
     for (const model of Object.values(api?.[provider]?.models ?? {})) {
@@ -84,12 +102,16 @@ function trimModelsDevCatalog(api, fetchedAt, source = MODELS_DEV_URL) {
     }
   }
   const models = {};
+  const conflicts = [];
   for (const key of [...candidates.keys()].sort()) {
     const list = candidates.get(key);
     if (list.every((limits) => sameLimits(limits, list[0]))) models[key] = list[0];
+    else conflicts.push(key);
   }
-  return { projectionVersion: PROJECTION_VERSION, fetchedAt, source, models };
+  return { doc: { projectionVersion: PROJECTION_VERSION, fetchedAt, source, models }, conflicts };
 }
+
+const trimModelsDevCatalog = (api, fetchedAt, source = MODELS_DEV_URL) => projectModelsDev(api, fetchedAt, source).doc;
 
 const readJson = (path) => {
   try {
@@ -121,6 +143,13 @@ function readBundledSnapshot() {
 }
 
 const cacheFile = (stateDir) => join(stateDir, 'catalog', 'models.json');
+const attemptFile = (stateDir) => join(stateDir, 'catalog', 'attempt.json');
+
+// The newest of the stamps that is not ahead of the clock. A stamp in the future (the clock went back) counts as no stamp.
+function lastStamp(stamps, now) {
+  const times = stamps.filter((stamp) => typeof stamp === 'string').map((stamp) => Date.parse(stamp)).filter((time) => Number.isFinite(time) && time <= now);
+  return times.length > 0 ? Math.max(...times) : undefined;
+}
 
 // The catalog a process uses: the cache when it is usable and newer than the bundled snapshot, else the snapshot.
 function loadModelCatalog(stateDir) {
@@ -194,14 +223,26 @@ function writeCacheAtomic(file, doc) {
   renameSync(tmp, file);
 }
 
-// Refreshes the cache at most once per 24 h, revalidating with the stored ETag. Never throws: the
-// result status is fresh, revalidated, updated or failed, and a failure leaves the cache as it was.
+// Stamps a failed attempt, so the next start waits for the interval too. Never throws: when the stamp cannot be
+// written, the next start tries again.
+function recordAttempt(stateDir, now) {
+  try {
+    const file = attemptFile(stateDir);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify({ attemptedAt: new Date(now).toISOString() })}\n`, { mode: 0o600 });
+  } catch {
+    /* the next start tries again */
+  }
+}
+
+// Refreshes the cache at most once per 24 h (a successful download or a failed attempt starts the interval),
+// revalidating with the stored ETag. Never throws: the result status is fresh, revalidated, updated or failed,
+// and a failure leaves the cache as it was.
 async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetch, timeoutMs = REFRESH_TIMEOUT_MS, now = Date.now() }) {
   const file = cacheFile(stateDir);
   const cached = usableCatalog(readJson(file));
-  // A stamp in the future (a clock that went back) is stale, not fresh until that date.
-  const age = cached ? now - Date.parse(cached.fetchedAt) : NaN;
-  if (age >= 0 && age < REFRESH_INTERVAL_MS) return { status: 'fresh' };
+  const lastTry = lastStamp([cached?.fetchedAt, readJson(attemptFile(stateDir))?.attemptedAt], now);
+  if (lastTry !== undefined && now - lastTry < REFRESH_INTERVAL_MS) return { status: 'fresh' };
   try {
     const etag = cached && typeof cached.etag === 'string' ? cached.etag : null;
     const got = await downloadModelsDev({ url, fetchImpl, timeoutMs, etag });
@@ -209,14 +250,17 @@ async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetc
       writeCacheAtomic(file, { ...cached, fetchedAt: new Date(now).toISOString() });
       return { status: 'revalidated' };
     }
-    const projected = trimModelsDevCatalog(got.api, new Date(now).toISOString(), url);
-    const count = Object.keys(projected.models).length;
+    const projected = projectModelsDev(got.api, new Date(now).toISOString(), url);
+    const count = Object.keys(projected.doc.models).length;
     if (count === 0) throw new Error('the model registry payload has no usable models');
     // A partial or degraded payload must not drop the models it does not list: the bundled entries stay under the payload's own.
-    const merged = { ...projected, models: { ...readBundledSnapshot().models, ...projected.models } };
-    writeCacheAtomic(file, { ...merged, etag: got.etag ?? undefined });
+    // A key the payload gives conflicting limits has no entry, so its bundled value is dropped as well.
+    const models = { ...readBundledSnapshot().models, ...projected.doc.models };
+    for (const key of projected.conflicts) delete models[key];
+    writeCacheAtomic(file, { ...projected.doc, models, etag: got.etag ?? undefined });
     return { status: 'updated', models: count };
   } catch (error) {
+    recordAttempt(stateDir, now);
     return { status: 'failed', reason: error.message };
   }
 }
@@ -228,7 +272,7 @@ function startCatalogRefresh(env, stateDir) {
   const child = spawn(process.execPath, [__filename, stateDir], {
     detached: true,
     stdio: 'ignore',
-    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NO_PROXY: env.NO_PROXY, no_proxy: env.no_proxy, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS },
+    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NO_PROXY: env.NO_PROXY, no_proxy: env.no_proxy, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS, OMC_PROVIDER_MODEL_CATALOG_URL: refreshUrl(env) },
   });
   child.on('error', () => {});
   child.unref();
@@ -243,6 +287,7 @@ module.exports = {
   catalogEnabled,
   refreshEnabled,
   catalogKey,
+  refreshUrl,
   trimModelsDevCatalog,
   readBundledSnapshot,
   loadModelCatalog,
@@ -250,6 +295,7 @@ module.exports = {
   promptWindowOf,
   hasOneMillionMarker,
   cacheFile,
+  attemptFile,
   downloadModelsDev,
   refreshCatalog,
   startCatalogRefresh,
@@ -259,5 +305,5 @@ module.exports = {
 if (require.main === module) {
   const stateDir = process.argv[2];
   if (!stateDir) process.exit(2);
-  refreshCatalog({ stateDir }).then(() => process.exit(0));
+  refreshCatalog({ stateDir, url: refreshUrl(process.env) }).then(() => process.exit(0));
 }
