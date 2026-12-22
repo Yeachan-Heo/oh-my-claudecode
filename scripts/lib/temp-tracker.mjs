@@ -488,6 +488,16 @@ function isLargeFile(path) {
   }
 }
 
+// A regular file at or below the deep threshold: no longer a deep candidate, whatever its size was when listed.
+function isSmallRegularFile(path) {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() && stat.size <= TEMP_DEEP_LARGE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Candidates for `omc tmp deep`: directories directly under tmpRoot with an OMC prefix that are plain directories owned
  * by the current user, last modified more than 24 hours ago; and tracked regular files above TEMP_DEEP_LARGE_BYTES.
@@ -562,6 +572,11 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
     let changed = false;
     for (const entry of data.entries) {
       if (!large.has(entry.path)) {
+        keep.push(entry);
+        continue;
+      }
+      // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
+      if (isSmallRegularFile(entry.path)) {
         keep.push(entry);
         continue;
       }
