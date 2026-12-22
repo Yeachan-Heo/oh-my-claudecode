@@ -38,7 +38,7 @@ function readSeat(seat, index) {
   const verdict = typeof seat.verdict === 'string' ? seat.verdict.trim().toUpperCase() : '';
   const malformed = !VERDICTS.includes(verdict);
   return {
-    seat: seat.seat,
+    seat: seat.seat.trim(),
     provider,
     family: Object.hasOwn(FAMILY_BY_PROVIDER, provider) ? FAMILY_BY_PROVIDER[provider] : null,
     verdict: malformed ? 'ABSTAIN' : verdict,
@@ -49,12 +49,20 @@ function readSeat(seat, index) {
 // A malformed or missing verdict counts as ABSTAIN. Quorum: at least two
 // non-ABSTAIN votes and at least half of the seats. Status: no_quorum, then
 // unverified_panel when a voter's family is unknown, then invalid_panel when
-// the voters come from fewer than two families, else ok.
+// the voters come from fewer than two families, else ok. A repeated seat or provider is an input error (exit 2).
 export function tallyDebate(seats) {
   if (!Array.isArray(seats) || seats.length === 0) {
     throw new TypeError('seats file must hold a non-empty array of seats');
   }
   const entries = seats.map(readSeat);
+  const seenSeats = new Set();
+  const seenProviders = new Set();
+  for (const entry of entries) {
+    if (seenSeats.has(entry.seat)) throw new TypeError(`seat "${entry.seat}" appears more than once`);
+    if (seenProviders.has(entry.provider)) throw new TypeError(`provider "${entry.provider}" appears more than once; each provider takes one seat`);
+    seenSeats.add(entry.seat);
+    seenProviders.add(entry.provider);
+  }
 
   const counts = { APPROVE: 0, REJECT: 0, ABSTAIN: 0, REVISE: 0 };
   for (const entry of entries) counts[entry.verdict] += 1;

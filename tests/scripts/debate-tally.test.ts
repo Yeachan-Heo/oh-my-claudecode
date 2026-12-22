@@ -49,8 +49,8 @@ describe('debate-tally verdict script', () => {
       { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
       { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
       { seat: 'c', provider: 'claude', verdict: 'ABSTAIN' },
-      { seat: 'd', provider: 'codex', verdict: 'ABSTAIN' },
-      { seat: 'e', provider: 'gemini', verdict: 'ABSTAIN' },
+      { seat: 'd', provider: 'antigravity', verdict: 'ABSTAIN' },
+      { seat: 'e', provider: 'grok', verdict: 'ABSTAIN' },
     ]);
     expect(run.status).toBe(1);
     expect(run.json.quorum).toEqual({ met: false, needed: { votes: 2, seats: 3 } });
@@ -62,8 +62,8 @@ describe('debate-tally verdict script', () => {
       { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
       { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
       { seat: 'c', provider: 'claude', verdict: 'APPROVE' },
-      { seat: 'd', provider: 'codex', verdict: 'ABSTAIN' },
-      { seat: 'e', provider: 'gemini', verdict: 'ABSTAIN' },
+      { seat: 'd', provider: 'antigravity', verdict: 'ABSTAIN' },
+      { seat: 'e', provider: 'grok', verdict: 'ABSTAIN' },
     ]);
     expect(run.status, run.stderr).toBe(0);
     expect(run.json.quorum).toEqual({ met: true, needed: { votes: 2, seats: 3 } });
@@ -86,8 +86,8 @@ describe('debate-tally verdict script', () => {
 
   it('rejects a panel whose voters all come from one model family with exit 3', () => {
     const run = tally([
-      { seat: 'a', provider: 'claude', verdict: 'APPROVE' },
-      { seat: 'b', provider: 'claude', verdict: 'REJECT' },
+      { seat: 'a', provider: 'gemini', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'antigravity', verdict: 'REJECT' },
     ]);
     expect(run.status).toBe(3);
     expect(run.json.quorum.met).toBe(true);
@@ -141,6 +141,38 @@ describe('debate-tally verdict script', () => {
       expect(run.json.status).toBe('unverified_panel');
     },
   );
+
+  it('exits 2 when one provider takes two seats, whatever the case of its name', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'Codex', verdict: 'APPROVE' },
+      { seat: 'c', provider: 'gemini', verdict: 'REJECT' },
+    ]);
+    expect(run.status).toBe(2);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toMatch(/provider "codex" appears more than once/);
+  });
+
+  it('exits 2 when a seat name repeats after trimming, as a provider retried into another seat', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: ' a ', provider: 'gemini', verdict: 'REJECT' },
+      { seat: 'c', provider: 'claude', verdict: 'APPROVE' },
+    ]);
+    expect(run.status).toBe(2);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toMatch(/seat "a" appears more than once/);
+  });
+
+  it('exits 2 for a retried seat that repeats its provider, so the panel never counts one provider twice', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'c', provider: 'claude', verdict: 'REJECT' },
+    ]);
+    expect(run.status).toBe(2);
+    expect(run.json).toBeUndefined();
+  });
 
   it('exits 2 with a message and no stdout when the seats file is not a seat list', () => {
     const run = tally({ seat: 'a', provider: 'claude', verdict: 'APPROVE' });
