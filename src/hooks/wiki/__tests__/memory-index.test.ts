@@ -1021,6 +1021,7 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await wikiAddIndexTool.handler({ title: 'Deploy guide', content: 'Deploy with the blue green switch.', workingDirectory: root });
     await saveProjectMemory(root, {
+      version: '1.0.0',
       lastScanned: Date.now(),
       projectRoot: root,
       techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
