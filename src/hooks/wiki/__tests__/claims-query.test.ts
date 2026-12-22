@@ -8,7 +8,7 @@ import fsp from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
+import { readClaim, runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
 import { claimTimeline, searchClaims } from '../claims-query.js';
 import { attachEvidence } from '../evidence.js';
 import { runWikiGraph } from '../graph.js';
@@ -155,6 +155,38 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
     try {
       const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' });
       expect(text).toContain('auth.md -[CONTRIBUTED_TO]-> other.md');
+    } finally {
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    }
+  });
+
+  it('a contradicting annotation of a relation claim is not a second edge of wiki_graph', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const id = add({
+      claimKind: 'relation',
+      text: 'Ana contributed to the project.',
+      to: 'other.md',
+      relationType: 'CONTRIBUTED_TO',
+    });
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'graph-contradict-1',
+      id,
+      relation: 'contradicts',
+      text: 'Ana did not contribute to the project.',
+      assertionOrigin: 'agent_inference',
+      evidence: readClaim(tempDir, id)?.frontmatter.evidence ?? [],
+    });
+    const previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      const lines = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' }).split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('evidence: "Ana contributed to the project."');
     } finally {
       if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
       else process.env.OMC_WIKI_GRAPH = previousGraph;
