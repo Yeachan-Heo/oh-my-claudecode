@@ -258,9 +258,9 @@ export function telegramApiRequestOptions(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
   method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
-  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
