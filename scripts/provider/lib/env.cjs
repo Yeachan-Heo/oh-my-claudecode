@@ -188,9 +188,13 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 // `env`: CLAUDE_CONFIG_DIR, otherwise OMC_CLAUDE_CONFIG_DIR, otherwise .claude under home (the same rule as scripts/lib/config-dir.mjs). This is the one rule
 // for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
 // the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
+// A leading ~ is the home directory, as in scripts/lib/config-dir.mjs (the same expansion for the wrapper and the child).
 function configDirOf(env, home) {
   const configured = (env.CLAUDE_CONFIG_DIR ?? '').trim() || (env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
-  return configured || join(home, '.claude');
+  if (!configured) return join(home, '.claude');
+  if (configured === '~') return home;
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2));
+  return configured;
 }
 
 // The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
@@ -240,6 +244,15 @@ function withoutGatewayEnv(env) {
   return copy;
 }
 
+// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them.
+function withoutVariables(env, names) {
+  const present = names.filter((name) => name in env);
+  if (present.length === 0) return env;
+  const copy = { ...env };
+  for (const name of present) delete copy[name];
+  return copy;
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -258,4 +271,5 @@ module.exports = {
   isAnthropicUrl,
   isForeignProvider,
   withoutGatewayEnv,
+  withoutVariables,
 };

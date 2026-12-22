@@ -25,7 +25,7 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { configDirOf, isAnthropicUrl, withoutGatewayEnv } = require('./lib/env.cjs');
+const { configDirOf, isAnthropicUrl, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -170,11 +170,15 @@ function startProcessResume(profile) {
   const claude = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
   if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
   resumeOn(profile, process.env, resume.account, resume.session);
+  // The key variables of every account of the profile leave the child environment too: the token of the leased account is the only credential it gets.
+  const keyVariables = accountsOf(profile).map((item) => item.key.env).filter(Boolean);
+  const configDir = configDirOf(process.env, homedir());
   const env = {
-    ...withoutGatewayEnv(process.env),
+    ...withoutVariables(withoutGatewayEnv(process.env), keyVariables),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
-    OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()),
+    CLAUDE_CONFIG_DIR: configDir,
+    OMC_CLAUDE_CONFIG_DIR: configDir,
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
   };
@@ -267,6 +271,7 @@ if (resume.account !== null) args.unshift('--resume', resume.session);
 // started leaves no session behind, so its copy goes in every case.
 const removeSessionCopy = () => { if (!fileSource && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const removeUnstartedCopy = () => { if (!fileSource) { try { unlinkSync(copy); } catch { /* already gone */ } } };
-const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()) };
+const configDir = configDirOf(process.env, homedir());
+const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', CLAUDE_CONFIG_DIR: configDir, OMC_CLAUDE_CONFIG_DIR: configDir };
 for (const name of CREDENTIAL_VARIABLES) delete env[name];
 runChild(claude, args, env, { unstarted: removeUnstartedCopy, ended: removeSessionCopy });

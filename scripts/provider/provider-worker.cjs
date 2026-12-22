@@ -34,7 +34,7 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
@@ -189,14 +189,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // The variable of an `env` key source of any account reaches every pane, because provider-team forwards it so that a provider role can read the key;
   // the roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
   const keyVariables = accountsOf(profile).map((entry) => entry.key.env).filter(Boolean);
-  const withoutKeyVariable = (e) => {
-    const present = keyVariables.filter((name) => name in e);
-    if (present.length === 0) return e;
-    const copy = { ...e };
-    for (const name of present) delete copy[name];
-    return copy;
-  };
-  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env));
+  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutVariables(isForeignProvider(env) ? stripProviderEnv(env) : env, keyVariables));
   // The config directory of the CHILD (its user settings, its transcripts, its user instruction file), judged on the environment the
   // child is given, not on the wrapper own: the allow-list of a provider worker drops CLAUDE_CONFIG_DIR unless the profile passes it
   // through, and a pre-read from a directory the child does not load would judge other rules than the ones that bind it.
@@ -540,6 +533,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
     poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    poolEnv.CLAUDE_CONFIG_DIR = configDir;
     poolEnv.OMC_CLAUDE_CONFIG_DIR = configDir;
     poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
     poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;

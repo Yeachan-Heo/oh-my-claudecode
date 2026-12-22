@@ -102,6 +102,28 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.argv).toEqual(['--resume', session, '--', '--session', 'text', '--resume-on']);
   });
 
+  it('(U6) --resume-on with the process transport: the key variables of every account leave the child environment, the leased token stays', () => {
+    const f = fixture({ transport: 'process', accounts: [
+      { id: 'main', label: 'main', type: 'oauth-token', key: { env: 'ACC_MAIN_TOKEN' } },
+      { id: 'spare', label: 'spare', type: 'oauth-token', key: { env: 'ACC_SPARE_TOKEN' } },
+    ] });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session], { ACC_MAIN_TOKEN: 'tok-main', ACC_SPARE_TOKEN: 'tok-spare' });
+    expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('tok-main');
+    expect(r.env.ACC_MAIN_TOKEN).toBeUndefined();
+    expect(r.env.ACC_SPARE_TOKEN).toBeUndefined();
+  });
+
+  it('(U7) a config directory given only by OMC_CLAUDE_CONFIG_DIR reaches the child as CLAUDE_CONFIG_DIR, with ~ expanded', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: '~/cfg-omc' });
+    expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CONFIG_DIR).toBe(join(f.home, 'cfg-omc'));
+    expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(join(f.home, 'cfg-omc'));
+  });
+
   it('(U4b) --resume-on given twice: exit 2, claude not called', () => {
     const f = fixture({ transport: 'process' });
     const r = f.run(['--resume-on', 'main', '--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
