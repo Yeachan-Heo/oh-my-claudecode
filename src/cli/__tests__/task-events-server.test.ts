@@ -1,9 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { request, type IncomingMessage } from 'node:http';
+import { OutgoingMessage, request, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as L from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer, type TaskEventsServer } from '../../lib/task-events-server.js';
 
@@ -236,5 +236,38 @@ describe('omc tasks events serve', () => {
     const text = stream.text();
     expect(text).toContain('event: truncated');
     expect(text).toContain('"floor":10');
+  }, 10_000);
+
+  it('stops reading the journal while the response is full, and goes on at drain', async () => {
+    const from = L.journalHead(env());
+    for (let n = 21; n <= 23; n += 1) save(n);
+    const writes: string[] = [];
+    let stream: ServerResponse | undefined;
+    const write = OutgoingMessage.prototype.write;
+    // A reader that takes nothing: the response of the first record above `from` reports full after each record, until the test emits drain.
+    const spy = vi.spyOn(OutgoingMessage.prototype, 'write').mockImplementation(function (this: ServerResponse, ...args: unknown[]) {
+      const sent: boolean = Reflect.apply(write, this, args);
+      const chunk = args[0];
+      if (typeof chunk !== 'string' || !chunk.startsWith('id: ')) return sent;
+      if (stream === undefined && Number(chunk.slice(4).split('\n')[0]) > from) stream = this;
+      if (this !== stream) return sent;
+      writes.push(chunk);
+      return false;
+    } as typeof write);
+    try {
+      const reader = await open(server.port, `/v0/tasks/events:watch?since=${from}`);
+      expect(reader.status).toBe(200);
+      await waitFor(() => writes.length >= 1);
+      await sleep(1200);
+      expect(writes).toHaveLength(1);
+      for (let i = 0; i < 100 && writes.length < 3; i += 1) {
+        stream?.emit('drain');
+        await sleep(20);
+      }
+      await waitFor(() => reader.text().includes(`id: ${from + 3}`));
+      expect(reader.text().match(/^id: \d+$/gm)).toEqual([`id: ${from + 1}`, `id: ${from + 2}`, `id: ${from + 3}`]);
+    } finally {
+      spy.mockRestore();
+    }
   }, 10_000);
 });

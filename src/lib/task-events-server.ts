@@ -90,6 +90,8 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
     streams += 1;
     let cursor = since;
     let closed = false;
+    // Set while the response is full: nothing is read or written until its drain, so a reader that takes nothing holds no more than one batch.
+    let paused = false;
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     res.write(`retry: ${RETRY_MS}\n\n`);
     const finish = (): void => {
@@ -101,7 +103,7 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
       res.end();
     };
     const drain = (): void => {
-      if (closed) return;
+      if (closed || paused) return;
       const batch = readJournal(cursor, LIMIT_MAX, env);
       if (batch.truncated) {
         res.write(`event: truncated\ndata: ${JSON.stringify({ code: 'events_journal_truncated', since: cursor, floor: batch.floor, head: batch.head })}\n\n`);
@@ -109,11 +111,21 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
         return;
       }
       for (const record of batch.records) {
-        res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
+        const room = res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
         cursor = record.seq;
+        // The rest of the batch is read again from the cursor once the response has drained.
+        if (!room) {
+          paused = true;
+          res.once('drain', resume);
+          return;
+        }
       }
     };
-    const beat = setInterval(() => { if (!closed) res.write(': heartbeat\n\n'); }, heartbeatMs);
+    const resume = (): void => {
+      paused = false;
+      drain();
+    };
+    const beat = setInterval(() => { if (!closed && !paused) res.write(': heartbeat\n\n'); }, heartbeatMs);
     // Nothing is listed while the journal has no number above the cursor: the head (journal/seq) is one small read.
     const poll = setInterval(() => { if (journalHead(env) !== cursor) drain(); }, POLL_MS);
     res.on('close', finish);
