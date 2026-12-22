@@ -124,15 +124,15 @@ function sameFile(entry, identity) {
   return entry.inode === identity.inode && (entry.dev === undefined || entry.dev === identity.dev) && (entry.birthtimeMs === undefined || entry.birthtimeMs === identity.birthtimeMs);
 }
 
-// Refreshes the rows of files a tool call rewrote, where the file is still the one the row tracks. An Edit or a Write update names its path, so
-// the rows of that path are refreshed. A Bash call names no path, so it refreshes the rows that keep a birth time: a row without one keeps size and
-// mtime as its identity, and a file that Bash rewrote is then dropped at the sweep. A replaced file (another inode, device or birth time) is never refreshed.
-function refreshTempFiles(stateDir, path) {
+// Refreshes the rows that keep a birth time after a Bash call, where the file is still the one the row tracks. A Bash call names no path, so every
+// such row is checked. A row without a birth time keeps size and mtime as its identity, and a file that Bash rewrote is then dropped at the sweep.
+// A replaced file (another inode, device or birth time) is never refreshed.
+function refreshTempFiles(stateDir) {
   for (const file of listSessionFiles(stateDir)) {
     const data = readTempTracked(file);
     let changed = false;
     for (const entry of data.entries) {
-      if (path === undefined ? entry.birthtimeMs === undefined : entry.path !== path) continue;
+      if (entry.birthtimeMs === undefined) continue;
       let stat;
       try {
         stat = lstatSync(entry.path);
@@ -150,17 +150,81 @@ function refreshTempFiles(stateDir, path) {
 }
 
 /**
- * Records what one PostToolUse call did to temp files: a file it created is tracked (tempPathsOfToolCall), and the rows of a file it rewrote
- * are refreshed (an Edit or a Write update of a tracked path; any Bash call, see refreshTempFiles). Untracked paths are never added here.
+ * Records what one PostToolUse call did to temp files: a file it created is tracked (tempPathsOfToolCall), a Bash call refreshes the rows
+ * that keep a birth time (refreshTempFiles), and an Edit, MultiEdit or Write settles the mark its PreToolUse set (settleTempRewrite). Untracked
+ * paths are never added here.
  */
-export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, scratchpadDir, projectDir, now }) {
+export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, toolUseId, scratchpadDir, projectDir, now }) {
   for (const filePath of tempPathsOfToolCall(toolName, toolInput, toolResponse)) {
     trackTempFile({ stateDir, sessionId, filePath, scratchpadDir, projectDir, now });
   }
-  if (toolName === 'Bash') refreshTempFiles(stateDir, undefined);
+  if (toolName === 'Bash') refreshTempFiles(stateDir);
+  settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId });
+}
+
+// The real path of the file an Edit, MultiEdit or Write names, when it lies under the temp root; null for any other call. One realpath and one
+// prefix test, so a call outside the temp root reads no tracking state.
+function rewrittenTempPath(toolName, toolInput) {
+  if (toolName !== 'Edit' && toolName !== 'MultiEdit' && toolName !== 'Write') return null;
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const rewritten = toolName === 'Edit' || (toolName === 'Write' && toolResponse?.type === 'update');
-  if (rewritten && typeof input.file_path === 'string') refreshTempFiles(stateDir, realpathOr(input.file_path));
+  if (typeof input.file_path !== 'string' || input.file_path === '') return null;
+  const path = realpathOr(input.file_path);
+  return isInside(realpathOr(tmpdir()), path) ? path : null;
+}
+
+// The tag of a call's mark: its tool_use_id, or the session id when the call carries none.
+function rewriteTagOf(toolUseId, sessionId) {
+  return typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : sessionId;
+}
+
+/**
+ * PreToolUse: an Edit, MultiEdit or Write of a tracked path whose file still matches its row gets this call's tag on the row. The tool then
+ * replaces the file (a temp file and a rename, so the inode and birth time change) and the row cannot follow by identity alone; the PostToolUse of
+ * the same call takes the new identity (settleTempRewrite). A file that no longer matches its row, because it was replaced before the call, gets
+ * no mark and is left alone. A mark is used once: the next mark or settle on the path replaces it.
+ */
+export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId }) {
+  const path = rewrittenTempPath(toolName, toolInput);
+  const tag = rewriteTagOf(toolUseId, sessionId);
+  if (path === null || !tag) return;
+  for (const file of listSessionFiles(stateDir)) {
+    const data = readTempTracked(file);
+    let changed = false;
+    for (const entry of data.entries) {
+      if (entry.path !== path) continue;
+      if (dropReason(entry) === null) entry.rewriteTag = tag;
+      else delete entry.rewriteTag;
+      changed = true;
+    }
+    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+  }
+}
+
+// PostToolUse of an Edit, MultiEdit or Write: a row whose mark carries this call's tag takes the identity of the file now on disk. Every mark on
+// the path is cleared here, so a mark that no later settle of its own call consumed does not stay on the row.
+function settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId }) {
+  const path = rewrittenTempPath(toolName, toolInput);
+  if (path === null) return;
+  const tag = rewriteTagOf(toolUseId, sessionId);
+  for (const file of listSessionFiles(stateDir)) {
+    const data = readTempTracked(file);
+    let changed = false;
+    for (const entry of data.entries) {
+      if (entry.path !== path || entry.rewriteTag === undefined) continue;
+      const marked = entry.rewriteTag === tag;
+      delete entry.rewriteTag;
+      changed = true;
+      if (!marked) continue;
+      let stat;
+      try {
+        stat = lstatSync(path);
+      } catch {
+        continue;
+      }
+      if (stat.isFile()) Object.assign(entry, identityOf(stat));
+    }
+    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+  }
 }
 
 function sessionFile(stateDir, sessionId) {

@@ -1480,7 +1480,7 @@ async function main() {
         const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
-          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
         }
       } catch { /* never breaks the hook */ }
     }

@@ -117,6 +117,7 @@ describe('classifyTempFile', () => {
 
 describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => {
   const POST_SCRIPT = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
+  const PRE_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
   const SID = 'sHook';
   let project: string;
   let hookStateDir: string;
@@ -132,7 +133,7 @@ describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => 
   });
 
   // One PostToolUse call of the hook, with tracking switched on.
-  function hook(toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown): void {
+  function hook(toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown, toolUseId?: string): void {
     spawnSync(process.execPath, [POST_SCRIPT], {
       input: JSON.stringify({
         hook_event_name: 'PostToolUse',
@@ -141,6 +142,7 @@ describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => 
         tool_name: toolName,
         tool_input: toolInput,
         tool_response: toolResponse,
+        tool_use_id: toolUseId,
       }),
       cwd: project,
       env: { ...process.env, HOME: join(root, 'home'), OMC_TEMP_CLEANUP: 'track' },
@@ -153,23 +155,103 @@ describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => 
     return existsSync(file) ? readTempTracked(file).entries : [];
   }
 
+  // One PreToolUse call of the hook, with tracking switched on.
+  function pre(toolName: string, toolInput: Record<string, unknown>, toolUseId: string): void {
+    spawnSync(process.execPath, [PRE_SCRIPT], {
+      input: JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: SID,
+        cwd: project,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_use_id: toolUseId,
+      }),
+      cwd: project,
+      env: { ...process.env, HOME: join(root, 'home'), OMC_TEMP_CLEANUP: 'track' },
+      encoding: 'utf8',
+    });
+  }
+
+  // What Claude Code does to an Edit or a Write: the new content goes to a temp file in the same directory, which is renamed over the file.
+  function toolRewrite(file: string, content: string): void {
+    const tmp = `${file}.tmp-${Math.random().toString(36).slice(2)}`;
+    writeFileSync(tmp, content);
+    renameSync(tmp, file);
+  }
+
   function endSession(): void {
     sweepTempCleanup({ stateDir: hookStateDir, endingSessionId: SID });
   }
 
-  it('deletes a file that Write created and then Write (update) and Edit rewrote', () => {
+  it('deletes a file that Write and Edit replaced by a temp file and a rename, once their PreToolUse marked the row', () => {
     const file = join(work, 'test_write.py');
     writeFileSync(file, 'x');
-    hook('Write', { file_path: file }, { type: 'create' });
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
     expect(hookEntries().map((entry) => entry.path)).toEqual([realpathSync(file)]);
 
-    writeFileSync(file, 'second version, longer');
-    hook('Write', { file_path: file }, { type: 'update' });
-    writeFileSync(file, 'third version, longer still');
-    hook('Edit', { file_path: file }, {});
+    pre('Write', { file_path: file }, 'u1');
+    toolRewrite(file, 'second version, longer');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u1');
+
+    pre('Edit', { file_path: file }, 'u2');
+    toolRewrite(file, 'third version, longer still');
+    hook('Edit', { file_path: file }, {}, 'u2');
 
     endSession();
     expect(existsSync(file)).toBe(false);
+  });
+
+  it('marks the row of a tracked file in the PreToolUse hook with the call id', () => {
+    const file = join(work, 'test_pre.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+    pre('Edit', { file_path: file }, 'uPre');
+    expect(hookEntries()[0].rewriteTag).toBe('uPre');
+  });
+
+  it('keeps a file another process put in place before the call, even when the call then rewrites it', () => {
+    const file = join(work, 'test_foreign.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+    toolRewrite(file, 'a foreign file put in place before the call');
+
+    pre('Edit', { file_path: file }, 'u3');
+    toolRewrite(file, 'the edit');
+    hook('Edit', { file_path: file }, {}, 'u3');
+
+    endSession();
+    expect(readFileSync(file, 'utf8')).toBe('the edit');
+    expect(hookEntries()).toHaveLength(0);
+  });
+
+  it('uses a mark once: a second rewrite without a new PreToolUse mark is not followed', () => {
+    const file = join(work, 'test_once.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+
+    pre('Write', { file_path: file }, 'u4');
+    toolRewrite(file, 'first rewrite');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u4');
+
+    toolRewrite(file, 'second rewrite, not marked');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u5');
+
+    endSession();
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it('does not carry a mark of a failed call over to a later call', () => {
+    const file = join(work, 'test_failed.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+
+    // The call u6 fails: its PreToolUse marks the row and it has no PostToolUse.
+    pre('Edit', { file_path: file }, 'u6');
+    toolRewrite(file, 'written by a later call');
+    hook('Edit', { file_path: file }, {}, 'u7');
+
+    endSession();
+    expect(existsSync(file)).toBe(true);
   });
 
   it('tracks a mktemp file and keeps it through a Bash redirection into it', () => {
