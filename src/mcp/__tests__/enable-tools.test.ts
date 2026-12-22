@@ -145,7 +145,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(getEnabledTools(undefined, buildAllTools({})))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
