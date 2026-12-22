@@ -1145,12 +1145,15 @@ function topLevelSegments(command, cwd) {
   let wordTokens = null;
   let target = false;
   let pipeBefore = false;
+  // Whether the command being read starts after a | or a ( (a case pattern when its word is esac), and the operator before the last word.
+  let pattern = false;
+  let afterOp = null;
   // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped. A newline after a pipe
   // does not end the pipeline: bash reads the command after it as the next stage of the pipeline.
   const endCommand = (op) => {
     const pipe = PIPE_OPERATORS.has(op);
     if (words) {
-      items.push({ type: 'command', words, matchWords, piped: pipeBefore || pipe, unknownCommand: commandWordIsSubstituted(wordTokens, words) });
+      items.push({ type: 'command', words, matchWords, piped: pipeBefore || pipe, unknownCommand: commandWordIsSubstituted(wordTokens, words), pattern });
       words = null;
       matchWords = null;
       wordTokens = null;
@@ -1166,16 +1169,19 @@ function topLevelSegments(command, cwd) {
       const next = parsed.tokens[index + 1];
       const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
       if (!target && !descriptor) {
+        if (words === null) pattern = afterOp === '|' || afterOp === '(';
         (words ??= []).push(decodedWordValue(token, command));
         (matchWords ??= []).push(decodedWordValue(withoutSubstitutions(token, command), command));
         (wordTokens ??= []).push(token);
       }
       target = false;
+      afterOp = null;
     } else if (token.type === 'redir') {
       // A here-document delimiter is kept by the lexer in token.target, not as a word of its own (see parsedSubcommands).
       target = token.value !== '<<' && token.value !== '<<-';
     } else if (token.type === 'op') {
       endCommand(token.value);
+      if (token.value !== '\n') afterOp = token.value;
       if (token.value === '(') items.push({ type: 'open' });
       else if (token.value === ')') items.push({ type: 'close' });
       target = false;
@@ -1197,7 +1203,7 @@ function topLevelSegments(command, cwd) {
       segments.push({ words: item.words, matchWords: item.matchWords, before: location });
       // A command whose command word holds a substitution runs what it expands to: the directory after it is not read.
       location = item.unknownCommand ? { dir: location.dir, uncertain: true } : moveDeliveryLocation(location, item.words, item.piped || compound.length > 0);
-      updateCompounds(compound, item.words);
+      updateCompounds(compound, item.words, item.pattern);
     }
   }
   return segments;
@@ -1268,10 +1274,21 @@ function withoutSubstitutions(word, source) {
   return { ...word, parts: keep(word.parts) };
 }
 // True when the command word of a command (its first word that is not an assignment) holds a substitution: bash runs what it expands to, so the
-// directory after the command is not read (topLevelSegments).
+// directory after the command is not read (topLevelSegments). A program path (isProgramPath) is not that case.
 function commandWordIsSubstituted(tokens, words) {
   const at = words.findIndex((word) => !isAssignment(word));
-  return at !== -1 && substitutionRanges(tokens[at].parts).length > 0;
+  if (at === -1 || substitutionRanges(tokens[at].parts).length === 0) return false;
+  return !isProgramPath(tokens[at].parts);
+}
+// The parts of a command word that name a program path: quoted parts and literal text only, and a / in the literal text. Quotes stop an expansion from
+// splitting into more words, and a word with a / is never a builtin (cd, pushd, popd), so bash runs a program that changes no directory of the shell.
+// An unquoted substitution is not a program path: its expansion may split into the words of a cd.
+function isProgramPath(parts) {
+  return parts.every((part) => part.kind === 'lit' || part.kind === 'double') && hasLiteralSlash(parts);
+}
+// True when the literal text of parts, also inside double quotes, holds a /.
+function hasLiteralSlash(parts) {
+  return parts.some((part) => (part.kind === 'lit' ? part.text.includes('/') : part.kind === 'double' && hasLiteralSlash(part.parts)));
 }
 
 // The substitutions that are word parts themselves: in the word, or inside its double quotes, and not inside another substitution or expansion.
@@ -1298,14 +1315,14 @@ const COMPOUND_CONTINUATIONS = new Set(['!', 'then', 'do', 'else', 'elif', 'time
 
 // Updates the stack of open compound commands (their opening words, innermost last) after a command with these words. A command that opens one is
 // pushed. The closer of the innermost open one pops it, also when it ends at a ) (`(for ...; done)` closes the loop before the subshell's )). Inside a
-// case only esac closes it: `done) ...` there is a pattern, not a closer. A command that is not popped leaves the directory uncertain, so a wrong
-// open is refused, never read as certain.
-function updateCompounds(open, words) {
+// case only esac closes it: `done) ...` there is a pattern, not a closer, and so is an esac that starts after a | or a ( (`x|esac)`, `(esac)`). A command
+// that is not popped leaves the directory uncertain, so a wrong open is refused, never read as certain.
+function updateCompounds(open, words, pattern) {
   let at = 0;
   while (at < words.length && COMPOUND_CONTINUATIONS.has(words[at])) at += 1;
   const word = words[at];
   if (COMPOUND_CLOSER_OF.has(word)) open.push(word);
-  else if (open.length > 0 && word === COMPOUND_CLOSER_OF.get(open[open.length - 1])) open.pop();
+  else if (open.length > 0 && word === COMPOUND_CLOSER_OF.get(open[open.length - 1]) && !(pattern && word === 'esac')) open.pop();
 }
 
 // A command under a wrapper that changes the directory before it runs (env -C DIR, env --chdir=DIR): the directory of its push or merge is not read.
@@ -1316,23 +1333,27 @@ function chdirWrapped(tokens) {
 
 // The $( and backtick forms of a substitution, in a word of the command line or in the text of a word.
 const SUBSTITUTED_TEXT = /\$\(|`/;
+// True when words name a push argument: a word equal to push that no option before it takes as its value (`--event push`, `--grep push` are not one).
+function namesPushArgument(words) {
+  return words.some((word, i) => word === 'push' && (i === 0 || !words[i - 1].startsWith('-')));
+}
 // The push or merge that a command runs through a substitution in its command word, its git subcommand or its gh pr action. bash runs what the
 // substitution expands to, and the splitter reads the substitution as nothing (topLevelSegments), so the first reading finds no push there. This
-// reading counts a push when the words name one: a push word after a command word that holds a substitution, or a git subcommand that holds one and a
-// push word among its words. `git $(echo) status` names no push and passes, and so does `git "$(echo fetch)" origin main`.
+// reading names the push: a push argument after a command word that holds a substitution, or a git subcommand that holds one and whose text or words name
+// a push. `git $(echo) status` names no push and passes, and so does `git "$(echo fetch)" origin main`.
 function substitutedStage(words) {
   const at = skipPrefix(words, 0);
   if (at >= words.length) return null;
-  if (SUBSTITUTED_TEXT.test(words[at])) return words.slice(at + 1).some((word) => /\bpush\b/.test(word)) ? 'push' : null;
+  if (SUBSTITUTED_TEXT.test(words[at])) return namesPushArgument(words.slice(at)) ? 'push' : null;
   const invocation = gitInvocation(words);
   if (invocation && !invocation.label && SUBSTITUTED_TEXT.test(invocation.subcommand)) {
-    return [invocation.subcommand, ...invocation.args].some((word) => /\bpush\b/.test(word)) ? 'push' : null;
+    return /\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args]) ? 'push' : null;
   }
   const action = ghPrAction(words);
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
   return null;
 }
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD). It follows shell texts the same way. A text
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows shell texts the same way. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command, seen = new Set(), out = []) {
   if (seen.has(command)) return out;
@@ -1343,10 +1364,9 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
     if (destructiveLabel(words) === LABELS.push) out.push('push');
     else if (isGhPrMerge(words)) out.push('merge');
     else if (movesHead(words)) out.push('head');
-    else {
-      const stage = substitutedStage(words);
-      if (stage !== null) out.push(stage);
-    }
+    // A push or merge a substitution hides from the first reading has a marker of its own: deliveryTargets refuses it as unread whatever the other counts are.
+    const hidden = substitutedStage(words);
+    if (hidden !== null) out.push(`hidden-${hidden}`);
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, seen, out);
   }
@@ -1473,6 +1493,11 @@ export function deliveryTargets(command, cwd) {
     for (const stage of ['push', 'merge']) {
       const known = found.filter((target) => target.stage === stage).length;
       if (read.filter((s) => s === stage).length !== known) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
+    }
+    // A push or merge that a substitution hides from the first reading: its directory is not read (a substitution can hold -C DIR or a cd), so it is an
+    // unread target whatever the counts are.
+    for (const marker of read) {
+      if (marker.startsWith('hidden-')) found.push({ stage: marker.slice('hidden-'.length), dir: cwd, targetUncertain: true, unread: true });
     }
     return found;
   } finally {
