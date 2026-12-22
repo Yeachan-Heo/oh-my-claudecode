@@ -25,6 +25,10 @@ const REPLY_MAX_BYTES = 8192;
 const FILE_MAX_BYTES = 50 * 1024 * 1024;
 /** Token counts are estimates at 4 bytes per token: the server has no tokenizer. */
 const BYTES_PER_TOKEN = 4;
+/** The bytes a cut note takes at most: "\n[<bytes> bytes cut]\n" for a text of up to 2 MiB. */
+const CUT_NOTE_RESERVE_BYTES = 32;
+/** The room for a meta line whose percentage is wider than the one it is sized with ("0.0" against "100.0"). */
+const META_SLACK_BYTES = 8;
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -100,7 +104,16 @@ function compressText(label: string, raw: string): Reply {
   if (!existsSync(originalPath(stateRoot, session, original))) storeOriginal(stateRoot, session, original);
 
   const originalBytes = Buffer.byteLength(original, 'utf8');
-  const compressedBytes = Buffer.byteLength(result.text, 'utf8');
+  const frame = { tool: 'ctx_compress', source: label };
+  const tail = outputFetchOn() ? [`retrieve: output_fetch {sha: ${sha}, pattern}`] : [];
+  // The meta line gives the sizes of the text the reply returns, so the cut text is sized first: it takes what the reply has left
+  // after the lines around it. Those lines are sized with the original's size, the widest numbers they can show; META_SLACK_BYTES
+  // covers the wider percentage of the final meta line.
+  const linesAround = (compressedBytes: number) =>
+    [compressMeta(sha, originalBytes, compressedBytes, result.kind), frameUntrusted('', frame), ...tail].join('\n');
+  const body = capMiddle(result.text, REPLY_MAX_BYTES - Buffer.byteLength(linesAround(originalBytes), 'utf8') - META_SLACK_BYTES);
+  // The savings row and the meta line count the bytes of the cut text that the reply returns.
+  const compressedBytes = Buffer.byteLength(body, 'utf8');
   try {
     appendSavingsRows(savingsLogPath(stateRoot), [{
       ts: new Date().toISOString(),
@@ -117,19 +130,31 @@ function compressText(label: string, raw: string): Reply {
     // The savings log is advisory (see compress-savings-log.mjs): a failed write keeps the compression.
   }
 
-  const frame = { tool: 'ctx_compress', source: label };
-  const meta = [
+  return reply([compressMeta(sha, originalBytes, compressedBytes, result.kind), frameUntrusted(body, frame), ...tail].join('\n'));
+}
+
+// The meta line of a compression: the hash, the token estimates of the original and of the text returned, the savings in percent.
+function compressMeta(sha: string, originalBytes: number, compressedBytes: number, kind: string): string {
+  return [
     `[ctx_compress hash=${sha}`,
     `original_tokens=${Math.ceil(originalBytes / BYTES_PER_TOKEN)}`,
     `compressed_tokens=${Math.ceil(compressedBytes / BYTES_PER_TOKEN)}`,
     `savings_percent=${(((originalBytes - compressedBytes) / originalBytes) * 100).toFixed(1)}`,
-    `transforms=${result.kind}]`,
+    `transforms=${kind}]`,
   ].join(' ');
-  const tail = outputFetchOn() ? [`retrieve: output_fetch {sha: ${sha}, pattern}`] : [];
-  // The meta and retrieve lines always fit; the cut text takes what is left of the reply.
-  const fixed = Buffer.byteLength([meta, frameUntrusted('', frame), ...tail].join('\n'), 'utf8');
-  const body = capToolText(result.text, REPLY_MAX_BYTES - fixed);
-  return reply([meta, frameUntrusted(body, frame), ...tail].join('\n'));
+}
+
+// Keeps the start and the end of a text within maxBytes UTF-8 bytes; a line between them says how many bytes were cut. A cut never
+// splits a UTF-8 sequence.
+function capMiddle(text: string, maxBytes: number): string {
+  const all = Buffer.from(text, 'utf8');
+  if (all.length <= maxBytes) return text;
+  const keep = maxBytes - CUT_NOTE_RESERVE_BYTES;
+  let headEnd = Math.floor(keep / 2);
+  while (headEnd > 0 && (all[headEnd] & 0xc0) === 0x80) headEnd--;
+  let tailStart = all.length - (keep - headEnd);
+  while (tailStart < all.length && (all[tailStart] & 0xc0) === 0x80) tailStart++;
+  return `${all.subarray(0, headEnd).toString('utf8')}\n[${tailStart - headEnd} bytes cut]\n${all.subarray(tailStart).toString('utf8')}`;
 }
 
 const ctxCompressTool = {

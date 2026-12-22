@@ -151,6 +151,24 @@ describe('ctx_compress: a project file', () => {
     expect(text).not.toContain('hash=');
   });
 
+  it('keeps the start and the end of a cut text over 8 KiB, says how many bytes it cut, and counts the bytes it returns', async () => {
+    // Every tenth line is an ERROR line (kept with its neighbours), the rest are dropped by the cut; the last line is the summary.
+    const lines = Array.from({ length: 600 }, (_, i) =>
+      i % 10 === 0 ? `ERROR step ${i}: retry failed for shard ${i} after a timeout` : `GET /health 200 ${3 + (i % 7)}ms ok ${i}`);
+    lines.push('Tests: 3 failed');
+    const text = replyText(await compress({ content: `${lines.join('\n')}\n` }));
+
+    expect(bytes(text)).toBeLessThanOrEqual(8192);
+    expect(text).toMatch(/\[\d+ bytes cut\]/);
+    expect(text).toContain('ERROR step 0: retry failed');
+    expect(text).toContain('Tests: 3 failed');
+
+    const row = readFileSync(savingsLogPath(getOmcRoot(sandbox.root)), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+    expect(row.tool).toBe('ctx_compress');
+    expect(row.after).toBeLessThanOrEqual(8192);
+    expect(text).toContain(`compressed_tokens=${Math.ceil(row.after / 4)}`);
+  });
+
   it('refuses a path and a content given together, and a call with neither', async () => {
     const both = await compress({ path: 'logs/app.log', content: 'x' });
     expect(both.isError).toBe(true);
