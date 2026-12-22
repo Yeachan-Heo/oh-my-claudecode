@@ -6,18 +6,38 @@
 # link named .psm that would redirect the lock file outside the user's PSM root.
 PSM_LOCK_FILE="${HOME}/.psm/.psm-lock"
 
-# Wrapper for atomic operations with file locking
+# Wrapper for atomic operations with file locking. It uses flock when the host has it. Hosts
+# without flock (macOS by default) get a mkdir lock: the lock is a directory next to the lock
+# file, it is removed when the command ends (also when the command fails), and a lock left by
+# a killed process has to be removed by hand (rmdir "${PSM_LOCK_FILE}.d").
 # Usage: psm_with_lock <command> [args...]
 psm_with_lock() {
     local timeout="${PSM_LOCK_TIMEOUT:-5}"
     mkdir -p -- "${PSM_LOCK_FILE%/*}" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -w "$timeout" 200 || {
+                echo "error|Failed to acquire lock after ${timeout}s" >&2
+                return 1
+            }
+            "$@"
+        ) 200>"$PSM_LOCK_FILE"
+        return
+    fi
+    local lock_dir="${PSM_LOCK_FILE}.d" waited=0
     (
-        flock -w "$timeout" 200 || {
-            echo "error|Failed to acquire lock after ${timeout}s" >&2
-            return 1
-        }
+        until mkdir -- "$lock_dir" 2>/dev/null; do
+            if (( waited >= timeout )); then
+                echo "error|Failed to acquire lock after ${timeout}s" >&2
+                exit 1
+            fi
+            sleep 1
+            (( waited++ )) || true
+        done
+        trap 'rmdir -- "$lock_dir" 2>/dev/null' EXIT
+        trap 'exit 1' INT TERM HUP
         "$@"
-    ) 200>"$PSM_LOCK_FILE"
+    )
 }
 
 # Internal: Add session to registry (must be called via psm_with_lock)

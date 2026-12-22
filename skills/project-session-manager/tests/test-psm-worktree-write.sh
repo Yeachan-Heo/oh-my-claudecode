@@ -492,7 +492,6 @@ STUB
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
         extract_skill_block "$marker"
-        echo 'exit "$rc"'
     } > "$script"
     BLOCK_RC=0
     BLOCK_OUT="$(HOME="$home" PATH="${gh_bin}:${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
@@ -788,12 +787,9 @@ prompt_check() {
 
 case_dir="$(new_case "prompt-claude")"
 make_prompt_stub "$case_dir"
-cat > "${case_dir}/pane.txt" <<'PANE'
-Claude Code v2.1.142
-╭──────────────────────────╮
-│ ❯                        │
-╰──────────────────────────╯
-PANE
+recorded_pane="${SCRIPT_DIR}/../../../src/team/__tests__/fixtures/pane-frames/claude/2.1.325/idle.txt"
+[[ -f "$recorded_pane" ]] || { echo "missing recording: $recorded_pane"; exit 1; }
+cp "$recorded_pane" "${case_dir}/pane.txt"
 echo claude > "${case_dir}/command.txt"
 assert_equals "prompt box with claude running: wait returns 0" "0" "$(prompt_check "$case_dir" wait)"
 assert_equals "prompt box with claude running: launch returns 0" "0" "$(prompt_check "$case_dir" launch)"
@@ -801,11 +797,45 @@ assert_contains "prompt box with claude running: prompt is sent literally" "send
 
 case_dir="$(new_case "prompt-zsh")"
 make_prompt_stub "$case_dir"
-printf '%s\n' '│ ❯ │' > "${case_dir}/pane.txt"
+cp "$recorded_pane" "${case_dir}/pane.txt"
 echo zsh > "${case_dir}/command.txt"
 assert_equals "prompt box in a zsh pane: wait returns 1" "1" "$(prompt_check "$case_dir" wait)"
 assert_equals "prompt box in a zsh pane: launch returns 1" "1" "$(prompt_check "$case_dir" launch)"
 assert_equals "prompt box in a zsh pane: the prompt is not sent" "0" "$(grep -c -- ' -l ' "${case_dir}/tmux.log" 2>/dev/null || true)"
+
+echo ""
+echo "=== registry lock without flock on PATH (macOS has no flock) ==="
+
+nolock_case="$(new_case "lock-no-flock")"
+nolock_home="${nolock_case}/home"
+nolock_bin="${nolock_case}/bin"
+lock_dir="${nolock_home}/.psm/.psm-lock.d"
+mkdir -p "$nolock_bin" "$nolock_home"
+for tool in mkdir rmdir sleep; do
+    ln -s "$(command -v "$tool")" "${nolock_bin}/${tool}"
+done
+
+# Runs psm_with_lock with the given command, in a bash whose PATH has no flock. Sets LOCK_RC and LOCK_OUT.
+run_locked() {
+    LOCK_RC=0
+    LOCK_OUT="$(PATH="$nolock_bin" HOME="$nolock_home" PSM_LOCK_TIMEOUT=1 "$BASH" -c 'source "$1"; shift; psm_with_lock "$@"' _ "${SCRIPT_DIR}/../lib/session.sh" "$@" 2>&1)" || LOCK_RC=$?
+}
+
+run_locked echo locked
+assert_equals "lock without flock: the command returns 0" "0" "$LOCK_RC"
+assert_equals "lock without flock: the command runs" "locked" "$LOCK_OUT"
+assert_equals "lock without flock: the lock directory is removed after success" "no" "$([[ -e "$lock_dir" ]] && echo yes || echo no)"
+
+run_locked false
+assert_equals "lock without flock: a failing command returns its code" "1" "$LOCK_RC"
+assert_equals "lock without flock: the lock directory is removed after a failure" "no" "$([[ -e "$lock_dir" ]] && echo yes || echo no)"
+
+mkdir "$lock_dir"
+run_locked echo never
+assert_equals "lock without flock: a held lock stops after the timeout" "1" "$LOCK_RC"
+assert_contains "lock without flock: the timeout is reported" "error|Failed to acquire lock after 1s" "$LOCK_OUT"
+assert_equals "lock without flock: a lock held by someone else is kept" "yes" "$([[ -d "$lock_dir" ]] && echo yes || echo no)"
+rmdir "$lock_dir"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

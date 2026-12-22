@@ -217,12 +217,17 @@ psm_render_template() {
 }
 
 # Returns 0 if the captured pane text shows Claude's interactive input prompt: '>' as the
-# sole content of a line, or Claude Code's '❯' drawn in its input box (│ ❯ │). The box form
-# counts only while claude is the pane's foreground command: a shell prompt can draw the same '❯'.
+# sole content of a line, or Claude Code's input box. The box is either the boxed form '│ ❯ │'
+# or an empty '❯' line (a space or U+00A0 after it, or a 'Try "..."' placeholder) between two
+# horizontal rule lines. Dialogs and option lists are not framed by rules, so they do not match.
+# The box forms count only while the pane's command is not a known shell: a shell prompt can
+# draw the same '❯'.
 # Usage: _psm_pane_has_claude_prompt <pane_text> <pane_current_command>
 _psm_pane_has_claude_prompt() {
     local pane_text="$1"
     local pane_command="${2:-}"
+    local dash=$'\xe2\x94\x80' glyph=$'\xe2\x9d\xaf' nbsp=$'\xc2\xa0'
+    local rules boxes line
 
     if printf '%s' "$pane_text" | grep -qE '^[[:space:]]*>[[:space:]]*$'; then
         return 0
@@ -230,7 +235,19 @@ _psm_pane_has_claude_prompt() {
     case "$pane_command" in
         ""|bash|sh|dash|zsh|ksh|fish|tcsh|csh) return 1 ;;
     esac
-    printf '%s' "$pane_text" | grep -qE '^[[:space:]]*│[[:space:]]*❯([[:space:]]*│)?[[:space:]]*$'
+    if printf '%s' "$pane_text" | grep -qE '^[[:space:]]*│[[:space:]]*❯([[:space:]]*│)?[[:space:]]*$'; then
+        return 0
+    fi
+    # The glyphs are byte sequences, so the patterns also match under LC_ALL=C.
+    rules=$(printf '%s\n' "$pane_text" | grep -nE "^(${dash})+[[:space:]]*\$" | cut -d: -f1)
+    boxes=$(printf '%s\n' "$pane_text" | grep -nE "^${glyph}(${nbsp}| )*(Try \".*\")?[[:space:]]*\$" | cut -d: -f1)
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        if grep -qx "$((line - 1))" <<< "$rules" && grep -qx "$((line + 1))" <<< "$rules"; then
+            return 0
+        fi
+    done <<< "$boxes"
+    return 1
 }
 
 # Poll the tmux pane until Claude's REPL prompt appears.

@@ -279,6 +279,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_review_context
    rc=$?
+   exit "$rc"
    ```
 
    Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch or add means the worktree was not created. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
@@ -293,7 +294,7 @@ Parse `{{ARGUMENTS}}` to determine:
    tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
-8. **Launch Claude Code and deliver the task** (unless --no-claude). One block, run under `bash`. It reads only `project_alias` and `pr_number` from the command, never a value from an earlier block. The prompt carries the number and a pointer to `.psm-session.json`; no PR text, URL or branch goes into the pane. `psm_launch_claude` starts `claude` (plain by default, or with `--dangerously-skip-permissions` when `PSM_SKIP_PERMISSIONS=1`) and sends the prompt only after Claude shows its input prompt (`>`, or `❯` in its input box while `claude` is the pane's foreground command), so the trust dialog is never answered (issue #5149). If the prompt does not appear, nothing is sent and the function prints recovery steps. A non-zero code means the session exists but the prompt was not sent, or the metadata check failed: report the lines the block printed and do not print step 9's 'Session ready!'.
+8. **Launch Claude Code and deliver the task** (unless --no-claude). One block, run under `bash`. It reads only `project_alias` and `pr_number` from the command, never a value from an earlier block. The prompt carries the number and a pointer to `.psm-session.json`; no PR text, URL or branch goes into the pane. `psm_launch_claude` starts `claude` (plain by default, or with `--dangerously-skip-permissions` when `PSM_SKIP_PERMISSIONS=1`) and sends the prompt only after Claude shows its input prompt (`>`, or `❯` in its input box while the pane's command is not a known shell), so the trust dialog is never answered (issue #5149). If the prompt does not appear, nothing is sent and the function prints recovery steps. A non-zero code means the session exists but the prompt was not sent, or the metadata check failed: report the lines the block printed and do not print step 9's 'Session ready!'.
    <!-- psm-review-send -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
@@ -315,6 +316,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_send_review_prompt
    rc=$?
+   exit "$rc"
    ```
 
 9. **Output session info**:
@@ -390,11 +392,12 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_fix_branch
    rc=$?
+   exit "$rc"
    ```
 
 3. **Session metadata**: step 2 has already written `.psm-session.json` (type `fix`, with the issue fields). Do not write it again.
 
-4. **Register the session, create the tmux session and launch Claude** (one block, run under `bash`). It reads `project_alias` and `issue_number` from the command and every other value from `.psm-session.json` in the worktree, which step 2 wrote. Before it creates the tmux session, the block adds the session to `~/.psm/sessions.json`, so `list`, `kill` and `cleanup` see it. Set `no_claude` to `true` when the command has `--no-claude` and to `false` otherwise, before running the block. With `--no-claude` the block stops after creating the tmux session and prints `skipped|--no-claude`; it sends no prompt. The prompt carries the number and a pointer to `.psm-session.json`; no issue text, URL or branch goes into the pane. `psm_launch_claude` sends it only after Claude shows its input prompt (`>`, or `❯` in its input box while `claude` is the pane's foreground command), never answering the trust dialog. A non-zero code from `psm_launch_claude` means the session exists but the prompt was not sent: report its warning lines and the attach command, and do not treat the fix as failed. Any other non-zero code stops the fix here.
+4. **Register the session, create the tmux session and launch Claude** (one block, run under `bash`). It reads `project_alias` and `issue_number` from the command and every other value from `.psm-session.json` in the worktree, which step 2 wrote. Before it creates the tmux session, the block adds the session to `~/.psm/sessions.json`, so `list`, `kill` and `cleanup` see it. Set `no_claude` to `true` when the command has `--no-claude` and to `false` otherwise, before running the block. With `--no-claude` the block stops after creating the tmux session and prints `skipped|--no-claude`; it sends no prompt. The prompt carries the number and a pointer to `.psm-session.json`; no issue text, URL or branch goes into the pane. `psm_launch_claude` sends it only after Claude shows its input prompt (`>`, or `❯` in its input box while the pane's command is not a known shell), never answering the trust dialog. A non-zero code from `psm_launch_claude` means the session exists but the prompt was not sent: report its warning lines and the attach command, and do not treat the fix as failed. Any other non-zero code stops the fix here.
    <!-- psm-fix-send -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
@@ -429,6 +432,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_send_fix_prompt
    rc=$?
+   exit "$rc"
    ```
 
 ### Subcommand: `feature <project> <name>`
@@ -461,6 +465,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_feature_branch
    rc=$?
+   exit "$rc"
    ```
 
 3. **Register the session, create the tmux session and launch Claude** (one block, run under `bash`). It reads `project_alias`, `project` and `local_path` from step 1 and `feature_name` from the command; it computes `branch_name` itself and reads nothing else from step 2. The name is validated again before use, and the block stops when the worktree from step 2 is missing. Before it creates the tmux session, the block adds the session to `~/.psm/sessions.json`. Set `no_claude` to `true` when the command has `--no-claude` and to `false` otherwise; with `true` the block stops after creating the tmux session and prints `skipped|--no-claude`, sending no prompt. A non-zero code from `psm_launch_claude` means the session exists but the prompt was not sent: report its warning lines and the attach command. Any other non-zero code stops here.
@@ -497,6 +502,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_send_feature_prompt
    rc=$?
+   exit "$rc"
    ```
 
 ### Subcommand: `list [project]`
