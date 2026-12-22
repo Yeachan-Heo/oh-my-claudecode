@@ -37,10 +37,12 @@ function reply(raw: string): { status: number; body: unknown } {
     scenario === 'two-repos'
       ? [{ full_name: 'acme/widgets' }, { full_name: 'acme/other' }]
       : [{ full_name: 'acme/widgets' }];
+  // As the real API does, every installation token also carries `metadata: read`.
+  const granted = { metadata: 'read', ...requested };
   const permissions =
-    scenario === 'wider-permissions' ? { ...requested, contents: 'write' }
-    : scenario === 'extra-permission-key' ? { ...requested, administration: 'read' }
-    : requested;
+    scenario === 'wider-permissions' ? { ...granted, contents: 'write' }
+    : scenario === 'extra-permission-key' ? { ...granted, administration: 'read' }
+    : granted;
   const named = scenario === 'no-repositories' ? {} : { repositories };
   return {
     status: 201,
@@ -114,6 +116,20 @@ describe('GitHub App installation token', () => {
     const verifier = createVerify('RSA-SHA256');
     verifier.update(`${header}.${payload}`);
     expect(verifier.verify(keys.publicKey, Buffer.from(signature, 'base64url'))).toBe(true);
+  });
+
+  it('accepts a repository name that differs only in letter case from the name GitHub returns', async () => {
+    scenario = 'one-repo';
+    const token = await mintInstallationToken({
+      appId: 123,
+      installationId: 77,
+      repo: 'Acme/Widgets',
+      permissions: { contents: 'read' },
+      privateKeyPem: keys.privateKey,
+      apiBaseUrl: baseUrl,
+      nowSec: NOW,
+    });
+    expect(token).toBe('ghs_test_token');
   });
 
   it('refuses a reply that names two repositories instead of one', async () => {

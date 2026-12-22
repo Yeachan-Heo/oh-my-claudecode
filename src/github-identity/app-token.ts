@@ -42,23 +42,23 @@ export function createAppJwt(appId: number, privateKeyPem: string, nowSec: numbe
 
 /**
  * The token of the reply, once the reply is checked: it names exactly the one repository, and it grants no permission
- * that was not asked for, nor a higher level than was asked. Anything else throws, and the token is never returned.
+ * that was not asked for (except GitHub's own `metadata: read`), nor a higher level than was asked. Anything else throws,
+ * and the token is never returned.
  */
 function checkedToken(reply: unknown, repo: string, requested: Record<string, 'read' | 'write'>): string {
   if (typeof reply !== 'object' || reply === null) throw new Error('app token reply is not an object');
   const { token, repositories, permissions } = reply as Record<string, unknown>;
   if (typeof token !== 'string' || token === '') throw new Error('app token reply has no token');
-  const named =
-    Array.isArray(repositories) &&
-    repositories.length === 1 &&
-    typeof repositories[0] === 'object' &&
-    repositories[0] !== null &&
-    (repositories[0] as { full_name?: unknown }).full_name === repo;
+  // Repository names are case-insensitive on GitHub, and full_name comes back in its canonical case.
+  const fullName = Array.isArray(repositories) && repositories.length === 1 ? (repositories[0] as { full_name?: unknown } | null)?.full_name : undefined;
+  const named = typeof fullName === 'string' && fullName.toLowerCase() === repo.toLowerCase();
   if (!named) throw new Error(`installation-mismatch: the app token does not name exactly ${repo}`);
   const granted = typeof permissions === 'object' && permissions !== null ? (permissions as Record<string, unknown>) : {};
   for (const [name, level] of Object.entries(granted)) {
     const asked = requested[name];
     const rank = typeof level === 'string' ? LEVEL_RANK[level] : undefined;
+    // GitHub adds `metadata: read` to every installation token, so it is not refused when it was not asked for.
+    if (asked === undefined && name === 'metadata' && level === 'read') continue;
     if (asked === undefined || rank === undefined || rank > LEVEL_RANK[asked]) {
       throw new Error(`permissions-mismatch: the app token grants ${name}: ${String(level)}, not asked for`);
     }
