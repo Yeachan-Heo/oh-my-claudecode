@@ -255,7 +255,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   // Jev switch of the profile (launch.disableJevInPrintMode): off by default.
   describe('Jev switches', () => {
     const switches = { launch: { disableJevInPrintMode: true } };
-    const current = 'all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
+    const current = 'all:active,compaction:active,tool-gate:off,delegation:off,panel:off,model-routing:shadow,session-routing:active';
 
     it('(14b) -p without an inherited value: OMC_JEV=off in the env block of the copy and in the child env; the arguments with -p untouched', async () => {
       const f = fixture(switches);

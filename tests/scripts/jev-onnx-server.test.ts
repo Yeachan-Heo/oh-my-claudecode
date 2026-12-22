@@ -176,16 +176,16 @@ describe('the question shapes the senders really send', () => {
   });
 
   it('classifies a choice against its descriptions, which carry its rubric, and keys the answer by the name', async () => {
-    const set = JEV_POINTS['task-size'].variants.ts.questionSets[0] as { 'task-size': { criteria: Record<string, string> } };
+    const set = JEV_POINTS.delegation.variants.script.questionSets[0] as { delegation: { criteria: Record<string, string> } };
     const seen: string[][] = [];
     const classify = async (_input: unknown, labels: string[]) => {
       seen.push(labels);
       return whole(labels.map(() => 1 / labels.length));
     };
     const result = await answerJevRequest({ state: { task: 'x' }, questions: set }, { classify, models: ['gliclass-edge-v3.0'], maxChars: DEFAULT_MAX_CHARS });
-    expect(seen).toEqual([Object.values(set['task-size'].criteria)]);
-    expect(seen[0][0]).toMatch(/^Single-file or few-line change/);
-    expect(Object.keys((result.answers['task-size'] as { probabilities: object }).probabilities)).toEqual(['small', 'medium', 'large']);
+    expect(seen).toEqual([Object.values(set.delegation.criteria)]);
+    expect(seen[0][0]).toMatch(/^Agent: a small step/);
+    expect(Object.keys((result.answers.delegation as { probabilities: object }).probabilities)).toEqual(['agent', 'session']);
   });
 });
 

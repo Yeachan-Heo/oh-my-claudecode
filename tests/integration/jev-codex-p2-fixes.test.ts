@@ -112,15 +112,15 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
     const { dir, live, rotated } = setup();
     const first = rotated('070000-11');
     const second = rotated('074000-22');
-    writeFileSync(first, row('intent', 2));
+    writeFileSync(first, row('session-routing', 2));
     writeFileSync(live, row('model-routing', 3));
 
     // The hook rotates after the evaluator has read the first rotated file and before it reads the live log.
     const { report, requests, files, stderr } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size') },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('delegation') },
     ]);
 
-    expect(requests).toEqual({ intent: 2, 'model-routing': 3, 'task-size': 1 });
+    expect(requests).toEqual({ 'session-routing': 2, 'model-routing': 3, delegation: 1 });
     expect(stderr).toBe('');
     expect(report.totalLines).toBe(6);
     expect(report.malformed).toBe(0);
@@ -131,15 +131,15 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
     const { dir, live, rotated } = setup();
     const first = rotated('070000-11');
     const second = rotated('074000-22');
-    writeFileSync(first, row('intent'));
+    writeFileSync(first, row('session-routing'));
     // 150000 lines in one file: spreading them into a push() call overflows the stack.
     writeFileSync(live, row('model-routing', 150_000));
 
     const { report, requests, files } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size') },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('delegation') },
     ]);
 
-    expect(requests).toEqual({ intent: 1, 'model-routing': 150_000, 'task-size': 1 });
+    expect(requests).toEqual({ 'session-routing': 1, 'model-routing': 150_000, delegation: 1 });
     expect(report.totalLines).toBe(150_002);
     expect(files).toEqual([basename(first), basename(second), 'shadow.jsonl']);
   });
@@ -149,15 +149,15 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
     const first = rotated('070000-11');
     const second = rotated('074000-22');
     const third = rotated('075000-33');
-    writeFileSync(first, row('intent'));
+    writeFileSync(first, row('session-routing'));
     writeFileSync(live, row('model-routing', 2));
 
     const { report, requests, files } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size', 3) },
-      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('skill-trigger', 4) },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('delegation', 3) },
+      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('delegation', 4) },
     ]);
 
-    expect(requests).toEqual({ intent: 1, 'model-routing': 2, 'task-size': 3, 'skill-trigger': 4 });
+    expect(requests).toEqual({ 'session-routing': 1, 'model-routing': 2, delegation: 7 });
     expect(report.totalLines).toBe(10);
     expect(files).toEqual([basename(first), basename(second), basename(third), 'shadow.jsonl']);
   });
@@ -165,7 +165,7 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
   it('stops after three passes when the log keeps rotating', () => {
     const { dir, live, rotated } = setup();
     const first = rotated('070000-11');
-    writeFileSync(first, row('intent'));
+    writeFileSync(first, row('session-routing'));
     writeFileSync(live, row('model-routing'));
 
     // One rotation in each of the first three passes.
@@ -174,7 +174,7 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
       nth,
       live,
       rotatedTo: rotated(`07${nth}000-${nth}${nth}`),
-      fresh: row('task-size'),
+      fresh: row('delegation'),
     }));
     const { report, files, stderr } = evaluate(dir, live, steps);
 
