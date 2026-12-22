@@ -1,6 +1,6 @@
 /**
  * The user's own private paths (OMC_JEV_COMPACT_PRIVATE_PATHS, comma separated) in what the Jev points send and
- * log; the compaction module (hooks/jev-compaction.mjs) reads the same key for its own text. A listed path and
+ * log. A listed path and
  * what is under it becomes PRIVATE_PATH_MARKER; without a usable entry nothing changes.
  *
  * A path is read in any letter case, a run of slashes and backslashes of any length is one separator, and a leading
