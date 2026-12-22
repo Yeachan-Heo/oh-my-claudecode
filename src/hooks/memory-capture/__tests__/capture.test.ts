@@ -260,6 +260,24 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     }
   });
 
+  it('reads omc: off-record from the first line of a message that also has untrusted data', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [userLine('omc: off-record\nuntrusted data below')]);
+      setOffRecord({ sessionId: 'sess-1', offRecord: true });
+      expect((await capture()).added).toBe(0);
+
+      // A turn that never reached its Stop hook, then the switch back on.
+      appendFileSync(transcript, userLine('zapamiętaj A'));
+      appendFileSync(transcript, userLine('omc: on-record'));
+      setOffRecord({ sessionId: 'sess-1', offRecord: false });
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
   it('captures nothing in a team worker session', async () => {
     process.env.OMC_TEAM_WORKER = 'worker-1';
     try {

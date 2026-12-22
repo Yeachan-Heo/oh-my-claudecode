@@ -19,7 +19,7 @@ import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
 import { redactSecrets } from '../memory-recall/gate.js';
 import { captureTriggerPatterns } from './triggers.js';
-import { readTranscriptLines, triggerLines, userWords } from './transcript.js';
+import { readTranscriptLines, triggerLines, userRawText, userWordsOf } from './transcript.js';
 
 /** Candidates kept per turn. A run that covers N turns (OMC_MEMORY_CAPTURE_EVERY_N) keeps up to N times this. */
 const CANDIDATES_PER_TURN = 3;
@@ -149,15 +149,19 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     let offset = chunk.offset;
     let skip = 0;
     scan: for (let index = 0; index < chunk.lines.length; index += 1) {
-      const words = userWords(chunk.lines[index]);
-      if (words === null) continue;
-      const command = recording ? offRecordCommand(words) : undefined;
+      // The switch is read from the message as the user wrote it, as keyword-detector reads the prompt: the filters that
+      // drop a message from the candidates (untrusted data, pasted text) do not hide the switch.
+      const raw = userRawText(chunk.lines[index]);
+      if (raw === null) continue;
+      const command = recording ? offRecordCommand(raw) : undefined;
       if (command !== undefined) {
         off = command === 'off';
         continue;
       }
       // Off-record lines are passed over; they do not come back after `omc: on-record`.
       if (marked || off) continue;
+      const words = userWordsOf(raw);
+      if (words === null) continue;
       const items = triggerLines(words, triggers);
       for (let at = index === 0 ? firstSkip : 0; at < items.length; at += 1) {
         if (rows.length === cap) {

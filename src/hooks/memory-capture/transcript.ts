@@ -116,10 +116,10 @@ function textOf(content: unknown): string {
 }
 
 /**
- * The user's words of one transcript line, with host blocks cut. Null for lines that are not a user message,
- * for meta messages, pasted text, notices, and messages that still mention untrusted data.
+ * The text of one transcript line that is a user message, as the user wrote it: no host block is cut and no filter is
+ * applied. Null for lines that are not a user message, and for meta messages.
  */
-export function userWords(line: string): string | null {
+export function userRawText(line: string): string | null {
   let entry: { type?: unknown; isMeta?: unknown; message?: { content?: unknown } } | null;
   try {
     entry = JSON.parse(line);
@@ -127,12 +127,28 @@ export function userWords(line: string): string | null {
     return null;
   }
   if (!entry || entry.type !== 'user' || entry.isMeta === true) return null;
+  return textOf(entry.message?.content);
+}
 
-  const words = textOf(entry.message?.content).replace(HOST_BLOCK, '').replace(HOST_OPEN_TO_END, '').trim();
+/**
+ * The user's words of a user message text (see userRawText), with host blocks cut. Null for empty text, pasted text,
+ * notices, and messages that still mention untrusted data.
+ */
+export function userWordsOf(raw: string): string | null {
+  const words = raw.replace(HOST_BLOCK, '').replace(HOST_OPEN_TO_END, '').trim();
   if (words === '') return null;
   if (NOT_USER_PREFIXES.some(prefix => words.startsWith(prefix))) return null;
   if (words.includes('[Pasted text') || /untrusted data/i.test(words)) return null;
   return words;
+}
+
+/**
+ * The user's words of one transcript line, with host blocks cut. Null for lines that are not a user message,
+ * for meta messages, pasted text, notices, and messages that still mention untrusted data.
+ */
+export function userWords(line: string): string | null {
+  const raw = userRawText(line);
+  return raw === null ? null : userWordsOf(raw);
 }
 
 export interface TriggerLine {
