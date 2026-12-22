@@ -14,6 +14,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
@@ -43,6 +44,8 @@ const CURSOR_OVERLAP_S = 60;
 const IDENTITY_RETRY_MS = [2000, 5000, 10000, 30000, 60000];
 /** A send gives up after this long, as the other adapters' sends do. */
 const SEND_TIMEOUT_MS = 10_000;
+/** A state write waits this long for the lock another process holds, then fails. */
+const STATE_LOCK_TIMEOUT_MS = 5000;
 
 export interface BuzzSettings {
   relayUrl: string;
@@ -176,14 +179,24 @@ function readBuzzState(file: string): BuzzState {
   return state;
 }
 
-/** Read, change and rewrite the state file (owner-only, atomic). The newest entries are kept within the limits. */
+/**
+ * Read, change and rewrite the state file (owner-only, atomic). The read and the write run under the file's lock, so the
+ * sender and the listener, which are different processes, cannot overwrite each other's change. The newest entries are kept
+ * within the limits.
+ */
 function updateBuzzState(file: string, change: (state: BuzzState) => void): void {
-  const state = readBuzzState(file);
-  change(state);
-  state.ownEvents = state.ownEvents.slice(-OWN_EVENT_LIMIT);
-  const ids = Object.keys(state.threads);
-  for (const id of ids.slice(0, Math.max(0, ids.length - THREAD_ROOT_LIMIT))) delete state.threads[id];
-  writeSecureJson(file, state);
+  withFileLockSync(
+    lockPathFor(file),
+    () => {
+      const state = readBuzzState(file);
+      change(state);
+      state.ownEvents = state.ownEvents.slice(-OWN_EVENT_LIMIT);
+      const ids = Object.keys(state.threads);
+      for (const id of ids.slice(0, Math.max(0, ids.length - THREAD_ROOT_LIMIT))) delete state.threads[id];
+      writeSecureJson(file, state);
+    },
+    { timeoutMs: STATE_LOCK_TIMEOUT_MS },
+  );
 }
 
 /** Record an event this adapter sent: its replies are delivered, and a later notification can reply under it. */
