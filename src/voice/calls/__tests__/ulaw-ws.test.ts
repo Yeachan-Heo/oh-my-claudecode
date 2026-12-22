@@ -1,4 +1,5 @@
 import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createConnection } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { acceptWebSocket, connectWebSocket, websocketAccept, type WsConnection } from '../ws.js';
 import {
@@ -126,6 +127,21 @@ describe('WebSocket framing', () => {
       request.end();
     });
     expect(status).toBe(400);
+  });
+
+  it('ends the connection when the peer sends FIN without a close frame', async () => {
+    const raw = createConnection({ host: '127.0.0.1', port });
+    await new Promise<void>((resolve) => raw.once('connect', () => resolve()));
+    raw.write(
+      'GET /voice/media/abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+    await waitFor(() => serverSide !== undefined);
+    const side = serverSide as WsConnection;
+    const closed = new Promise<void>((resolve) => side.once('close', () => resolve()));
+    raw.end();
+    await closed;
+    expect(side.isOpen).toBe(false);
   });
 
   it('refuses a plain ws address that is not loopback, so credentials never travel in clear text', async () => {

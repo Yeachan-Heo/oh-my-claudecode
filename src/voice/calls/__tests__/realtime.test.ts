@@ -16,6 +16,8 @@ interface Rig {
   modelSend(event: Record<string, unknown>): void;
   twilioSend(event: Record<string, unknown>): void;
   start(record: CallRecord): Promise<void>;
+  hangUpTwilio(): void;
+  modelClosed(): boolean;
   close(): Promise<void>;
 }
 
@@ -30,17 +32,29 @@ async function waitUntil(check: () => boolean): Promise<void> {
   if (!check()) throw new Error('condition not reached');
 }
 
-async function startRig(root: string, consult: (question: string) => Promise<string>): Promise<Rig> {
+/** `gate`, when given, holds the session connection until it resolves, so a test can end the media stream while the session connects. */
+function gatedConnect(gate: Promise<void>) {
+  return async (url: string, headers: Record<string, string>): Promise<WsConnection> => {
+    await gate;
+    return connectWebSocket(url, headers);
+  };
+}
+
+async function startRig(root: string, consult: (question: string) => Promise<string>, gate?: Promise<void>): Promise<Rig> {
   const modelMessages: Array<Record<string, unknown>> = [];
   const modelAuthorization: string[] = [];
   const twilioMessages: Array<Record<string, unknown>> = [];
   let modelSide: WsConnection | undefined;
   let twilioSide: WsConnection | undefined;
+  let modelClosed = false;
 
   const modelServer = createServer();
   modelServer.on('upgrade', (request, socket, head) => {
     modelAuthorization.push(String(request.headers.authorization));
     modelSide = acceptWebSocket(request, socket, head);
+    modelSide?.on('close', () => {
+      modelClosed = true;
+    });
     modelSide?.on('message', (text: string) => {
       const event = JSON.parse(text) as Record<string, unknown>;
       modelMessages.push(event);
@@ -60,7 +74,13 @@ async function startRig(root: string, consult: (question: string) => Promise<str
   const mediaServer = createServer();
   const mediaHandler = mediaUpgradeHandler({
     manager,
-    settings: { apiKey: 'test-key', model: 'gpt-live-1.2', consultModel: 'gpt-6-luna', url: `ws://127.0.0.1:${modelPort}/v1/live/sessions` },
+    settings: {
+      apiKey: 'test-key',
+      model: 'gpt-live-1.2',
+      consultModel: 'gpt-6-luna',
+      url: `ws://127.0.0.1:${modelPort}/v1/live/sessions`,
+      ...(gate === undefined ? {} : { connect: gatedConnect(gate) }),
+    },
   });
   mediaServer.on('upgrade', (request, socket, head) => {
     mediaHandler(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
@@ -77,6 +97,12 @@ async function startRig(root: string, consult: (question: string) => Promise<str
     },
     twilioSend(event) {
       twilioSide?.send(JSON.stringify(event));
+    },
+    hangUpTwilio() {
+      twilioSide?.close();
+    },
+    modelClosed() {
+      return modelClosed;
     },
     async start(record) {
       twilioSide = await connectWebSocket(`ws://127.0.0.1:${mediaPort}/voice/media/${record.streamSecret}`);
@@ -174,6 +200,21 @@ describe('realtime voice bridge', () => {
     await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'response.item.create') ?? false);
     const result = rig.modelMessages.find((event) => event.type === 'response.item.create') as { item: { output: string } };
     expect(JSON.parse(result.item.output)).toEqual({ error: 'agent_consult is refused: the call policy is none' });
+  });
+
+  it('closes the session that finishes connecting after the media stream has ended', async () => {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    rig = await startRig(root, async () => 'x', gate);
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'safe-read-only' });
+    await rig.start(record);
+    rig.hangUpTwilio();
+    await waitUntil(() => rig?.manager.get(record.callId).state === 'completed');
+    openGate();
+    await waitUntil(() => rig?.modelClosed() ?? false);
+    expect(rig.modelMessages.some((event) => event.type === 'session.start')).toBe(false);
   });
 
   it('closes the media socket for a path with no open realtime call', async () => {

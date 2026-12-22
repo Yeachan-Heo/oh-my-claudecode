@@ -71,6 +71,7 @@ describe('Telnyx call control', () => {
     expect(result.status).toBe(200);
     expect(manager.get('call-1').state).toBe('answered');
     expect(manager.get('call-1').providerCallId).toBe('mock-call-1');
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
 
     const hangup = JSON.stringify({ data: { event_type: 'call.hangup', payload: { call_control_id: 'mock-call-1' } } });

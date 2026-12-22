@@ -1,0 +1,130 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { VoiceRuntime } from '../../voice/calls/runtime.js';
+import { voiceCallHandler } from '../voice-call-tools.js';
+
+const env = vi.hoisted(() => ({ dir: '' }));
+vi.mock('../../utils/config-dir.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getClaudeConfigDir: () => env.dir,
+}));
+
+const TO = '+48123456789';
+const TASK = 'Zapytaj o termin';
+
+interface FakeOptions {
+  provider?: string;
+  mode?: 'classic' | 'realtime';
+  state?: string;
+}
+
+/** A runtime whose manager answers from a small state; the tests check which calls reach it. */
+function fakeRuntime(options: FakeOptions = {}) {
+  let state = options.state ?? 'answered';
+  const current = () => ({
+    callId: 'c1',
+    to: TO,
+    task: TASK,
+    policy: 'owner',
+    mode: options.mode ?? 'classic',
+    state,
+    transcript: [],
+    notes: [],
+  });
+  const manager = {
+    initiate: vi.fn(async () => ({ callId: 'c1', mode: options.mode ?? 'classic', policy: 'owner' })),
+    get: vi.fn(() => current()),
+    speak: vi.fn(async () => current()),
+    sayOnCall: vi.fn(async () => undefined),
+    continueCall: vi.fn(async () => 'Dobrze.'),
+    end: vi.fn(async () => {
+      state = 'completed';
+      return current();
+    }),
+  };
+  const report = vi.fn(async () => [] as string[]);
+  const runtime = {
+    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none' },
+    manager,
+    ensureReceiver: vi.fn(async () => undefined),
+    report,
+  };
+  return { runtime: runtime as unknown as VoiceRuntime, manager, report };
+}
+
+const REALTIME_KEY = ['sk', 'test', 'key'].join('-');
+
+afterEach(() => {
+  delete process.env.OMC_VOICE_REALTIME_API_KEY;
+  delete process.env.OMC_SECRETS_HELPER;
+});
+
+describe('voice_call refusals', () => {
+  it('refuses speak_to_user and continue_call on a realtime call and says why', async () => {
+    const { runtime, manager } = fakeRuntime({ mode: 'realtime' });
+    const handler = voiceCallHandler(() => runtime);
+    const speak = await handler({ action: 'speak_to_user', callId: 'c1', text: 'Dzień dobry' });
+    const next = await handler({ action: 'continue_call', callId: 'c1' });
+    expect(speak.isError).toBe(true);
+    expect(speak.content[0].text).toContain('realtime call');
+    expect(next.isError).toBe(true);
+    expect(next.content[0].text).toContain('realtime call');
+    expect(manager.speak).not.toHaveBeenCalled();
+    expect(manager.continueCall).not.toHaveBeenCalled();
+  });
+
+  it('refuses realtime mode with policy none before the call is placed', async () => {
+    process.env.OMC_VOICE_REALTIME_API_KEY = REALTIME_KEY;
+    const { runtime, manager } = fakeRuntime({});
+    const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'none' });
+    expect(result.isError).toBe(true);
+    expect(manager.initiate).not.toHaveBeenCalled();
+    expect(runtime.ensureReceiver).not.toHaveBeenCalled();
+  });
+
+  it('says that the mock provider placed no call', async () => {
+    const { runtime } = fakeRuntime({ provider: 'mock' });
+    const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, policy: 'owner' });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('mock provider: no real call was placed.');
+  });
+
+  it('a repeated end_call does not deliver the report twice', async () => {
+    const { runtime, report } = fakeRuntime({});
+    const handler = voiceCallHandler(() => runtime);
+    await handler({ action: 'end_call', callId: 'c1' });
+    const second = await handler({ action: 'end_call', callId: 'c1' });
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(second.isError).toBeUndefined();
+  });
+});
+
+describe('realtime key from the secrets helper', () => {
+  beforeEach(() => {
+    env.dir = mkdtempSync(join(tmpdir(), 'voice-secrets-'));
+    const line = `console.log('OMC_VOICE_REALTIME_API_KEY=${['sk', 'helper', 'key'].join('-')}')`;
+    writeFileSync(join(env.dir, '.omc-config.json'), JSON.stringify({ secrets: { command: [process.execPath, '-e', line] } }));
+    delete process.env.OMC_VOICE_REALTIME_API_KEY;
+  });
+
+  afterEach(() => {
+    rmSync(env.dir, { recursive: true, force: true });
+  });
+
+  it('starts a realtime call when the key is only in the helper', async () => {
+    process.env.OMC_SECRETS_HELPER = '1';
+    const { runtime, manager } = fakeRuntime({});
+    const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'owner' });
+    expect(result.isError).toBeUndefined();
+    expect(manager.initiate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the same call when the helper switch is off', async () => {
+    const { runtime, manager } = fakeRuntime({});
+    const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'owner' });
+    expect(result.isError).toBe(true);
+    expect(manager.initiate).not.toHaveBeenCalled();
+  });
+});

@@ -3,11 +3,13 @@
  * OMC_VOICE_CALL=1. The callee's words and the transcript are untrusted data, so every result is framed as untrusted output.
  * Actions: initiate_call, steer_call (a note for the agent), continue_call (the agent speaks its next line), speak_to_user (the
  * owner's own line), end_call (hangs up and writes the report to the owner's pane and to a file), get_status.
+ * A refused action throws, so the result carries isError.
  */
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
+import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { CALL_POLICIES, readCallsConfig } from '../voice/calls/config.js';
-import { formatCallReport } from '../voice/calls/core.js';
+import { formatCallReport, type CallRecord } from '../voice/calls/core.js';
 import { createVoiceRuntime, realtimeKeyConfigured, type VoiceRuntime } from '../voice/calls/runtime.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -53,44 +55,64 @@ export function voiceCallHandler(getRuntime: () => VoiceRuntime) {
   };
 }
 
+/** A realtime call is spoken by the live session. A REST say would replace its media stream and end the call. */
+function refuseOnRealtime(record: CallRecord, action: string): void {
+  if (record.mode === 'realtime') {
+    throw new Error(`${action} is not available on a realtime call: the live session speaks, and a REST say would end the call.`);
+  }
+}
+
 async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
   const { manager } = runtime;
   switch (args.action) {
     case 'initiate_call': {
-      if (args.to === undefined || args.task === undefined) return 'initiate_call needs to and task.';
+      if (args.to === undefined || args.task === undefined) throw new Error('initiate_call needs to and task.');
       if (args.mode === 'realtime') {
-        if (runtime.config.provider !== 'twilio') return 'realtime mode needs the twilio provider.';
-        if (!realtimeKeyConfigured(process.env)) return 'realtime mode needs OMC_VOICE_REALTIME_API_KEY in the environment.';
+        if (runtime.config.provider !== 'twilio') throw new Error('realtime mode needs the twilio provider.');
+        if (!realtimeKeyConfigured(secretsEnvironment())) {
+          throw new Error('realtime mode needs OMC_VOICE_REALTIME_API_KEY in the environment.');
+        }
+        if ((args.policy ?? runtime.config.defaultPolicy) === 'none') {
+          throw new Error('realtime mode needs a policy other than none: the live session would speak for the agent.');
+        }
       }
       await runtime.ensureReceiver();
       const record = await manager.initiate({ to: args.to, task: args.task, policy: args.policy, mode: args.mode });
-      return `Call ${record.callId} initiated (${record.mode}, policy ${record.policy}).`;
+      const mock = runtime.config.provider === 'mock' ? '\nmock provider: no real call was placed.' : '';
+      return `Call ${record.callId} initiated (${record.mode}, policy ${record.policy}).${mock}`;
     }
     case 'steer_call': {
-      if (args.callId === undefined || args.text === undefined) return 'steer_call needs callId and text.';
+      if (args.callId === undefined || args.text === undefined) throw new Error('steer_call needs callId and text.');
       manager.steer(args.callId, args.text);
       return `Note added to call ${args.callId}.`;
     }
     case 'continue_call': {
-      if (args.callId === undefined) return 'continue_call needs callId.';
-      const line = await manager.hear(args.callId, null);
+      if (args.callId === undefined) throw new Error('continue_call needs callId.');
+      refuseOnRealtime(manager.get(args.callId), 'continue_call');
+      const line = await manager.continueCall(args.callId);
       if (line === '') return `Call ${args.callId}: the agent stayed silent.`;
-      await manager.sayOnCall(args.callId, line);
+      await manager.speakAgentLine(args.callId, line);
       return `Call ${args.callId}: said ${line}`;
     }
     case 'speak_to_user': {
-      if (args.callId === undefined || args.text === undefined) return 'speak_to_user needs callId and text.';
+      if (args.callId === undefined || args.text === undefined) throw new Error('speak_to_user needs callId and text.');
+      refuseOnRealtime(manager.get(args.callId), 'speak_to_user');
       await manager.speak(args.callId, args.text);
       return `Said on call ${args.callId}.`;
     }
     case 'end_call': {
-      if (args.callId === undefined) return 'end_call needs callId.';
+      if (args.callId === undefined) throw new Error('end_call needs callId.');
+      const before = manager.get(args.callId);
       const record = await manager.end(args.callId);
+      // A repeated end_call (a client retry) finds the call already final: its report went out with the first one.
+      if (before.state === 'completed' || before.state === 'failed') {
+        return `Call ${record.callId} ${record.state}. The report was given when it ended.`;
+      }
       const notes = await runtime.report(record, args.pane);
       return [`Call ${record.callId} ${record.state}.`, ...notes].join('\n');
     }
     case 'get_status': {
-      if (args.callId === undefined) return 'get_status needs callId.';
+      if (args.callId === undefined) throw new Error('get_status needs callId.');
       return formatCallReport(manager.get(args.callId));
     }
   }
@@ -100,7 +122,7 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
 let serverRuntime: VoiceRuntime | undefined;
 
 function serverRuntimeOrThrow(): VoiceRuntime {
-  serverRuntime ??= createVoiceRuntime({ config: readCallsConfig(), env: process.env });
+  serverRuntime ??= createVoiceRuntime({ config: readCallsConfig(), env: secretsEnvironment() });
   return serverRuntime;
 }
 

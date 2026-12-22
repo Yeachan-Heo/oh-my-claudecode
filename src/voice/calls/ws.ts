@@ -40,6 +40,12 @@ export class WsConnection extends EventEmitter {
     socket.on('data', (chunk: Buffer) => this.push(chunk));
     socket.on('close', () => this.finish());
     socket.on('error', () => this.finish());
+    // A FIN from the peer is the end of the connection even when no close frame came first. The server socket is half-open,
+    // so it would otherwise stay open with no close event.
+    socket.on('end', () => {
+      socket.end();
+      this.finish();
+    });
   }
 
   get isOpen(): boolean {

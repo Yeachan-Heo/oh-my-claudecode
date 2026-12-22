@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readCallsConfig } from '../../voice/calls/config.js';
 import { createVoiceRuntime, type VoiceRuntime } from '../../voice/calls/runtime.js';
 import { buildOptInTools, optInInstructions } from '../opt-in-tools.js';
@@ -72,6 +72,21 @@ describe('voice_call with the mock provider', () => {
     const report = join(root, 'state', `${callId}.report.md`);
     expect(existsSync(report)).toBe(true);
     expect(statSync(report).mode & 0o777).toBe(0o600);
+  });
+
+  it('writes the agent line to the transcript only after the provider accepted it', async () => {
+    const started = textOf(await call({ action: 'initiate_call', to: '+48500000000', task: 'umów wizytę', policy: 'safe-read-only' }));
+    const callId = /Call ([0-9a-f-]{36})/.exec(started)?.[1] as string;
+    runtime.manager.setState(callId, 'answered');
+    vi.spyOn(runtime.manager, 'sayOnCall').mockRejectedValueOnce(new Error('provider refused the line'));
+
+    expect(await call({ action: 'continue_call', callId })).toHaveProperty('isError', true);
+    expect(runtime.manager.get(callId).transcript).toEqual([]);
+
+    expect(textOf(await call({ action: 'continue_call', callId }))).toContain('said Dobrze, odpowiedź 2');
+    expect(runtime.manager.get(callId).transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
+      'agent:Dobrze, odpowiedź 2 na: start.',
+    ]);
   });
 
   it('keeps the owner line and the steering note in the transcript', async () => {

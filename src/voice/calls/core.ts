@@ -35,6 +35,8 @@ export interface CallRecord {
   /** Owner steering notes, added to the brief of every later turn. */
   notes: string[];
   transcript: Utterance[];
+  /** Gathers in a row that heard nothing on a classic call. */
+  silentRounds?: number;
 }
 
 const TERMINAL: readonly CallState[] = ['completed', 'failed'];
@@ -79,8 +81,10 @@ export interface ConsultInput {
   task: string;
   notes: readonly string[];
   transcript: readonly Utterance[];
-  /** What the callee just said, or null when the call has just been answered. */
+  /** What the callee just said, or null when there is no new line. */
   heard: string | null;
+  /** True for the first line of a call, when it has just been answered. Defaults to heard === null. */
+  opening?: boolean;
   policy: CallPolicy;
 }
 
@@ -90,19 +94,37 @@ export interface CallManagerOptions {
   from?: string;
   defaultPolicy: CallPolicy;
   staleCallReaperSeconds: number;
+  /** The longest one turn may run before the call ends as failed:turn. Defaults to TURN_LIMIT_MS. */
+  turnLimitMs?: number;
   /** Writes the next spoken line of the agent. Runs only when the policy allows the agent to answer on its own. */
   consult: (input: ConsultInput) => Promise<string>;
   now?: () => number;
   newId?: () => string;
 }
 
+/** A turn in flight for a call. It runs in the background until a webhook or the reply side takes its outcome. */
+interface Turn {
+  done: Promise<void>;
+  outcome?: { spoken: string } | { error: string };
+}
+
+/** What a webhook finds of a call's turn. A ready or failed turn is taken once, so its line is spoken once. */
+export type TurnState =
+  | { state: 'none' }
+  | { state: 'running' }
+  | { state: 'ready'; spoken: string }
+  | { state: 'failed'; error: string };
+
 export class CallManager {
   private readonly now: () => number;
   private readonly newId: () => string;
+  private readonly turnLimitMs: number;
+  private readonly turns = new Map<string, Turn>();
 
   constructor(private readonly options: CallManagerOptions) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? (() => randomUUID());
+    this.turnLimitMs = options.turnLimitMs ?? TURN_LIMIT_MS;
   }
 
   async initiate(input: { to: string; task: string; policy?: CallPolicy; mode?: CallMode }): Promise<CallRecord> {
@@ -165,20 +187,83 @@ export class CallManager {
    * One turn. The callee's words (null when the call has just been answered) go to the agent, which writes the next line
    * when the policy allows it. Returns the line to speak, or an empty string when the agent stays silent.
    */
-  async hear(callId: string, heard: string | null): Promise<string> {
+  async hear(callId: string, heard: string | null, opening: boolean = heard === null): Promise<string> {
+    const spoken = await this.draft(callId, heard, opening);
+    if (spoken !== '') this.writeAgentLine(callId, spoken);
+    return spoken;
+  }
+
+  /** The next line of an open call when the callee has said nothing new. The line is not written to the transcript: speakAgentLine does that. */
+  continueCall(callId: string): Promise<string> {
+    return this.draft(callId, null, false);
+  }
+
+  /** The callee's words go to the agent, which writes the line. Writes no agent line: the caller decides when it is written. */
+  private async draft(callId: string, heard: string | null, opening: boolean): Promise<string> {
     let record = this.get(callId);
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    // The prompt adds the callee's words after the transcript, so the transcript passed on is the one before them.
+    const before = record.transcript;
     if (heard !== null) record = this.append(record, 'callee', heard);
     if (record.policy === 'none') return '';
     const spoken = await this.options.consult({
       task: record.task,
       notes: record.notes,
-      transcript: record.transcript,
+      transcript: before,
       heard,
+      opening,
       policy: record.policy,
     });
-    this.append(this.get(callId), 'agent', spoken);
+    // The call may have ended while the agent wrote the line; a line is not written to a finished call.
+    const current = this.get(callId);
+    if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
     return spoken;
+  }
+
+  private writeAgentLine(callId: string, text: string): void {
+    const current = this.get(callId);
+    if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
+    this.append(current, 'agent', text);
+  }
+
+  /**
+   * Starts the call's turn in the background, unless one is already running or waiting to be taken: a repeated webhook starts
+   * no second turn. The promise settles once the turn has an outcome and never rejects.
+   */
+  startTurn(callId: string, heard: string | null): Promise<void> {
+    const current = this.turns.get(callId);
+    if (current !== undefined) return current.done;
+    const turn: Turn = { done: Promise.resolve() };
+    turn.done = withTurnLimit(this.hear(callId, heard), this.turnLimitMs).then(
+      (spoken) => {
+        turn.outcome = { spoken };
+      },
+      (error: unknown) => {
+        turn.outcome = { error: reason(error) };
+      },
+    );
+    this.turns.set(callId, turn);
+    return turn.done;
+  }
+
+  /** Waits up to waitMs for the call's turn, then takes its outcome if it has one. A taken outcome is gone, so a line is spoken once. */
+  async takeTurn(callId: string, waitMs = 0): Promise<TurnState> {
+    const turn = this.turns.get(callId);
+    if (turn === undefined) return { state: 'none' };
+    if (turn.outcome === undefined) await settleWithin(turn.done, waitMs);
+    if (turn.outcome === undefined) return { state: 'running' };
+    this.turns.delete(callId);
+    return 'error' in turn.outcome
+      ? { state: 'failed', error: turn.outcome.error }
+      : { state: 'ready', spoken: turn.outcome.spoken };
+  }
+
+  /** Counts the gathers in a row that heard nothing, or clears the count when the callee spoke. Returns the count. */
+  silence(callId: string, spoke: boolean): number {
+    const record = this.get(callId);
+    const silentRounds = spoke ? 0 : (record.silentRounds ?? 0) + 1;
+    this.write({ ...record, silentRounds });
+    return silentRounds;
   }
 
   /**
@@ -194,6 +279,7 @@ export class CallManager {
       notes: record.notes,
       transcript: record.transcript,
       heard: question,
+      opening: false,
       policy: record.policy,
     });
   }
@@ -204,6 +290,12 @@ export class CallManager {
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
     if (record.providerCallId === undefined) throw new Error(`call ${callId} is not connected yet`);
     await this.options.provider.say({ callId, providerCallId: record.providerCallId }, text);
+  }
+
+  /** Speaks the agent's line on the call. The transcript gets the line only after the provider accepted it. */
+  async speakAgentLine(callId: string, text: string): Promise<void> {
+    await this.sayOnCall(callId, text);
+    this.writeAgentLine(callId, text);
   }
 
   /** Says the owner's own line on the call, verbatim, and records it as the owner's. */
@@ -267,6 +359,38 @@ export function formatCallReport(record: CallRecord): string {
 
 export function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** How long a telephony webhook waits for its turn before it answers with a pause and asks again. Twilio times out at 15 s. */
+export const WEBHOOK_WAIT_MS = 10_000;
+
+/** The longest one turn may run. Past it the call ends as failed:turn, with this limit as the reason. */
+export const TURN_LIMIT_MS = 120_000;
+
+/** Rejects when the work runs past the limit. The timer is cleared when the work settles. */
+async function withTurnLimit<T>(work: Promise<T>, limitMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the turn took longer than ${limitMs / 1000} s`)), limitMs);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Resolves when the work settles or after ms, whichever comes first. Never rejects. */
+async function settleWithin(work: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
