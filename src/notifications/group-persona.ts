@@ -61,7 +61,7 @@ export interface TurnInput {
   sessionKey: string;
   /** The state directory of the chat: its session records and work directory live here. */
   chatDir: string;
-  /** The text of the turn. It always starts with `[<sender>] `. */
+  /** The text of the turn. A chat turn starts with `[<sender>] `; a scheduled run starts with `[schedule] `. */
   prompt: string;
   /** Text added to the system prompt of the run; empty when there is none. */
   context: string;

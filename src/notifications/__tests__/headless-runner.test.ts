@@ -98,7 +98,7 @@ describe("headless runner", () => {
     expect(calls()[0]).toEqual(expect.arrayContaining(["--allowedTools", "Read,Edit"]));
   });
 
-  it("gives a run with an empty tool list no tools and no MCP servers: --tools with an empty value, --strict-mcp-config, and --disallowedTools for MCP tools", async () => {
+  it("gives a run with an empty tool list no tools, no MCP servers, no skills or commands and no user settings: --tools with an empty value, --strict-mcp-config, --disallowedTools for MCP tools, --disable-slash-commands and --setting-sources project", async () => {
     await runHeadlessTurn({ ...options, allowedTools: [] });
 
     expect(calls()).toEqual([
@@ -111,6 +111,9 @@ describe("headless runner", () => {
         "--strict-mcp-config",
         "--disallowedTools",
         "mcp__*",
+        "--disable-slash-commands",
+        "--setting-sources",
+        "project",
         "--session-id",
         routeSessionId(options.routeKey),
         "--",

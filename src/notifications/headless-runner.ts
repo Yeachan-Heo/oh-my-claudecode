@@ -49,7 +49,7 @@ export interface HeadlessRunOptions {
   sessionsFile: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
-  /** Tools the run may use without asking. An empty list gives the run no tools and no MCP servers. Widened only by configuration. */
+  /** Tools the run may use without asking. An empty list gives the run no tools, no MCP servers, no skills or commands and no user settings. Widened only by configuration. */
   allowedTools?: readonly string[];
   /** Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. */
   appendSystemPrompt?: string;
@@ -95,10 +95,20 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
 
   // An empty list means no tools: `--tools ""` disables the built-in tools, which `--allowedTools` cannot express. The
   // flag does not reach MCP tools: `--strict-mcp-config` starts no server from the settings, and `--disallowedTools`
-  // refuses the MCP tools of any server that is still loaded.
+  // refuses the MCP tools of any server that is still loaded. `--disable-slash-commands` keeps a prompt that starts with
+  // `/` from running a skill or a command, and `--setting-sources project` loads no user settings into the run.
   const toolArgs =
     tools.length === 0
-      ? ["--tools", "", "--strict-mcp-config", "--disallowedTools", "mcp__*"]
+      ? [
+          "--tools",
+          "",
+          "--strict-mcp-config",
+          "--disallowedTools",
+          "mcp__*",
+          "--disable-slash-commands",
+          "--setting-sources",
+          "project",
+        ]
       : ["--allowedTools", tools.join(",")];
   const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
   // "--" ends the options: a prompt that starts with a dash is text, never a flag of the run.
