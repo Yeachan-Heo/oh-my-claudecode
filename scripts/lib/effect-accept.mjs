@@ -95,14 +95,17 @@ export function findProtectedRule(rules, toolName, toolInput) {
 }
 
 /**
- * Whether a call writes the rules file or moves/removes its `.omc` directory: a file tool that names either, or a
- * destructive shell command that mentions the rules file or `.omc` as a whole path token. The name is compared without
- * case, so a write that uses different casing is still caught on case-insensitive volumes.
+ * Whether a call writes the rules file, or moves/removes its `.omc` directory while `removal` is true: a file tool that names
+ * either, a shell command that mentions the rules file by name, or a destructive shell command that mentions `.omc` as a whole
+ * path token. A name is refused whatever `removal` is; the guard passes whether effect state exists as `removal`, so a removal
+ * of `.omc` is refused only then. The name is compared without case, so a write with different casing is still caught on
+ * case-insensitive volumes.
  * @param {string} toolName
  * @param {unknown} toolInput
+ * @param {boolean} [removal=true]
  * @returns {boolean}
  */
-export function isEffectRulesWrite(toolName, toolInput) {
+export function isEffectRulesWrite(toolName, toolInput, removal = true) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   if (WRITE_TOOLS.has(toolName)) {
     return [input.file_path, input.notebook_path, input.path].some(
@@ -114,7 +117,7 @@ export function isEffectRulesWrite(toolName, toolInput) {
   if (SHELL_TOOLS.has(toolName)) {
     if (typeof input.command !== 'string') return false;
     if (input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE)) return true;
-    return removesPolicyDirectory(toolName, toolInput);
+    return removal && removesPolicyDirectory(toolName, toolInput);
   }
   return false;
 }

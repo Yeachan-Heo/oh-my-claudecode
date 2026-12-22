@@ -187,6 +187,65 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('refuses a name of the rules file without effect state, so a move or a removal cannot forge the policy', () => {
+    for (const call of [
+      BASH('mkdir -p .omc && mv /tmp/effect-accept.json .omc/'),
+      BASH('rm -f /tmp/a; mkdir -p .omc && echo [] > .omc/effect-accept.json'),
+      BASH('rm -f .omc/effect-accept.json'),
+      { tool_name: 'Write', tool_input: { file_path: join(ws, '.omc', 'effect-accept.json'), content: '[]' } },
+    ]) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, JSON.stringify(call)).toBe(true);
+      expect(run.reason, JSON.stringify(call)).toContain('owner-managed');
+    }
+  });
+
+  it('removes .omc without effect state in its own root or in a named .omc directory', () => {
+    mkdirSync(join(ws, 'inner', '.omc'), { recursive: true });
+    for (const command of ['rm -rf .omc', 'rm -rf inner/.omc', 'mv inner/.omc inner/.omc.bak']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
+  it('refuses the removal of a named .omc directory whose rules file is in another root', () => {
+    mkdirSync(join(ws, 'inner', '.omc'), { recursive: true });
+    writeFileSync(join(ws, 'inner', '.omc', 'effect-accept.json'), JSON.stringify([RELEASE_RULE]));
+    for (const command of ['rm -rf inner/.omc', `rm -rf ${join(ws, 'inner', '.omc')}`, 'mv inner/.omc inner/.omc.bak']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('owner-managed');
+    }
+    expect(runHook(BASH('rm -rf .omc')).denied).toBe(false);
+  });
+
+  it('refuses the removal of the journal of a named .omc directory that has no rules file', () => {
+    mkdirSync(join(ws, 'inner', '.omc', 'state', 'effects', 'release'), { recursive: true });
+    writeFileSync(join(ws, 'inner', '.omc', 'state', 'effects', 'release', 'abc.json'), '{"state":"committed"}');
+    for (const command of ['rm -rf inner/.omc/state', 'rm -f inner/.omc/state/effects/release/abc.json']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+    const forge = runHook({ tool_name: 'Write', tool_input: { file_path: join(ws, 'inner', '.omc', 'state', 'effects', 'release', 'forged.json'), content: '{}' } });
+    expect(forge.denied).toBe(true);
+    expect(forge.reason).toContain('journal');
+  });
+
+  it('refuses the removal of the state and of the .omc directory while only the journal exists', () => {
+    mkdirSync(join(ws, '.omc', 'state', 'effects', 'release'), { recursive: true });
+    writeFileSync(join(ws, '.omc', 'state', 'effects', 'release', 'abc.json'), '{"state":"committed"}');
+    for (const command of ['rm -rf .omc/state', 'rm -rf .omc/state/effects', 'rm -rf .omc', 'mv .omc .omc.bak']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
   it('denies a mutating ast-grep call that targets the rules file or its directory', () => {
     writeRules([RELEASE_RULE]);
     mkdirSync(join(ws, 'src'), { recursive: true });

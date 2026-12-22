@@ -5,7 +5,7 @@
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules, removesPolicyDirectory } from './effect-accept.mjs';
+import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -115,6 +115,31 @@ function mutationTargets(toolName, input, baseDir) {
   return [];
 }
 
+/** Whether an `.omc` root holds effect state: a rules file, or a journal directory. */
+function hasEffectState(omcRoot) {
+  return existsSync(join(omcRoot, EFFECT_ACCEPT_RULES_FILE)) || existsSync(join(omcRoot, 'state', 'effects'));
+}
+
+/**
+ * The `.omc` roots a call reaches: the state root of the hook and every `.omc` directory the call names, resolved against baseDir.
+ * The names are the path tokens of a shell command or the paths a file tool writes. A named path below `.omc`
+ * (`.omc/state/effects/x.json`) names that `.omc` too.
+ * @returns {string[]}
+ */
+function stateRootsOf(toolName, toolInput, omcRoot, baseDir) {
+  const roots = new Set([resolve(omcRoot)]);
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  const names =
+    SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? shellTokens(input.command) : mutationTargets(toolName, input, baseDir);
+  for (const name of names) {
+    for (let path = resolve(baseDir, name); ; path = dirname(path)) {
+      if (basename(path) === '.omc') roots.add(path);
+      if (dirname(path) === path) break;
+    }
+  }
+  return [...roots];
+}
+
 /**
  * The denial for a write to the effect journal, where a forged terminal record would be replayed without the provider.
  * @param {string} toolName
@@ -181,9 +206,10 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 /**
  * The denial for a call the rules file covers, or undefined when the call may run. A guarded call while the rules file
  * cannot be read is denied: a policy that cannot be read must not be mistaken for a policy that does not exist.
- * The guard is on while effect state exists (the rules file or the journal). Then it also refuses a removal of the state and a
- * whole-tree cleanup. Without that state it refuses neither, so a removal of an unrelated .omc or its state passes. The writes to the
- * journal and to the rules file are refused in every case: a first record or rules file must not be forged.
+ * The guard is on while effect state exists: the rules file or the journal of the state root, or of a `.omc` directory that the
+ * call names (resolved against baseDir). Then it also refuses a removal of the `.omc` directory or of its state, and a whole-tree
+ * cleanup. Without that state it refuses neither, so a removal of an unrelated .omc or its state passes. A name of the rules file
+ * and a write to a journal are refused in every case: a first record or rules file must not be forged.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @param {string} omcRoot the .omc root, where the rules file and state live
@@ -193,20 +219,22 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
-  const effectsDir = join(omcRoot, 'state', 'effects');
-  const enabled = existsSync(rulesPath) || existsSync(effectsDir);
+  const stateRoots = stateRootsOf(toolName, toolInput, omcRoot, baseDir);
+  const enabled = stateRoots.some((root) => hasEffectState(root));
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
-  // A write of the rules file is refused in every case. A removal of the .omc directory alone is refused only while effect state exists.
-  if (isEffectRulesWrite(toolName, toolInput) && (enabled || !removesPolicyDirectory(toolName, toolInput))) {
+  // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a root it names has effect state.
+  if (isEffectRulesWrite(toolName, toolInput, enabled)) {
     return {
       reason:
         `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
         'only the owner edits it, so the model cannot remove the guard it applies.',
     };
   }
-  const journalWrite = journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled);
-  if (journalWrite) return { reason: journalWrite };
+  for (const root of stateRoots) {
+    const journalWrite = journalWriteReason(toolName, toolInput, join(root, 'state', 'effects'), baseDir, hasEffectState(root));
+    if (journalWrite) return { reason: journalWrite };
+  }
   if (
     enabled &&
     SHELL_TOOLS.has(toolName) &&
