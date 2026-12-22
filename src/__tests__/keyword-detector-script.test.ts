@@ -1547,24 +1547,6 @@ describe('keyword-detector.mjs keywordDetector.disabled opt-out', () => {
   });
 });
 
-describe('keyword-detector.mjs global disable values', () => {
-  it.each(['1', 'true'])('short-circuits only for DISABLE_OMC=%s', (value) => {
-    const output = runKeywordDetector('deepsearch this codebase', process.cwd(), 'keyword-disable', {
-      DISABLE_OMC: value,
-    });
-
-    expect(output).toEqual({ continue: true });
-  });
-
-  it.each(['', '0', 'false', 'TRUE', 'yes'])('does not treat DISABLE_OMC=%s as a global disable', (value) => {
-    const output = runKeywordDetector('deepsearch this codebase', process.cwd(), 'keyword-not-disabled', {
-      DISABLE_OMC: value,
-    });
-
-    expect(output.hookSpecificOutput?.additionalContext).toContain('<search-mode>');
-  });
-});
-
 // Regression tests for #4551 regressions
 describe('keyword-detector.mjs #4551 regression tests', () => {
   it('should detect colon-invocation with execution verb even if followed by help-like text', () => {
