@@ -125,12 +125,16 @@ function sendProblem(state: OperateState, omcRoot: string, options: { checkPid?:
       ? `claude is not running in pane ${state.paneId}: the pane shows its shell`
       : `cannot tell whether claude is running in pane ${state.paneId}`;
   }
-  // The identity is recorded when the loop starts. Another program in the foreground (claude exited, vim or ssh started)
-  // is not the session the run drives, even though it is not the shell.
-  if (state.paneIdentity !== null) {
-    const identity = paneProviderIdentity(state.paneId, socketOf(state));
-    if (identity === null) return `cannot tell which program holds pane ${state.paneId}`;
-    if (identity !== state.paneIdentity) return `another program holds pane ${state.paneId} now, not the one the run started with`;
+  // The identity is recorded the first time claude runs in the pane, never from a shell. Once recorded, another program in
+  // the foreground (claude exited, vim or ssh started) is not the session the run drives, even though it is not the shell.
+  // The caller saves the state after a send.
+  const identity = paneProviderIdentity(state.paneId, socketOf(state));
+  if (state.paneIdentity === null) {
+    if (identity !== null) state.paneIdentity = identity;
+  } else if (identity === null) {
+    return `cannot tell which program holds pane ${state.paneId}`;
+  } else if (identity !== state.paneIdentity) {
+    return `another program holds pane ${state.paneId} now, not the one the run started with`;
   }
   return null;
 }
@@ -251,7 +255,6 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
   // The pid of this loop is recorded, so `omc operate resume` and `status` can tell that the run is driven.
   state.loopPid = process.pid;
   state.loopBootId = currentBootId();
-  if (state.paneIdentity === null) state.paneIdentity = paneProviderIdentity(state.paneId, socketOf(state));
 
   // A restart of a dead pane takes the place of the start prompt: the restarted session continues the goal from the
   // repair prompt, and nothing is typed into a pane that shows no session.
@@ -355,7 +358,10 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
         return finish('blocked', `the pane could not be restarted: ${error instanceof Error ? error.message : String(error)}`);
       }
       state.panePid = panePid(state.paneId, state.tmuxSocket) ?? state.panePid;
-      state.paneIdentity = paneProviderIdentity(state.paneId, socketOf(state));
+      // The restarted claude records its identity at the continuation's send, once it runs in the pane.
+      state.paneIdentity = null;
+      // A run whose goal never reached the pane gives its goal to the restarted session, not a repair for a goal it never got.
+      const startsGoal = !state.promptSent;
       state.promptSent = true;
       state.repairs.total += 1;
       state.repairs.byClass.pane_dead = used + 1;
@@ -366,7 +372,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
       const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
       if (continuationProblem !== null) return finish('blocked', continuationProblem);
-      const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead, true, socketOf(state));
+      const sent = sendToPaneOutcome(state.paneId, startsGoal ? startPrompt(state.goal) : REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
       saveOperateState(options.omcRoot, state);

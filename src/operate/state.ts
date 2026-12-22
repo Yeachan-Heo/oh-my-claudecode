@@ -173,6 +173,8 @@ export function isOperateStopRequested(omcRoot: string, id: string): boolean {
 export function resumeOperateState(omcRoot: string, state: OperateState): void {
   rmSync(stopRequestFile(omcRoot, state.id), { force: true });
   state.iteration = 0;
+  // The program in the pane may have changed since the run recorded it (claude restarted by hand). The next send records the one that runs now.
+  state.paneIdentity = null;
   // A resume is an operator's decision to send the sequence again, even when it was delivered before.
   state.resumeSentAt = null;
   writeOperateState(omcRoot, state);
