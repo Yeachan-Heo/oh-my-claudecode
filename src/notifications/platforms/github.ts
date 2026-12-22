@@ -41,6 +41,8 @@ export interface GithubChannelOptions {
   ghCommand: string;
   /** Tools a run may use without asking. Widened only by configuration; default Read, Grep, Glob. */
   allowedTools?: readonly string[];
+  /** Aborting stops the channel: the run in progress is killed, and its request stays undecided for the next poll. */
+  signal?: AbortSignal;
 }
 
 /** What one request came to. Requests that were already answered in an earlier poll produce no decision. */
@@ -220,8 +222,11 @@ async function runWithAttempts(options: GithubChannelOptions, request: Request, 
       sessionsFile,
       claudeCommand: options.claudeCommand,
       allowedTools: options.allowedTools,
+      signal: options.signal,
     });
     if (run.ok) return { ok: true, stdout: run.stdout, attempts: attempt };
+    // A stopped channel leaves the request undecided: no failure comment, no decision, so the next poll asks again.
+    if (run.aborted) throw new Error("the channel was stopped during a run");
     if (attempt === ATTEMPTS) return { ok: false, attempts: attempt };
   }
 }
@@ -327,8 +332,9 @@ export async function runGithubChannel(
 ): Promise<void> {
   while (!signal.aborted) {
     try {
-      for (const decision of await pollGithubOnce(options)) log(JSON.stringify(decision));
+      for (const decision of await pollGithubOnce({ ...options, signal })) log(JSON.stringify(decision));
     } catch (error) {
+      if (signal.aborted) return;
       log(`github poll failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     await sleep(intervalMs, signal);

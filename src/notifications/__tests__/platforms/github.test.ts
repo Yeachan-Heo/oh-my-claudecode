@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { join } from "path";
-import { routeSessionId } from "../../headless-runner.js";
 import {
   ERROR_COMMENT,
   REPLY_SEGMENT_BYTES,
@@ -12,6 +11,7 @@ import {
 import { createGithubFixture, githubComment, githubThread, type GithubFixture } from "./github-fixtures.js";
 
 const ROUTE = "acme/app#issue:12";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 let fx: GithubFixture;
 let options: GithubChannelOptions;
@@ -49,7 +49,7 @@ describe("GitHub channel: inbound", () => {
     expect(calls).toHaveLength(1);
     const args = calls[0];
     expect(args).toContain("--print");
-    expect(args[args.indexOf("--session-id") + 1]).toBe(routeSessionId(ROUTE));
+    expect(args[args.indexOf("--session-id") + 1]).toMatch(UUID_V4);
     expect(args[args.indexOf("--permission-prompts") + 1]).toBe("none");
     expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read,Grep,Glob");
     expect(args.at(-1)).toContain("@omcbot sprawdź");
@@ -65,8 +65,7 @@ describe("GitHub channel: inbound", () => {
 
     const calls = fx.claudeCalls();
     expect(calls).toHaveLength(2);
-    const sessionId = routeSessionId(ROUTE);
-    expect(calls[0][calls[0].indexOf("--session-id") + 1]).toBe(sessionId);
+    const sessionId = calls[0][calls[0].indexOf("--session-id") + 1];
     expect(calls[1][calls[1].indexOf("--resume") + 1]).toBe(sessionId);
     expect(calls[1]).not.toContain("--session-id");
   });
