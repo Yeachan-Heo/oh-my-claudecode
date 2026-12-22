@@ -4,7 +4,8 @@
 import { spawn, spawnSync } from 'child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { untrustedEnvelope } from '../context-text-sanitize.mjs';
+import { cleanTextBlock, untrustedEnvelopeAround } from '../context-text-sanitize.mjs';
+import { maskSecrets } from '../jev-mask.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 
@@ -128,20 +129,23 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
 }
 
 // Working-tree diff against the base, as the seats see it. Null when the directory is not a repository or git fails.
-// A diff longer than DIFF_SHOW_BYTES is cut and the cut is marked; a diff longer than DIFF_READ_BYTES is not shown.
+// Secrets are masked before the cut. A diff longer than DIFF_SHOW_BYTES is cut and the cut is marked; a diff longer than
+// DIFF_READ_BYTES is not shown.
 function readDiff(cwd, base) {
   const result = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', base, '--'], {
     cwd,
     encoding: 'utf8',
-    maxBuffer: DIFF_LIMIT_BYTES,
+    maxBuffer: DIFF_READ_BYTES,
     timeout: DIFF_TIMEOUT_MS,
     windowsHide: true,
   });
   if (result.error?.code === 'ENOBUFS') return `[diff not shown: it is larger than ${DIFF_READ_BYTES} bytes]`;
   if (result.status !== 0) return null;
   const bytes = Buffer.byteLength(result.stdout, 'utf8');
-  if (bytes <= DIFF_SHOW_BYTES) return result.stdout;
-  const shown = Buffer.from(result.stdout, 'utf8').subarray(0, DIFF_SHOW_BYTES).toString('utf8');
+  // Masked before the cut, so a secret cut in half at the limit is masked too.
+  const masked = maskSecrets(result.stdout, { keepGitHashes: true });
+  if (Buffer.byteLength(masked, 'utf8') <= DIFF_SHOW_BYTES) return masked;
+  const shown = Buffer.from(masked, 'utf8').subarray(0, DIFF_SHOW_BYTES).toString('utf8');
   return `${shown}\n[diff truncated: showing the first ${DIFF_SHOW_BYTES} of ${bytes} bytes]\n`;
 }
 
@@ -197,19 +201,22 @@ export async function runCouncil(request) {
     providerMax: (provider) => limits.providerMax[provider] ?? limits.providerDefault,
   };
   const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider }));
-  const files = contextFiles.map((path) => ({ name: path, text: readFileSync(path, 'utf8') }));
+  // Each text is cleaned once, the way the seats receive it, and quotes are checked against that same cleaned text.
+  const files = contextFiles.map((path) => ({ name: path, text: cleanTextBlock(readFileSync(path, 'utf8')) }));
   const diff = readDiff(cwd, grounding.diffBase);
+  const cleanDiff = diff === null ? null : cleanTextBlock(diff);
   const evidenceParts = [];
   if (files.length) {
-    evidenceParts.push(untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content'));
+    evidenceParts.push(untrustedEnvelopeAround(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content'));
   }
-  if (diff) evidenceParts.push(untrustedEnvelope(diff, 'file-content'));
+  if (cleanDiff) evidenceParts.push(untrustedEnvelopeAround(cleanDiff, 'file-content'));
   const evidence = evidenceParts.join('\n\n');
-  // Quotes may come from the task, the attached files and the diff. A quote found only in documentation does not count.
+  // Quotes may come from the attached files and the diff. The task counts as documentation here: a quote copied from it is
+  // not invented, but it does not ground an approval.
   const sources = [
     ...files.map((file) => sourceFromFile(file.name, file.text)),
-    ...(diff ? [{ name: 'git diff', text: diff, doc: false }] : []),
-    { name: 'task', text: task, doc: false },
+    ...(cleanDiff ? [{ name: 'git diff', text: cleanDiff, doc: false }] : []),
+    { name: 'task', text: task, doc: true },
   ];
   const check = (text) => verifyGrounding(text, { sources }, grounding);
 

@@ -153,7 +153,7 @@ describe('council dispatch limit', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-council-kill-'));
     try {
       const bin = join(dir, 'codex');
-      writeFileSync(bin, '#!/bin/sh\nsleep 60 &\nexit 0\n', 'utf8');
+      writeFileSync(bin, `#!/bin/sh\nsleep 60 &\necho $! > '${join(dir, 'child.pid')}'\nexit 0\n`, 'utf8');
       chmodSync(bin, 0o755);
       const started = Date.now();
       const result = await dispatch({
@@ -166,6 +166,14 @@ describe('council dispatch limit', () => {
       expect(result.ok).toBe(false);
       expect(result.stderr).toContain('killed after 300 ms');
       expect(Date.now() - started).toBeLessThan(15_000);
+      // The limit ends the seat's process group, so the child it started is gone too.
+      const alive = (pid: number) => {
+        try { process.kill(pid, 0); return true; } catch { return false; }
+      };
+      const childPid = Number(readFileSync(join(dir, 'child.pid'), 'utf8').trim());
+      const deadline = Date.now() + 5_000;
+      while (alive(childPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(alive(childPid)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -249,13 +257,14 @@ describe('omc council run, wait and status', () => {
     expect(prompts.every((prompt) => prompt.includes('Quote code only in inline backticks'))).toBe(true);
   });
 
-  it('accepts a code quote that appears only in the task', async () => {
+  it('does not ground an APPROVE with a code quote that appears only in the task', async () => {
     const { summary } = await runCouncil(
-      councilEnv({ COUNCIL_STUB_ANSWER: 'Rename `retry(attempts) {` first.\nVERDICT: COMMENT' }),
+      councilEnv({ OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE: '1', COUNCIL_STUB_ANSWER: 'Rename `retry(attempts) {` first.\nVERDICT: APPROVE' }),
       'rename `retry(attempts) {` in ./src/service.ts',
     );
-    expect(summary?.quorum.valid).toBe(3);
-    expect(summary?.seats[0].grounding.status).toBe('valid-grounded');
+    expect(summary?.quorum.valid).toBe(0);
+    expect(summary?.seats[0].status).toBe('blind');
+    expect(summary?.seats[0].grounding.reason).toBe('ungrounded_approve');
   });
 
   it('shows the working-tree diff to every seat and the chair, cut at the limit with a marker', async () => {
@@ -267,6 +276,32 @@ describe('omc council run, wait and status', () => {
     const prompts = promptsOf();
     expect(prompts.length).toBe(10);
     expect(prompts.every((prompt) => prompt.includes('DIFF_MARKER') && prompt.includes('[diff truncated: showing the first 262144 of'))).toBe(true);
+  });
+
+  it('does not show a working-tree diff larger than 16 MiB and says so', async () => {
+    git(['init', '-q']);
+    git(['add', 'src/big.ts']);
+    git(['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base']);
+    writeFileSync(join(wd, 'src', 'big.ts'), `export const base = 2;\n${'z'.repeat(17 * 1024 * 1024)}\n`, 'utf8');
+    await runCouncil(councilEnv());
+    const prompts = promptsOf();
+    expect(prompts.length).toBe(10);
+    expect(prompts.every((prompt) => prompt.includes('[diff not shown: it is larger than 16777216 bytes]'))).toBe(true);
+  }, 60_000);
+
+  it('masks a private key in the working-tree diff before any provider sees it', async () => {
+    git(['init', '-q']);
+    git(['add', 'src/big.ts']);
+    git(['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base']);
+    writeFileSync(
+      join(wd, 'src', 'big.ts'),
+      'export const base = 1;\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n',
+      'utf8',
+    );
+    await runCouncil(councilEnv());
+    const prompts = promptsOf();
+    expect(prompts.length).toBe(10);
+    expect(prompts.every((prompt) => prompt.includes('-----BEGIN PRIVATE KEY-----') && !prompt.includes('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7'))).toBe(true);
   });
 
   it('stays off unless OMC_COUNCIL=1 is set', async () => {
