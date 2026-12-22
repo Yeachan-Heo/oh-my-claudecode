@@ -176,10 +176,8 @@ function readBody(req: IncomingMessage, limit: number, timeoutMs: number): Promi
     const chunks: Buffer[] = [];
     let size = 0;
     // A promise settles once, so the first of end, timeout and abort decides the result.
-    const timer = setTimeout(() => {
-      resolve({ kind: "timeout" });
-      req.destroy();
-    }, timeoutMs);
+    // The caller answers a timeout (the socket must stay open for that answer).
+    const timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
     const gone = (): void => {
       clearTimeout(timer);
       resolve({ kind: "aborted" });
