@@ -292,6 +292,7 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('C:\\tools\\gh.exe pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
     expect(decisionOf(callBash('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
     expect(decisionOf(callBash('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
+    expect(decisionOf(callBash('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --head feature --fill', headRepo, '1', 'PowerShell'))).toBe('deny');
     expect(decisionOf(callBash("$env:OMC_PR_AUTHORITY_ACK=1; & 'C:\\Program Files\\GitHub CLI\\gh.exe' pr create --base main --fill", widenRepo, '1', 'PowerShell'))).toBe('allow');
   });
 
