@@ -20,7 +20,7 @@ interface LoggerLike {
   log: (message?: unknown) => void;
 }
 
-function terminalText(value: string): string {
+export function terminalText(value: string): string {
   return value.replace(/[\x00-\x1f\x7f-\x9f]/g,
     character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }

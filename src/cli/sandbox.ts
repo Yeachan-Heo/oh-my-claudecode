@@ -8,6 +8,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
 import { SandboxError } from '../features/sandbox/spi.js';
+import { terminalText } from './commands/session-search.js';
 
 function errorMessage(error: unknown): string {
   if (error instanceof SandboxError) return `${error.code}: ${error.message}`;
@@ -15,7 +16,7 @@ function errorMessage(error: unknown): string {
 }
 
 function fail(message: string): void {
-  console.error(chalk.red(`Error: ${message}`));
+  console.error(chalk.red(`Error: ${terminalText(message)}`));
   process.exitCode = 1;
 }
 
@@ -99,10 +100,10 @@ export function sandboxCommand(): Command {
           return;
         }
         for (const snapshot of snapshots) {
-          console.log(`snapshot ${chalk.bold(snapshot.snapshot_id)}  ${snapshot.fidelity_tier}`);
+          console.log(`snapshot ${chalk.bold(terminalText(snapshot.snapshot_id))}  ${terminalText(snapshot.fidelity_tier)}`);
         }
         for (const branch of branches) {
-          console.log(`branch ${branch.branch_isolation_id}  from ${branch.snapshot_id}  ${branch.location}`);
+          console.log(`branch ${terminalText(branch.branch_isolation_id)}  from ${terminalText(branch.snapshot_id)}  ${terminalText(branch.location)}`);
         }
       });
     });
