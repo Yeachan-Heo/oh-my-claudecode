@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * PostToolUse and PostToolUseFailure hook (failed Bash calls only), OMC_MEMORY_UTILITY=1 only (default off). Records the results of the recall tools and whether the
+ * PostToolUse and PostToolUseFailure hook, OMC_MEMORY_UTILITY=1 only (default off). Records the results of the recall tools and whether the
  * project's test or lint command passed after a recall (src/hooks/memory-utility/record.ts). Runs the bridge bundle
  * dist/hooks/memory-utility-bridge.cjs, built by scripts/build-memory-utility-bridge.mjs. Without the bundle, or on any
  * error, the hook answers silently.
@@ -20,6 +20,10 @@ const isDisabled = process.env.OMC_MEMORY_UTILITY !== '1' ||
   skipHooks.includes('memory-utility-posttool');
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
+
+// The line Claude Code puts before the output of a failed Bash call. A passing run may print `exit code: 1` in a log
+// line, so only this line marks a text output as failed.
+const FAILED_BASH_LINE = /^Error: Exit code [1-9]\d*\s*$/m;
 
 function loadBridge() {
   try {
@@ -49,7 +53,7 @@ async function main() {
   if (isDisabled) return console.log(SILENT);
   const bridge = loadBridge();
   if (!bridge) return console.log(SILENT);
-  const { detectBashFailure, isBackgroundToolInvocation } = await import('./post-tool-verifier.mjs');
+  const { isBackgroundToolInvocation } = await import('./post-tool-verifier.mjs');
 
   const data = parsePayload(await readStdin());
   const toolName = typeof data.tool_name === 'string' ? data.tool_name : '';
@@ -66,7 +70,7 @@ async function main() {
   if (toolName === 'Bash' && !interrupted && !inBackground) {
     if (failed) bashOutcome = 'failed';
     else if (isRecord(raw)) bashOutcome = 'passed';
-    else bashOutcome = detectBashFailure(responseText) ? 'failed' : 'passed';
+    else bashOutcome = FAILED_BASH_LINE.test(responseText) ? 'failed' : 'passed';
   }
   await bridge.recordPostToolEvent({
     cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : process.cwd(),
