@@ -527,7 +527,7 @@ function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string
   const parts = ansi.split(ESCAPE_OR_CONTROL).map((part, index) => (index % 2 === 0 || SGR_SEQUENCE.test(part) ? part : ''));
   const cleaned = parts.join('');
   const segmented = parts.map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part)).join('');
-  const text = sanitizeText(stripAnsi(cleaned));
+  const text = sanitizeText(stripAnsi(segmented));
   const preserved = segmented === cleaned && text === stripAnsi(cleaned);
   return preserved ? { ansi: cleaned, text, preserved } : { ansi: text, text, preserved };
 }

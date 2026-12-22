@@ -10,7 +10,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { runClaudeChild } from '../../../scripts/provider/lib/claude-child.cjs';
@@ -29,8 +29,11 @@ const TAIL_LINES = 30;
 const MATCH_PATTERN = /error|warn|fail|panic|Traceback/i;
 const LINE_MAX_BYTES = 200;
 const CUT_MARK = ' [...]';
-// A line of a private key block without its BEGIN line: base64 only.
-const PEM_BODY_LINE = /^[A-Za-z0-9+/=]+$/;
+// The BEGIN and END lines of a private key block.
+const PEM_BEGIN_LINE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const PEM_END_LINE = /-----END [A-Z ]*PRIVATE KEY-----/;
+// Where a cut of a line-less output may end: a space, a tab, a newline or a comma.
+const CUT_BOUNDARY = /[\s,]/;
 // After the command exits, its output is read for this long: a background process that inherited the pipes keeps them open.
 const EXIT_GRACE_MS = 500;
 
@@ -84,18 +87,30 @@ function parseArgs(args: readonly string[]): Parsed {
 }
 
 /**
- * The head and the tail of a cut output, reduced to whole lines: the head ends at its last newline and the tail starts after its
- * first one, so no line the cut split is kept. A tail that starts inside a private key block keeps none of that block's base64
- * lines, since the mask reads a key block only from its BEGIN line. An open block in the head needs no edit: the mask reads it to
- * the end of the text.
+ * The head and the tail of a cut output, reduced to whole lines. A part with no line break is cut at its last (head) or first (tail)
+ * boundary, so no word the cut split is kept. A tail that starts inside a private key block drops its lines up to the END line when
+ * no BEGIN line comes before it, since the mask reads a key block only from its BEGIN line. An open block in the head needs no edit:
+ * the mask reads it to the end of the text.
  */
 function wholeLines(head: string, tail: string): { head: string; tail: string } {
-  const keptHead = head.slice(0, head.lastIndexOf('\n') + 1);
+  const headEnd = head.lastIndexOf('\n');
+  const keptHead = headEnd === -1 ? head.slice(0, lastBoundary(head) + 1) : head.slice(0, headEnd + 1);
   const first = tail.indexOf('\n');
-  const lines = (first === -1 ? '' : tail.slice(first + 1)).split('\n');
-  let start = 0;
-  while (start < lines.length && PEM_BODY_LINE.test(lines[start])) start++;
+  if (first === -1) {
+    const boundary = tail.search(CUT_BOUNDARY);
+    return { head: keptHead, tail: boundary === -1 ? '' : tail.slice(boundary + 1) };
+  }
+  const lines = tail.slice(first + 1).split('\n');
+  const end = lines.findIndex((line) => PEM_END_LINE.test(line));
+  const begin = lines.findIndex((line) => PEM_BEGIN_LINE.test(line));
+  const start = end !== -1 && (begin === -1 || end < begin) ? end + 1 : 0;
   return { head: keptHead, tail: lines.slice(start).join('\n') };
+}
+
+/** The index of the last CUT_BOUNDARY character of text, or -1. */
+function lastBoundary(text: string): number {
+  for (let i = text.length - 1; i >= 0; i--) if (CUT_BOUNDARY.test(text[i])) return i;
+  return -1;
 }
 
 /**
@@ -152,10 +167,12 @@ class OutputCollector {
 
 /**
  * Removes the terminal control sequences (CSI, OSC, DCS and the other ESC sequences) and the C0 and C1 control characters, except
- * the newline and the tab. The text is then safe to print, and a secret that an escape split is one run for maskSecrets.
+ * the newline and the tab. A carriage return ends a line as a newline does, so the text on either side of it is not joined. The text
+ * is then safe to print, and a secret that an escape split is one run for maskSecrets.
  */
 function stripControlSequences(text: string): string {
   return text
+    .replace(/\r\n?/g, '\n')
     .replace(/\x1b\](?:(?!\x1b\\)[^\x07\n])*(?:\x07|\x1b\\)?/g, '')
     .replace(/\x1b[PX^_](?:(?!\x1b\\)[^\n])*(?:\x1b\\)?/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
@@ -169,19 +186,45 @@ export interface CommandLaunch {
   windowsVerbatimArguments?: boolean;
 }
 
+const WINDOWS_PATHEXT = '.COM;.EXE;.BAT;.CMD';
+const BATCH_FILE = /\.(cmd|bat)$/i;
+
 /**
- * The program and its arguments for spawn. On Windows the command runs through cmd.exe, as `omc term` starts claude: spawn without a
- * shell does not start the .cmd shims that npm, npx and pnpm are, and quoteForCmd quotes each argument that holds a special character.
- * Throws when an argument holds a line break or a NUL character, which cmd.exe cannot pass.
+ * The file cmd.exe would run for name: the PATH directories in order, each tried with the PATHEXT extensions in order. The current
+ * directory is not searched. A name that already ends in a PATHEXT extension is tried as it is.
  */
-export function commandLaunch(command: readonly string[], platform: NodeJS.Platform = process.platform): CommandLaunch {
-  const [file, ...argv] = command;
-  if (platform !== 'win32') return { file, args: argv };
-  return {
-    file: 'cmd.exe',
-    args: ['/d', '/s', '/c', command.map(quoteForCmd).join(' ')],
-    windowsVerbatimArguments: true,
-  };
+function windowsCommandFile(name: string, env: NodeJS.ProcessEnv, exists: (file: string) => boolean): string | undefined {
+  const extensions = (env.PATHEXT ?? WINDOWS_PATHEXT).split(';').map((ext) => ext.trim().toUpperCase()).filter(Boolean);
+  const suffixes = extensions.includes(win32.extname(name).toUpperCase()) ? [''] : extensions;
+  const dirs = /[\\/:]/.test(name) ? [''] : (env.PATH ?? env.Path ?? '').split(';').filter(Boolean);
+  for (const dir of dirs) {
+    for (const suffix of suffixes) {
+      const file = dir === '' ? `${name}${suffix}` : win32.join(dir, `${name}${suffix}`);
+      if (exists(file)) return file;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The program and its arguments for spawn. On Windows a .cmd or .bat file runs through cmd.exe, since spawn without a shell does not
+ * start the batch shims that npm, npx and pnpm are; any other file is spawned directly, with no shell. The file is found as
+ * windowsCommandFile finds it. Throws when a cmd.exe argument holds a line break or a NUL character, which cmd.exe cannot pass.
+ */
+export function commandLaunch(
+  command: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (file: string) => boolean = existsSync,
+): CommandLaunch {
+  const [name, ...argv] = command;
+  if (platform !== 'win32') return { file: name, args: argv };
+  const file = windowsCommandFile(name, env, exists) ?? name;
+  if (!BATCH_FILE.test(file)) return { file, args: argv };
+  // cmd.exe /s strips the first and the last quote of the line, so the line gets one more pair. quoteForCmd doubles each %, which
+  // cmd.exe does not collapse outside a batch file, so the doubling is undone.
+  const line = [file, ...argv].map((arg) => quoteForCmd(arg).replace(/%%/g, '%')).join(' ');
+  return { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
 }
 
 type RunOutcome = { code: number | null; signal: NodeJS.Signals | null; output: string } | { error: string };
@@ -191,7 +234,7 @@ function runCommand(command: string[], maxBytes: number, env: NodeJS.ProcessEnv)
   return new Promise((resolve) => {
     let launch: CommandLaunch;
     try {
-      launch = commandLaunch(command);
+      launch = commandLaunch(command, process.platform, env);
     } catch {
       resolve({ error: 'an argument holds a line break or a NUL character, which cmd.exe cannot pass' });
       return;
@@ -299,7 +342,7 @@ function fitLines(lines: readonly string[], maxBytes: number, fromEnd: boolean):
 
 /**
  * The printed summary, at most SUMMARY_MAX_BYTES: the exit line, then the model summary (or the line that says why there is none),
- * then the matching lines. When there are matching lines, MATCH_RESERVE_BYTES of the limit is theirs, so a long summary cannot
+ * then the matching lines. The matching lines keep up to MATCH_RESERVE_BYTES of the limit, or their whole size when that is less, so a long summary cannot
  * remove them. Without a summary and without a matching line, the newest lines of the output stand in for it.
  */
 function composeSummary(header: string, summary: ModelSummary, matches: readonly string[], lines: readonly string[]): string {
@@ -307,7 +350,8 @@ function composeSummary(header: string, summary: ModelSummary, matches: readonly
   let used = byteLength(header) + 1;
   const hasSummary = 'text' in summary;
   const text = hasSummary ? summary.text : `[no model summary: ${summary.reason}]`;
-  const reserve = matches.length > 0 ? MATCH_RESERVE_BYTES : 0;
+  const matchBytes = matches.reduce((sum, line) => sum + byteLength(cutLine(line)) + 1, 0);
+  const reserve = Math.min(MATCH_RESERVE_BYTES, matchBytes);
   const shown = capBytes(text, SUMMARY_MAX_BYTES - reserve - used - 1);
   sections.push(shown);
   used += byteLength(shown) + 1;

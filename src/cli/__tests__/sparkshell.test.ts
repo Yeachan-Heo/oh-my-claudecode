@@ -103,6 +103,53 @@ describe('omc sparkshell', () => {
     expect(result.stdout).not.toContain(body);
   });
 
+  it('masks a key that a carriage return separates from the text before it', async () => {
+    const dir = fakeClaudeDir();
+    const script = "process.stdout.write('waiting\\rAKIAIOSFODNN7EXAMPLE\\n');";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(result.stdout).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
+  it('drops the lines of a private key that a tail cut into, up to its END line, when the BEGIN line is cut away', async () => {
+    const dir = fakeClaudeDir();
+    // CRLF lines and base64 with '/' and short lines: the cut starts inside the key block, so its lines all go.
+    const script =
+      "process.stdout.write('a'.repeat(300) + '\\r\\n' + 'MIIEvQ/Bk\\r\\n' + 'xyz/QRS12\\r\\n' + '-----END PRIVATE KEY-----\\r\\n' + 'done\\r\\n');";
+    const result = await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).toContain('done');
+    expect(stdin).not.toContain('MIIEvQ/Bk');
+    expect(stdin).not.toContain('xyz/QRS12');
+    expect(result.stdout).not.toContain('MIIEvQ/Bk');
+  });
+
+  it('cuts a line-less output at its last space or comma, so the words before the cut are kept', async () => {
+    const dir = fakeClaudeDir();
+    const script = "process.stdout.write('x'.repeat(40) + ' ' + 'y'.repeat(80) + ' ' + 'z'.repeat(120));";
+    await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).toContain('x'.repeat(40));
+    expect(stdin).toContain('bytes omitted');
+    expect(stdin).not.toContain('yyyy');
+  });
+
+  it('keeps the matching line whole in the summary, and gives the model summary the rest of the limit', async () => {
+    const dir = fakeClaudeDir();
+    const result = await runSparkshell(
+      ['--', ...node("console.log('npm warn deprecated inflight@1.0.6');")],
+      envWith(dir, 'long'),
+    );
+
+    expect(result.stdout).toContain('npm warn deprecated inflight@1.0.6');
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeGreaterThan(1400);
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1500);
+  });
+
   it('removes terminal control sequences from the output before it is masked and printed', async () => {
     const dir = fakeClaudeDir();
     const script =
@@ -253,13 +300,38 @@ describe('omc sparkshell', () => {
 });
 
 describe('commandLaunch', () => {
-  it('starts a Windows command through cmd.exe, quoting the arguments that hold special characters', () => {
-    expect(commandLaunch(['npm', 'run', 'test'], 'win32')).toEqual({
+  const has = (...files: string[]) => (file: string) => files.includes(file);
+  const env = { PATH: 'C:\\Program Files\\Git\\cmd;C:\\Program Files\\nodejs', PATHEXT: '.com;.exe;.bat;.cmd' };
+
+  it('starts a Windows .exe with no shell, from the first PATH directory that holds it, with %% kept as given', () => {
+    expect(
+      commandLaunch(['git', 'log', '--format=%H'], 'win32', env, has('C:\\Program Files\\Git\\cmd\\git.exe')),
+    ).toEqual({ file: 'C:\\Program Files\\Git\\cmd\\git.exe', args: ['log', '--format=%H'] });
+  });
+
+  it('starts a Windows .exe whose path holds a space with no shell and its arguments as given', () => {
+    expect(
+      commandLaunch(['node', '-e', 'console.log(1)'], 'win32', env, has('C:\\Program Files\\nodejs\\node.exe')),
+    ).toEqual({ file: 'C:\\Program Files\\nodejs\\node.exe', args: ['-e', 'console.log(1)'] });
+  });
+
+  it('starts a .cmd shim through cmd.exe, with one extra pair of quotes around the line and no doubled %', () => {
+    expect(
+      commandLaunch(['npm', 'run', '--format=%H'], 'win32', env, has('C:\\Program Files\\nodejs\\npm.cmd')),
+    ).toEqual({
       file: 'cmd.exe',
-      args: ['/d', '/s', '/c', 'npm run test'],
+      args: ['/d', '/s', '/c', '""C:\\Program Files\\nodejs\\npm.cmd" run "--format=%H""'],
       windowsVerbatimArguments: true,
     });
-    expect(commandLaunch(['git', 'log', '--format=a&b'], 'win32').args[3]).toBe('git "--format=a&b"');
+  });
+
+  it('finds a file only through the PATHEXT extensions, so an extensionless shell script is not run through cmd.exe', () => {
+    expect(commandLaunch(['npm', 'run'], 'win32', { PATH: env.PATH, PATHEXT: '.exe;.cmd' }, has('C:\\Program Files\\nodejs\\npm')))
+      .toEqual({ file: 'npm', args: ['run'] });
+  });
+
+  it('starts a command it does not find with no shell, as given', () => {
+    expect(commandLaunch(['nothing', 'x'], 'win32', env, has())).toEqual({ file: 'nothing', args: ['x'] });
   });
 
   it('starts other platforms with no shell, the program and its arguments as given', () => {

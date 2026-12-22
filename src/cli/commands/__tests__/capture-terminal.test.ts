@@ -430,8 +430,9 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run for 
     tempDirs = [];
   });
 
-  it('masks a secret that only the text between escape sequences shows, in terminal-raw.ansi as well', async () => {
-    const secret = 'sk-123456789012';
+  it.each(['sk-123456789012', 'AKIAIOSFODNN7EXAMPLE'])(
+    'masks a secret that only the text between escape sequences shows, in terminal-raw.ansi as well: %s',
+    async (secret) => {
     const dir = tempDir();
     const stream = join(dir, 'stream.ans');
     const pipeCommand = join(dir, 'pipe-command');
