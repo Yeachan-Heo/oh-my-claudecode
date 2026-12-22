@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const SKILL_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'pr-program');
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SKILL_DIR = join(REPO_ROOT, 'skills', 'pr-program');
 const GH_FIELDS = 'number,title,state,isDraft,baseRefName,headRefOid,reviewDecision,statusCheckRollup,updatedAt,url';
 const REPO = 'octo/app';
 const NOW = new Date('2026-12-18T10:00:00Z');
@@ -464,8 +465,35 @@ describe('pr-program skill text', () => {
   const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
   it('prints a /loop prompt that re-reads the installed SKILL.md', () => {
-    expect(skillText).toContain('${CLAUDE_SKILL_DIR}/SKILL.md');
+    expect(skillText).toContain('<skill>/SKILL.md');
     expect(skillText).toContain('/loop');
+  });
+
+  it('uses ${CLAUDE_SKILL_DIR} only in the locate line', () => {
+    const hits = skillText.split('\n').filter((line) => line.includes('${CLAUDE_SKILL_DIR}'));
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toContain('for H in "${CLAUDE_SKILL_DIR}"');
+  });
+
+  it('runs its documented commands when the host leaves ${CLAUDE_SKILL_DIR} unsubstituted', () => {
+    const locate = skillText.match(/```bash\n\s*(for H in [^\n]*)\n\s*```/)?.[1];
+    expect(locate).toBeDefined();
+    const root = mkdtempSync(join(tmpdir(), 'omc-pr-program-skill-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      writeFileSync(join(root, '.gitignore'), '.omc/\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, OMC_PLUGIN_ROOT: REPO_ROOT, OMC_STATE_DIR: '' };
+      delete env.CLAUDE_SKILL_DIR;
+      delete env.CLAUDE_PLUGIN_ROOT;
+      const script = `${locate}\n${JSON.stringify(process.execPath)} "$H/scripts/monitor-state.mjs" --root ${JSON.stringify(root)} --id demo --print-state-dir\n`;
+
+      const result = spawnSync('bash', ['-c', script], { encoding: 'utf8', env });
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe(`${SKILL_DIR}\n${join(realpathSync(root), '.omc', 'state', 'pr-program', 'demo')}\n`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('is manual-only', () => {
