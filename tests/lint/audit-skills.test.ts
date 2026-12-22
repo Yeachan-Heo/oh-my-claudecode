@@ -113,7 +113,7 @@ describe.each(AUDIT_SKILLS)('%s skill', (name) => {
 
   it('names no search tool: Claude Code has Grep and Glob, not search', () => {
     for (const text of skillTexts(name)) {
-      expect(text).not.toMatch(/`search` tool|tool `search`|`search`\(|name: 'search'/);
+      expect(text).not.toMatch(/`search`/);
     }
   });
 });

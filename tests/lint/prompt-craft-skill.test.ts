@@ -252,6 +252,24 @@ describe('tool-prompt-probe sandbox', () => {
   });
 });
 
+describe('tool-prompt-probe provider environment', () => {
+  it('does not pass the Claude Code session markers to the provider CLI', () => {
+    const record = newTmp('prompt-craft-env-');
+    // The markers are set in the probe's environment; the CLI must see them unset.
+    const bin = fakeCli('claude', [
+      'cat > /dev/null',
+      "printf '%s|%s' \"${CLAUDECODE-unset}\" \"${CLAUDE_CODE_ENTRYPOINT-unset}\" > " + shellQuote(record) + '/env',
+      "printf '%s' 'x'",
+    ]);
+    const result = runProbe(
+      ['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--samples', '1'],
+      onPath(bin, { CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli' }),
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(record, 'env'), 'utf8')).toBe('unset|unset');
+  });
+});
+
 describe('tool-prompt-probe provider arguments', () => {
   // The exact argument lists of the three CLIs; claude carries the isolation flags the repository's advisor uses.
   it.each<[string, string[]]>([
@@ -398,7 +416,8 @@ describe('prompt-craft skill', () => {
   it('says what the isolation does not give, and does not claim that CLAUDE.md is off', () => {
     const text = readFileSync(SKILL, 'utf8');
     expect(text).toContain('`codex` and `gemini` run in read-only mode only');
-    expect(text).toContain('Nothing here turns off managed settings, hooks, plugins or memory');
+    expect(text).toContain('Hooks, env and apiKeyHelper from the skipped settings files do not load.');
+    expect(text).toContain('Managed settings still load.');
     expect(text).not.toMatch(/CLAUDE\.md[^\n]*(is off|is not loaded|does not load)/);
   });
 

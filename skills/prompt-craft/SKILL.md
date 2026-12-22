@@ -57,7 +57,7 @@ For a tool description, read [tool-prompts.md](references/tool-prompts.md) first
 
 ## Probe
 
-`--tool` reads the registry from `dist/`, so it needs an oh-my-claudecode checkout after `npm run build`. Run it from that checkout:
+`--tool` reads the registry from `dist/`, so it needs an oh-my-claudecode checkout after `npm run build`:
 
 ```bash
 node scripts/tool-prompt-probe.mjs --tool <name> --show
@@ -70,23 +70,17 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/prompt-craft" "${OM
 node "$H/../../scripts/tool-prompt-probe.mjs" --schema <file|json> --template <file|text> --name <tool>
 ```
 
-- `--tool <name>` reads the live schema and description of a registered tool.
-- `--schema` and `--template` take a file path or inline text. `--template` is the real prompt: the probe keeps its tags and blanks its prose.
 - `--show` prints the schema and the outline and calls no model. Run it before you spend tokens.
-- `--provider <a,b>` names the CLIs to ask: `claude`, `codex` or `gemini` (default `claude`). `--samples <N>` sets the samples per provider (default 3).
+- `--provider <a,b>` names the CLIs: `claude`, `codex` or `gemini` (default `claude`). `--samples <N>` sets the samples per provider (default 3).
 - `--template` that names a path which does not exist is an error. A prompt with spaces is taken as text.
-- Each sample calls the provider CLI directly with the prompt on stdin, in a fresh temporary git repository (`codex exec` refuses to run outside one), removed afterwards. Only stdout is the answer; stderr is never scored.
-- Isolation, as far as the CLIs allow it here:
-  - `claude` runs with no tools, no MCP servers and no settings sources (`--tools ''`, `--strict-mcp-config`, `--setting-sources ''`).
-  - `codex` and `gemini` run in read-only mode only. This repository has no flag for turning off their MCP servers or user configuration, so those still load.
-  - Nothing here turns off managed settings, hooks, plugins or memory. The probe does not check whether `claude` still loads `CLAUDE.md` with `--setting-sources ''`; do not state that it does not.
-- The probe calls the provider CLIs without a shell: it does not run on Windows.
+- `claude` runs with no tools, no MCP servers and no settings sources (`--setting-sources ''`). Hooks, env and apiKeyHelper from the skipped settings files do not load. Managed settings still load. The probe does not check whether `claude` still loads `CLAUDE.md`; do not state that it does not.
+- `codex` and `gemini` run in read-only mode only. This repository has no flag for turning off their MCP servers or user configuration, so those still load.
+- Login: because the skipped files can hold `apiKeyHelper` and `env`, a `claude` sample needs `/login` or a key in the environment.
+- The probe does not run on Windows: it calls the provider CLIs without a shell.
 - Samples run in parallel: run the probe in the background or with a longer timeout.
-- The sandbox stops a sample from grepping your repository through its working directory. `claude` has no tools, so it reads no files; `codex` and `gemini` can still read absolute paths they know. State that limit when you report a result.
 
-Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do.
+Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do. A line every sample recovers from the schema alone is a prune candidate; a line no sample recovers is load-bearing: keep it.
 
-- A line every sample recovers from the schema alone is a prune candidate.
-- A line no sample recovers is load-bearing: keep it.
+Before you cut any line, run `git blame` on it and read the commit: many lines record an incident.
 
-Before you cut any line, run `git blame` on it and read the commit. Many lines record an incident such as a hallucinated flag, a repo scan or a fabricated anchor; keep those. The probe deletes nothing.
+Sandboxing, output and isolation limits: [probe.md](references/probe.md).

@@ -41,19 +41,27 @@ Use both when a feature has model calls and visible terminal state.
 
 ## State Capture
 
-Run a state snapshot before and after the reference scenario. Run the before snapshot, the scenario, and the after snapshot as separate commands: one call that runs the whole block takes both snapshots before the scenario starts, so the diff is empty.
+Run a state snapshot before and after the reference scenario. Run the before snapshot, the scenario, and the after snapshot as separate commands: each block resolves `H` itself, because a shell variable does not survive from one command to the next.
 
 ```sh
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
 [ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-before --agent codex
+```
 
-# Run the reference scenario here, as a separate command.
+Run the reference scenario here, as a separate command.
 
+```sh
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-after --agent codex
+```
 
+```sh
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/capture_state.py" \
   diff OUT_DIR/state-before OUT_DIR/state-after \
   --out-dir OUT_DIR/state-diff

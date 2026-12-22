@@ -117,7 +117,7 @@ redacted_command="$(
       -e 's/github_pat_[A-Za-z0-9_]{20,}/github_pat_<redacted>/g' \
       -e 's/(--?[A-Za-z0-9_-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee])[A-Za-z0-9_-]*) +([^[:space:]\\]|\\.)+/\1 <redacted>/g' \
       -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:(\\ )?([Bb][Ee][Aa][Rr][Ee][Rr]\\ |[Bb][Aa][Ss][Ii][Cc]\\ |[Tt][Oo][Kk][Ee][Nn]\\ )?)([^[:space:]\\]|\\.)+/\1<redacted>/g' \
-      -e 's/([A-Za-z0-9_.-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[A-Za-z0-9_.-]*=)([^[:space:]\\]|\\.)+/\1<redacted>/g' \
+      -e 's/([A-Za-z0-9_.-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee])[A-Za-z0-9_.-]*=)([^[:space:]\\]|\\.)+/\1<redacted>/g' \
       -e 's/([A-Za-z0-9_-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee])[A-Za-z0-9_-]*:(\\ )?)([^[:space:]\\]|\\.)+/\1<redacted>/g'
 )"
 

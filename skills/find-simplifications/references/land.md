@@ -11,10 +11,12 @@ Stop and say why if any of these fails:
 - A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — <territory> — approved — <date>` to the ledger before opening the PR. No approval, no PR. The ledger is `$root/.omc/audit/ledger.md`, where `$root` is the main checkout (`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`), not the worktree you run from.
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
-- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev` in a separate worktree, so the checkout the user works in is never switched or changed: `git worktree add -b simplify/<id> "$root/.omc/audit/land-<id>" origin/dev`. Do not cut from a stale ref. If you work in the main checkout instead, first require `git status --porcelain` to print nothing, and stop otherwise.
+- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev` in a separate worktree, so the checkout the user works in is never switched or changed: `git worktree add -b simplify/<id> "$root/.omc/audit/land-<id>" origin/dev`. Do not cut from a stale ref. Every stop after this point removes the worktree and the unpushed branch: `git -C "$root" worktree remove "$root/.omc/audit/land-<id>"` and `git -C "$root" branch -D simplify/<id>`. If you work in the main checkout instead, first require `git status --porcelain` to print nothing, and stop otherwise.
 - No other `simplify/*` PR is open.
 
 ## 1. Re-verify
+
+From here on, every command and edit runs in `$root/.omc/audit/land-<id>`, not in the checkout you started from. Set `root=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")` before the first command of this section.
 
 Approval often arrives days after the survey. Re-run the proof protocol in `references/survey.md` against the fresh base. If a consumer now exists, a design document now argues for the surface, or the surface changed shape, the candidate is stale. Record that on the ledger and stop. Do not adapt the deletion to fit new code.
 

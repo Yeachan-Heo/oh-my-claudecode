@@ -1130,6 +1130,16 @@ describe("run_with_mitm.sh redaction of env.txt", () => {
 });
 
 describe("agent-reproduce docs", () => {
+  it("runs each state-capture command as its own block that resolves H, because a shell variable does not survive a separate call", () => {
+    const text = readFileSync(join(FEATURE_SKILL, "references", "capture-workflow.md"), "utf-8");
+    const blocks = text.split("```").filter((_, index) => index % 2 === 1);
+    for (const needle of ["snapshot OUT_DIR/state-before", "snapshot OUT_DIR/state-after", "diff OUT_DIR/state-before"]) {
+      const block = blocks.find((entry) => entry.includes(needle)) ?? "";
+      expect(block, needle).toContain("capture_state.py");
+      expect(block, needle).toContain("for H in");
+    }
+  });
+
   it("names CODEX_HOME as the codex state root in the capture table and in SKILL.md", () => {
     expect(readFileSync(join(FEATURE_SKILL, "references", "capture-workflow.md"), "utf-8")).toContain("`CODEX_HOME`");
     expect(readFileSync(join(FEATURE_SKILL, "SKILL.md"), "utf-8")).toContain("CODEX_HOME");
@@ -1504,6 +1514,39 @@ describe("normalize_trace.py bodies that are not compared as text", () => {
     expect(result.stdout).toContain("body_text");
   });
 
+  it("keeps the digest and length of the whole body when llm_dump cuts a body at the capture limit", () => {
+    const snippet = `import hashlib
+import json
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+near = b"x" * 600000 + b"A"
+far = b"x" * 600000 + b"B"
+a = llm_dump._decode(near)
+b = llm_dump._decode(far)
+print(json.dumps({
+    "truncated": a["truncated"],
+    "same_text": a["text"] == b["text"],
+    "sha256": a["sha256"],
+    "expected": hashlib.sha256(near).hexdigest(),
+    "other": b["sha256"],
+    "length": a["length"],
+}))
+`;
+    const result = run("python3", ["-c", snippet, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    const out = JSON.parse(result.stdout) as Record<string, unknown>;
+    // Both bodies are cut at the same place, so only the digest tells them apart.
+    expect(out.truncated).toBe(true);
+    expect(out.same_text).toBe(true);
+    expect(out.sha256).toBe(out.expected);
+    expect(out.sha256).not.toBe(out.other);
+    expect(out.length).toBe(600001);
+  });
+
   it("reports two bodies that differ only past the capture limit, when the capture kept the digest of the whole body", () => {
     const cut = (sha256: string) => ({ kind: "text", text: '{"model":"m","messages":[{"role":"user","content":"alpha', truncated: true, sha256, length: 600000 });
     const ref = bodyTrace("cut-digest-ref.jsonl", cut("a".repeat(64)));
@@ -1608,6 +1651,11 @@ describe("run_with_mitm.sh redaction of quoted header arguments", () => {
         "echo",
         "x-api-key: opaque9c1d",
         "Cookie: sid=opaque9c2e",
+        "--cookie=sid=opaque9c4a",
+        "--cookie",
+        "sid=opaque9c4b",
+        "Authorization:Bearer opaque9c4c",
+        "x-api-key:opaque9c4d",
         "X-Auth-Token: opaque9c3f",
       ],
       {
@@ -1624,6 +1672,10 @@ describe("run_with_mitm.sh redaction of quoted header arguments", () => {
     expect(envText).not.toContain("opaque9c1d");
     expect(envText).not.toContain("opaque9c2e");
     expect(envText).not.toContain("opaque9c3f");
+    expect(envText).not.toContain("opaque9c4a");
+    expect(envText).not.toContain("opaque9c4b");
+    expect(envText).not.toContain("opaque9c4c");
+    expect(envText).not.toContain("opaque9c4d");
   }, 90_000);
 });
 

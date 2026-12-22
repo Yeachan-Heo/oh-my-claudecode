@@ -17,7 +17,7 @@
  * stdin. Only stdout is the answer; stderr is never scored.
  * Isolation, as far as the CLIs allow it here: claude runs with no tools, no MCP servers and no settings sources. codex and
  * gemini have no flag in this repository that turns off their MCP servers or user configuration, so they run in read-only
- * mode only and keep those. Nothing here turns off managed settings, hooks, plugins or memory.
+ * mode only and keep those. Hooks, env and apiKeyHelper from the skipped settings files do not load, so a claude sample needs /login or a key in the environment. Managed settings still load.
  * Each sample runs in a fresh empty git repository (codex exec refuses to run outside one), removed after the answer is read.
  * The samples of one provider run concurrently; one stderr line reports each finished sample.
  * A real line is recovered when some answer line has token Jaccard >= 0.6 with it.
@@ -58,6 +58,13 @@ const PROVIDER_ARGS = {
 };
 
 class ProbeError extends Error {}
+
+// Session markers of the Claude Code session that started the probe; the provider CLIs must not inherit them.
+const SESSION_ENV = ['CLAUDECODE', 'CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE'];
+
+function providerEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !SESSION_ENV.includes(name)));
+}
 
 // Sandboxes and provider CLIs that are running now, so an interrupt can stop them.
 const liveSandboxes = new Set();
@@ -195,7 +202,7 @@ function runProvider(provider, prompt, cwd) {
     const posix = process.platform !== 'win32';
     const child = spawn(provider, PROVIDER_ARGS[provider], {
       cwd,
-      env: process.env,
+      env: providerEnv(),
       detached: posix,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -226,7 +233,8 @@ function runProvider(provider, prompt, cwd) {
         resolvePromise(stdout);
         return;
       }
-      const detail = stderr.trim().slice(0, 300) || String(signal ?? code ?? 'failed');
+      const head = (text) => text.trim().slice(0, 300);
+      const detail = [head(stderr), head(stdout) && `stdout: ${head(stdout)}`].filter(Boolean).join('; ') || String(signal ?? code ?? 'failed');
       rejectPromise(new ProbeError(`${provider} failed: ${detail}`));
     });
   });
