@@ -213,6 +213,15 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 
 Opt-in with `OMC_PROJECT_REGISTERS=1` (off by default). The SessionStart context gets a `<project-registers>` block with up to two lines: `Designs on branch <branch>: N revisions, latest <file>` (the revisions under `<state root>/designs/` whose file name is a revision name and whose frontmatter names the current branch; with `OMC_CONTEXT_TEXT_SANITIZE` on, the branch is cleaned as host text and the file name is written as an identifier) and `Open issues: N (k critical, m high)` (from `<state root>/ISSUES.md`). A line is left out when its register has no entry. The two lines stay within 440 bytes; when they do not, the designs line is dropped. The block is fitted after the advisories and before the workspace layout block, through the shared start budget (`OMC_SESSION_START_CONTEXT_BUDGET`), so it never pushes out the restore or an advisory that fits. The `design-lineage` and `issues` skills write the registers. The block is listed in the text-cleaning section below. The registers belong to the state root, not to one repository: every repository that shares a state root (the repositories of a workspace, or a submodule that uses its superproject's `.omc/`) shares its designs and `ISSUES.md`, and a design matches the branch by name only.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** A start with the switch on runs one detached child, the refresh bundle `bridge/repo-map-refresh.cjs` (built by `npm run build` from `src/tools/repo-map-refresh.ts`, with `zod` inlined), which calls `repo_map` over the directory, so the next session has the current map. The child stops itself after 2 minutes. It maps only a folder inside a git repository, never the home folder or a filesystem root; its listing stops after 30 seconds or 200000 directory entries. A folder has one refresh at a time (a lock beside the cache file, released when the child ends or after 10 minutes; the child removes only the lock that names its own pid). `@ast-grep/napi` stays external and is resolved the way the bundle's banner resolves it: from the plugin root's `node_modules`, then on `NODE_PATH`, then in the global npm root. Where it resolves nowhere no child starts, the block keeps the cache it has, and the user is told once per plugin location, in the system message, that the refresh is off, with the command that installs the plugin's dependencies.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags, only while the map block is in the context. The context never passes 9800 characters (the limit of one hook's additionalContext is 10000), and the map is cut to the room left, at a whole line. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -262,6 +271,21 @@ Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving of
 With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands after the call (`hookSpecificOutput.updatedToolOutput`): the open tasks by their number, in progress ones first, and the count of done tasks, at most 1200 characters; tasks beyond ten are counted as `+N more`. A call the list does not take (a number of `done` or `start` beyond the list, or a change before any list is sent) is not applied as a whole: the answer starts with `Not applied: <reason>`. The host's own list tools (`TaskCreate`, `TaskUpdate`, `TodoWrite`, `update_plan`) keep their output.
 
 With `OMC_TASK_LIST=1` the user can edit the main list of a session from the shell: `omc tasks done|drop|start|rm <n|text>` and `omc tasks append <text>`, and move the list to and from a file: `omc tasks export [file]` writes `TODO.md` in the project directory (a `## phase` heading before each run of tasks of one phase, then `- [ ]` pending, `- [x]` completed, `- [~]` in progress and `- [-]` dropped lines), and `omc tasks import [file]` replaces the list with the tasks of the file (at most 50 tasks of 2000 characters). The session is `--session <id>`, else `CLAUDE_CODE_SESSION_ID`, which the host sets in Bash commands; without either the command exits 1 and says so. `--agent` is refused. A refused edit prints `Not applied: <reason>` and exits 1, and an accepted one prints the list. The next prompt of the main thread then carries the edited list once, as `The user edited the task list (omc tasks). Current list:` followed by the list, at most 1300 bytes, with or without a mode keyword; a later edit prints it again. Agents cannot send `append`: the list tool refuses it, and the saved list ignores it.
+
+#### Task list journal (`OMC_TASK_JOURNAL=1`)
+
+With `OMC_TASK_LIST=1` and `OMC_TASK_JOURNAL=1` each published fold of a list is one numbered record in the `journal/` folder of the task-list log directory (`OMC_TASK_LIST_LOG_DIR`, default `<state root>/state/task-list`). A record holds the list after the fold and the operation (`op`) of the last call the fold took in; a fold can take several pending calls of one list at once. `op` is one of `replace`, `start`, `done`, `drop`, `advance`, `create`, `update` and `complete`. A failed append (the lock not taken, or a write that fails) leaves no record and no number: a change that failed to append is not in the journal, and readers see no gap for it, so a lost append is not visible to them.
+
+Retention keeps a record while one of two floors protects it: the newest `OMC_TASK_JOURNAL_RETAIN_ROWS` records (default 100000) and the records younger than `OMC_TASK_JOURNAL_RETAIN_DAYS` days (default 7). A floor of 0 is off, and with both at 0 nothing is removed. Pruning runs every 1000 records and on `omc tasks events prune`. The retention values, like the switches, are read from the process environment or, when unset there, from the `env` block of settings.json.
+
+`omc tasks events tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof]` prints the records after a checkpoint, `export [file]` writes them after `--since N` (default 0), and `serve [--port N]` serves them on 127.0.0.1 (port 0 picks a free one). A checkpoint below the oldest retained record is refused with `events_journal_truncated` on stderr and exit code 2, which names the window; a pruned journal is never handed over as if it were whole. A record missing from the middle of the journal is refused with `events_journal_hole` on stderr and exit code 2 (`tail` prints the records before it first). A missing newest record is the same hole: a number at or below the head with no record after it. A checkpoint right before a hole is refused as `events_journal_truncated`, not as a hole, with `floor` the number after the hole (`head + 1` when no record follows it); a reader that takes that loss reads from `since=floor-1`, the number before the first record left. A number above the head that is not on disk yet only ends the read before it. With the switch off the `events` subcommands exit 1 with `events_journal_disabled`.
+
+`omc tasks events serve` (on `127.0.0.1` only) answers `GET` requests and no others (405 `method_not_allowed`). A request is served only when its `Host` is `127.0.0.1:<port>` or `localhost:<port>` and it carries no `Origin` header; otherwise it gets 403 (`forbidden_host`, `forbidden_origin`). Two paths:
+
+- `/v0/tasks/events?since=N&limit=M` returns `{"records": [...], "head": H}`: the records after the checkpoint `N` (required, a whole number of 0 or more), at most `M` of them (1 to 10000, default 1000). `head` is the highest number ever assigned.
+- `/v0/tasks/events:watch?since=N` opens a server-sent event stream of the same records. Each record is an `id: <seq>` line followed by its `data:` JSON, and a `: heartbeat` comment is sent every 20 seconds. A reconnecting client sends `Last-Event-ID: <seq>`, which takes the place of `since`. At most 48 streams are open; the 49th gets 503 `events_watch_saturated`. A stream whose checkpoint a prune passed gets one `event: truncated` event and is closed.
+
+A checkpoint below the oldest retained record is refused with 410 `events_journal_truncated`, with `floor` and `head` in the body. A checkpoint right before a hole gets the same 410, with `floor` the number after the hole. A page that reaches a hole returns the records before it; the next page, from the last of them, gets that 410. A `since`, `limit` or `Last-Event-ID` that is not a valid number gets 400 (`invalid_since`, `invalid_limit`, `invalid_last_event_id`). With the switch off both paths answer 409 `events_journal_disabled`.
 
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
@@ -337,6 +361,8 @@ The thresholds come from the TokenEconomizer README (MIT). The probe of the toke
 
 Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
 
+- A row keeps its file's identity current through the calls that rewrite the file. Before an Edit, MultiEdit or Write of a tracked path, the `PreToolUse` hook marks the row when the file still matches it (device, inode, birth time, size and mtime). After that call the `PostToolUse` hook takes the new identity of the file, so a file that the tool replaced by a temp file and a rename is followed. The mark carries the call's `tool_use_id` (the session id when the call has none), is used once, and the next mark or settle on that path replaces it. A file replaced before the call, or by a call that failed, is never refreshed and never deleted. After any Bash call, every row whose file keeps a birth time and is still the same file is refreshed, so a Bash redirection into a tracked file keeps the row. Without a birth time (the filesystem reports none) the size and mtime stay the identity, and a file that Bash rewrote is dropped instead of deleted. A path that was replaced (another inode, device or birth time) is never refreshed and never deleted. These calls never add an untracked path.
+- Not followed by a row: a write from a background process, a Bash call that failed after writing into the file (`PostToolUseFailure` refreshes nothing), and `sed -i`, which replaces the file. The sweep keeps such a file and drops its row. A later successful Bash call refreshes a row that keeps a birth time, so an in-place write is followed from then on; a file that `sed -i` replaced is never followed.
 - `track` only records.
 - `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
 - `omc tmp status`, `omc tmp dry-run` and `omc tmp clean` show or delete the tracked files on demand; `omc tmp forget <path>` stops tracking a file and keeps it.
@@ -1295,6 +1321,51 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 **Signals without the switch.** With `OMC_GRAPH_SIGNAL_CLEANUP` unset, the graph code installs no SIGINT or SIGTERM handler, and a running step is not stopped. The CLI still does not exit on SIGTERM: the LSP client manager (`src/tools/lsp/client.ts`) registers SIGTERM, SIGINT and SIGHUP listeners at startup that stop the language servers and do not exit, so SIGTERM ends neither the run nor its step. The SIGTERM behavior is covered by a test (`command-signal-process.test.ts`, switch off).
 
+## Herdr Status Bridge
+
+`OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
+
+With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. A report whose sequence lock is not taken is not sent. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
+
+| Event | Script | Reported state |
+|-------|--------|----------------|
+| UserPromptSubmit | `keyword-detector.mjs` | `working` |
+| PostToolUse | `post-tool-verifier.mjs` | `working` |
+| SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact`. Only in a directory with a workspace anchor (`.omc-workspace` or `.git`): elsewhere the hook writes no bridge state and reports nothing |
+| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`). `blocked` is sent when the prompt opens and no hook reports the answer, so the pane stays `blocked` until the next report (the tool's PostToolUse) |
+| Stop | `persistent-mode.mjs` | `working` when persistent-mode's Stop output blocks the stop, `idle` otherwise. `idle` is also sent when persistent-mode is skipped (`OMC_SKIP_HOOKS` or `DISABLE_OMC`), its input is not JSON, or its safety timeout ends it first. Other Stop hooks (`context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `code-simplifier.mjs`) can block the stop without this report, so the pane then shows `idle` until the next UserPromptSubmit or PostToolUse |
+| SessionEnd | `session-end.mjs` | release the pane when the session ends. Exception: after `/clear` or `/resume` (SessionEnd reason `clear` or `resume`) a running workflow keeps the pane, so it reports `idle` and the next session continues there. The report is sent after the wiki capture intent is sealed and the bootstrap has run, so a slow Herdr call cannot delay them |
+
+**Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/herdr-report.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Each matching notification then starts one extra node process, so add it only if you want that report.
+
+**Team rollup.** While team mode is active, a `working` or `idle` event shows the rollup of the team's workers. Only the teams this session leads are read: a team whose `manifest.json` names another leader session, or whose `phase-state.json` is `completed` or `failed`, is skipped, and so is a worker status written before its team started. Only workers the manifest currently lists (or the config file, when a legacy manifest lists none) count, so a worker removed by a scale-down keeps no vote from its remaining status directory. A blocked worker counts as blocked on the user when its reason contains `user`, `input`, `approval`, `permission`, `decision` or `confirm`. That is free-text matching: worker status has no field that marks a user block. A team worker session (`OMC_TEAM_WORKER` set) does not roll up; its pane shows its own state.
+
+**Authority records.** The bridge keeps one record per pane, `adapters/herdr/authority/<pane>.json`, with the owner process (the Claude Code process, `OMC_SESSION_OWNER_PID` when set). Sessions in different panes of one state root keep their own records. The bridge writes the pane's handoff record under the authority lock before it sends a report, and restores the previous record when the report fails. A report whose authority lock is not taken is skipped, like one whose sequence lock is busy, so a report is never sent while the record still names the previous session. Releasing a pane removes only the record that the same session wrote. An event without a session id (a skipped or non-JSON Stop) keeps the session of the record it finds, so the record stays clearable by its SessionEnd. A SessionStart removes the records whose owner process is gone.
+
+**Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
+
+**`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority records (one per pane); `doctor` lists the checks that the bridge needs. The command writes nothing. It is off unless `OMC_ADAPT=1`: without it every op exits with code 2 and a message that names the switch, and nothing is read. Any other target or op also exits with code 2.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |

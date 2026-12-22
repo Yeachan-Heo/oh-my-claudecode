@@ -100,6 +100,10 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
+  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
+    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
+  });
+
   it('keeps diagram positive and skip criteria intact within the shim budget', () => {
     const description = parseShippedSkillFrontmatter('diagram').description;
     expect(typeof description).toBe('string');

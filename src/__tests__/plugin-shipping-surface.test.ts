@@ -123,6 +123,14 @@ afterEach(() => {
   }
 });
 
+describe('plugin shipping surface of this repository', () => {
+  it('requires bridge/repo-map-refresh.cjs, the refresh child that SessionStart starts', async () => {
+    const module = await shippingSurface;
+    const surface = module.inspectPluginShippingSurface(join(__dirname, '..', '..'));
+    expect(surface.requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  });
+});
+
 describe('plugin shipping surface transaction', () => {
   it('resolves runtime dependencies beneath a symlinked trusted package root', async () => {
     const fixture = createFixture({ trackCli: false });
@@ -155,6 +163,25 @@ describe('plugin shipping surface transaction', () => {
     expect(result.stderr).toContain(
       'reachable generated runtime module is missing: bridge/mcp-server.cjs -> ./mcp-helper.cjs',
     );
+  });
+
+  it('fails closed when a reachable module names the repo map refresh bundle and it is absent', async () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.root, 'bridge', 'mcp-server.cjs'),
+      "require('./mcp-helper.cjs');\nconst { join } = require('node:path');\njoin(__dirname, 'bridge', 'repo-map-refresh.cjs');\n",
+    );
+    const module = await shippingSurface;
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/repo-map-refresh.cjs',
+    );
+
+    writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
   });
 
   it('discovers an ignored and untracked generated entrypoint after a build', async () => {
