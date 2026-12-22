@@ -36,6 +36,43 @@ const answer: NotificationPayload = {
   timestamp: "2026-12-18T00:00:00.000Z",
 };
 
+describe("sendLine matches a waiting message by its pane when its entry names no session", () => {
+  function waitingEntries(now: number): string {
+    const entry = (tmuxPaneId: string) => ({ to: "Uchat", tmuxPaneId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false });
+    return JSON.stringify({ entries: { "m-other-pane": entry("%2"), "m-this-pane": entry("%7") } });
+  }
+
+  it("marks the waiting message of the same pane READY and keeps another pane's message waiting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "line-pane-"));
+    const stateFile = join(dir, "line-entries.json");
+    const now = Date.now();
+    writeFileSync(stateFile, waitingEntries(now));
+    const { calls, fetchImpl } = fakeLine();
+    const result = await sendLine({ ...answer, sessionId: "s-new", tmuxPaneId: "%7" }, env, fetchImpl, stateFile, () => now);
+    const entries = JSON.parse(readFileSync(stateFile, "utf-8")).entries;
+    expect(result).toEqual({ platform: "line", success: true });
+    expect(entries["m-this-pane"]).toMatchObject({ state: "READY", answer: "the answer" });
+    expect(entries["m-other-pane"].state).toBe("PENDING");
+    expect(calls).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sends a session-idle of a pane with no waiting message to the home channel and keeps both messages waiting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "line-pane-"));
+    const stateFile = join(dir, "line-entries.json");
+    const now = Date.now();
+    writeFileSync(stateFile, waitingEntries(now));
+    const { calls, fetchImpl } = fakeLine();
+    const result = await sendLine({ ...answer, sessionId: "s-new", tmuxPaneId: "%9" }, env, fetchImpl, stateFile, () => now);
+    const entries = JSON.parse(readFileSync(stateFile, "utf-8")).entries;
+    expect(result).toEqual({ platform: "line", success: true });
+    expect(calls.map((call) => call.body.to)).toEqual(["Uhome"]);
+    expect(entries["m-this-pane"].state).toBe("PENDING");
+    expect(entries["m-other-pane"].state).toBe("PENDING");
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 interface LineCall {
   path: string;
   body: Record<string, unknown>;

@@ -12,6 +12,8 @@ import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
 export interface InboundDisposition {
   accepted: boolean;
   sessionId?: string;
+  /** The pane the message was routed to, when a route accepted it. */
+  paneId?: string;
 }
 
 /**

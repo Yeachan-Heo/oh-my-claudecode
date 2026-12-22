@@ -621,6 +621,11 @@ function routeSession(match: RouteMatch): string | undefined {
   return match.route.target.session ?? loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === match.paneId)?.sessionId;
 }
 
+/** The disposition of a message accepted into a route: the session it goes to when known, and the pane it injects into. */
+export function routeDisposition(match: RouteMatch): InboundDisposition {
+  return { accepted: true, sessionId: routeSession(match), paneId: match.paneId };
+}
+
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
@@ -698,11 +703,7 @@ async function handleAdapterMessage(
       break;
     case "route":
       if (routeInbound(message, config)) {
-        const sessionId = routeSession(decision.match);
-        if (sessionId === undefined) {
-          log(`WARN: ${message.platform} route ${decision.match.key} names no session in the registry; its answers are not bound to one`);
-        }
-        disposition = { accepted: true, sessionId };
+        disposition = routeDisposition(decision.match);
       } else {
         log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
         outcome = "failed";

@@ -111,8 +111,10 @@ type EntryState = "PENDING" | "READY" | "DELIVERING" | "DELIVERED" | "ERROR";
 interface LineEntry {
   /** Chat the message came from: the answer goes back there. */
   to: string;
-  /** Session the message was routed to: only its session-idle answers this entry. */
-  sessionId: string;
+  /** Session the message was routed to, when the registry knows it: its session-idle answers this entry. */
+  sessionId?: string;
+  /** Pane the message was routed to: a session-idle of that pane answers the entry when the entry names no session. */
+  tmuxPaneId?: string;
   /** When the message arrived; an entry older than the retention window is no answer target. */
   createdAt: number;
   /** Last change: the retention window counts from here. */
@@ -147,11 +149,11 @@ function saveEntries(file: string, entries: LineEntries, now: number): void {
   writeSecureJson(file, { entries });
 }
 
-/** Adds a waiting message routed to `sessionId`; false when the message id is already an entry (a redelivered event). */
-function addEntry(file: string, id: string, to: string, sessionId: string, now: number): boolean {
+/** Adds a waiting message with the route it was accepted into; false when the message id is already an entry (a redelivered event). */
+function addEntry(file: string, id: string, to: string, route: AcceptedRoute, now: number): boolean {
   const entries = readEntries(file);
   if (ownEntry(entries, id)) return false;
-  entries[id] = { to, sessionId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
+  entries[id] = { to, sessionId: route.sessionId, tmuxPaneId: route.paneId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
   saveEntries(file, entries, now);
   return true;
 }
@@ -177,12 +179,17 @@ function claimAnswer(file: string, id: string, now: number): LineEntry | undefin
 }
 
 /**
- * The oldest message of `sessionId` still waiting for its answer; a message older than the retention window is no answer
+ * The oldest message still waiting for its answer that belongs to `sessionId`, or to `paneId` when its entry names no session; a message older than the retention window is no answer
  * target.
  */
-function oldestPending(entries: LineEntries, now: number, sessionId: string): [string, LineEntry] | undefined {
+function oldestPending(entries: LineEntries, now: number, sessionId: string, paneId: string | undefined): [string, LineEntry] | undefined {
   return Object.entries(entries)
-    .filter(([, entry]) => entry.state === "PENDING" && entry.sessionId === sessionId && now - entry.createdAt <= ENTRY_RETENTION_MS)
+    .filter(
+      ([, entry]) =>
+        entry.state === "PENDING" &&
+        (entry.sessionId !== undefined ? entry.sessionId === sessionId : entry.tmuxPaneId !== undefined && entry.tmuxPaneId === paneId) &&
+        now - entry.createdAt <= ENTRY_RETENTION_MS,
+    )
     .sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
 }
 
@@ -259,7 +266,7 @@ async function replyText(ctx: LineContext, replyToken: string, text: string): Pr
 }
 
 /**
- * Send a notification. A session-idle answer goes to the oldest waiting message of its own session. Everything else,
+ * Send a notification. A session-idle answer goes to the oldest waiting message of its own session, or of its own pane when that entry names no session. Everything else,
  * and a session with no waiting message, goes to the home channel. An answer whose reply token has expired and whose
  * button was never shown is pushed at once.
  */
@@ -278,7 +285,7 @@ export async function sendLine(
   const ctx: LineContext = { accessToken: settings.accessToken, fetchImpl, stateFile, now, log: () => {} };
 
   const at = now();
-  const waiting = payload.event === "session-idle" ? oldestPending(readEntries(stateFile), at, payload.sessionId) : undefined;
+  const waiting = payload.event === "session-idle" ? oldestPending(readEntries(stateFile), at, payload.sessionId, payload.tmuxPaneId) : undefined;
   if (waiting) {
     const [id, entry] = waiting;
     updateEntry(stateFile, id, at, (current) => {
@@ -338,11 +345,20 @@ interface ListenerContext extends LineContext {
   tokens: Map<string, HeldToken>;
 }
 
-/** The session the daemon routed an accepted message to; undefined when it did not accept the message or names no session. */
-function acceptedSession(result: unknown): string | undefined {
+/** The session and pane the daemon routed an accepted message to; undefined when it did not accept the message. */
+interface AcceptedRoute {
+  sessionId?: string;
+  paneId?: string;
+}
+
+function acceptedRoute(result: unknown): AcceptedRoute | undefined {
   if (typeof result !== "object" || result === null) return undefined;
-  const { accepted, sessionId } = result as { accepted?: unknown; sessionId?: unknown };
-  return accepted === true && typeof sessionId === "string" ? sessionId : undefined;
+  const { accepted, sessionId, paneId } = result as { accepted?: unknown; sessionId?: unknown; paneId?: unknown };
+  if (accepted !== true) return undefined;
+  return {
+    sessionId: typeof sessionId === "string" ? sessionId : undefined,
+    paneId: typeof paneId === "string" ? paneId : undefined,
+  };
 }
 
 /** Hands a text message to the daemon. A waiting entry is made only when the daemon accepted it into a route. */
@@ -357,11 +373,12 @@ async function handleMessage(ctx: ListenerContext, event: LineEvent): Promise<vo
     return;
   }
   const now = ctx.now();
-  const sessionId = acceptedSession(
+  const route = acceptedRoute(
     await ctx.onMessage({ platform: "line", chat, senderId, sender: senderId, messageId: message.id, text: message.text }),
   );
-  if (sessionId === undefined || event.replyToken === undefined || !ctx.senderAllowed(senderId)) return;
-  if (addEntry(ctx.stateFile, message.id, chat, sessionId, now)) {
+  if (route === undefined || (route.sessionId === undefined && route.paneId === undefined)) return;
+  if (event.replyToken === undefined || !ctx.senderAllowed(senderId)) return;
+  if (addEntry(ctx.stateFile, message.id, chat, route, now)) {
     ctx.tokens.set(message.id, { token: event.replyToken, receivedAt: now });
   }
 }
