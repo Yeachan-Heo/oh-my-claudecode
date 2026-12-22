@@ -25,7 +25,7 @@ import { runInNewContext } from 'node:vm';
 import { recordJudgment } from '../points.js';
 import { resetJevResolverState } from '../resolver.js';
 
-import { JEV_POINTS } from '../../../../scripts/lib/jev-points.mjs';
+import { JEV_POINTS, JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
 const FIXTURE_PATH = join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures', 'request-bodies.json');
 const WRITE_FIXTURES = process.env.OMC_REQUEST_BODY_FIXTURES_WRITE === '1';
@@ -151,13 +151,7 @@ function extractDeclarations(relativePath: string, names: string[]): Record<stri
 
 // --- script-side question sources (the literals the hook scripts pass on) ---
 
-const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-  'SKILL_TRIGGER_QUESTIONS',
-  'TASK_SIZE_QUESTIONS',
-]);
-const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS']);
 const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
-  'SLOP_WARNING_QUESTIONS',
   'MODEL_ROUTING_QUESTIONS_BASE',
   'MODEL_ROUTING_HINT_EFFORT',
   'MODEL_ROUTING_HINT_HAIKU',
@@ -167,8 +161,6 @@ const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
   'isModelRoutingFableOptinEnabled',
   'getModelRoutingQuestions',
 ]);
-const postToolVerifier = extractDeclarations('scripts/post-tool-verifier.mjs', ['CONTEXT_PRUNING_QUESTIONS']);
-const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
 const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS', 'delegationState']);
 const jevRouting = extractDeclarations('scripts/lib/jev-routing.mjs', [
   'MODEL_ROUTING_QUESTIONS_BASE',
@@ -187,54 +179,8 @@ const delegationStateOf = jevDelegation.delegationState as (args: Record<string,
 // --- fixed inputs of the pairs (the states each path builds, small and secret-free) ---
 
 const PROMPT = 'Fix the flaky login test and report why it failed.';
-const loopStateScript = {
-  mode_name: 'ralph',
-  session_id: 'sess-golden',
-  iteration: 3,
-  phase: null,
-  should_block: true,
-  continuation_excerpt: '[RALPH LOOP - EXTENDED] Max iterations reached; extending and continuing.',
-  last_assistant_message: 'Step 3: the suite is still red on one test.',
-};
-const loopStateTs = {
-  mode_name: 'ralph',
-  session_id: 'sess-golden',
-  iteration: 3,
-  phase: 'build',
-  should_block: true,
-  continuation_excerpt: 'Iteration 3 is running the test suite.',
-  tool_error_tool: null,
-};
 const states: Record<string, unknown> = {
-  'ts/loop-continuation#noul': loopStateTs,
-  'ts/loop-continuation#score': loopStateTs,
-  'ts/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
   'ts/model-routing': { tool_name: 'Task', subagent_type: 'executor', task: PROMPT },
-  'ts/context-pruning': {
-    action: 'keep',
-    totalTokens: 42000,
-    candidateCount: 1,
-    candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
-  },
-  'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
-  'ts/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'ts/slop-warning': {
-    tool_name: 'Write',
-    tool_input: { file_path: 'src/a.ts', content: 'return null; // fallback for now' },
-    source: 'pre-tool-enforcer',
-  },
-  'ts/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
-  'script/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'script/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'script/loop-continuation': loopStateScript,
-  'script/context-pruning': {
-    action: 'keep',
-    context_percent: 21,
-    candidateCount: 1,
-    candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
-  },
-  'script/slop-warning': { toolName: 'Write', toolInput: { file_path: 'src/a.ts', content: 'return null; // fallback for now' } },
-  'script/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
   'script/delegation': delegationStateOf({
     toolName: 'Task',
     toolInput: { prompt: PROMPT, subagent_type: 'explore', description: '' },
@@ -261,7 +207,7 @@ function keep(id: string, body: PairBody): void {
 
 // --- capture: TypeScript paths through the resolver's injected transport ---
 
-async function captureTs(id: string, point: string, options: { questionSet?: number } = {}): Promise<void> {
+async function captureTs(id: string, point: string): Promise<void> {
   vi.stubEnv('TYPESAFE_API_KEY', 'test-key');
   vi.stubEnv('OMC_JEV', `${point}:shadow`);
   vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
@@ -276,7 +222,7 @@ async function captureTs(id: string, point: string, options: { questionSet?: num
       json: async () => ({ answers: answersFor(body!.questions) }),
     } as unknown as Response;
   }) as typeof fetch;
-  await recordJudgment(point, { state: states[id], twin: () => 'twin', questionSet: options.questionSet, fetchFn });
+  await recordJudgment(point, { state: states[id], twin: () => 'twin', fetchFn });
   for (let waited = 0; body === undefined && waited < 5000; waited += 25) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -363,41 +309,12 @@ describe('golden request bodies: TypeScript paths', () => {
   });
 
   it('captures every TypeScript sending path', async () => {
-    await captureTs('ts/skill-trigger', 'skill-trigger');
-    await captureTs('ts/task-size', 'task-size');
     await captureTs('ts/model-routing', 'model-routing');
-    await captureTs('ts/context-pruning', 'context-pruning');
-    await captureTs('ts/ralph-verdict', 'ralph-verdict');
-    await captureTs('ts/slop-warning', 'slop-warning');
-    await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
-    await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
-    await captureTs('ts/loop-continuation#score', 'loop-continuation', { questionSet: 1 });
   });
 });
 
 describe('golden request bodies: script paths (static questions)', () => {
-  it('captures every script path with static question literals', async () => {
-    await captureScript('script/skill-trigger', 'skill-trigger', states['script/skill-trigger'], keywordDetector.SKILL_TRIGGER_QUESTIONS as QuestionSet);
-    await captureScript('script/task-size', 'task-size', states['script/task-size'], keywordDetector.TASK_SIZE_QUESTIONS as QuestionSet);
-    await captureScript(
-      'script/loop-continuation',
-      'loop-continuation',
-      states['script/loop-continuation'],
-      persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS as QuestionSet,
-    );
-    await captureScript(
-      'script/context-pruning',
-      'context-pruning',
-      states['script/context-pruning'],
-      postToolVerifier.CONTEXT_PRUNING_QUESTIONS as QuestionSet,
-    );
-    await captureScript('script/slop-warning', 'slop-warning', states['script/slop-warning'], preToolEnforcer.SLOP_WARNING_QUESTIONS as QuestionSet);
-    await captureScript(
-      'script/simplifier-trigger',
-      'simplifier-trigger',
-      states['script/simplifier-trigger'],
-      codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS as QuestionSet,
-    );
+  it('captures the delegation script path with its static question literal', async () => {
     await captureScript('script/delegation', 'delegation', states['script/delegation'], jevDelegation.DELEGATION_QUESTIONS as QuestionSet);
   });
 });
@@ -495,9 +412,9 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(42);
-    expect(fixture.pairs).not.toHaveProperty('ts/intent');
-    expect(fixture.pairs).not.toHaveProperty('script/intent');
+    expect(Object.keys(fixture.pairs)).toHaveLength(26);
+    const unknownPoints = Object.keys(fixture.pairs).filter((id) => !JEV_POINT_NAMES.includes(id.split('/')[1].split('#')[0]));
+    expect(unknownPoints).toEqual([]);
   }
   rmSync(tmpDir, { recursive: true, force: true });
 });

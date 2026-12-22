@@ -18,17 +18,8 @@ import {
 /** The log directory is named so that no state directory is read. */
 const LOG_DIR = '/nonexistent-jev-profile-logs';
 
-/** The set all-shadow must hold: every point but the named-only and the retired ones. */
-const ALL_SHADOW = [
-  'loop-continuation',
-  'skill-trigger',
-  'model-routing',
-  'context-pruning',
-  'ralph-verdict',
-  'task-size',
-  'slop-warning',
-  'simplifier-trigger',
-];
+/** The set all-shadow must hold: every point but the named-only ones (delegation, session-routing). */
+const ALL_SHADOW = ['model-routing'];
 
 /** The configuration of one environment; the key is set unless the environment overrides it. */
 function configFor(values: Record<string, string | undefined>) {
@@ -47,7 +38,7 @@ function expectedStates(opted: string[], state: string): Record<string, string> 
 }
 
 describe('OMC_JEV_PROFILE contents', () => {
-  it('names the two profiles', () => {
+  it('names the one profile', () => {
     expect(JEV_PROFILE_NAMES).toEqual(['all-shadow']);
   });
 
@@ -57,7 +48,7 @@ describe('OMC_JEV_PROFILE contents', () => {
     expect(new Set(Object.values(statesOf({ OMC_JEV_PROFILE: 'evidenced' })))).toEqual(new Set(['off']));
   });
 
-  it('all-shadow opts in every point but the named-only and the retired ones, in shadow', () => {
+  it('all-shadow opts in every point but the named-only ones, in shadow', () => {
     expect(profilePoints('all-shadow')).toEqual(ALL_SHADOW);
     expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow' })).toEqual(expectedStates(ALL_SHADOW, 'shadow'));
   });
@@ -100,11 +91,11 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   });
 
   it('an OMC_JEV entry turns one profile point off', () => {
-    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'task-size:off' })['task-size']).toBe('off');
+    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'model-routing:off' })['model-routing']).toBe('off');
   });
 
   it('an OMC_JEV entry makes one profile point active', () => {
-    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'task-size:active' })['task-size']).toBe('active');
+    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'model-routing:active' })['model-routing']).toBe('active');
   });
 
   it('all:active makes every profile point active, but no named-only point', () => {
@@ -117,8 +108,6 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
     const states = statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'session-routing' });
     for (const name of ALL_SHADOW) expect(states[name], name).toBe('shadow');
     expect(states['session-routing']).toBe('shadow');
-    // intent is retired (#5039): the profile does not list it and an OMC_JEV entry does not add it.
-    expect(states.intent).toBe('off');
   });
 });
 

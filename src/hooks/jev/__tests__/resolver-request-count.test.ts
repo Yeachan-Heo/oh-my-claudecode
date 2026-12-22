@@ -28,9 +28,6 @@ const ENDPOINT = 'http://127.0.0.1:9/v1/systemone';
 const ROUTE: JevQuestions = {
   route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
 };
-const SLOP: JevQuestions = {
-  slop_advisory: { type: 'noul', criteria: { yes: 'advisory', no: 'plain' } },
-};
 
 let dir = '';
 const savedEnv: Record<string, string | undefined> = {};
@@ -43,7 +40,7 @@ beforeEach(async () => {
     delete process.env[key];
   }
   process.env.TYPESAFE_API_KEY = 'test-key';
-  process.env.OMC_JEV = 'model-routing,slop-warning';
+  process.env.OMC_JEV = 'model-routing,session-routing';
   process.env.OMC_JEV_LOG_DIR = join(dir, 'log');
   process.env.OMC_JEV_BREAKER_DIR = join(dir, 'breaker');
   process.env.OMC_JEV_ENDPOINT = ENDPOINT;
@@ -65,12 +62,9 @@ async function startOfMinute(): Promise<void> {
 
 function counting(): { fetchFn: typeof fetch; count: () => number } {
   let n = 0;
-  const fetchFn = (async (_url: unknown, init: { body?: string } | undefined) => {
+  const fetchFn = (async () => {
     n += 1;
-    const asked = JSON.parse(init?.body ?? '{}') as { questions?: Record<string, unknown> };
-    const answer = asked.questions && 'route' in asked.questions
-      ? { route: { type: 'choice', choice: 'opus' } }
-      : { slop_advisory: { type: 'noul', noul: false, confidence: 0.9 } };
+    const answer = { route: { type: 'choice', choice: 'opus' } };
     return { ok: true, status: 200, json: async () => ({ answers: answer }) } as unknown as Response;
   }) as unknown as typeof fetch;
   return { fetchFn, count: () => n };
@@ -80,8 +74,8 @@ function route(fetchFn: typeof fetch) {
   return resolveJudgment({ point: 'model-routing', state: { task: 'x' }, questions: ROUTE, twin: () => 'sonnet', fetchFn });
 }
 
-function slop(fetchFn: typeof fetch) {
-  return resolveJudgment({ point: 'slop-warning', state: { tool: 'Bash' }, questions: SLOP, twin: () => false, fetchFn });
+function session(fetchFn: typeof fetch) {
+  return resolveJudgment({ point: 'session-routing', state: { task: 'x' }, questions: ROUTE, twin: () => 'sonnet', fetchFn });
 }
 
 function sharedSettings() {
@@ -106,19 +100,19 @@ describe('OMC_JEV_MAX_REQUESTS with the shared request limit, for calls that run
     expect(reserveRequest(settings, 'model-routing').ok).toBe(false);
   });
 
-  it.each(['low first', 'high first'])('a low-priority call the shared limit holds back does not use the process cap of a call that runs with it (%s)', async (order) => {
+  it.each(['medium first', 'high first'])('a medium-priority call the shared limit holds back does not use the process cap of a call that runs with it (%s)', async (order) => {
     await startOfMinute();
     process.env.OMC_JEV_MAX_REQUESTS = '1';
     process.env.OMC_JEV_MAX_RPM = '10';
     const settings = sharedSettings();
-    // Six reservations of the minute: the threshold of a low-priority point (6) is reached, the limit of 10 is not.
-    for (let i = 0; i < 6; i += 1) expect(reserveRequest(settings, 'model-routing').ok).toBe(true);
+    // Nine reservations of the minute: a medium-priority point may use round(0.85 * 10) = 9 of them, so it is held back; the limit of 10 is not reached.
+    for (let i = 0; i < 9; i += 1) expect(reserveRequest(settings, 'model-routing').ok).toBe(true);
     const { fetchFn, count } = counting();
-    const lowFirst = order === 'low first';
-    const started = lowFirst ? [slop(fetchFn), route(fetchFn)] : [route(fetchFn), slop(fetchFn)];
+    const mediumFirst = order === 'medium first';
+    const started = mediumFirst ? [session(fetchFn), route(fetchFn)] : [route(fetchFn), session(fetchFn)];
     const [first, second] = await Promise.all(started);
-    const [low, high] = lowFirst ? [first, second] : [second, first];
-    expect(low.mode).toBe('cap');
+    const [medium, high] = mediumFirst ? [first, second] : [second, first];
+    expect(medium.mode).toBe('cap');
     expect(high.mode).toBe('shadow');
     expect(count()).toBe(1);
   });
