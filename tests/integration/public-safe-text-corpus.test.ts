@@ -229,6 +229,15 @@ describe('classifyPrivateText', () => {
     ]);
   });
 
+  it('classifies a long operator run after a short number in bounded time', () => {
+    // `1234`, 5000 `*`, `abcd` is one unquoted value run: the number rule must not backtrack through the operators.
+    const text = `token: 1234${'*'.repeat(5000)}abcd`;
+    const started = performance.now();
+    const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(hits.map((m) => m.category)).toContain('credential');
+  });
+
   it('returns nothing for a category outside the requested set', () => {
     expect(classifyPrivateText('see /home/ala/proj/x', new Set(['remote_location']))).toEqual([]);
   });
