@@ -19,6 +19,7 @@ import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
+import { normalizeGhHost, resolveDefaultGhHost } from '../../lib/github-view-auth.js';
 
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
@@ -148,6 +149,26 @@ const fleetStateSchema = z.object({
   prs: z.record(fleetEntrySchema),
 });
 
+/**
+ * Canonical `HOST/owner/name`: lowercase, with the host always explicit. A repo without a host takes gh's default host
+ * (GH_HOST, else the only configured host, else github.com), so one repository never gets two registry keys.
+ */
+export function canonicalRepo(repo: string): string {
+  const parts = repo.trim().split('/');
+  let host: string | undefined;
+  let owner: string | undefined;
+  let name: string | undefined;
+  if (parts.length === 2) {
+    [owner, name] = parts;
+    host = resolveDefaultGhHost();
+    if (!host) throw new FleetError(`cannot resolve gh's default host for "${repo}": set GH_HOST or pass HOST/OWNER/REPO`);
+  } else if (parts.length === 3) {
+    [host, owner, name] = parts;
+  }
+  if (!host || !owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+  return `${normalizeGhHost(host)}/${owner.toLowerCase()}/${name.toLowerCase()}`;
+}
+
 export function prKey(repo: string, pr: number): string {
   // GitHub repository names are case-insensitive: `O/R` and `o/r` must name the same registry entry.
   return `${repo.toLowerCase()}#${pr}`;
@@ -207,11 +228,6 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-/**
- * Serializes every transition of one PR, across processes: a record with its escalation, a rearm, and a sweep's
- * release each make several GitHub calls, and an older generation must not undo a newer one between them. The PR lock
- * is held across those calls; the registry lock (shorter, also taken here) still only covers the file.
- */
 /** Per-PR lock that serializes every GitHub effect of one PR across processes. */
 function effectsLockPath(stateDir: string, key: string): string {
   const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
@@ -257,6 +273,11 @@ function clearEffectChildPidFile(stateDir: string, key: string): void {
   rmSync(pidFile, { force: true });
 }
 
+/**
+ * Serializes every transition of one PR, across processes: a record with its escalation, a rearm, and a sweep's
+ * release each make several GitHub calls, and an older generation must not undo a newer one between them. The PR lock
+ * is held across those calls; the registry lock (shorter, also taken here) still only covers the file.
+ */
 function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () => T): T {
   mkdirSync(ctx.stateDir, { recursive: true });
   const key = prKey(repo, pr);
@@ -363,13 +384,6 @@ export interface RoundInput {
   verdict: FleetVerdict;
 }
 
-/**
- * Records one babysit round. The first record takes the PR over (`omc:takeover`).
- * Escalation happens once per PR: after `maxRounds` records, or after three
- * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
- * The round is persisted before escalation, and the escalation before its GitHub
- * calls, so a failed call leaves a stop that the next record still reports.
- */
 const RoundInputSchema: z.ZodType<RoundInput> = z.object({
   repo: z.string().min(1),
   pr: z.number().int().positive(),
@@ -377,6 +391,13 @@ const RoundInputSchema: z.ZodType<RoundInput> = z.object({
   verdict: z.enum(FLEET_VERDICTS),
 });
 
+/**
+ * Records one babysit round. The first record takes the PR over (`omc:takeover`).
+ * Escalation happens once per PR: after `maxRounds` records, or after three
+ * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
+ * The round is persisted before escalation, and the escalation before its GitHub
+ * calls, so a failed call leaves a stop that the next record still reports.
+ */
 export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
   const parsed = RoundInputSchema.safeParse(rawInput);
@@ -384,7 +405,7 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
     const details = parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
     throw new FleetError(`invalid fleet round input: ${details}`);
   }
-  const input = parsed.data;
+  const input = { ...parsed.data, repo: canonicalRepo(parsed.data.repo) };
   return withPrLock(ctx, input.repo, input.pr, () => recordLockedRound(ctx, input));
 }
 
@@ -553,12 +574,13 @@ function fleetPrQuery(label: string): string {
 }`;
 }
 
-function splitRepo(repo: string): { owner: string; name: string } {
+/** Splits a canonical `HOST/owner/name` (see canonicalRepo); the host goes to every gh api call as --hostname. */
+function splitRepo(repo: string): { host: string; owner: string; name: string } {
   const parts = repo.split('/');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
-    throw new FleetError(`--repo must be owner/name, got "${repo}"`);
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new FleetError(`repo must be canonical HOST/OWNER/REPO, got "${repo}"`);
   }
-  return { owner: parts[0], name: parts[1] };
+  return { host: parts[0], owner: parts[1], name: parts[2] };
 }
 
 const FAILED_ROLLUP_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
@@ -581,18 +603,18 @@ function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined, needsHuma
 
 /** Repository for a command without --repo: the one gh resolves in the working directory. */
 export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
-  if (repo) return repo;
-  const view = parseJson<{ nameWithOwner?: string }>(run(ctx, ['repo', 'view', '--json', 'nameWithOwner']), 'repo view');
-  if (!view.nameWithOwner) throw new FleetError('cannot resolve the current repository; pass --repo');
-  return view.nameWithOwner;
+  if (repo) return canonicalRepo(repo);
+  const view = parseJson<{ nameWithOwner?: string; url?: string }>(run(ctx, ['repo', 'view', '--json', 'nameWithOwner,url']), 'repo view');
+  if (!view.nameWithOwner || !view.url) throw new FleetError('cannot resolve the current repository; pass --repo');
+  return canonicalRepo(`${new URL(view.url).host}/${view.nameWithOwner}`);
 }
 
 /** Every open PR that carries `label`, from every page of the connection (`gh pr list --limit` would cap it). */
 function listPrNodes(ctx: FleetContext, repo: string, label: string): GhFleetPrNode[] {
-  const { owner, name } = splitRepo(repo);
+  const { host, owner, name } = splitRepo(repo);
   const pages = parseJson<GhFleetPrPage[]>(
     // owner and name are raw strings: -F would turn a name like "123" or "true" into a JSON number or boolean.
-    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${fleetPrQuery(label)}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
+    run(ctx, ['api', '--hostname', host, 'graphql', '--paginate', '--slurp', '-f', `query=${fleetPrQuery(label)}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
     `pr list ${repo} (${label})`,
   );
   return pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
@@ -616,16 +638,17 @@ function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
 
 /** Every label on the PR, from every page: the fleet's own label reads must not stop at one page. */
 function readPrLabels(ctx: FleetContext, repo: string, pr: number): Set<string> {
-  const { owner, name } = splitRepo(repo);
+  const { host, owner, name } = splitRepo(repo);
   const pages = parseJson<Array<Array<{ name: string }>>>(
-    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/labels?per_page=100`]),
+    run(ctx, ['api', '--hostname', host, '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/labels?per_page=100`]),
     `pr labels ${repo}#${pr}`,
   );
   return new Set(pages.flat().map((label) => label.name));
 }
 
 /** Every open PR that carries omc:takeover, with its state. */
-export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
+export function listFleetPrs(ctx: FleetContext, input: string): FleetListRow[] {
+  const repo = canonicalRepo(input);
   const state = readFleetState(ctx.stateDir);
   const prs = listTakeoverPrs(ctx, repo);
   const needsHuman = listPrNumbersWithLabel(ctx, repo, FLEET_NEEDS_HUMAN_LABEL);
@@ -656,8 +679,9 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
  * again under its PR lock right before the change, so a rearm that landed since
  * the list wins, and a stop recorded by another state root keeps its full time.
  */
-export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
+export function sweepFleetPrs(ctx: FleetContext, input: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
+  const repo = canonicalRepo(input);
   const outcomes: SweepOutcome[] = [];
   // A release that was interrupted left its restoration intent on disk; finish those first, they are not listed.
   const { restored, busy } = finishInterruptedReleases(ctx, repo, outcomes);
@@ -756,9 +780,9 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
 
 /** When the current omc:needs-human label was applied, from the issue timeline: GitHub's date for this stop. */
 function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): number | null {
-  const { owner, name } = splitRepo(repo);
+  const { host, owner, name } = splitRepo(repo);
   const pages = parseJson<Array<Array<{ event?: string; label?: { name?: string }; created_at?: string }>>>(
-    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
+    run(ctx, ['api', '--hostname', host, '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
     `pr timeline ${repo}#${pr}`,
   );
   const times = pages
@@ -771,9 +795,9 @@ function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): numbe
 
 /** True when GitHub's timeline shows needs-human added and then removed at or after `since`. */
 function labelWasRemovedSince(ctx: FleetContext, repo: string, pr: number, since: number): boolean {
-  const { owner, name } = splitRepo(repo);
+  const { host, owner, name } = splitRepo(repo);
   const pages = parseJson<Array<Array<{ event?: string; label?: { name?: string }; created_at?: string }>>>(
-    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
+    run(ctx, ['api', '--hostname', host, '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
     `pr timeline ${repo}#${pr}`,
   );
   let applied = false;
@@ -940,8 +964,9 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */
-export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
+export function rearmFleetPr(ctx: FleetContext, input: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
+  const repo = canonicalRepo(input);
   return withPrLock(ctx, repo, pr, () => {
     const key = prKey(repo, pr);
     let entry = readFleetState(ctx.stateDir).prs[key];

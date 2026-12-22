@@ -2,7 +2,7 @@
  * Fleet command: the registry of PRs under babysit and the escalation to a
  * human (src/features/pr-fleet). Off unless OMC_FLEET=1.
  *
- *   omc fleet record --repo <owner/repo> --pr <N> --round <K> --verdict <V>
+ *   omc fleet record --repo <[HOST/]owner/repo> --pr <N> --round <K> --verdict <V>
  */
 
 import { Command } from 'commander';
@@ -69,7 +69,7 @@ export function fleetCommand(): Command {
   cmd
     .command('record')
     .description('Record one babysit round for a PR (the first record takes the PR over; the stop escalates it)')
-    .requiredOption('--repo <owner/repo>', 'repository of the PR')
+    .requiredOption('--repo <[HOST/]owner/repo>', 'repository of the PR')
     .requiredOption('--pr <number>', 'PR number')
     .requiredOption('--round <number>', 'babysit round number (1-based)')
     .requiredOption('--verdict <verdict>', `round verdict: ${FLEET_VERDICTS.join(', ')}`)
@@ -87,7 +87,7 @@ export function fleetCommand(): Command {
   cmd
     .command('rearm')
     .description('Clear a PR escalation: remove omc:needs-human, restore omc:takeover, reset the round counts')
-    .requiredOption('--repo <owner/repo>', 'repository of the PR')
+    .requiredOption('--repo <[HOST/]owner/repo>', 'repository of the PR')
     .requiredOption('--pr <number>', 'PR number')
     .action((options: { repo: string; pr: string }) => {
       runFleet((ctx) => {
@@ -100,7 +100,7 @@ export function fleetCommand(): Command {
   cmd
     .command('list')
     .description('List open PRs under omc:takeover with their state: working, conflicting, ci-red, idle, needs-human')
-    .option('--repo <owner/repo>', 'repository (defaults to the current one)')
+    .option('--repo <[HOST/]owner/repo>', 'repository (defaults to the current one)')
     .option('--json', 'print the rows as JSON', false)
     .action((options: { repo?: string; json?: boolean }) => {
       runFleet((ctx) => {
@@ -115,7 +115,7 @@ export function fleetCommand(): Command {
   cmd
     .command('sweep')
     .description('Release takeovers of PRs stopped longer than OMC_FLEET_AUTO_RELEASE_DAYS (default 3); needs-human stays; at most 3 per run')
-    .option('--repo <owner/repo>', 'repository (defaults to the current one)')
+    .option('--repo <[HOST/]owner/repo>', 'repository (defaults to the current one)')
     .action((options: { repo?: string }) => {
       runFleet((ctx) => {
         const repo = resolveFleetRepo(ctx, options.repo);

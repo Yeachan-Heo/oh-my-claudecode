@@ -334,7 +334,7 @@ describe('defaultGhRunner tracking', () => {
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
-      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
     };
     recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
     const digest = createHash('sha256').update('github.com/o/r#12').digest('hex').slice(0, 24);
@@ -399,8 +399,8 @@ describe('defaultGhRunner tracking', () => {
       const retryCalls: string[][] = [];
       const rearmed = rearmFleetPr({ ...baseCtx, gh: makeRunner(retryCalls), stateLockTimeoutMs: 100 }, 'o/r', 12);
       expect(retryCalls.length).toBeGreaterThan(0);
-      expect(rearmed.rearmPendingAt).toBeNull();
-      expect(readFleetState(stateDir).prs['github.com/o/r#12'].rearmPendingAt).toBeNull();
+      expect(rearmed.rearmPending).toBe(false);
+      expect(readFleetState(stateDir).prs['github.com/o/r#12'].rearmPending).toBe(false);
       expect(existsSync(marker)).toBe(false);
     } finally {
       if (childPid !== null) {
@@ -446,7 +446,7 @@ describe('defaultGhRunner tracking', () => {
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
-      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
     };
     for (let round = 1; round <= 7; round++) {
       recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
@@ -506,7 +506,7 @@ describe('defaultGhRunner tracking', () => {
       const retryCalls: string[][] = [];
       const rearmed = rearmFleetPr({ ...baseCtx, gh: makeRunner(retryCalls), stateLockTimeoutMs: 100 }, 'o/r', 12);
       expect(retryCalls.length).toBeGreaterThan(0);
-      expect(rearmed.rearmPendingAt).toBeNull();
+      expect(rearmed.rearmPending).toBe(false);
       expect(existsSync(marker)).toBe(false);
     } finally {
       if (childPid !== null) {
@@ -535,7 +535,7 @@ describe('defaultGhRunner tracking', () => {
       return { status: 0, stdout: '', stderr: '' };
     };
     const baseCtx: FleetContext = {
-      stateDir, gh: runner, settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+      stateDir, gh: runner, settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
     };
     for (let round = 1; round <= 7; round++) {
       recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
@@ -565,7 +565,7 @@ describe('defaultGhRunner tracking', () => {
       };
       const rearmed = rearmFleetPr({ ...baseCtx, gh: rearmRunner }, 'o/r', 12);
       expect(rearmCalls.length).toBeGreaterThan(0);
-      expect(rearmed.rearmPendingAt).toBeNull();
+      expect(rearmed.rearmPending).toBe(false);
     } finally {
       rmMock.mockImplementation(actualRm);
       rmSync(root, { recursive: true, force: true });

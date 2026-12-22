@@ -275,6 +275,17 @@ function defaultGhHost(hosts: string[]): string {
   return hosts.length === 1 ? hosts[0] : 'github.com';
 }
 
+/**
+ * gh's default host from GH_HOST and hosts.yml under cwd. Undefined when hosts.yml has a form this reader does not
+ * support, so the caller refuses to guess a host.
+ */
+export function resolveDefaultGhHost(cwd = process.cwd()): string | undefined {
+  if (process.env.GH_HOST) return defaultGhHost([]);
+  const hostsFile = readHostsFile(cwd);
+  const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
+  return configured === undefined ? undefined : defaultGhHost(configured);
+}
+
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
 function targetHost(repo: string | undefined, hosts: string[]): string {
   const parts = repo?.split('/') ?? [];

@@ -98,7 +98,7 @@ describe('omc fleet', () => {
     const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
     expect(calls).toEqual(['api --paginate', 'label create', 'label create', 'pr edit']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
-    expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
+    expect(registry.prs['github.com/o/r#5']).toMatchObject({ repo: 'github.com/o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
   });
 
   it('anchors the registry at the worktree root when run from a subdirectory', async () => {
@@ -169,7 +169,7 @@ describe('omc fleet', () => {
 
     await run('list');
 
-    expect(logs).toEqual(['o/r#5\tidle\tFix']);
+    expect(logs).toEqual(['github.com/o/r#5\tidle\tFix']);
     expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
   });
 
@@ -201,6 +201,6 @@ describe('omc fleet', () => {
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['re-armed o/r#5: omc:needs-human removed, omc:takeover restored, rounds reset to 0']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
-    expect(registry.prs['o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+    expect(registry.prs['github.com/o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
   });
 });
