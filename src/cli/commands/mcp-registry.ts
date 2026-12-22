@@ -208,7 +208,7 @@ function readableByOthers(paths: readonly string[]): string[] {
 /**
  * One argument in the MSVCRT rules that node and claude read on Windows: each quote is escaped with a backslash and the
  * backslashes before it are doubled, so JSON inside JSON arrives unchanged. Quoted when empty or when it holds a space,
- * a tab or a quote; otherwise bare. A `%` is kept as it is: cmd.exe has no escape for it on a command line.
+ * a tab or a quote; otherwise bare. The caller keeps cmd.exe characters out of the argument: cmd.exe has no escape for `%` or `!`.
  */
 export function quoteMsvcrtArg(arg: string): string {
   if (/[\r\n\0]/.test(arg)) throw new Error('A Windows command argument cannot contain NUL, CR or LF characters');
@@ -227,29 +227,36 @@ export function quoteMsvcrtArg(arg: string): string {
 }
 
 /**
- * The command line for `cmd /d /s /c`. cmd.exe does not follow backslash rules: its quote state flips on every `"`, so a
- * metacharacter outside those quotes (`& | < > ( ) ^`) gets a caret. Without the caret a value could end a quoted part early
- * and run the rest of the line as a command.
+ * The config as the JSON argument of `claude mcp add-json`. Each cmd.exe character (`& | < > ( ) ^ % !`) is written as a JSON
+ * `\uXXXX` escape. Such a character can only sit inside a JSON string, so the escape parses back to the same text and the
+ * config is unchanged, while cmd.exe, which reads the line twice on Windows, never sees it.
+ */
+export function jsonArgument(config: unknown): string {
+  return JSON.stringify(config).replace(/[&|<>()^%!]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
+ * The command line for `cmd /d /s /c`: the arguments quoted for the MSVCRT rules. No cmd.exe character may remain anywhere on
+ * the line, not even inside quotes, because the .cmd shim makes cmd.exe read the expanded line a second time. A line that
+ * still carries one is refused before cmd.exe starts.
  */
 export function buildWindowsCmdLine(command: string, args: readonly string[]): string {
-  let inQuotes = false;
-  let line = '';
-  for (const char of [command, ...args.map(quoteMsvcrtArg)].join(' ')) {
-    if (char === '"') inQuotes = !inQuotes;
-    else if (!inQuotes && '&|<>()^'.includes(char)) line += '^';
-    line += char;
+  const line = [command, ...args.map(quoteMsvcrtArg)].join(' ');
+  if (/[&|<>()^%!]/.test(line)) {
+    throw new Error('A Windows command line cannot carry the cmd.exe characters & | < > ( ) ^ % !; nothing was added.');
   }
   return line;
 }
 
 async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, timeoutMs: number): Promise<void> {
-  const args = ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)];
+  const args = ['mcp', 'add-json', '--scope', 'project', name, jsonArgument(config)];
+  // Built before the try: a refused command line is not a failed claude call.
+  const windowsCommandLine = process.platform === 'win32' ? buildWindowsCmdLine('claude', args) : undefined;
   try {
-    if (process.platform === 'win32') {
+    if (windowsCommandLine !== undefined) {
       // On Windows claude is an npm .cmd shim, which execFile cannot start directly, so cmd.exe runs it as the other launchers do.
       const comspec = process.env.COMSPEC || 'cmd.exe';
-      const commandLine = buildWindowsCmdLine('claude', args);
-      await execFileAsync(comspec, ['/d', '/s', '/c', commandLine], { timeout: timeoutMs, windowsVerbatimArguments: true });
+      await execFileAsync(comspec, ['/d', '/s', '/c', windowsCommandLine], { timeout: timeoutMs, windowsVerbatimArguments: true });
     } else {
       await execFileAsync('claude', args, { timeout: timeoutMs });
     }

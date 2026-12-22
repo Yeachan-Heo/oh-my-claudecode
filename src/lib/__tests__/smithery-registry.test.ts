@@ -374,6 +374,9 @@ describe('smithery server configuration', () => {
     'cookie',
     'dsn',
     'sentryDsn',
+    'sentrydsn',
+    'pgdsn',
+    'SENTRY_DSNURL',
     'databaseUrl',
     'connectionString',
   ])('treats the input %s as sensitive', (key) => {

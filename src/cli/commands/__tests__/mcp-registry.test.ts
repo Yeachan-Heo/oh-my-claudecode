@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
-import { runMcpAdd, runMcpSearch } from '../mcp-registry.js';
+import { buildWindowsCmdLine, jsonArgument, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
 
 function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: string | URL) => {
@@ -272,12 +272,12 @@ describe('omc mcp add', () => {
     expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'add-json', '--scope', 'project', 'acme-plain', JSON.stringify(plainConfig)]);
   });
 
-  it('on Windows hands claude the same arguments as elsewhere, when the JSON inside JSON holds quotes, backslashes, cmd.exe operators and %', async () => {
+  it('on Windows hands claude the same arguments as elsewhere, when the JSON inside JSON holds quotes, backslashes, cmd.exe operators, % and !', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       qualifiedName: '@acme/tricky',
       connections: [{ type: 'stdio', configSchema: { required: ['region', 'mode'], properties: { region: { type: 'string' }, mode: { type: 'string' } } } }],
     }), { status: 200 })));
-    const input = ['region=eu "quoted" \\ & | < > ( ) ^ end\\', 'mode=a%20b'];
+    const input = ['region=eu "quoted" \\ & | < > ( ) ^ end\\', 'mode=a%20b %PATH% !x!'];
 
     expect(await runMcpAdd('@acme/tricky', { scope: 'project', yes: true, input })).toBe(0);
     const expected = claudeCalls()[0];
@@ -296,8 +296,26 @@ describe('omc mcp add', () => {
     expect(code).toBe(0);
     const [call] = claudeCalls();
     expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(call[3]).not.toMatch(/[&|<>()^%!]/);
     expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', ...expected]);
-    expect(expected[5]).toContain('a%20b');
+    const sent = JSON.stringify(JSON.parse(expected[5]));
+    expect(sent).toContain('a%20b');
+    expect(sent).toContain('%PATH%');
+    expect(sent).toContain('!x!');
+  });
+
+  it('writes the cmd.exe characters of a URL as JSON escapes, so the Windows line holds none and the config parses back unchanged', () => {
+    const config = { type: 'http', url: 'https://mcp.example.com/mcp?x=1&calc&y=2&p=%PATH%!^|<>()' };
+    const args = ['mcp', 'add-json', '--scope', 'project', 'acme-plain', jsonArgument(config)];
+    const line = buildWindowsCmdLine('claude', args);
+
+    expect(line).not.toMatch(/[&|<>()^%!]/);
+    expect(JSON.parse(args[5])).toEqual(config);
+    expect(msvcrtArgv(cmdPass(line))).toEqual(['claude', ...args]);
+  });
+
+  it('refuses a Windows command line that still carries a cmd.exe character, before cmd.exe starts', () => {
+    expect(() => buildWindowsCmdLine('claude', ['mcp', 'add-json', 'a&b'])).toThrow('cannot carry the cmd.exe characters');
   });
 
   it('stops a hung claude mcp add-json at the timeout and adds nothing', async () => {

@@ -267,16 +267,22 @@ function getInputType(propertyType: string | undefined): SmitheryInputType {
 }
 
 // Key names of credentials that do not end in a credential word (private_key_pem, database_url, ...); the
-// shared suffix list in features/backup covers the rest. `dsn` is matched as a word, see hasDsnWord.
+// shared suffix list in features/backup covers the rest. A word that is or starts or ends with `dsn` counts, see hasDsnWord.
 const SENSITIVE_INPUT_KEY =
   /(api[_-]?key|token|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|credential|authorization|cookie|connection[_-]?string|database[_-]?url)/i;
 
 // Names ending in `key` that hold no credential; the shared suffix list would otherwise mark them as secrets.
 const NON_SECRET_KEY_NAME = /^(sort|primary|public|partition)[-_]?key$/i;
 
-/** True when `dsn` is a word of the key name: `dsn`, `SENTRY_DSN`, `sentryDsn`, but not `fieldsName` or `boardsNamespace`. */
+/**
+ * True when a word of the key name is `dsn` or starts or ends with it: `dsn`, `SENTRY_DSN`, `sentryDsn`, `sentrydsn`, `pgdsn`,
+ * `SENTRY_DSNURL`, but not `fieldsName` or `boardsNamespace`.
+ */
 function hasDsnWord(key: string): boolean {
-  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).some((word) => word.toLowerCase() === 'dsn');
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).some((word) => {
+    const lower = word.toLowerCase();
+    return lower.startsWith('dsn') || lower.endsWith('dsn');
+  });
 }
 
 function isSensitiveInput(key: string, format: string | undefined): boolean {
