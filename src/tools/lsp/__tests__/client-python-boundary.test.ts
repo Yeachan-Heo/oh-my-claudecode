@@ -4,7 +4,8 @@ vi.mock('../servers.js', async importOriginal => {
   const original = await importOriginal<typeof import('../servers.js')>();
   return {
     ...original,
-    commandExists: vi.fn(() => false)
+    commandExists: vi.fn(() => false),
+    commandExistsAsync: vi.fn(async () => false)
   };
 });
 
