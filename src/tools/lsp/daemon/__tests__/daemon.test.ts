@@ -722,8 +722,8 @@ describe('LSP daemon server and client', () => {
     const args = { file: 'a.ts', toJSON: () => ({ file: relative }) };
 
     const [huge, small] = await Promise.allSettled([
-      connection.call('lsp_hover', args, { cwd, timeoutMs: 30_000 }),
-      connection.call('lsp_hover', { file: 'a.ts' }, { cwd, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', args, { context: { ...CALLER, cwd }, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: { ...CALLER, cwd }, timeoutMs: 30_000 }),
     ]);
 
     expect(huge.status).toBe('rejected');
@@ -735,7 +735,7 @@ describe('LSP daemon server and client', () => {
       status: 'fulfilled',
       value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
     });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { ...CALLER, cwd } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   }, 30_000);

@@ -507,33 +507,29 @@ describe('devcontainer LSP helpers', () => {
     mkdirSync(nestedWorkspace);
     process.env.OMC_LSP_CONTAINER_ID = 'forced-container';
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
-      if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
-            Id: 'forced-container',
-            State: { Running: true },
-            Config: { Labels: {} },
-            Mounts: [{ Source: workspaceRoot, Destination: '/workspaces' }]
-          })
-        } as ReturnType<typeof spawnSync>;
+    mockDocker((args) => {
+      if (args[0] === 'inspect') {
+        return dockerInspectResult({
+          Id: 'forced-container',
+          State: { Running: true },
+          Config: { Labels: {} },
+          Mounts: [{ Source: workspaceRoot, Destination: '/workspaces' }]
+        });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    expect(mod.resolveDevContainerContext(nestedWorkspace)?.containerWorkspaceRoot).toBe('/workspaces/..app');
+    expect((await mod.resolveDevContainerContext(nestedWorkspace))?.containerWorkspaceRoot).toBe('/workspaces/..app');
   });
 
   it('skips a .devcontainer file instead of crashing config discovery', async () => {
     writeFileSync(join(workspaceRoot, '.devcontainer'), 'not a directory');
-    mockSpawnSync.mockReturnValue({ status: 0, stdout: '' } as ReturnType<typeof spawnSync>);
+    mockDocker(() => '');
 
     const mod = await import('../devcontainer.js');
-    expect(mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
+    expect(await mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
   });
 
   it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
@@ -541,11 +537,11 @@ describe('devcontainer LSP helpers', () => {
     async () => {
       const devcontainerDir = join(workspaceRoot, '.devcontainer');
       mkdirSync(devcontainerDir);
-      mockSpawnSync.mockReturnValue({ status: 0, stdout: '' } as ReturnType<typeof spawnSync>);
+      mockDocker(() => '');
       chmodSync(devcontainerDir, 0o000);
       try {
         const mod = await import('../devcontainer.js');
-        expect(() => mod.resolveDevContainerContext(workspaceRoot)).toThrow(/EACCES/);
+        await expect(mod.resolveDevContainerContext(workspaceRoot)).rejects.toThrow(/EACCES/);
       } finally {
         chmodSync(devcontainerDir, 0o755);
       }

@@ -98,7 +98,7 @@ describe('LSP daemon client call handling', () => {
           'lsp_hover',
           { file: 'abandoned.ts' },
           {
-            cwd: '/work',
+            context: CALLER,
             signal: mode === 'abort' ? controller.signal : undefined,
             timeoutMs: mode === 'timeout' ? 20 : undefined,
           },
