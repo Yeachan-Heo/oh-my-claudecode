@@ -83,8 +83,15 @@ def main():
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
     # Writes that the user code makes to file descriptor 1 (also from subprocesses) go to stderr, never to the protocol.
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    # The requests come on a private copy of file descriptor 0. Descriptor 0 and sys.stdin lead to the null device, so
+    # input(), a subprocess of the code, exit() and quit() cannot read or close the protocol.
+    protocol_in = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    sys.stdin = open(0, "r", encoding="utf-8", closefd=False)  # closing this object leaves descriptor 0 open
     namespace = {"__name__": "__main__"}
-    for raw in sys.stdin.buffer:
+    for raw in protocol_in:
         try:
             request = json.loads(raw.decode("utf-8"))
         except ValueError as exc:

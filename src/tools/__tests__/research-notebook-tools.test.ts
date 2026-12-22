@@ -191,6 +191,27 @@ describe('research_exec', () => {
     expect(text.indexOf('from-shell')).toBeLessThan(text.indexOf('after'));
   });
 
+  it('keeps the namespace and the protocol when the code calls exit() or quit()', async () => {
+    await start('run-1');
+    await exec('value = 7');
+    expect((await exec('exit()')).isError).toBe(true);
+    expect(textOf(await exec('print(value)'))).toContain('7');
+    await exec('value = 8');
+    expect((await exec('quit()')).isError).toBe(true);
+    expect(textOf(await exec('print(value)'))).toContain('8');
+  });
+
+  it('gives input() and a subprocess that reads stdin end of file, and keeps the runner', async () => {
+    await start('run-1');
+    const asked = await exec('input()');
+    expect(asked.isError).toBe(true);
+    expect(textOf(asked)).toContain('EOFError');
+    const piped = await exec("import subprocess\nprint(subprocess.run(['cat'], capture_output=True).stdout == b'')");
+    expect(piped.isError).toBeUndefined();
+    expect(textOf(piped)).toContain('True');
+    expect(textOf(await exec('print(1 + 1)'))).toContain('2');
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');
