@@ -126,6 +126,16 @@ describe('repository containment', () => {
     expect(isInsideRepository(root, join(dir, 'repo-other'))).toBe(false);
     expect(isInsideRepository(root, join(dir, 'missing'))).toBe(false);
   });
+
+  it('resolves symlinks: a link inside the repository that leads out is outside, and a link from outside into it is inside', () => {
+    const root = join(dir, 'repo');
+    mkdirSync(join(root, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'outside'), { recursive: true });
+    symlinkSync(join(dir, 'outside'), join(root, 'link'));
+    symlinkSync(join(root, 'sub'), join(dir, 'inlink'));
+    expect(isInsideRepository(root, join(root, 'link'))).toBe(false);
+    expect(isInsideRepository(root, join(dir, 'inlink'))).toBe(true);
+  });
 });
 
 describe('HTTP client', () => {
