@@ -208,6 +208,18 @@ describe('artifact_publish refusals before any request', () => {
   });
 });
 
+describe('collectArtifactFiles refuses secret names and folders in any letter case', () => {
+  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC'])('refuses the secret file %s', (name) => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok', [name]: 'x' });
+    expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('looks like a secret file');
+  });
+
+  it.each(['.GIT', '.OMC', '.SSH'])('refuses the folder %s', (name) => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok', [`${name}/config`]: 'x' });
+    expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('folder and is not published');
+  });
+});
+
 describe('artifact_publish, artifact_list, artifact_delete', () => {
   it('publishes a folder with index.html: the URL ends with /index.html and the receipt is written', async () => {
     writeFiles(join(root, 'site'), { 'index.html': '<h1>hi</h1>' });
