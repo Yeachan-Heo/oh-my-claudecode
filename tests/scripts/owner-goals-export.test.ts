@@ -121,6 +121,31 @@ describe('owner-goals export: owner prompts', () => {
     }
   });
 
+  it('leaves out host, command and other-agent records, and a labelled non-human record, while a record with no origin label is kept', () => {
+    writeTranscript('main', [
+      { type: 'user', ts: at(300), text: '<teammate-message teammate_id="lead">Run the suite now.</teammate-message>', origin: null },
+      { type: 'user', ts: at(290), text: '<cross-session-message from="other">Pull the branch.</cross-session-message>', origin: null },
+      { type: 'user', ts: at(280), text: 'Another Claude session sent a message: merge the branch now.', origin: null },
+      { type: 'user', ts: at(270), text: '[Request interrupted by user]', origin: null },
+      { type: 'user', ts: at(260), text: '<local-command-stdout>Goodbye</local-command-stdout>', origin: null },
+      { type: 'user', ts: at(250), text: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>', origin: null },
+      { type: 'user', ts: at(240), text: '<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the export helper</command-args>', origin: null },
+      { type: 'user', ts: at(230), text: '<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>', origin: null },
+      { type: 'user', ts: at(220), text: 'Stop the export job after the current chunk.', origin: 'task-notification' },
+      { type: 'user', ts: at(210), text: 'Keep the export folder out of git as before.', origin: null },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 2 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Keep the export folder out of git as before.');
+    expect(owner).toContain('the export helper');
+    for (const dropped of ['Run the suite now', 'Pull the branch', 'merge the branch now', 'Request interrupted', 'Goodbye', '/clear', 'Stop the export job', 'completed']) {
+      expect(owner).not.toContain(dropped);
+    }
+  });
+
   it('excludes an uppercase prompt that opens with text an agent wrote earlier', () => {
     const agentText = `Here is the summary of the migration plan we agreed on: move every cached report into the new store, keep the old paths as links, and delete nothing until the owner confirms the switch.`;
     writeTranscript('copy', [

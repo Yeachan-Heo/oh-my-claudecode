@@ -12,6 +12,10 @@ const INDEX_KEY_LENGTH = 24;
 
 const ROLE_ASSIGNMENT_OPENING = /^(You are (the|a|an|one|on|in) |Task: |Branch: )/;
 const MEMORY_TAG_BLOCK = /<(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)>[\s\S]*?<\/\1>/g;
+// Records the host or another agent writes as user text, not the owner: task and teammate messages, interrupts, local command output.
+const HOST_RECORD_PREFIXES = ['<task-notification', '<teammate-message', '<agent-message', '<cross-session-message', '<system-reminder', '<local-command-stdout', '<local-command-stderr', '[Request interrupted by user', 'Another Claude session sent a message:'];
+const COMMAND_RECORD_PREFIXES = ['<command-name>', '<command-message>'];
+const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 
 export function stripMemoryTags(text) {
   return text.replace(MEMORY_TAG_BLOCK, '').trim();
@@ -23,13 +27,25 @@ export function normalizeText(text) {
 }
 
 // A user entry the owner typed: the host labels it a human prompt (when it carries the label), it comes from an interactive entrypoint
-// (when it carries one), and it is neither a subagent nor a meta record. A record without the label or the entrypoint is judged by the
-// other rules alone.
+// (when it carries one), it is neither a subagent nor a meta record, and its text is not host or agent text (see ownerTextOf). A record
+// without the label or the entrypoint is judged by the other rules alone.
 export function isOwnerTyped(entry, entrypoints = OWNER_ENTRYPOINTS) {
   if (entry.kind !== 'user' || entry.isSidechain || entry.isMeta) return false;
   if (entry.origin && typeof entry.origin.kind === 'string' && entry.origin.kind !== 'human') return false;
   if (entry.entrypoint !== null && !entrypoints.includes(entry.entrypoint)) return false;
-  return true;
+  return ownerTextOf(entry.text ?? '') !== null;
+}
+
+// The text of a user record the owner typed, or null when the record is host or agent text. A slash command carries the owner's text only in
+// its arguments, so it yields those, and null when it has none.
+export function ownerTextOf(text) {
+  const trimmed = text.trimStart();
+  if (COMMAND_RECORD_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+    const args = COMMAND_ARGS.exec(trimmed);
+    const argText = args ? args[1].trim() : '';
+    return argText === '' ? null : argText;
+  }
+  return HOST_RECORD_PREFIXES.some((prefix) => trimmed.startsWith(prefix)) ? null : text;
 }
 
 // The fingerprint a prompt is checked by: the first FINGERPRINT_LENGTH characters of its normalized text. Null when the prompt is too short

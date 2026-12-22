@@ -18,6 +18,7 @@ import {
   isOwnerTyped,
   localMinute,
   normalizeText,
+  ownerTextOf,
   stripMemoryTags,
 } from './lib/owner-prompts.mjs';
 
@@ -122,7 +123,7 @@ async function readClaudeTranscript(file, entrypoints) {
     const epoch = Date.parse(entry.ts ?? '');
     if (!Number.isFinite(epoch)) continue;
     if (entry.kind === 'user' && isOwnerTyped(entry, entrypoints)) {
-      const text = stripMemoryTags(entry.text ?? '');
+      const text = stripMemoryTags(ownerTextOf(entry.text ?? '') ?? '');
       if (text) prompts.push({ epoch, tool: 'claude', project, session: entry.sessionId ?? basename(file, '.jsonl'), text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
       const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
