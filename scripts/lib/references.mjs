@@ -86,14 +86,26 @@ function normalizeEntry(alias, value, baseDir) {
   }
 }
 
-function readReferences(file) {
-  if (!existsSync(file)) return {};
+// The parsed file. A file that cannot be read or is not JSON throws an error that names the file.
+function readReferenceFile(file) {
   try {
-    const refs = JSON.parse(stripLeadingUtf8Bom(readFileSync(file, 'utf8')))?.references;
-    return refs && typeof refs === 'object' && !Array.isArray(refs) ? refs : {};
-  } catch {
+    return JSON.parse(stripLeadingUtf8Bom(readFileSync(file, 'utf8')));
+  } catch (error) {
+    throw new Error(`cannot use references file ${file}: ${error.message}`);
+  }
+}
+
+// The aliases of one file. Hooks read a broken file as empty (strict false); list, sync and the edits throw (strict true).
+function readReferences(file, strict) {
+  if (!existsSync(file)) return {};
+  let refs;
+  try {
+    refs = readReferenceFile(file)?.references;
+  } catch (error) {
+    if (strict) throw error;
     return {};
   }
+  return refs && typeof refs === 'object' && !Array.isArray(refs) ? refs : {};
 }
 
 function gitOutput(cwd, args) {
@@ -118,7 +130,7 @@ export function referenceProjectRoot(cwd) {
 // The project file is found from the project root, so a session started in a subfolder reads the same file.
 // A path is relative to the file that names it. A repository is read from the user file only: the project file comes
 // with the checked-out repository, and a repository names a host that receives the user's credentials.
-export function loadReferences(cwd) {
+export function loadReferences(cwd, { strict = false } = {}) {
   const root = referenceProjectRoot(cwd);
   const sources = [
     [join(root, '.omc', 'references.json'), join(root, '.omc'), false],
@@ -127,7 +139,7 @@ export function loadReferences(cwd) {
   const seen = new Set();
   const entries = [];
   for (const [file, baseDir, userFile] of sources) {
-    for (const [alias, value] of Object.entries(readReferences(file))) {
+    for (const [alias, value] of Object.entries(readReferences(file, strict))) {
       if (seen.has(alias)) continue;
       const entry = normalizeEntry(alias, value, baseDir);
       if (!entry || (!userFile && entry.kind === 'repository')) continue;
@@ -208,7 +220,7 @@ export function isInsideReferenceClone(target, cwd) {
 // Clones every repository reference that has no cache yet. A cached clone is never fetched again, so a second sync is a
 // no-op. A clone goes to a staging directory first, so an interrupted clone never leaves a half-written cache.
 export function syncReferences(cwd) {
-  return loadReferences(cwd)
+  return loadReferences(cwd, { strict: true })
     .filter((entry) => entry.kind === 'repository')
     .map((entry) => {
       if (entry.error) return { alias: entry.alias, ok: false, error: entry.error };
@@ -283,7 +295,7 @@ export function referenceConfigFile(cwd, scope) {
 // Reads a config file for editing. A file that is not a JSON object is an error, never overwritten.
 function readConfigForEdit(file) {
   if (!existsSync(file)) return { references: {} };
-  const data = JSON.parse(stripLeadingUtf8Bom(readFileSync(file, 'utf8')));
+  const data = readReferenceFile(file);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`not a JSON object: ${file}`);
   const references = data.references ?? {};
   if (typeof references !== 'object' || Array.isArray(references)) throw new Error(`references is not an object: ${file}`);

@@ -478,6 +478,24 @@ describe('omc references command (add, rm, sync)', () => {
     await cli(['sync', '--cwd', project]);
     expect(process.exitCode).toBe(1);
   });
+
+  it('names the project file with a syntax error in list and sync, and add and rm leave it unchanged', async () => {
+    const file = join(project, '.omc', 'references.json');
+    writeFileSync(file, '{"references": {"docs": {"path": "../d"}');
+    const before = readFileSync(file, 'utf8');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      for (const args of [['list'], ['sync'], ['add', 'x', './d'], ['rm', 'docs']]) {
+        process.exitCode = undefined;
+        await cli([...args, '--cwd', project]);
+        expect(process.exitCode).toBe(1);
+        expect(errors.mock.calls.at(-1)?.[0]).toContain(file);
+      }
+    } finally {
+      errors.mockRestore();
+    }
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
 });
 
 describe('references config edits (omc references add and rm)', () => {

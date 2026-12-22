@@ -22,7 +22,7 @@ export interface ReferenceSyncResult {
 export function referencesEnabled(): boolean;
 export function repositoryUrl(value: string): string;
 export function referenceCacheDir(url: string, branch?: string): string;
-export function loadReferences(cwd: string): ReferenceEntry[];
+export function loadReferences(cwd: string, options?: { strict?: boolean }): ReferenceEntry[];
 export function referenceContextBlock(cwd: string): string;
 export function referenceMentionNotes(prompt: string, cwd: string): string;
 export function isInsideReferenceClone(target: string, cwd: string): boolean;

@@ -72,7 +72,7 @@ export function referencesCommand(): Command {
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: { cwd?: string }) => {
       run(() => {
-        const entries = loadReferences(projectDir(options.cwd));
+        const entries = loadReferences(projectDir(options.cwd), { strict: true });
         if (entries.length === 0) console.log('No references.');
         for (const entry of entries) console.log(formatEntry(entry));
       });
