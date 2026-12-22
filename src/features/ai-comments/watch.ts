@@ -8,7 +8,7 @@ import { loadAdvisorInput } from '../webchat/advisor-input.js';
 import { type AiComment, buildAiCommentPrompt, detectAiComments, stripControl } from './detect.js';
 
 const MAX_FILE_BYTES = 1024 * 1024;
-/** The longest prompt sent to a session: a batch over it is cut, and the prompt says so. */
+/** The longest prompt sent to a session. A group of comments is split into batches that each stay within it. */
 const MAX_PROMPT_CHARS = 8000;
 /** A file that keeps changing is read this long after its first change, even while its quiet time never ends. */
 const MAX_DEBOUNCE_WAIT_MS = 2000;
@@ -58,6 +58,8 @@ interface FileContext {
   delivered: Delivered;
   deliver: AiCommentWatchOptions['deliver'];
   includeCommitted: boolean;
+  /** Directories already logged as repositories of their own. */
+  reported: Set<string>;
 }
 
 /**
@@ -86,6 +88,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     delivered: loadDelivered(statePath),
     deliver,
     includeCommitted: options.includeCommitted === true,
+    reported,
   };
   const changed = new Set<string>();
   let timer: NodeJS.Timeout | undefined;
@@ -94,6 +97,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const watchers = new Map<string, FSWatcher>();
   // The directories git ignores, found once: their watches would cost inotify watches and deliver nothing.
   const ignored = ignoredDirectories(root);
+  const reported = new Set<string>();
   let stopped = false;
 
   const flush = () => {
@@ -147,7 +151,10 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     if (IGNORED_DIRS.has(basename(rel))) return true;
     if (ignored.has(rel)) return true;
     // A directory with a .git entry is a repository or a worktree of its own: git in the root does not see the files in it.
-    if (existsSync(join(root, rel, '.git'))) return true;
+    if (existsSync(join(root, rel, '.git'))) {
+      reportNested(reported, rel);
+      return true;
+    }
     // A directory made while the watch runs was not in the listing: git decides for it.
     return fresh && isGitIgnored(root, `${rel}/`);
   };
@@ -277,7 +284,11 @@ function processFile(context: FileContext, rel: string): void {
   if (isUnder(rel, context.omcRel)) return;
   const { root, statePath, delivered } = context;
   // A file of a repository nested in this one is not this repository's: git here does not see its lines.
-  if (insideNestedRepository(root, rel)) return;
+  const nested = nestedRepositoryOf(root, rel);
+  if (nested !== null) {
+    reportNested(context.reported, nested);
+    return;
+  }
 
   const content = readWatchedFile(root, rel, context.rootReal);
   if (content === null) {
@@ -315,6 +326,8 @@ function processFile(context: FileContext, rel: string): void {
     const sendable = fresh.filter(({ comment }) => context.includeCommitted || originOf(comment.line) === 'uncommitted');
     if (sendable.length > 0) {
       // Notes are context only. Delivered actions stay in the file's text as unmarked context, but are not marked for action again.
+      // Masked before the lines are split and cut: a secret can span lines or start in column 0, and the masking keeps the line count.
+      const masked = maskSecrets(content);
       const notes = comments.filter((comment) => comment.kind === 'note');
       // Committed and uncommitted requests go in separate deliveries: the origin says whether the session may act on the batch.
       // A note travels only with the batch of its own origin: a note on a committed line in an uncommitted batch would be marked as a request.
@@ -322,28 +335,31 @@ function processFile(context: FileContext, rel: string): void {
         const group = sendable.filter(({ comment }) => originOf(comment.line) === origin);
         if (group.length === 0) continue;
         const groupNotes = notes.filter((note) => originOf(note.line) === origin);
-        const shown = [...groupNotes, ...group.map(({ comment }) => comment)].sort((left, right) => left.line - right.line);
-        const trigger = group[0].comment;
-        const prompt = limitPrompt(maskSecrets(buildAiCommentPrompt([{ file: rel, content, comments: shown }])));
-        let sent = false;
-        let reason = '';
-        try {
-          sent = context.deliver({ prompt, trigger, origin });
-        } catch (error) {
-          reason = `: ${errorMessage(error)}`;
-        }
-        if (sent) {
-          for (const { key, comment } of group) {
+        const batches = batchRequests(rel, masked, groupNotes, group);
+        let failed = false;
+        for (const batch of batches) {
+          let sent = false;
+          let reason = '';
+          try {
+            sent = context.deliver({ prompt: batch.prompt, trigger: batch.requests[0].comment, origin });
+          } catch (error) {
+            reason = `: ${errorMessage(error)}`;
+          }
+          if (!sent) {
+            // The comments of this batch and of the batches after it stay unrecorded, so the next change of the file delivers them again.
+            console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
+            failed = true;
+            break;
+          }
+          for (const { key, comment } of batch.requests) {
             known.add(key);
             // What was typed or sent into the session is shown here, so a comment from a commit the user did not write is visible.
             const tag = origin === 'committed' ? ' (committed line)' : '';
             console.log(`omc watch comments: sent ${stripControl(rel)}:${comment.line}${tag}: ${maskSecrets(stripControl(comment.text))}`);
           }
           recordChanged = true;
-        } else {
-          // The comments stay unrecorded, so the next change of the file delivers them again.
-          console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
         }
+        if (failed) break;
       }
     }
   }
@@ -478,16 +494,58 @@ function changedLines(root: string, rel: string, ref: string): Set<number> | 'al
   return lines;
 }
 
-/** The prompt with the secrets that advisor-input's patterns find masked: the same masking the webchat applies before it sends text to the advisor. */
+/**
+ * The text with the secrets that advisor-input's patterns find replaced by [REDACTED]. A replacement keeps the newlines of its match, so
+ * the line numbers of the text do not move. A hit can hide another one, so the text is searched again until no hit is left.
+ */
 function maskSecrets(text: string): string {
-  return loadAdvisorInput().redactPatterns(text);
+  const lib = loadAdvisorInput();
+  let masked = text;
+  for (let hits = lib.secretsInText(masked); hits.length > 0; hits = lib.secretsInText(masked)) {
+    for (const hit of hits) {
+      masked = masked.split(hit).join(`[REDACTED]${'\n'.repeat(hit.split('\n').length - 1)}`);
+    }
+  }
+  return masked;
 }
 
-/** The prompt, cut to MAX_PROMPT_CHARS characters with a line that says so. Applied after masking, so a cut never leaves half a secret. */
-function limitPrompt(prompt: string): string {
-  const chars = Array.from(prompt);
-  if (chars.length <= MAX_PROMPT_CHARS) return prompt;
-  return `${chars.slice(0, MAX_PROMPT_CHARS).join('')}\n[prompt cut at ${MAX_PROMPT_CHARS} characters: the rest of the batch is not shown]`;
+/** A request with its key (see keyComments). */
+interface KeyedComment {
+  key: string;
+  comment: AiComment;
+}
+
+/** One delivery: its prompt and the requests the prompt shows. */
+interface Batch {
+  prompt: string;
+  requests: KeyedComment[];
+}
+
+const promptLength = (prompt: string): number => Array.from(prompt).length;
+
+/**
+ * Splits a group of requests into batches whose prompts stay within MAX_PROMPT_CHARS: a request joins the batch before it while the prompt
+ * still fits. The notes of the origin are context in every batch; a batch that they make too long is shown without them.
+ */
+function batchRequests(file: string, content: string, notes: readonly AiComment[], group: readonly KeyedComment[]): Batch[] {
+  const promptOf = (requests: readonly KeyedComment[]): string => {
+    const shown = requests.map(({ comment }) => comment);
+    const withNotes = buildAiCommentPrompt([{ file, content, comments: [...notes, ...shown] }]);
+    if (promptLength(withNotes) <= MAX_PROMPT_CHARS) return withNotes;
+    return buildAiCommentPrompt([{ file, content, comments: shown }]);
+  };
+  const groups: KeyedComment[][] = [];
+  let current: KeyedComment[] = [];
+  for (const request of group) {
+    if (current.length > 0 && promptLength(promptOf([...current, request])) <= MAX_PROMPT_CHARS) {
+      current.push(request);
+      continue;
+    }
+    if (current.length > 0) groups.push(current);
+    current = [request];
+  }
+  if (current.length > 0) groups.push(current);
+  return groups.map((requests) => ({ prompt: promptOf(requests), requests }));
 }
 
 /** True while a merge that is not committed is in progress (MERGE_HEAD exists). */
@@ -495,13 +553,20 @@ function mergeInProgress(root: string): boolean {
   return spawnSync('git', ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { cwd: root, stdio: 'ignore', windowsHide: true }).status === 0;
 }
 
-/** True when a directory between the root and rel holds a repository of its own (a .git entry). */
-function insideNestedRepository(root: string, rel: string): boolean {
+/** The directory between the root and rel that holds a repository of its own (a .git entry), or null when none does. */
+function nestedRepositoryOf(root: string, rel: string): string | null {
   const parts = rel.split(sep);
   for (let depth = 1; depth < parts.length; depth++) {
-    if (existsSync(join(root, ...parts.slice(0, depth), '.git'))) return true;
+    if (existsSync(join(root, ...parts.slice(0, depth), '.git'))) return parts.slice(0, depth).join(sep);
   }
-  return false;
+  return null;
+}
+
+/** Logs once that a directory is left out because it is a repository of its own: git in the root does not see its files. */
+function reportNested(reported: Set<string>, dir: string): void {
+  if (reported.has(dir)) return;
+  reported.add(dir);
+  console.error(`omc watch comments: ${stripControl(dir)} is a repository of its own (a submodule or a worktree); its AI comments are not sent`);
 }
 
 /**

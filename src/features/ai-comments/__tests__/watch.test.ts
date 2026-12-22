@@ -58,6 +58,91 @@ describe('startAiCommentWatch with a tmux sink', () => {
 
   const sentLines = () => (existsSync(tmuxLog) ? readFileSync(tmuxLog, 'utf8').trim().split('\n') : []);
 
+  /** A watch whose deliveries are kept in prompts, so a test reads what the session would receive. */
+  const watchPrompts = (prompts: string[]) =>
+    startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        prompts.push(prompt);
+        return true;
+      },
+    });
+
+  it('masks an AWS secret key in column 0 before the lines reach the prompt', async () => {
+    // The key is put together from parts, so no key-shaped literal sits in this file.
+    const secret = ['wJalrXUtnFEMI/K7MDENG/', 'bPxRfiCYEXAMPLEKEY'].join('');
+    writeFileSync(join(repo, 'settings.py'), `import os\nAWS_SECRET_ACCESS_KEY = "${secret}"\nregion = "eu"\n# AI! read the region from the environment\n`);
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    try {
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]).not.toContain('bPxRfiCYEXAMPLEKEY');
+      expect(prompts[0]).toContain('│[REDACTED]');
+      expect(prompts[0]).toContain('█# AI! read the region');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('masks a long line before it is cut, so a token that the cut would split is not sent', async () => {
+    // The line is longer than the clip: only its first and last 200 characters reach the prompt, and the token runs across both cuts.
+    const token = 'Tk9a7Lp2qR4sWx8vZb3nMc6yHd1fGj5k'.repeat(25);
+    writeFileSync(join(repo, 'client.ts'), `const auth = "Bearer ${token}"; // AI! take the token from the environment\n`);
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    try {
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]).not.toContain('Tk9a7Lp2');
+      expect(prompts[0]).toContain('[REDACTED]');
+      expect(prompts[0]).toContain('AI! take the token from the environment');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('masks a private key that spans lines, and keeps the line of an AI comment inside it', async () => {
+    const begin = ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join('');
+    const end = ['-----END ', 'RSA PRIVATE KEY', '-----'].join('');
+    writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n# AI! keep this key out of the prompt\nMIIEowIBAAKCAQEAabcdef12\n${end}\nafter = 1\n`);
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    try {
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]).not.toContain('MIIEpAIB');
+      expect(prompts[0]).not.toContain('MIIEowIB');
+      expect(prompts[0]).toContain('│[REDACTED]');
+      // The masked block keeps its five lines, so the comment is still on line 3 of the file and shown as the marked line.
+      expect(prompts[0].split('\n')).toContain('█');
+      expect(prompts[0]).toContain('│after = 1');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends twenty comments that do not fit in one prompt, each exactly once', async () => {
+    // Each comment has three lines of context on either side, so the context of all twenty runs together, about 11000 characters: the prompts must be split.
+    const lines: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      lines.push(`# AI! item ${i} ${'x'.repeat(60)}`, ...Array.from({ length: 6 }, () => `value_${'v'.repeat(70)}`));
+    }
+    writeFileSync(join(repo, 'many.py'), `${lines.join('\n')}\n`);
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    const marked = () => prompts.flatMap((prompt) => prompt.split('\n').filter((line) => line.startsWith('█# AI! item ')));
+    try {
+      await waitFor(() => marked().length >= 20);
+      await sleep(300);
+      expect(prompts.length).toBeGreaterThan(1);
+      for (const prompt of prompts) expect(Array.from(prompt).length).toBeLessThanOrEqual(8000);
+      const items = marked().map((line) => Number(/^█# AI! item (\d+) /.exec(line)?.[1]));
+      expect([...items].sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    } finally {
+      watch.close();
+    }
+  });
+
   it('sends an action comment once and keeps the sent record', async () => {
     const watch = startAiCommentWatch({
       root: repo,

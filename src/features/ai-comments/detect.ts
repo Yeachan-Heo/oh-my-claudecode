@@ -124,7 +124,9 @@ function scanComments(file: string, lines: readonly string[], start: number): { 
   let stateStart = start;
   for (let index = start; index < lines.length; index++) {
     const scanned = markerStarts(lines[index], state);
-    if (state === null && scanned.state !== null) stateStart = index;
+    // A quote that opens on this line, or a new one that opens after the old one closes here, starts on this line. A quote carried on
+    // from before is the same object, so its start stays.
+    if (scanned.state !== null && scanned.state !== state) stateStart = index;
     state = scanned.state;
     // The first marker whose text is a comment decides: `--flag`, `n--`, `n // 2` or `#fff` before the real `# AI!` is not one.
     for (const markerStart of scanned.starts) {
@@ -160,6 +162,11 @@ export function stripControl(text: string): string {
   return text.replace(CONTROL_CHARACTERS, '');
 }
 
+/** A file path as the prompt shows it: no control character, and no tab or line feed, so a path cannot start a line of its own. */
+function pathText(file: string): string {
+  return stripControl(file).replace(/[\t\n]/g, '');
+}
+
 const PROMPT_HEADER = [
   'The lines marked █ are AI comments in the files shared with you.',
   'An "AI!" comment asks for a change, an "AI?" comment asks a question, and other AI comments are notes.',
@@ -174,7 +181,7 @@ export function buildAiCommentPrompt(files: readonly AiCommentFile[]): string {
   const blocks: string[] = [];
   for (const { file, content, comments } of files) {
     if (comments.length === 0) continue;
-    blocks.push(`${file}:`, ...renderContext(content, comments));
+    blocks.push(`${pathText(file)}:`, ...renderContext(content, comments));
   }
   return [...PROMPT_HEADER, '', ...blocks].join('\n');
 }

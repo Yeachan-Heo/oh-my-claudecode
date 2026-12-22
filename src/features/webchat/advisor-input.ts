@@ -17,6 +17,8 @@ export interface AdvisorInputLib {
   /** The refusal reason of a path that may be written, or null. rel is relative to the repository root, slash-separated. */
   writeRefusal(raw: string, rel: string, env?: NodeJS.ProcessEnv): string | null;
   redactPatterns(text: string): string;
+  /** The secrets the patterns find in text, each as the exact text it matches (at most 50 distinct). */
+  secretsInText(text: string): string[];
   caps(env: NodeJS.ProcessEnv): { input: number };
 }
 

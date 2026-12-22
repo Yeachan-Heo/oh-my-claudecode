@@ -84,6 +84,26 @@ describe('detectAiComments', () => {
     ]);
   });
 
+  it('does not read the text of a line that a regex literal leaves open as code, but finds the comment after it', () => {
+    expect(detectAiComments('a.js', 'const re = /`/g;\n// AI! fix this\n')).toEqual([
+      { file: 'a.js', line: 2, text: 'AI! fix this', kind: 'action' },
+    ]);
+  });
+
+  it('finds the comment after a block comment that leaves a backtick open', () => {
+    expect(detectAiComments('a.js', '/* don`t */\n// AI! fix this\n')).toEqual([
+      { file: 'a.js', line: 2, text: 'AI! fix this', kind: 'action' },
+    ]);
+  });
+
+  it('moves the start of an open quote to the line where a new one opens after the old one closes', () => {
+    // Line 2 closes the template that line 1 opens, and opens another one that never closes: the code after it is still code.
+    const content = 'const a = `first\ntail` + `second # AI! not code\n// AI! real\n';
+    expect(detectAiComments('a.js', content)).toEqual([
+      { file: 'a.js', line: 3, text: 'AI! real', kind: 'action' },
+    ]);
+  });
+
   it('finds no comment in Markdown or plain text, where a heading is not a comment', () => {
     expect(detectAiComments('README.md', '# What is AI?\n')).toEqual([]);
     expect(detectAiComments('notes.txt', '// AI! do x\n')).toEqual([]);
@@ -102,6 +122,12 @@ describe('detectAiComments', () => {
     expect(detectAiComments('m.py', content)).toEqual([
       { file: 'm.py', line: 3, text: 'AI!', kind: 'action' },
     ]);
+  });
+
+  it('shows the file path without control characters, tabs or line feeds', () => {
+    const comments = detectAiComments('a.py', '# AI!');
+    const prompt = buildAiCommentPrompt([{ file: 'a\u001b[31m\n\tb.py', content: '# AI!', comments }]);
+    expect(prompt.split('\n')).toContain('a[31mb.py:');
   });
 
   it('builds a prompt with three lines of context and a skip marker', () => {
