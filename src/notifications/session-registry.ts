@@ -340,6 +340,13 @@ export function registerMessage(mapping: SessionMapping): boolean {
     );
     if (existing) return true;
 
+    // The first write creates the primary file, and reads stop at the first
+    // existing path. Carry legacy mappings over, or they would disappear.
+    if (!existsSync(getRegistryPath())) {
+      rewriteRegistryUnsafe([...readAllMappingsUnsafe(), mapping]);
+      return true;
+    }
+
     const line = JSON.stringify(mapping) + '\n';
     const fd = openSync(
       getRegistryPath(),

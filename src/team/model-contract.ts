@@ -559,6 +559,12 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'OMC_ACCOUNTS_GUARD',
 ] as const;
 
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
@@ -574,6 +580,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
   }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
