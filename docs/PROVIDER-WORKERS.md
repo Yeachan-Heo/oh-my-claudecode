@@ -444,6 +444,8 @@ While the child runs, the wrapper reads the failure rows that the `StopFailure` 
 
 Both transports set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` for the child. The scrub drops `CLAUDE_CONFIG_DIR`, so the wrapper also sets `OMC_CLAUDE_CONFIG_DIR` to the config directory of the child, and the hooks of the child read that directory (`scripts/lib/config-dir.mjs`, `src/utils/config-dir.ts`: `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then `~/.claude`).
 
+The guard hook of a Claude worker of the pool is written into a copy of its settings, and that copy replaces the `--settings` arguments of the start: the copy keeps the caller's own `--settings` values, and the hook command carries the account marker, the accounts directory and the account guard configuration (`OMC_ACCOUNTS_GUARD`, the same one the lead's session carries). With the `gateway` transport an unreadable or invalid caller `--settings` ends the start with exit 2. The copy is removed when the worker's last child has ended, resumes included.
+
 ## Model gate and loopback proxy port
 
 Two small opt-in changes outside `scripts/provider/` let a provider session work with the rest of OMC:
