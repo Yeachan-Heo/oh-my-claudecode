@@ -1,7 +1,8 @@
 /**
  * OAuth 2.0 for a skill's streamable HTTP server. The SDK runs the flow (resource and server discovery, dynamic client
  * registration, PKCE, token refresh); this module keeps its state. The first call that meets a 401 gets the authorization
- * address in its result, and the browser returns the code to a listener on 127.0.0.1 on a random port. Tokens and the
+ * address in its result, and the browser returns the code to a listener on 127.0.0.1 on the port of its registration, or on a
+ * random port when that one is taken. Tokens and the
  * client registration are kept in a 0600 file under the OMC config root, never in logs or in the model context.
  */
 
@@ -38,6 +39,15 @@ interface StoredState {
   tokens?: OAuthTokens;
 }
 
+function readState(file: string): StoredState {
+  if (!existsSync(file)) return {};
+  try {
+    return JSON.parse(readFileSync(file, 'utf-8')) as StoredState;
+  } catch {
+    return {};
+  }
+}
+
 /** Keeps the registration and the tokens in one 0600 file; the PKCE verifier and the pending address stay in memory. */
 export class FileOAuthProvider implements OAuthClientProvider {
   pendingUrl: string | undefined;
@@ -66,16 +76,41 @@ export class FileOAuthProvider implements OAuthClientProvider {
   /** A registration whose redirect is another listener's port is not returned, so the SDK registers this listener again. */
   clientInformation(): OAuthClientInformationFull | undefined {
     const information = this.read().clientInformation;
-    if (information && !information.redirect_uris.includes(this.redirect)) return undefined;
-    return information;
+    return information && this.bindsHere(information) ? information : undefined;
   }
 
   saveClientInformation(information: OAuthClientInformationFull): void {
-    this.write({ ...this.read(), clientInformation: information });
+    // Tokens belong to the registration that got them, so a different registration starts without them.
+    const state = this.read();
+    this.write(
+      state.clientInformation?.client_id === information.client_id
+        ? { ...state, clientInformation: information }
+        : { clientInformation: information },
+    );
   }
 
+  /** Tokens of a registration whose redirect is another port are not returned: the SDK then asks for authorization. */
   tokens(): OAuthTokens | undefined {
-    return this.read().tokens;
+    const state = this.read();
+    if (state.clientInformation && !this.bindsHere(state.clientInformation)) return undefined;
+    return state.tokens;
+  }
+
+  /** The SDK calls this when the server refuses the tokens or the registration; the next authorization starts over. */
+  invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
+    if (scope === 'verifier') {
+      this.verifier = undefined;
+    } else if (scope === 'tokens') {
+      const state = this.read();
+      delete state.tokens;
+      this.write(state);
+    } else if (scope === 'all' || scope === 'client') {
+      this.write({});
+    }
+  }
+
+  private bindsHere(information: OAuthClientInformationFull): boolean {
+    return information.redirect_uris.includes(this.redirect);
   }
 
   saveTokens(tokens: OAuthTokens): void {
@@ -108,12 +143,7 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   private read(): StoredState {
-    if (!existsSync(this.file)) return {};
-    try {
-      return JSON.parse(readFileSync(this.file, 'utf-8')) as StoredState;
-    } catch {
-      return {};
-    }
+    return readState(this.file);
   }
 
   private write(state: StoredState): void {
@@ -169,20 +199,57 @@ async function answerRedirect(
   }
 }
 
-async function openSession(key: string, serverUrl: string): Promise<OpenSession> {
-  const holder: { session?: OpenSession } = {};
-  const listener: Server = createServer((request, response) => {
-    void answerRedirect(request, response, holder);
-  });
-  await new Promise<void>((resolve, reject) => {
+/** The redirect port of the registration in a token file, when it has one. */
+function registeredPort(file: string): number | undefined {
+  const [redirect] = readState(file).clientInformation?.redirect_uris ?? [];
+  if (!redirect) return undefined;
+  try {
+    const port = Number(new URL(redirect).port);
+    return port > 0 ? port : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function listenOn(listener: Server, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
     listener.once('error', reject);
-    listener.listen(0, '127.0.0.1', () => resolve());
+    listener.listen(port, '127.0.0.1', () => {
+      listener.off('error', reject);
+      resolve();
+    });
   });
+}
+
+/** Listens on the registered port when there is one. When that port is taken, a random one is used; the registration then does not match it. */
+async function listenForRedirect(holder: { session?: OpenSession }, preferred: number | undefined): Promise<Server> {
+  const create = (): Server =>
+    createServer((request, response) => {
+      void answerRedirect(request, response, holder);
+    });
+  if (preferred !== undefined) {
+    const listener = create();
+    try {
+      await listenOn(listener, preferred);
+      return listener;
+    } catch {
+      // The registered port is taken: the listener below takes a random one.
+    }
+  }
+  const listener = create();
+  await listenOn(listener, 0);
+  return listener;
+}
+
+async function openSession(key: string, serverUrl: string): Promise<OpenSession> {
+  const file = tokenFile(key, serverUrl);
+  const holder: { session?: OpenSession } = {};
+  const listener = await listenForRedirect(holder, registeredPort(file));
   listener.unref();
   const { port } = listener.address() as AddressInfo;
   const redirect = `http://127.0.0.1:${port}/callback`;
   const session: OpenSession = {
-    provider: new FileOAuthProvider(tokenFile(key, serverUrl), redirect),
+    provider: new FileOAuthProvider(file, redirect),
     serverUrl,
     redirect,
     close: () =>

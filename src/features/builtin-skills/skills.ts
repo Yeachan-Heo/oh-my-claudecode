@@ -264,7 +264,8 @@ function normalizeSkillMcpServer(value: unknown): SkillMcpServerConfig | undefin
     const { url, headers } = value;
     if (typeof url !== 'string' || !isHttpUrl(url)) return undefined;
     if (headers !== undefined && !isStringRecord(headers)) return undefined;
-    return { type: 'http', url, ...(isStringRecord(headers) ? { headers } : {}) };
+    const kind = type === 'sse' ? 'sse' : 'http';
+    return { type: kind, url, ...(isStringRecord(headers) ? { headers } : {}) };
   }
   return undefined;
 }

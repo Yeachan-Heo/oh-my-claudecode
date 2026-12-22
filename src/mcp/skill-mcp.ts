@@ -12,6 +12,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
@@ -22,6 +23,7 @@ import { AuthorizationRequired, closeOAuthSessions, oauthSessionFor } from './sk
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { childEnv } from '../utils/windows-search.js';
 import { getProjectOmcDir } from '../lib/worktree-paths.js';
 import { parseFrontmatter } from '../utils/frontmatter.js';
 import { capToolText, frameUntrusted } from '../tools/tool-output.js';
@@ -62,10 +64,11 @@ function redactSecrets(text: string): string {
   return redactTokens(text, { keyShapes: true }).split('****').join('[REDACTED]');
 }
 
-function failure(error: unknown): ToolResult {
-  // The authorization address is what the user needs, and it carries no secret: it is not masked.
+function failure(error: unknown, tool: string): ToolResult {
+  // The authorization address is what the user needs, and it carries no secret: it is not masked and not framed.
   if (error instanceof AuthorizationRequired) return errorResult(error.message);
-  return errorResult(redactSecrets(`Error: ${errorMessage(error)}`));
+  // The text of an error comes from the server, so it is masked, framed and capped like a result.
+  return errorResult(frameServerResult(redactSecrets(`Error: ${errorMessage(error)}`), tool));
 }
 
 function invalidArgs(error: z.ZodError): ToolResult {
@@ -148,19 +151,21 @@ function childEnvironment(extra: Record<string, string> | undefined): Record<str
   return { ...env, ...extra };
 }
 
-/** The SDK transport of a server: a stdio child process, or a streamable HTTP endpoint (the sse type is read as http). */
+/**
+ * The SDK transport of a server: a stdio child process, a streamable HTTP endpoint, or an HTTP+SSE endpoint, which has no
+ * OAuth. The child's environment goes through childEnv(), which keeps the Windows executable search off in the child.
+ */
 function createTransport(config: SkillMcpServerConfig, authProvider: OAuthClientProvider | undefined): Transport {
   if (config.type === 'stdio') {
     return new StdioClientTransport({
       command: config.command,
       args: config.args ?? [],
-      env: childEnvironment(config.env),
+      env: childEnv(childEnvironment(config.env)),
     });
   }
-  return new StreamableHTTPClientTransport(new URL(config.url), {
-    requestInit: config.headers ? { headers: config.headers } : undefined,
-    authProvider,
-  });
+  const requestInit = config.headers ? { headers: config.headers } : undefined;
+  if (config.type === 'sse') return new SSEClientTransport(new URL(config.url), { requestInit });
+  return new StreamableHTTPClientTransport(new URL(config.url), { requestInit, authProvider });
 }
 
 async function startConnection(key: string, config: SkillMcpServerConfig): Promise<Client> {
@@ -239,19 +244,47 @@ async function serverClient(skill: string, server: string): Promise<Client> {
   return client;
 }
 
+/** Closes a running connection and removes it from the map, unless the map already holds another one. */
+function dropConnection(key: string, client: Client): void {
+  const connection = connections.get(key);
+  if (!connection || connection.client !== client) return;
+  connections.delete(key);
+  if (connection.idleTimer) clearTimeout(connection.idleTimer);
+  client.close().catch(() => undefined);
+}
+
+/**
+ * Runs a request on a skill server. A 401 that the SDK could not answer with tokens drops the connection and returns the
+ * authorization address, so the user can authorize and the next call starts a fresh connection.
+ */
+async function withServer<T>(skill: string, server: string, request: (client: Client) => Promise<T>): Promise<T> {
+  const key = `${skill}:${server}`;
+  const client = await serverClient(skill, server);
+  try {
+    return await request(client);
+  } catch (error) {
+    if (!(error instanceof UnauthorizedError)) throw error;
+    dropConnection(key, client);
+    const config = resolveServer(skill, server);
+    if (config.type !== 'http') throw error;
+    const session = await oauthSessionFor(key, config.url);
+    if (!session.provider.pendingUrl) throw error;
+    throw new AuthorizationRequired(key, session.provider.pendingUrl, session.redirect);
+  }
+}
+
 async function callSkillTool(
   skill: string,
   server: string,
   tool: string,
   args: Record<string, unknown> | undefined,
 ): Promise<ToolResult> {
-  const client = await serverClient(skill, server);
-  const result = await client.callTool(
-    { name: tool, arguments: args ?? {} },
-    undefined,
-    { timeout: CALL_LIMIT_MS },
+  const result = await withServer(skill, server, (client) =>
+    client.callTool({ name: tool, arguments: args ?? {} }, undefined, { timeout: CALL_LIMIT_MS }),
   );
-  const text = contentText((result as { content?: unknown }).content);
+  const raw = contentText((result as { content?: unknown }).content);
+  // An error result carries text from the server that may hold a key, so it is masked as an error is.
+  const text = result.isError === true ? redactSecrets(raw) : raw;
   return {
     content: [{ type: 'text', text: frameServerResult(text, tool) }],
     ...(result.isError === true ? { isError: true } : {}),
@@ -277,13 +310,14 @@ const skillMcpListTool: ToolDef = {
     if (!parsed.success) return invalidArgs(parsed.error);
     const { skill, server } = parsed.data;
     try {
-      const client = await serverClient(skill, server);
-      const listed = await client.listTools(undefined, { timeout: LIST_LIMIT_MS });
+      const listed = await withServer(skill, server, (client) =>
+        client.listTools(undefined, { timeout: LIST_LIMIT_MS }),
+      );
       const tools = listed.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
       const text = JSON.stringify({ tools }, null, 2);
       return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
     } catch (error) {
-      return failure(error);
+      return failure(error, 'skill_mcp_list');
     }
   },
 };
@@ -301,7 +335,7 @@ const skillMcpCallTool: ToolDef = {
     try {
       return await callSkillTool(skill, server, tool, toolArgs);
     } catch (error) {
-      return failure(error);
+      return failure(error, tool);
     }
   },
 };

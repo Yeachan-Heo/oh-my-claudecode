@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { createServer, type IncomingMessage, type ServerResponse, type Server as HttpServer } from 'http';
 import type { AddressInfo } from 'net';
@@ -6,11 +7,13 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
 import { FileOAuthProvider, oauthSessionFor } from '../skill-mcp-oauth.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
+import { frameUntrusted } from '../../tools/tool-output.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tests', 'fixtures', 'skill-mcp', 'echo-server.mjs');
 
@@ -77,7 +80,19 @@ describe('skill MCP servers', () => {
       arguments: { text: 'hi' },
     });
     expect(result.isError).toBeFalsy();
-    expect(textOf(result)).toContain('hi');
+    expect(textOf(result)).toBe(frameUntrusted('hi', { tool: 'echo', source: 'skill-mcp' }));
+  });
+
+  it('caps a result of a skill server at 20 KB, frame included', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'x'.repeat(30 * 1024) },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(Buffer.byteLength(textOf(result))).toBeLessThanOrEqual(20 * 1024);
   });
 
   it('starts the server once when two first calls arrive together', async () => {
@@ -316,6 +331,14 @@ describe('skill MCP server start, environment and errors', () => {
     expect(textOf(result)).not.toContain('abc123');
   });
 
+  it('masks a key in an error result of the server with [REDACTED]', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', { echo: { command: process.execPath, args: [FIXTURE] } });
+    const result = await call('fail-result', { message: 'failed with sk-ant-abc123' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('[REDACTED]');
+    expect(textOf(result)).not.toContain('abc123');
+  });
+
   it('starts the server again after two failed starts, and reports an error after three', async () => {
     writeSkill(join(root, 'claude', 'skills'), 'fx', {
       echo: {
@@ -384,6 +407,47 @@ async function startWebServer(): Promise<{ url: string; close: () => Promise<voi
   };
 }
 
+/** An HTTP+SSE MCP server on 127.0.0.1 with one tool, `echo`, that answers `sse:<text>`. */
+async function startSseWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const transports = new Map<string, SSEServerTransport>();
+  const http: HttpServer = createServer(async (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    if (request.method === 'GET' && url.pathname === '/sse') {
+      const transport = new SSEServerTransport('/messages', response);
+      transports.set(transport.sessionId, transport);
+      response.on('close', () => transports.delete(transport.sessionId));
+      const mcp = new McpServer({ name: 'sse', version: '1.0.0' }, { capabilities: { tools: {} } });
+      mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [{ name: 'echo', description: 'Echoes over SSE.', inputSchema: { type: 'object', properties: {} } }],
+      }));
+      mcp.setRequestHandler(CallToolRequestSchema, async (req) => ({
+        content: [{ type: 'text', text: `sse:${String(req.params.arguments?.text ?? '')}` }],
+      }));
+      await mcp.connect(transport);
+      return;
+    }
+    const transport =
+      request.method === 'POST' && url.pathname === '/messages'
+        ? transports.get(url.searchParams.get('sessionId') ?? '')
+        : undefined;
+    if (!transport) {
+      response.writeHead(404).end();
+      return;
+    }
+    await transport.handlePostMessage(request, response);
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = http.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/sse`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+  };
+}
+
 describe('skill MCP servers over HTTP', () => {
   let root: string;
   let originalConfigDir: string | undefined;
@@ -404,7 +468,7 @@ describe('skill MCP servers over HTTP', () => {
   });
 
   it.each(['sse', 'http'])('calls a server declared with type %s', async (type) => {
-    const web = await startWebServer();
+    const web = type === 'sse' ? await startSseWebServer() : await startWebServer();
     try {
       writeSkill(join(root, 'claude', 'skills'), 'fx', { web: { type, url: web.url } });
       const result = await toolNamed('skill_mcp_call').handler({
@@ -439,10 +503,20 @@ function readText(request: IncomingMessage): Promise<string> {
 }
 
 /**
- * A streamable HTTP MCP server that needs OAuth: without the bearer token `tok-1` it answers 401 with a resource metadata
+ * A streamable HTTP MCP server that needs OAuth: without the current access token it answers 401 with a resource metadata
  * link. It also serves the discovery, registration and token endpoints of its own authorization server.
  */
-async function startOAuthWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+interface OAuthWebServer {
+  url: string;
+  close: () => Promise<void>;
+  expireAccessToken: () => void;
+  refuseRefresh: () => void;
+}
+
+/** The refresh token is bound to the registration that exchanged the code, as a real server binds it. */
+async function startOAuthWebServer(): Promise<OAuthWebServer> {
+  let accessToken = 'tok-1';
+  let refreshClient: string | undefined;
   const http: HttpServer = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname;
     const base = `http://${request.headers.host}`;
@@ -463,16 +537,26 @@ async function startOAuthWebServer(): Promise<{ url: string; close: () => Promis
       });
     }
     if (path === '/register') {
-      return sendJson(response, 201, { ...(JSON.parse(body) as object), client_id: 'omc-test-client' });
+      return sendJson(response, 201, { ...(JSON.parse(body) as object), client_id: randomUUID() });
     }
     if (path === '/token') {
-      return sendJson(response, 200, { access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 });
+      const form = new URLSearchParams(body);
+      if (form.get('grant_type') === 'refresh_token') {
+        if (refreshClient === undefined || form.get('client_id') !== refreshClient) {
+          return sendJson(response, 400, { error: 'invalid_grant' });
+        }
+        accessToken = 'tok-2';
+        return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh-1' });
+      }
+      refreshClient = form.get('client_id') ?? undefined;
+      accessToken = 'tok-1';
+      return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh-1' });
     }
     if (path !== '/mcp') {
       response.writeHead(404).end();
       return;
     }
-    if (request.headers.authorization !== 'Bearer tok-1') {
+    if (request.headers.authorization !== `Bearer ${accessToken}`) {
       response.writeHead(401, {
         'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
       });
@@ -503,6 +587,12 @@ async function startOAuthWebServer(): Promise<{ url: string; close: () => Promis
         http.closeAllConnections();
         http.close(() => resolve());
       }),
+    expireAccessToken: () => {
+      accessToken = 'expired';
+    },
+    refuseRefresh: () => {
+      refreshClient = undefined;
+    },
   };
 }
 
@@ -578,6 +668,56 @@ describe('skill MCP server with OAuth', () => {
       const again = await call.handler(args);
       expect(again.isError).toBe(true);
       expect(textOf(again)).toMatch(/https?:\/\/\S+\/authorize\S*/);
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
+
+  it('keeps the redirect port across a restart, so the refresh token still matches its registration', async () => {
+    const web = await startOAuthWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+      const back = await fetch(`${redirect.href}?code=test-code&state=${authorize.searchParams.get('state') ?? ''}`);
+      expect(back.status).toBe(200);
+      expect((await call.handler(args)).isError).toBeFalsy();
+
+      // The next process opens its listener again, and the access token has expired by then.
+      await closeAllSkillMcp();
+      web.expireAccessToken();
+      const restarted = await call.handler(args);
+      expect(restarted.isError).toBeFalsy();
+      expect(textOf(restarted)).toContain('secure:hi');
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
+
+  it('asks for authorization again when the access token has expired and the refresh token is refused', async () => {
+    const web = await startOAuthWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+      const back = await fetch(`${redirect.href}?code=test-code&state=${authorize.searchParams.get('state') ?? ''}`);
+      expect(back.status).toBe(200);
+      expect((await call.handler(args)).isError).toBeFalsy();
+
+      // The running server gets a 401 that no token can answer: the call gives the authorization address.
+      web.expireAccessToken();
+      web.refuseRefresh();
+      const expired = await call.handler(args);
+      expect(expired.isError).toBe(true);
+      expect(textOf(expired)).toMatch(/https?:\/\/\S+\/authorize\S*/);
     } finally {
       await web.close();
     }

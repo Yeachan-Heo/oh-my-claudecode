@@ -4,7 +4,7 @@
 //   --fail-first <n>    exits at start while the counter file records fewer than n failed starts
 //   --counter <file>    the counter file for --fail-first
 // Tools: echo {text} returns the text; pid returns the pid; env {name} returns the variable or "absent";
-// fail {message} throws the message.
+// fail {message} throws the message; fail-result {message} returns it as an error result.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -46,6 +46,11 @@ const TOOLS = [
     description: 'Throws the message it is given.',
     inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
   },
+  {
+    name: 'fail-result',
+    description: 'Returns the message it is given as an error result.',
+    inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
+  },
 ];
 
 const text = (value) => ({ content: [{ type: 'text', text: value }] });
@@ -65,6 +70,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return text(process.env[String(input.name)] ?? 'absent');
     case 'fail':
       throw new Error(String(input.message));
+    case 'fail-result':
+      return { content: [{ type: 'text', text: String(input.message) }], isError: true };
     default:
       throw new Error(`unknown tool ${request.params.name}`);
   }
