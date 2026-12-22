@@ -158,6 +158,53 @@ describe('extract-tokens script', () => {
     expect(tokens.color.primary.$value).toBe('#3355ee');
   });
 
+  it('reads custom properties from an html:root rule as from :root', () => {
+    const project = fixture('html-root', { 'styles.css': 'html:root{--color-primary:#3355ee}\n' });
+    const { tokens } = runExtract(project);
+    expect(tokens.color.primary).toMatchObject({ $value: '#3355ee', omc: { source: 'css-variable', confidence: 0.9, file: 'styles.css' } });
+  });
+
+  it('lists a nested checkout or submodule in conflicts.md without reading it', () => {
+    const project = fixture('nested-checkout', {
+      'styles.css': ':root{--color-primary:#3355ee}\n',
+      'apps/clone/.git/HEAD': 'ref: refs/heads/main\n',
+      'apps/clone/styles.css': ':root{--color-primary:#ff0000;--color-clone:#ff0000}\n',
+      'vendor/sub/.git': 'gitdir: ../../.git/modules/sub\n',
+      'vendor/sub/tailwind.config.js': "module.exports = { colors: { secondary: '#00ff00' } };\n",
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+    expect(tokens.color.clone).toBeUndefined();
+    expect(tokens.color.secondary).toBeUndefined();
+    expect(conflicts).toContain('- `apps/clone`: nested git checkout or submodule, not read');
+    expect(conflicts).toContain('- `vendor/sub`: nested git checkout or submodule, not read');
+  });
+
+  for (const [label, pattern] of [
+    ['a single quote', "/'/g"],
+    ['a double quote', '/"/g'],
+    ['a comment opener', '/\\/*$/'],
+  ]) {
+    it(`reads colors after a regex literal that contains ${label}`, () => {
+      const project = fixture(`regex-${label.replace(/\s+/g, '-')}`, {
+        'tailwind.config.js': `const pattern = ${pattern};\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n`,
+      });
+      const { tokens, conflicts } = runExtract(project);
+      expect(tokens.color.primary.$value).toBe('#3355ee');
+      expect(tokens.space['2'].$value).toBe('8px');
+      expect(conflicts).not.toContain('color.primary');
+    });
+  }
+
+  it('skips a regex literal inside a colors value, so the entries after it still count', () => {
+    const project = fixture('regex-in-value', {
+      'tailwind.config.js': "module.exports = { theme: { colors: { label: text.replace(/'/g, ''), primary: '#3355ee' } } };\n",
+    });
+    const { tokens } = runExtract(project);
+    expect(tokens.color.label).toBeUndefined();
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+  });
+
   it('reads colors and spacing only from code, never from a comment or a string', () => {
     const project = fixture('comments-strings', {
       'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",

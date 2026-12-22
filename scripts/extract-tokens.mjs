@@ -9,6 +9,7 @@
 // confidence wins; on equal confidence the first source in path order is kept.
 // A token that is also the prefix of other tokens is stored at <name>.DEFAULT.
 // A tokens.json file that cannot be parsed is listed in conflicts.md and skipped.
+// A nested git checkout or submodule is listed there too and not read.
 //
 // Confidence scheme adapted from claude-octopus (MIT),
 // .claude/skills/extract-skill/SKILL.md.
@@ -55,9 +56,13 @@ function listFiles(project, outRoot, unreadable) {
     for (const entry of entries) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        // A nested directory with its own .git is another checkout, not source of this project.
-        if (depth < MAX_DEPTH && !SKIP_DIRS.has(entry.name) && full !== outRoot && !existsSync(join(full, '.git'))) {
-          visit(full, depth + 1);
+        if (!SKIP_DIRS.has(entry.name) && full !== outRoot) {
+          // A nested checkout or submodule is another repository, not source of this project. It is listed, not read.
+          if (existsSync(join(full, '.git'))) {
+            unreadable.push({ file: relative(project, full).split(sep).join('/'), reason: 'nested git checkout or submodule, not read' });
+          } else if (depth < MAX_DEPTH) {
+            visit(full, depth + 1);
+          }
         }
       } else if (entry.isFile() && sourceKindOf(entry.name) !== null) {
         files.push(full);
@@ -76,9 +81,9 @@ function cssCandidates(text) {
   const css = text.replace(/\/\*[\s\S]*?\*\//g, '');
   const found = [];
   for (const [, selectors, body] of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
-    // The rule counts when its selector list has :root as one selector, e.g. ":root, [data-theme=light]".
+    // The rule counts when its selector list has :root (or html:root) as one selector, e.g. ":root, [data-theme=light]".
     const list = selectors.slice(selectors.lastIndexOf(';') + 1).split(',').map((selector) => selector.trim());
-    if (!list.includes(':root')) continue;
+    if (!list.some((selector) => selector === ':root' || selector === 'html:root')) continue;
     for (const [, name, raw] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+?)\s*(?:;|$)/g)) {
       found.push({ segments: segmentsOf(name), value: raw });
     }
@@ -115,13 +120,35 @@ function skipTrivia(src, index) {
   return i;
 }
 
+// A ' or " string ends at its line end unless the line ends in a backslash; a template literal may span lines.
 function skipString(src, index) {
   const quote = src[index];
   for (let j = index + 1; j < src.length; j += 1) {
-    if (src[j] === '\\') j += 1;
+    if (src[j] === '\\') j += src.startsWith('\r\n', j + 1) ? 2 : 1;
     else if (src[j] === quote) return j + 1;
+    else if (src[j] === '\n' && quote !== '`') return j;
   }
   return src.length;
+}
+
+// A `/` opens a regex literal, not a division, after a character that cannot end an operand. Returns the index past it, or -1.
+function regexEnd(src, index) {
+  let p = index - 1;
+  while (p >= 0 && /\s/.test(src[p])) p -= 1;
+  if (p >= 0 && !/[(,=:[!&|?{};+\-*%<>~^]/.test(src[p])) return -1;
+  let inClass = false;
+  for (let j = index + 1; j < src.length && src[j] !== '\n'; j += 1) {
+    const c = src[j];
+    if (c === '\\') j += 1;
+    else if (c === '[') inClass = true;
+    else if (c === ']') inClass = false;
+    else if (c === '/' && !inClass) {
+      j += 1;
+      while (j < src.length && /[a-z]/i.test(src[j])) j += 1;
+      return j;
+    }
+  }
+  return -1;
 }
 
 // Moves past one object entry: stops at the depth-0 comma or closing brace that ends it.
@@ -137,6 +164,13 @@ function skipEntry(src, index) {
     if (src.startsWith('//', i) || src.startsWith('/*', i)) {
       i = skipTrivia(src, i);
       continue;
+    }
+    if (c === '/') {
+      const end = regexEnd(src, i);
+      if (end >= 0) {
+        i = end;
+        continue;
+      }
     }
     if (c === '(' || c === '[' || c === '{') depth += 1;
     else if (c === '}' && depth === 0) return i;
@@ -214,7 +248,7 @@ function entriesToCandidates(entries, prefix) {
 // A `colors:` or `spacing:` key, bare or quoted, followed by an object.
 const GROUP_KEY = /(?:(['"])(colors|spacing)\1|\b(colors|spacing))\s*:\s*\{/y;
 
-// Reads code only: comments and string literals are skipped, so a commented-out or quoted block is never a token.
+// Reads code only: comments, string and regex literals are skipped, so a commented-out or quoted block is never a token.
 function tailwindCandidates(text) {
   const found = [];
   let i = 0;
@@ -226,6 +260,8 @@ function tailwindCandidates(text) {
       i += key[0].length;
     } else if (text.startsWith('//', i) || text.startsWith('/*', i)) {
       i = skipTrivia(text, i);
+    } else if (text[i] === '/' && regexEnd(text, i) >= 0) {
+      i = regexEnd(text, i);
     } else if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
       i = skipString(text, i);
     } else {
@@ -361,7 +397,7 @@ function renderConflicts(conflicts, unreadable) {
     }
   }
   if (unreadable.length > 0) {
-    lines.push('', '## Unreadable sources', '', 'These sources could not be read, so no token was taken from them. Read them by hand.', '');
+    lines.push('', '## Unreadable sources', '', 'These sources were skipped or could not be read, so no token was taken from them. Read them by hand.', '');
     for (const { file, reason } of unreadable) lines.push(`- \`${file}\`: ${reason}`);
   }
   return `${lines.join('\n')}\n`;
