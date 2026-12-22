@@ -465,6 +465,108 @@ describe('reviewer-plan domain history stops at the merge base', () => {
   });
 });
 
+describe('reviewer-plan blame reads the merge base', () => {
+  const ALA_EMAIL = 'ala@example.test';
+  const ERIN_EMAIL = 'erin@example.test';
+  const domainPath = join(tmp, 'merge-base-blame-domain-files.txt');
+  writeFileSync(domainPath, 'src/a.ts\n');
+  const mapPath = join(tmp, 'merge-base-blame-identity.json');
+  writeFileSync(mapPath, JSON.stringify({ [ALA_EMAIL]: 'ala', [CAROL_EMAIL]: 'carol' }));
+
+  let repo;
+  beforeAll(() => {
+    repo = join(tmp, 'merge-base-blame');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    writeFileSync(join(repo, 'src', 'a.ts'), 'l1\nl2\nl3\nl4\nl5\nl6\n');
+    gitIn(repo, ['add', '--', 'src/a.ts']);
+    gitIn(repo, ['commit', '-q', '-m', 'ala writes the module'], { name: 'Ala', email: ALA_EMAIL });
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    writeFileSync(join(repo, 'src', 'a.ts'), 'f1\nf2\nf3\nl4\nl5\nl6\n');
+    gitIn(repo, ['commit', '-q', '-am', 'erin changes lines 1 to 3'], { name: 'Erin', email: ERIN_EMAIL });
+    gitIn(repo, ['checkout', '-q', 'main']);
+    writeFileSync(join(repo, 'src', 'a.ts'), 'n1\nn2\nn3\nl1\nl2\nl3\nl4\nl5\nl6\n');
+    gitIn(repo, ['commit', '-q', '-am', 'carol inserts three lines above'], { name: 'Carol', email: CAROL_EMAIL });
+    gitIn(repo, ['checkout', '-q', 'feat']);
+  }, 60000);
+
+  it('blames the lines the branch changes at the merge base, not at the moved base tip', () => {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', domainPath, '--identity-map-json', mapPath]);
+    expect(result.status).toBe(0);
+    // ala: domain 12 (the base commit), 3 blamed lines x 7 = 21, path history 10. At the moved tip carol would own lines 1 to 3.
+    expect(JSON.parse(result.stdout).candidates[0]).toMatchObject({ login: 'ala', score: 43 });
+  });
+
+  it('refuses a checkout on the base branch under every name the base has', () => {
+    gitIn(repo, ['checkout', '-q', 'main']);
+    gitIn(repo, ['update-ref', 'refs/remotes/origin/main', 'refs/heads/main']);
+    try {
+      for (const baseRef of ['main', 'origin/main', 'refs/heads/main']) {
+        const result = runScript(['plan', '--repo-path', repo, '--base-ref', baseRef, '--domain-files', domainPath, '--identity-map-json', mapPath]);
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain('the checkout is on the base branch');
+      }
+    } finally {
+      gitIn(repo, ['checkout', '-q', 'feat']);
+    }
+  });
+});
+
+describe('reviewer-plan skips submodule pointers in line blame', () => {
+  const SHA_OLD = 'a'.repeat(40);
+  const SHA_NEW = 'b'.repeat(40);
+  const domainPath = join(tmp, 'submodule-domain-files.txt');
+  writeFileSync(domainPath, 'vendor/lib\n');
+
+  let repo;
+  beforeAll(() => {
+    repo = join(tmp, 'submodule-blame');
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    gitIn(repo, ['update-index', '--add', '--cacheinfo', `160000,${SHA_OLD},vendor/lib`]);
+    gitIn(repo, ['commit', '-q', '-m', 'pin the submodule']);
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    gitIn(repo, ['update-index', '--add', '--cacheinfo', `160000,${SHA_NEW},vendor/lib`]);
+    gitIn(repo, ['commit', '-q', '-m', 'bump the submodule']);
+  }, 60000);
+
+  it('plans without blame when the pull request moves a submodule pointer', () => {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', domainPath, '--identity-map-json', identityPath]);
+    expect(result.status).toBe(0);
+    const json = JSON.parse(result.stdout);
+    expect(json.status).toBe('planned');
+    expect(json.candidates.flatMap((candidate) => candidate.reasons)).not.toContain('line_blame');
+  });
+});
+
+describe('reviewer-plan line blame stays below the CODEOWNERS owner', () => {
+  const LINES = 150;
+  const domainPath = join(tmp, 'owner-blame-domain-files.txt');
+  writeFileSync(domainPath, 'src/auth/x.ts\n');
+
+  let repo;
+  beforeAll(() => {
+    repo = join(tmp, 'owner-blame');
+    mkdirSync(join(repo, 'src', 'auth'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    writeFileSync(join(repo, 'CODEOWNERS'), 'src/auth/ @alice\n');
+    writeFileSync(join(repo, 'src', 'auth', 'x.ts'), `${Array.from({ length: LINES }, (_, i) => `x${i}`).join('\n')}\n`);
+    gitIn(repo, ['add', '--', 'CODEOWNERS', 'src/auth/x.ts']);
+    gitIn(repo, ['commit', '-q', '-m', 'bob writes the module']);
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    writeFileSync(join(repo, 'src', 'auth', 'x.ts'), `${Array.from({ length: LINES }, (_, i) => `y${i}`).join('\n')}\n`);
+    gitIn(repo, ['commit', '-q', '-am', 'rewrite every line']);
+  }, 60000);
+
+  it('keeps the CODEOWNERS owner above a reviewer who wrote 150 rewritten lines', () => {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', domainPath, '--identity-map-json', identityPath]);
+    expect(result.status).toBe(0);
+    const json = JSON.parse(result.stdout);
+    expect(json.candidates[0]).toMatchObject({ login: 'alice', score: 1000 });
+    // bob: domain 12 + 150 blamed lines x 7 = 1062, capped at 600, plus path history 10.
+    expect(json.candidates.find((candidate) => candidate.login === 'bob').score).toBe(610);
+  });
+});
+
 describe('reviewer-plan line blame cap', () => {
   const FILE_COUNT = 51;
   const names = Array.from({ length: FILE_COUNT }, (_, index) => `src/slash/f${index}.ts`);
@@ -487,7 +589,10 @@ describe('reviewer-plan line blame cap', () => {
   it('inspects at most 50 changed files for line blame and reports the cap', () => {
     const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', blameDomainFilesPath, '--identity-map-json', identityPath]);
     expect(result.status).toBe(0);
-    expect(JSON.parse(result.stdout).diagnostics).toContainEqual({ code: 'line_blame_truncated', limit: 50 });
+    const json = JSON.parse(result.stdout);
+    expect(json.diagnostics).toContainEqual({ code: 'line_blame_truncated', limit: 50 });
+    // bob: domain 12 (one base commit on f0.ts), 50 blamed lines x 7 = 350, path history 10 on each of the 51 files.
+    expect(json.candidates[0]).toMatchObject({ login: 'bob', score: 12 + 350 + 510 });
   });
 });
 
@@ -652,6 +757,38 @@ posixOnly('reviewer-plan request with a gh stub', () => {
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('OMC_PR_REVIEWERS=1');
     expect(ghCalls()).toEqual([]);
+  });
+
+  it('request ranks reviewers with --domain-files the same way plan does', () => {
+    const alaEmail = 'ala@example.test';
+    const domainRepo = join(tmp, 'request-domain');
+    mkdirSync(join(domainRepo, 'src', 'slash'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', domainRepo]);
+    writeFileSync(join(domainRepo, 'src', 'x.ts'), 'x0\n');
+    gitIn(domainRepo, ['add', '--', 'src/x.ts']);
+    gitIn(domainRepo, ['commit', '-q', '-m', 'bob writes x']);
+    for (let i = 0; i < 3; i += 1) {
+      writeFileSync(join(domainRepo, 'src', 'slash', 'a.ts'), `a${i}\n`);
+      gitIn(domainRepo, ['add', '--', 'src/slash/a.ts']);
+      gitIn(domainRepo, ['commit', '-q', '-m', `ala ${i}`], { name: 'Ala', email: alaEmail });
+    }
+    gitIn(domainRepo, ['checkout', '-q', '-b', 'feat']);
+    writeFileSync(join(domainRepo, 'src', 'x.ts'), 'x1\n');
+    gitIn(domainRepo, ['commit', '-q', '-am', 'change x']);
+    const head = gitIn(domainRepo, ['rev-parse', 'HEAD']);
+    const mapPath = join(tmp, 'request-domain-identity.json');
+    writeFileSync(mapPath, JSON.stringify({ [BOB_EMAIL]: 'bob', [alaEmail]: 'ala' }));
+    const domainPath = join(tmp, 'request-domain-files.txt');
+    writeFileSync(domainPath, 'src/slash/a.ts\n');
+    const previewWith = (extra) => {
+      resetGh({ headRefOid: head });
+      const result = runScript(['request', '--pr', PR_URL, '--repo-path', domainRepo, '--base-ref', 'main', '--identity-map-json', mapPath, ...extra], { env: ghEnv() });
+      expect(result.status).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    // Without the domain files only path history ranks: bob. With them, ala's three domain commits (36) outrank bob (10 + 7).
+    expect(previewWith([])).toMatchObject({ status: 'preview', reviewer: 'bob' });
+    expect(previewWith(['--domain-files', domainPath])).toMatchObject({ status: 'preview', reviewer: 'ala' });
   });
 
   it('refuses when the checkout is not the head of the pull request, and writes nothing', () => {

@@ -106,9 +106,14 @@ describe('effort skill contract', () => {
 describe('pr-reviewers domain step', () => {
   const text = read('skills/pr-reviewers/SKILL.md');
 
-  it('builds the domain file list and passes it to plan --domain-files', () => {
-    expect(text).toContain('--domain-files');
+  it('builds the domain file list with mktemp', () => {
     expect(text).toContain('mktemp');
+  });
+
+  it('passes the domain file list to plan --domain-files inside the plan command block', () => {
+    const plan = /```sh\n([\s\S]*?reviewer-plan\.mjs" plan[\s\S]*?)```/.exec(text);
+    expect(plan).not.toBeNull();
+    expect(plan![1]).toMatch(/--domain-files "\$domain_files"/);
   });
 
   it('gathers the domain without asking the user questions', () => {

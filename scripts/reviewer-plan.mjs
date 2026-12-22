@@ -34,10 +34,11 @@ const CODEOWNERS_FILES = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']
 const HISTORY_LIMIT = 500;
 /** Files ranked per run; a longer change keeps the first ones in path order and reports the cut. */
 const MAX_RANKED_FILES = 300;
-// Domain commits per author count up to this cap, so the domain evidence (12 each) stays below the declared
-// primary contact (800) and the CODEOWNERS match (1000), however many commits an author has. The default cap is 10
-// (at most 120); DEEP_HISTORY_ENV=1 raises it to 50 (at most 600).
+// Domain commits per author count up to this cap (default 10; DEEP_HISTORY_ENV=1 raises it to 50).
 const DOMAIN_HISTORY_CAP = 10;
+// Domain and line blame evidence of one author together count at most this much, below the declared primary
+// contact (800) and the CODEOWNERS match (1000), however many commits or blamed lines the author has.
+const HISTORY_EVIDENCE_CAP = 600;
 const DEEP_DOMAIN_HISTORY_CAP = 50;
 // Line blame runs for at most this many changed files; the run reports the cap in its diagnostics.
 const LINE_BLAME_FILE_LIMIT = 50;
@@ -240,6 +241,21 @@ function currentBranch(repoPath) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+// The checkout is on the base branch when the base ref names it: as the local branch, as refs/heads/<branch>,
+// or as the same branch on a remote (origin/main, refs/remotes/origin/main).
+function isBaseBranch(repoPath, baseRef, branch) {
+  const full = git(repoPath, ['rev-parse', '--symbolic-full-name', baseRef]).trim();
+  if (full === `refs/heads/${branch}`) return true;
+  const remote = /^refs\/remotes\/[^/]+\/(.+)$/.exec(full);
+  return remote !== null && remote[1] === branch;
+}
+
+// Blame needs a blob at the merge base: a submodule pointer (mode 160000) or a path the base does not have is skipped.
+function isBlobAt(repoPath, rev, file) {
+  const entry = git(repoPath, ['ls-tree', '-z', rev, '--', file]).split('\0')[0];
+  return /^\d+ blob /.test(entry);
+}
+
 // The checkout's git identity is skipped as history evidence (domain, path and blame) only; CODEOWNERS and
 // maintainer routes are not filtered by it.
 function loginForEmail(email, identities, self) {
@@ -322,9 +338,21 @@ function excludedLogins(values) {
   );
 }
 
+// Domain and line blame share HISTORY_EVIDENCE_CAP per author; every other reason adds its full weight.
+function scoreOf(counts) {
+  let history = 0;
+  let other = 0;
+  for (const [code, amount] of counts) {
+    if (code === 'domain_history' || code === 'line_blame') history += WEIGHTS[code] * amount;
+    else other += WEIGHTS[code] * amount;
+  }
+  return other + Math.min(history, HISTORY_EVIDENCE_CAP);
+}
+
 function recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles, domainHistoryCap }) {
   git(repoPath, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
-  if (currentBranch(repoPath) === baseRef) {
+  const branch = currentBranch(repoPath);
+  if (branch !== null && isBaseBranch(repoPath, baseRef, branch)) {
     throw new ReviewerPlanError(`the checkout is on the base branch ${baseRef}; check out the pull request branch first`);
   }
   const changed = git(repoPath, ['diff', '--name-only', '-z', `${baseRef}...HEAD`, '--']).split('\0').filter((file) => file !== '');
@@ -381,7 +409,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
       for (const code of codes) add(login, code, 1);
     }
 
-    if (blamed.has(file)) {
+    if (blamed.has(file) && isBlobAt(repoPath, mergeBase, file)) {
       const ranges = changedBaseRanges(repoPath, baseRef, file);
       if (ranges.length > 0) {
         for (const [login, lines] of blamedLines(repoPath, mergeBase, file, ranges, identities, self)) add(login, 'line_blame', lines);
@@ -393,7 +421,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
     .filter(([login]) => !excluded.has(login))
     .map(([login, counts]) => ({
       login,
-      score: [...counts].reduce((sum, [code, count]) => sum + WEIGHTS[code] * count, 0),
+      score: scoreOf(counts),
       reasons: [...counts.keys()].sort((a, b) => WEIGHTS[b] - WEIGHTS[a] || a.localeCompare(b)),
     }))
     .sort((a, b) => b.score - a.score || a.login.localeCompare(b.login));
