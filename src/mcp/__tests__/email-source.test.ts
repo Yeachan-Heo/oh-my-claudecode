@@ -511,14 +511,21 @@ describe('email source in the omc-channel runtime', () => {
       join(mailbox, 'threads.json'),
       JSON.stringify({ '<thread@example.com>': { to: 'alice@example.com', subject: 'x', messageId: '<thread@example.com>', references: '' } }),
     );
+    // The chat is emitted in this session only once its event is redelivered, as in the test of a redelivered mail below.
+    writeFileSync(
+      join(mailbox, 'pending.jsonl'),
+      `${JSON.stringify({ eventId: 'email:email-9', content: 'Subject: x\n\nold', meta: { chat_id: '<thread@example.com>', email_id: 9 }, redeliveries: 0 })}\n`,
+    );
     writeEnvelopes([]);
     writeFileSync(join(fake, 'send-status'), '3');
-    await startEmail('email:alice@example.com');
-    await runChannelAction(
+    const { received } = await startEmail('email:alice@example.com');
+    await waitFor(() => received.length === 1);
+    const reply = await runChannelAction(
       { action: 'send', channel: 'email', chat_id: '<thread@example.com>', message: 'Thanks' },
       { config: null, http: unusedHttp },
     );
-    expect(calls()).toContain('message send');
+    expect(reply).toContain('do not send this reply again');
+    expect(calls().filter((line) => line === 'message send')).toHaveLength(1);
   });
 
   it('replies to a redelivered mail: the thread is on disk and the chat is registered again', async () => {

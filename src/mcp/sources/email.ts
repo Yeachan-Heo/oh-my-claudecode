@@ -60,6 +60,8 @@ class ReadFailed extends Error {}
 /** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
 const readFailures = new Map<number, number>();
 const MAX_READ_FAILURES = 3;
+/** The walks of the listing in one poll, at most. See newEnvelopes. */
+const MAX_WALKS = 3;
 /** Entries that himalaya could not list, by id and code, already logged in this session. */
 const reportedUnlisted = new Set<string>();
 
@@ -228,19 +230,26 @@ function listCommand(page: string | undefined): string[] {
 
 /**
  * The envelopes above the cursor, oldest first. Himalaya numbers the pages by position, so a mail deleted between two pages
- * can move another mail across a page boundary that was already read. The walk is therefore repeated until one walk brings
- * no envelope that an earlier one did not bring.
+ * can move an older mail across a page boundary that was already read. The first walk that brings mail is confirmed by a
+ * second one. After that a walk repeats only for a mail whose id is below the newest of the first walk: that is the shifted
+ * mail. Mail that arrives during the walks has a higher id and does not repeat them, so a steady flow of new mail cannot
+ * hold the poll back. The walks are at most MAX_WALKS.
  */
 async function newEnvelopes(poll: MailboxPoll, lastId: number): Promise<EmailEnvelope[]> {
   const found = new Map<number, EmailEnvelope>();
-  for (;;) {
+  let newest = Number.NEGATIVE_INFINITY;
+  for (let walk = 1; walk <= MAX_WALKS; walk += 1) {
     let fresh = false;
+    let shifted = false;
     for (const envelope of await walkAbove(poll, lastId)) {
       if (found.has(envelope.id)) continue;
       found.set(envelope.id, envelope);
       fresh = true;
+      if (walk === 1) newest = Math.max(newest, envelope.id);
+      else if (envelope.id < newest) shifted = true;
     }
-    if (!fresh) break;
+    const again = walk === 1 ? fresh : shifted;
+    if (!again) break;
   }
   return [...found.values()].sort((a, b) => a.id - b.id);
 }

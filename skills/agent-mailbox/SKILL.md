@@ -13,7 +13,7 @@ The agent reads its own mailbox through the `email` channel source of `omc-chann
 
 1. Create a separate account for the agent. Never use the owner's main account.
 2. Install `himalaya` 3.x (3.0.0 or later: `himalaya --version` must name 3.x) and write `~/.config/himalaya/config.toml` with one account marked `default = true`. Take the password from a command (`imap.sasl.plain.password.command`), never from the file. Details: `references/himalaya-commands.md`.
-3. Check the CLI: `himalaya envelope list --page-size 100 --has-attachment --json | jq '.envelopes | length'` must print a number. Print the count only: the listing holds the subjects and senders of the mail, which the agent reads only through the channel.
+3. Check the CLI: `himalaya envelope list --page-size 100 --has-attachment --json | jq -e '.envelopes | arrays | length'` must print a number and exit 0; jq exit 4 means himalaya printed no envelope list, so the check failed. Print the count only: the listing holds the subjects and senders of the mail, which the agent reads only through the channel.
 4. Find the authserv-id of the mail provider: the first word of the `Authentication-Results` header that the provider adds to incoming mail (for example `mx.example.com`).
 5. Export the switches, then launch:
 
@@ -40,4 +40,4 @@ omc channel launch --sources inbox,email
 
 ## Check
 
-Run `himalaya --version`: it must name 3.x. Run `himalaya envelope list --page-size 100 --has-attachment --json | jq '.envelopes | length'`: it must print the number of envelopes on the first page. Print nothing else from that listing, and open no message with `himalaya message read` to check the mailbox: mail is read only through the channel. Run `omc channel print-config --sources inbox,email` to see the MCP config that starts the source; it prints that config, not the mailbox state. Report the mailbox address from `OMC_EMAIL_ADDRESS`, the number of envelopes, and whether `OMC_EMAIL_AUTHSERV_ID` is set in the environment of the launch. Do not print passwords.
+Run `himalaya --version`: it must name 3.x. Run `himalaya envelope list --page-size 100 --has-attachment --json | jq -e '.envelopes | arrays | length'`: it must print the number of envelopes on the first page and exit 0. An error object from himalaya exits non-zero. Print nothing else from that listing, and open no message with `himalaya message read` to check the mailbox: mail is read only through the channel. Run `omc channel print-config --sources inbox,email` to see the MCP config that starts the source; it prints that config, not the mailbox state. Report the mailbox address from `OMC_EMAIL_ADDRESS`, the number of envelopes, and whether `OMC_EMAIL_AUTHSERV_ID` is set in the environment of the launch. Do not print passwords.

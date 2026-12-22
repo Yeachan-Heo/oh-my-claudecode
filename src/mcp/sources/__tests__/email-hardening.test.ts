@@ -226,6 +226,55 @@ describe('a listing with an entry it cannot list, and a mail deleted while the p
   });
 });
 
+/**
+ * A himalaya stand-in whose listing changes with each call: `ids(call)` gives the ids of the call's listing, newest first, and
+ * `call` counts the listings before it. Every message read returns a mail.
+ */
+function changingMailbox(ids: (call: number) => number[]): { run: HimalayaRunner; listings: () => number } {
+  let listings = 0;
+  const run = vi.fn(async (args: readonly string[]) => {
+    if (args[0] === 'envelope') {
+      const page = ids(listings);
+      listings += 1;
+      return JSON.stringify({
+        envelopes: page.map((id) => ({ id: String(id), from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false })),
+        nextPage: null,
+      });
+    }
+    return mail('');
+  });
+  return { run, listings: () => listings };
+}
+
+describe('a steady flow of mail does not hold the poll back', () => {
+  it('sends the mail that arrives during the walks in the same poll, because only a mail below the newest one repeats a walk', async () => {
+    setCursor(5);
+    // A new mail arrives after each listing.
+    let newest = 6;
+    const { run, listings } = changingMailbox(() => {
+      const page = Array.from({ length: newest - 5 }, (_, index) => newest - index);
+      newest += 1;
+      return page;
+    });
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), run, emitted);
+    expect(listings()).toBe(2);
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-6', 'email-7']);
+    expect(cursor()).toBe(7);
+  });
+
+  it('stops the repeats after three walks, however many mails a walk brings from below the newest one', async () => {
+    setCursor(5);
+    // Each walk brings one more mail below the newest of the first walk, as a deletion between two pages would.
+    const { run, listings } = changingMailbox((call) => Array.from({ length: call + 1 }, (_, index) => 10 - index));
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), run, emitted);
+    expect(listings()).toBe(3);
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-8', 'email-9', 'email-10']);
+    expect(cursor()).toBe(10);
+  });
+});
+
 describe('reply and switch', () => {
   it('refuses a reply body with an MML directive', () => {
     expect(() =>

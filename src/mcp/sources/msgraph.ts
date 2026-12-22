@@ -13,6 +13,7 @@ import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } 
 import {
   handleTranscriptNotification,
   interruptedJobs,
+  isTransient,
   parseTranscriptResource,
   TRANSCRIPT_RETRY_DELAYS_MS,
 } from '../../integrations/msgraph/transcript.js';
@@ -47,6 +48,8 @@ export interface MsgraphReceiverOptions {
 
 export interface MsgraphReceiver {
   readonly port: number;
+  /** Takes the id out of the remembered ones, so its next delivery is taken again. */
+  forget(id: string): void;
   close(): Promise<void>;
 }
 
@@ -164,6 +167,7 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
       const { port } = server.address() as AddressInfo;
       resolve({
         port,
+        forget: (id) => seen.forget(id),
         close: () =>
           new Promise<void>((done) => {
             server.close(() => done());
@@ -218,13 +222,15 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     };
     // Graph asks for a new expiry when a subscription needs reauthorization. The renewal runs after the lifecycle event is
     // taken and after Graph's 202, so the answer does not wait for it. A failed renewal is logged and reported to the session
-    // under its own event id: the subscription then ends at its expiry.
+    // under its own event id. A transient failure forgets the lifecycle id, so Graph's next reminder is taken and renews again;
+    // a refused renewal keeps the id, and the subscription ends at its expiry.
     const renewSubscription = async (subscriptionId: string, eventId: string): Promise<void> => {
       try {
         await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not renewed: ${reason}`);
+        if (isTransient(error)) receiver.forget(eventId);
         await ctx
           .emit({
             eventId: `${eventId}:renewal-failed`,
