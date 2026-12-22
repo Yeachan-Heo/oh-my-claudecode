@@ -269,6 +269,44 @@ describe('personal browser profile guard', () => {
     expect(refuse('work', home, 'linux')).not.toThrow();
   });
 
+  it('refuses a data dir that is a symlink into XDG_CONFIG_HOME/google-chrome', () => {
+    const home = homeWith(join('.omc', 'browser'));
+    const xdg = join(home, 'xdg');
+    mkdirSync(join(xdg, 'google-chrome'), { recursive: true });
+    symlinkSync(join(xdg, 'google-chrome'), join(home, '.omc', 'browser', 'work'));
+    expect(() => refusePersonalProfile({ mode: 'managed', name: 'work' }, { home, platform: 'linux', env: { XDG_CONFIG_HOME: xdg } }))
+      .toThrow(/refusing personal browser profile/);
+  });
+
+  it('accepts a data dir that only shares a name prefix with a personal profile', () => {
+    const home = homeWith(join('.config', 'google-chrome'), join('.config', 'google-chrome-old'), join('.omc', 'browser'));
+    symlinkSync(join(home, '.config', 'google-chrome-old'), join(home, '.omc', 'browser', 'work'));
+    expect(refuse('work', home)).not.toThrow();
+  });
+
+  it('follows a dangling relative link through a symlinked parent the way the kernel does', () => {
+    const home = homeWith(join('.config', 'google-chrome'), join('deep', 'a', 'b', 'c'), '.omc');
+    symlinkSync(join(home, 'deep', 'a', 'b', 'c'), join(home, '.omc', 'browser'));
+    // Relative to deep/a/b/c this link reaches ~/.config/google-chrome/Missing; read lexically from .omc/browser it would not.
+    symlinkSync('../../../../.config/google-chrome/Missing', join(home, 'deep', 'a', 'b', 'c', 'work'));
+    expect(refuse('work', home)).toThrow(/refusing personal browser profile/);
+  });
+
+  it('includes the XDG_CONFIG_HOME and CHROME_CONFIG_HOME roots, flatpak and snap installs, Beta, Canary and SxS', () => {
+    const home = join(tmpdir(), 'omc-guard-home');
+    const dirs = personalBrowserDirs({ home, env: { XDG_CONFIG_HOME: '/xdg', CHROME_CONFIG_HOME: '/cc' } });
+    expect(dirs).toEqual(expect.arrayContaining([
+      join('/xdg', 'google-chrome'),
+      join('/xdg', 'microsoft-edge-beta'),
+      '/cc',
+      join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
+      join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
+      join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware'),
+      join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary'),
+      win32.join(home, 'AppData', 'Local', 'Google', 'Chrome SxS', 'User Data'),
+    ]));
+  });
+
   it('lists the personal profile folders of Chrome, Chromium, Edge and Brave on each platform', () => {
     const home = join(tmpdir(), 'omc-guard-home');
     const dirs = personalBrowserDirs({ home, env: { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' } });
