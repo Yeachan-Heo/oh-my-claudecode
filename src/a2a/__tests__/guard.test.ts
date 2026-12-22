@@ -183,6 +183,12 @@ describe('secret scan: a bare PASS, PWD or key with a colon', () => {
     expect(scanSecrets('primary key: tenant_id_user_id')).toEqual([]);
   });
 
+  it('lets an underscored identifier through when at most one segment holds a digit, and flags one with a digit in every segment', () => {
+    expect(scanSecrets('key: user_id_v2')).toEqual([]);
+    expect(scanSecrets('key: a1_b2_c3_d4_e5_f6_g7_h8')).toContain('assigned-secret');
+    expect(scanSecrets('key: TENANT_ID')).toContain('assigned-secret');
+  });
+
   it('still flags an underscored identifier with an upper or mixed case letter segment, and a dashed one of four segments', () => {
     expect(scanSecrets('key: Abcd_Efgh')).toContain('assigned-secret');
     expect(scanSecrets('key: abcd-efgh-ijkl-mnop')).toContain('assigned-secret');

@@ -129,12 +129,14 @@ function isHarmlessBareValue(name: string, value: string): boolean {
 
 /**
  * An identifier of segments joined by `_` or `-`, each segment letters only or at most 3 characters. A dashed identifier has at most
- * IDENTIFIER_MAX_SEGMENTS segments. An underscored one has no limit, but its letter segments are lower case, so "order_line_item_id"
- * passes and "Abcd_Efgh" does not.
+ * IDENTIFIER_MAX_SEGMENTS segments. An underscored one has no limit on its segments, but its letter segments are lower case, so
+ * "order_line_item_id" passes and "Abcd_Efgh" does not, and at most one of its segments holds a digit, so "user_id_v2" passes and
+ * "a1_b2_c3_d4" does not.
  */
 function isIdentifier(value: string): boolean {
   const segments = value.split(/[_-]/);
   if (value.includes('-') && segments.length > IDENTIFIER_MAX_SEGMENTS) return false;
+  if (value.includes('_') && segments.filter((segment) => /[0-9]/.test(segment)).length > 1) return false;
   const letters = value.includes('_') ? /^[a-z]+$/ : /^[A-Za-z]+$/;
   return segments.every((segment) => letters.test(segment) || /^[A-Za-z0-9]{1,3}$/.test(segment));
 }
