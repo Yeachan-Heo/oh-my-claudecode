@@ -234,4 +234,24 @@ describe('omc memory export, lint and import', () => {
     expect(notes).toHaveLength(1);
     expect(notes[0].content).toContain('Edited by hand.');
   });
+
+  it('lints a bundle with the staging marker of an interrupted write as critical and refuses its import', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    writeFileSync(join(bundle, 'bundle.staging'), '');
+    expect(await memoryLintCommand(bundle, {})).toBe(2);
+    expect(logged.join('\n')).toContain('staging');
+    expect(await memoryImportCommand(bundle, { project: tempDir('omc-bundle-staging-') })).toBe(2);
+  });
+
+  it('lints two concepts of one kind and id as critical', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    // The same skill under the wiki folder: its file name matches its id, so only the kind and id pair repeats.
+    writeFileSync(join(bundle, 'wiki', 'review.md'), readFileSync(join(bundle, 'skills', 'review.md'), 'utf8'));
+    expect(await memoryLintCommand(bundle, {})).toBe(2);
+    expect(logged.join('\n')).toContain('duplicate_id');
+  });
 });
