@@ -670,6 +670,9 @@ export function afterSessionStart(data, { logDir, writers, omcRoot, journal = fa
         const restored = restoreJevCheckpoint(sessionId, env, omcRoot, writers);
         if (restored) out.context = restored;
       }
+    } else if (journal && claimed?.record.event === 'cut') {
+      // A /cut keeps the registry out of the context, so the session journal's block stays out too (the same rule).
+      out.registryDue = false;
     }
     if (appendRows(target, rows, env)) {
       for (const x of merged) { try { rmSync(join(spoolDir, x.name), { force: true }); } catch { /* moved twice at worst */ } }

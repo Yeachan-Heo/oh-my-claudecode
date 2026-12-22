@@ -1610,15 +1610,28 @@ function retiredAgentPreflightNotice(env = process.env) {
 }
 
 /**
- * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1). '' when the session has no rows;
- * any failure leaves session start unchanged.
+ * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1), of the agent this SessionStart is for
+ * (journalAgentOf). '' when the session has no rows; any failure leaves session start unchanged.
  */
-async function journalStateBlock(omcRoot, sessionId, agentId) {
+async function journalStateBlock(omcRoot, sessionId, data) {
   try {
-    const { journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
-    return journalBlock(omcRoot, sessionId, agentId);
+    const { journalAgentOf, journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    return journalBlock(omcRoot, sessionId, journalAgentOf(data));
   } catch {
     return '';
+  }
+}
+
+/**
+ * Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+ */
+async function pruneSessionJournalsAtStart(omcRoot) {
+  if (!existsSync(join(omcRoot, 'state', 'session-journal'))) return;
+  try {
+    const { pruneSessionJournals } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    pruneSessionJournals(omcRoot);
+  } catch {
+    // Retention is advisory: session start goes on.
   }
 }
 
@@ -1875,8 +1888,14 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The session journal of a session outside a repository lives under the state root its hooks resolved for that directory.
+      const looseOmcRoot = await resolveOmcStateRoot(rawDirectory);
+      await pruneSessionJournalsAtStart(looseOmcRoot);
+      const journalText = data.source === 'compact' && noWorkspaceSessionId && process.env.OMC_COMPACT_STATE === '1'
+        ? await journalStateBlock(looseOmcRoot, noWorkspaceSessionId, data)
+        : '';
       // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot, journalText !== '');
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
@@ -1886,6 +1905,7 @@ async function main() {
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
+        journalText && compaction.registryDue !== false ? cleanBlock(journalText) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
         beads,
@@ -1913,14 +1933,7 @@ async function main() {
       }
     }
     // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
-    if (existsSync(join(omcRoot, 'state', 'session-journal'))) {
-      try {
-        const { pruneSessionJournals } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
-        pruneSessionJournals(omcRoot);
-      } catch {
-        // Retention is advisory: session start goes on.
-      }
-    }
+    await pruneSessionJournalsAtStart(omcRoot);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
@@ -1971,7 +1984,7 @@ async function main() {
     // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block replaces the registry text.
     // The block goes in only where the registry rule would have put the work state in (compaction.registryDue).
     const journalText = data.source === 'compact' && sessionId && process.env.OMC_COMPACT_STATE === '1'
-      ? await journalStateBlock(omcRoot, sessionId, data.agent_id ?? null)
+      ? await journalStateBlock(omcRoot, sessionId, data)
       : '';
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot, journalText !== '');
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);

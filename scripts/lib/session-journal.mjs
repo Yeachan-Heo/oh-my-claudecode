@@ -3,19 +3,21 @@
  * Session journal (OMC_COMPACT_STATE=1). One JSONL file per session and agent under <state root>/state/session-journal/, with
  * the prompts the user typed and the events of the work-state registry (see deriveCompactionEvents in jev-compaction-state.mjs).
  * Rows are only appended: `seq` is the line number when the file is read and `turn` the count of prompt rows before a row, so
- * parallel hooks need no lock. The errors still open sit in a marker file next to the journal, so a tool call reads no row. After a compaction journalBlock builds the
+ * parallel hooks need no lock. Each open error has a marker file of its own next to the journal, named by its digest, so a tool call
+ * reads no row and parallel errors never overwrite one another. After a compaction journalBlock builds the
  * block SessionStart adds: a deterministic function of the rows, with no model and no clock. session_resume reads a row back.
  *
  * Text is masked with scripts/lib/jev-mask.mjs before it is written. Every function is fail-open: an error never changes what
  * a hook outputs. The journal works without the Jev compaction point.
  */
 
-import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
 import { deriveCompactionEvents, errorDigest } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { transcriptAgent } from './jev-task-list.mjs';
 
 export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
 // The block's budget in bytes, header included.
@@ -39,10 +41,13 @@ const DECAY_MILLI = Array.from({ length: 65 }, (_, age) => Math.round(250 + 750 
 const TAKEN_FACTOR = 0.7;
 
 // The text the user types is a prompt row; text that a host or a tool writes under the user's name is not. The list is the one of
-// hooks/jev-compaction.mjs (NOT_USER_PREFIXES): a copy, because the hook module is not loaded by the classic hooks.
+// hooks/jev-compaction.mjs (NOT_USER_PREFIXES) with the notices and messages that the hook takes by their envelope (isMetaText,
+// DELIVERY_OPENERS, DELIVERY_NOTES) and the local command output: a copy, because the hook module is not loaded by the classic hooks.
 export const NOT_USER_PREFIXES = [
   'Base directory for this skill:', 'Caveat:', '[Request interrupted', 'This session is being continued from a previous conversation',
   '<side-sessions-event>', '<ci-monitor-event>', '<scheduled-task', '<cross-session-message', 'Another Claude session sent a message:',
+  '<task-notification', '[SYSTEM NOTIFICATION', '<system-reminder>', '<teammate-message', '<agent-message', '[MESSAGE FROM NON-USER SOURCE',
+  '<local-command-stdout>', '<local-command-stderr>',
 ];
 
 /** Is the journal on for this environment? Only exactly `1` (surrounding spaces ignored) turns it on. */
@@ -68,12 +73,24 @@ function capBytes(text, max) {
   return text.slice(0, end);
 }
 
+// An agent's name in its file name: the `agent-` prefix of a transcript file is not part of the id (see journalAgentOf).
+const agentName = (agentId) => safeName(String(agentId).replace(/^agent-/, ''));
+
 /** The journal file of a session and agent (null: the main thread), under the state root of the project. */
 export function journalPath(stateRoot, sessionId, agentId = null) {
-  return join(stateRoot, 'state', 'session-journal', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.jsonl`);
+  return join(stateRoot, 'state', 'session-journal', `${safeName(sessionId)}--${agentId ? agentName(agentId) : 'main'}.jsonl`);
 }
 
-const markerOf = (path) => path.replace(/\.jsonl$/, '.open.json');
+/**
+ * The agent a SessionStart's journal belongs to, named as the registry names it: the agent of its transcript, else its agent_id.
+ * null for the main thread.
+ */
+export function journalAgentOf(data) {
+  return transcriptAgent(data?.transcript_path) ?? data?.agent_id ?? null;
+}
+
+// The marker of an open error: a file of its own next to the journal, named by the error's digest.
+const markerOf = (path, key) => path.replace(/\.jsonl$/, `.open-${key}.json`);
 
 function fileSize(path) {
   try { return statSync(path).size; } catch { return 0; }
@@ -85,14 +102,6 @@ function appendRows(path, rows) {
   mkdirSync(dirname(path), { recursive: true });
   appendRegularFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
   return true;
-}
-
-// The open errors of a journal, by tool and key, from its marker file (a list of [tool, key] pairs); none when it is missing.
-function readOpenMarker(path) {
-  try {
-    const pairs = JSON.parse(readRegularFile(markerOf(path)));
-    return new Map(pairs.map(([tool, key]) => [keyOf(tool, key), { tool, key }]));
-  } catch { return new Map(); }
 }
 
 // Rows of a journal text: each keeps its line number as `seq` and the count of prompt rows before it as `turn`. A line that is not
@@ -147,21 +156,14 @@ export function recordToolEvent(kind, data, stateRoot, { env = process.env, list
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const key = errorDigest(tool, input);
-    const open = readOpenMarker(path);
-    const events = deriveCompactionEvents(kind, data, env, listRecord, open.has(keyOf(tool, key)) ? { tool, key } : null)
+    const events = deriveCompactionEvents(kind, data, env, listRecord, existsSync(markerOf(path, key)) ? { tool, key } : null)
       .map((event) => (event.t === 'ok' ? { ...event, tool, key } : event));
-    if (events.length === 0 || !appendRows(path, events)) return;
-    let changed = false;
-    for (const event of events) {
-      if (event.t === 'error') {
-        open.set(keyOf(event.tool, event.key), { tool: event.tool, key: event.key });
-        changed = true;
-      } else if (event.t === 'ok') {
-        open.delete(keyOf(event.tool, event.key));
-        changed = true;
-      }
-    }
-    if (changed) atomicWriteFileSync(markerOf(path), JSON.stringify([...open.values()].map(({ tool: t, key: k }) => [t, k])));
+    if (events.length === 0) return;
+    // An error's marker is written after its row and a success's marker is removed before its row. Once every hook has finished, an error
+    // that the rows leave open still has its marker, so a later success of its key closes it.
+    for (const event of events) if (event.t === 'ok') rmSync(markerOf(path, event.key), { force: true });
+    if (!appendRows(path, events)) return;
+    for (const event of events) if (event.t === 'error') atomicWriteFileSync(markerOf(path, event.key), JSON.stringify({ tool, key: event.key }));
   } catch { /* the journal never breaks a hook */ }
 }
 
@@ -216,7 +218,9 @@ function fold(rows) {
       }
     }
   }
-  return { requests, errorCounts, files, git, tasks: tasks.filter((task) => task.status !== 'completed'), errors: openErrors(rows) };
+  // A completed or deleted task is no open task.
+  const open = tasks.filter((task) => task.status !== 'completed' && task.status !== 'deleted');
+  return { requests, errorCounts, files, git, tasks: open, errors: openErrors(rows) };
 }
 
 // 1 + floor(log2(repetitions)): a row that repeats counts more, but not in proportion.

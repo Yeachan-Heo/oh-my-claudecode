@@ -7,15 +7,15 @@
 
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { deriveCompactionEvents, recordCompactionState } from '../../scripts/lib/jev-compaction-state.mjs';
+import { deriveCompactionEvents, foldRegistry, recordCompactionState, renderRegistry } from '../../scripts/lib/jev-compaction-state.mjs';
 import {
-  journalBlock, JOURNAL_HEADER, journalPath, NOT_USER_PREFIXES, readJournal, recordPrompt, recordToolEvent, sessionResume,
+  journalAgentOf, journalBlock, JOURNAL_HEADER, journalPath, NOT_USER_PREFIXES, readJournal, recordPrompt, recordToolEvent, sessionResume,
 } from '../../scripts/lib/session-journal.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 import { sessionResumeTool } from '../tools/session-history-tools.js';
@@ -40,7 +40,7 @@ let root;
 let stateRoot;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-session-journal-'));
+  root = mkdtempSync(join(homedir(), 'omc-session-journal-'));
   stateRoot = join(root, '.omc');
 });
 
@@ -127,6 +127,23 @@ describe('session journal: writing', () => {
     expect(rows.map((row) => row.seq)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
   });
 
+  it('keeps the errors of parallel hooks: a success closes its own error and no other', async () => {
+    const hook = (code, item) => execFileAsync(process.execPath, ['--input-type=module', '-e', code], {
+      env: { ...process.env, JOURNAL_MODULE, STATE_ROOT: stateRoot, ITEM: String(item) },
+    });
+    const FAIL = 'const m = await import(process.env.JOURNAL_MODULE); m.recordToolEvent("failure", { session_id: "pe", tool_name: "Bash", '
+      + 'tool_input: { command: "make part" + process.env.ITEM }, error: "part " + process.env.ITEM + " failed" }, process.env.STATE_ROOT, { env: { OMC_COMPACT_STATE: "1" } });';
+    const PASS = 'const m = await import(process.env.JOURNAL_MODULE); m.recordToolEvent("post", { session_id: "pe", tool_name: "Bash", '
+      + 'tool_input: { command: "make part" + process.env.ITEM } }, process.env.STATE_ROOT, { env: { OMC_COMPACT_STATE: "1" } });';
+    await Promise.all(Array.from({ length: 8 }, (_, item) => hook(FAIL, item)));
+    expect(readJournal(stateRoot, 'pe').filter((row) => row.t === 'error')).toHaveLength(8);
+    expect(journalBlock(stateRoot, 'pe')).toContain('part 7 failed');
+    await Promise.all(Array.from({ length: 4 }, (_, item) => hook(PASS, item)));
+    const block = journalBlock(stateRoot, 'pe');
+    for (let item = 0; item < 4; item += 1) expect(block).not.toContain(`part ${item} failed`);
+    for (let item = 4; item < 8; item += 1) expect(block).toContain(`part ${item} failed`);
+  });
+
   it('derives the registry events with the function the registry uses', () => {
     expect(deriveCompactionEvents('post', { tool_name: 'Write', tool_input: { file_path: '/p/a.ts' } }, {})).toEqual([{ t: 'file', v: '/p/a.ts' }]);
   });
@@ -154,6 +171,15 @@ describe('session journal: the block after a compaction', () => {
     expect(journalBlock(stateRoot, 's1')).not.toContain('2 tests failed');
   });
 
+  it('leaves a deleted task out of the open tasks', () => {
+    recordToolEvent('post', { session_id: 's1', tool_name: 'TaskCreate', tool_input: { subject: 'Gone task' }, tool_response: { task: { id: '7' } } }, stateRoot, { env: ON });
+    recordToolEvent('post', { session_id: 's1', tool_name: 'TaskCreate', tool_input: { subject: 'Kept task' }, tool_response: { task: { id: '8' } } }, stateRoot, { env: ON });
+    recordToolEvent('post', { session_id: 's1', tool_name: 'TaskUpdate', tool_input: { taskId: '7', status: 'deleted' } }, stateRoot, { env: ON });
+    const block = journalBlock(stateRoot, 's1');
+    expect(block).toContain('Kept task');
+    expect(block).not.toContain('Gone task');
+  });
+
   it('renders the same journal to the same bytes every time', () => {
     scenario();
     const first = journalBlock(stateRoot, 's1');
@@ -166,6 +192,15 @@ describe('session journal: the block after a compaction', () => {
     expect(journalBlock(stateRoot, 's1', 'a1')).toContain('session_resume(session_id:"s1", agent_id:"a1", seq:1)');
     expect(sessionResume(stateRoot, 's1', 1, 'a1')).toContain('keep the old tests green');
     expect(journalBlock(stateRoot, 's1')).toBe('');
+  });
+
+  it('reads a subagent journal with or without the agent- prefix, and names the agent of a transcript as the registry does', () => {
+    recordPrompt(stateRoot, 's1', 'agent-a1', PROMPT_B, ON);
+    expect(readJournal(stateRoot, 's1', 'a1')).toHaveLength(1);
+    expect(readJournal(stateRoot, 's1', 'agent-a1')).toHaveLength(1);
+    expect(journalAgentOf({ transcript_path: '/p/s1/subagents/agent-a1.jsonl', agent_id: 'other' })).toBe('a1');
+    expect(journalAgentOf({ agent_id: 'a2' })).toBe('a2');
+    expect(journalAgentOf({})).toBeNull();
   });
 
   it('keeps the head of a newest request longer than 640 bytes and points to the whole row', () => {
@@ -262,15 +297,33 @@ describe('session journal: the hooks', () => {
     execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
   });
 
-  // The additionalContext of a SessionStart run, '' when the hook adds nothing.
-  function sessionStart(source, extra = {}) {
+  // The additionalContext of a SessionStart run, '' when the hook adds nothing. `payload` adds to the hook input (cwd, transcript_path).
+  function sessionStart(source, extra = {}, payload = {}) {
     const stdout = execFileSync(process.execPath, [SESSION_START], {
-      input: JSON.stringify({ session_id: 's1', source, cwd: project }),
+      input: JSON.stringify({ session_id: 's1', source, cwd: project, ...payload }),
       encoding: 'utf-8',
       env: { ...BASE_ENV(), ...extra },
       timeout: 20000,
     });
     return stdout.trim() === '' ? '' : (JSON.parse(stdout)?.hookSpecificOutput?.additionalContext ?? '');
+  }
+
+  // The prompt hook (keyword-detector.mjs) with a UserPromptSubmit input in the project; `payload` adds session_id, agent_id, cwd.
+  function promptHook(prompt, payload = {}) {
+    execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+      input: JSON.stringify({ prompt, session_id: 'k1', cwd: project, ...payload }),
+      encoding: 'utf-8',
+      env: { ...BASE_ENV(), ...ON },
+      timeout: 20000,
+    });
+  }
+
+  // A compaction record the Jev module leaves for SessionStart: one file per event in <Jev log dir>/compaction-spool.
+  function spoolRecord(jevDir, sid, fields) {
+    mkdirSync(join(jevDir, 'compaction-spool'), { recursive: true });
+    const record = { ts: new Date().toISOString(), point: 'compaction', session_id: sid, agent_id: null, ...fields };
+    // The hook's file name: <session>--<Date.now()>-<base36>.json (hooks/jev-compaction.mjs); readSpool takes only that shape.
+    writeFileSync(join(jevDir, 'compaction-spool', `${sid}--${Date.now()}-k3m9x2q.json`), JSON.stringify(record));
   }
 
   it('adds the block once after a compaction with the switch on', () => {
@@ -285,27 +338,93 @@ describe('session journal: the hooks', () => {
     expect(sessionStart('compact', {})).not.toContain(JOURNAL_HEADER);
   });
 
-  it('adds one work-state block when the Jev registry is on too', () => {
-    const jev = { OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
+  it('adds one work-state block when the Jev registry is on too, and the registry text only when the journal is off', () => {
+    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
     scenario('s1', join(project, '.omc'));
     recordCompactionState('post', { session_id: 's1', tool_name: 'Write', tool_input: { file_path: '/p/a.ts' } }, jev);
+    expect(renderRegistry('s1', null, jev)).toContain('a.ts');
     const context = sessionStart('compact', { ...ON, ...jev });
     expect(context.split('work state from before the compaction')).toHaveLength(2);
     expect(context).toContain(JOURNAL_HEADER);
+    expect(context).not.toContain('that the summary may have left out');
+    expect(sessionStart('compact', jev)).toContain('that the summary may have left out');
   });
 
-  it('the prompt hook writes the prompt, and no row for a scheduled task', () => {
-    const runHook = (prompt) => execFileSync(process.execPath, [KEYWORD_DETECTOR], {
-      input: JSON.stringify({ prompt, session_id: 'k1', cwd: project }),
-      encoding: 'utf-8',
-      env: { ...BASE_ENV(), ...ON },
-      timeout: 20000,
-    });
-    runHook(PROMPT_B);
-    runHook('<scheduled-task name="nightly">run the check</scheduled-task>');
+  it('adds no block after a /cut: the registry rule keeps the work state out', () => {
+    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    scenario('s1', join(project, '.omc'));
+    spoolRecord(join(root, 'jev'), 's1', { event: 'cut', result: 'cut' });
+    expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
+  });
+
+  it('names the subagent of a SessionStart by its transcript: its own block, not the main thread\'s', () => {
+    promptHook(PROMPT_B, { session_id: 's1' });
+    promptHook('The subagent is checking the parser module.', { session_id: 's1', agent_id: 'a1' });
+    const context = sessionStart('compact', ON, { transcript_path: join(project, 'sessions', 's1', 'subagents', 'agent-a1.jsonl') });
+    expect(context.split(JOURNAL_HEADER)).toHaveLength(2);
+    expect(context).toContain('The subagent is checking the parser module.');
+    expect(context).not.toContain(PROMPT_B);
+  });
+
+  it('the prompt hook writes the prompt, and no row for a scheduled task or a notice', () => {
+    promptHook(PROMPT_B);
+    for (const notice of [
+      '<scheduled-task name="nightly">run the check</scheduled-task>',
+      '<task-notification>\n<task-id>b1</task-id>\n<result>done</result>\n</task-notification>',
+      '[SYSTEM NOTIFICATION - NOT USER INPUT]\nA background agent finished.',
+      '<system-reminder>\nThe file was read.\n</system-reminder>',
+      '<teammate-message teammate_id="w1">done</teammate-message>',
+    ]) promptHook(notice);
     const prompts = readJournal(join(project, '.omc'), 'k1').filter((row) => row.t === 'prompt');
     expect(prompts.map((row) => row.text)).toEqual([PROMPT_B]);
     expect(journalPath(join(project, '.omc'), 'k1')).toContain('session-journal');
+  });
+
+  it('session_resume reads back what the hooks wrote: the block, and a row of the main thread or of a subagent', async () => {
+    promptHook(PROMPT_B);
+    promptHook('The subagent reads the journal.', { agent_id: 'a1' });
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(project);
+    try {
+      const block = await sessionResumeTool.handler({ session_id: 'k1' });
+      expect(block.isError).toBeUndefined();
+      expect(block.content[0].text.startsWith(JOURNAL_HEADER)).toBe(true);
+      expect(block.content[0].text).toContain(PROMPT_B);
+      const row = await sessionResumeTool.handler({ session_id: 'k1', seq: 1 });
+      expect(row.isError).toBeUndefined();
+      expect(row.content[0].text).toContain(PROMPT_B);
+      const sub = await sessionResumeTool.handler({ session_id: 'k1', agent_id: 'a1', seq: 1 });
+      expect(sub.isError).toBeUndefined();
+      expect(sub.content[0].text).toContain('The subagent reads the journal.');
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('outside a repository the block comes back after a compaction, and SessionStart prunes its journals', () => {
+    const loose = join(root, 'loose');
+    mkdirSync(loose, { recursive: true });
+    const looseRoot = join(home, '.omc');
+    promptHook(PROMPT_B, { session_id: 'l1', cwd: loose });
+    expect(readJournal(looseRoot, 'l1')).toHaveLength(1);
+    expect(sessionStart('compact', ON, { session_id: 'l1', cwd: loose })).toContain(PROMPT_B);
+    promptHook('An old session, idle for a month.', { session_id: 'old', cwd: loose });
+    const dir = join(looseRoot, 'state', 'session-journal');
+    const past = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+    for (const name of readdirSync(dir)) if (name.startsWith('old--')) utimesSync(join(dir, name), past, past);
+    sessionStart('startup', ON, { cwd: loose });
+    expect(readdirSync(dir).filter((name) => name.startsWith('old--'))).toEqual([]);
+    expect(readJournal(looseRoot, 'l1')).toHaveLength(1);
+  });
+
+  it('SessionStart removes the journal of a session idle for 30 days and keeps the others', () => {
+    scenario('old', join(project, '.omc'));
+    scenario('new', join(project, '.omc'));
+    const dir = join(project, '.omc', 'state', 'session-journal');
+    const past = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+    for (const name of readdirSync(dir)) if (name.startsWith('old--')) utimesSync(join(dir, name), past, past);
+    sessionStart('startup', ON);
+    expect(readdirSync(dir).filter((name) => name.startsWith('old--'))).toEqual([]);
+    expect(readJournal(join(project, '.omc'), 'new')).toHaveLength(7);
   });
 
   // Runs one tool hook with a PostToolUse or PostToolUseFailure input in the project; returns the journal rows (stdout is not read).
@@ -340,19 +459,18 @@ describe('session journal: the hooks', () => {
   });
 
   it('the tool hooks write one row each with the Jev registry and the journal both on', () => {
-    const both = { ...ON, OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    const both = { ...ON, TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
     toolHook('post-tool-verifier.mjs', EDIT, both);
     expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, both).map((row) => row.t)).toEqual(['file', 'error']);
+    const registry = foldRegistry('h1', null, both);
+    expect(registry.files).toEqual(['foo.ts']);
+    expect(registry.error.text).toContain('2 tests failed');
   });
 
   it('adds no block after a compaction when the registry rule does not want the work state', () => {
     const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
     scenario('s1', join(project, '.omc'));
-    mkdirSync(join(root, 'jev', 'compaction-spool'), { recursive: true });
-    // The hook's file name: <session>--<Date.now()>-<base36>.json (hooks/jev-compaction.mjs); readSpool takes only that shape.
-    writeFileSync(join(root, 'jev', 'compaction-spool', `s1--${Date.now()}-k3m9x2q.json`), JSON.stringify({
-      event: 'compact', ts: new Date().toISOString(), result: 'jev', agent_id: null, cascade_dropped: 0,
-    }));
+    spoolRecord(join(root, 'jev'), 's1', { event: 'compact', result: 'jev', cascade_dropped: 0 });
     expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
   });
 
