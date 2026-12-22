@@ -120,7 +120,7 @@ const SECRET_PAIR_VALUE_TEXT = String.raw`"([A-Za-z_]{0,40}(?:value|val))"(\s*:\
 const SECRET_PAIR_TEXT = new RegExp(SECRET_PAIR_NAME_TEXT + SECRET_PAIR_GAP + SECRET_PAIR_VALUE_TEXT, 'gi')
 const SECRET_PAIR_TEXT_BACK = new RegExp(SECRET_PAIR_VALUE_TEXT + SECRET_PAIR_GAP_BACK + SECRET_PAIR_NAME_TEXT, 'gi')
 const secretPairGap = (gap) => [...gap.matchAll(new RegExp(SECRET_PAIR_NAME_TEXT, 'gi'))].some((m) => secretPairName(m[3]))
-const SECRET_PEM = /(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
+const SECRET_PEM = /(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
 const SECRET_TEXT_RULES = [
   [SECRET_PEM, '$1***$2'],
   [/(^|[^A-Za-z0-9+/=])(?=[A-Za-z0-9+/]{0,200}[A-Z])(?=[A-Za-z0-9+/]{0,200}[a-z])(?=[A-Za-z0-9+/]{0,200}\d)(?=[A-Za-z0-9+/]{0,200}[+/])[A-Za-z0-9+/]{40,}={0,2}/g, '$1***'],
@@ -285,7 +285,7 @@ function maskSplitValues(text, name = SPLIT_NAME) {
 
 function maskSecrets(text) {
   const plain = maskSplitValues(String(text ?? ''))
-    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
+    .replace(/(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
   return maskUrlPasswords(plain)
     .replace(/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi, '$1***')
     .replace(/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi, '$1***')
