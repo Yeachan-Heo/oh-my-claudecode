@@ -27,7 +27,7 @@ Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `
 
 **0. Profile.** Pick the profile. Its criteria and weights are fixed in `references/rubrics.json`, and the script scores exactly those criteria under their shipped names. The script cannot take a new, renamed, removed or reordered criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each score level from 0 to 4. The critic uses the anchors; the script does not read them. Do not change `anchors.md` after seeing a score.
 
-**1. Guards before the baseline.** Choose the checks that can really run: the repository's tests, link checks, rendering at desktop and narrow width, or a user-supplied acceptance command. For `code-change`, run them in a separate git worktree, never in the user's checkout. Record each check in `guards.md` with what was actually run and its result: `pass`, `fail` or `unverified`. A check not run, a missing tool or an unavailable source is `unverified`, never `pass`. Label human or model judgments as such.
+**1. Guards before the baseline.** Choose the checks that can really run (`references/guards.md`). For `code-change`, run them in a separate git worktree built from the state on disk, never in the user's checkout (`references/guards.md`). Record each check in `guards.md` with what was actually run and its result: `pass`, `fail` or `unverified`.
 
 **2. Baseline score.** Spawn a fresh `oh-my-claudecode:critic` through Task. It gets no history from earlier rounds. Give it the artifact, the paths to `anchors.md` and `guards.md`, and the criterion names in order, read from `references/rubrics.json` for the chosen profile. It scores each criterion from 0 to 4 with evidence against the anchors, and writes `null` for a criterion it cannot check. Build `--scores` in that same order, then run the script. Its first call writes `rubric.json` and `rubric.lock`, a snapshot of the shipped profile; a later call with a different profile exits 4:
 
@@ -37,16 +37,16 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/rubric-score.mjs" --run-dir <run-dir> --prof
 
 Exit 0 means scored. Exit 1 is an unexpected failure. Exit 2 is invalid input: unknown profile, `--scores` is not a JSON array, a score is not null or a number from 0 to 4, or the array does not have exactly one entry per criterion. Exit 2 writes no baseline; fix `--scores` and rerun. Exit 4 (`rubric changed after baseline`) means the profile or its criteria differ from the frozen run. Stop and report it. Do not edit the rubric to make the run pass.
 
-**3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. Round 1 copies the original; round N copies round-(N-1). For `code-change`, each copy is a separate git worktree. It fixes any `fail` guard first, then changes only what the lowest-scored non-null criterion needs, starting with any criterion below 3. A null criterion is never edited: it is unverified, and no copy can fix it. The best copy is the highest aggregate without a `fail` guard.
+**3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. Round 1 copies the original; round N copies round-(N-1). For `code-change`, each copy is a separate git worktree. It fixes fixable `fail` guards first (`references/guards.md`), then changes only what the lowest-scored non-null criterion needs, starting with any criterion below 3. A null criterion is never edited: it is unverified, and no copy can fix it. The copy is the only thing it edits. The best copy is the highest aggregate without a `fail` guard.
 
-**4. Re-score.** Run the step 1 guards on the copy and append the results to `guards.md` under `## round-N`. Spawn a fresh critic again with the same profile, the same `anchors.md` path, the updated `guards.md` path and the criterion names in order, score the copy, and run the script with the same `--run-dir`. A copy with a `fail` or `unverified` guard never gets `pass`. Then go back to step 3 unless a stop rule fires.
+**4. Re-score.** Run the step 1 guards on the copy and append the results to `guards.md` under `## round-N`. Spawn a fresh critic again with the same profile, the same `anchors.md` path, the updated `guards.md` path and the criterion names in order, score the copy, and run the script with the same `--run-dir`. A copy with a `fail` or `unverified` guard never gets `pass`; its verdict follows its guards. Then go back to step 3 unless a stop rule fires.
 
 ## Stop rules
 
 The first rule that matches ends the loop:
 
 1. verdict `pass` and every guard `pass`;
-2. verdict `unverified` or a guard `unverified`, no scored criterion is below 3 and no guard `fail`: the open items are null criteria or unverified checks, which no copy can fix; stop and report them;
+2. verdict `unverified` or a guard `unverified`, no scored criterion is below 3 and every scored criterion is 4, so none can rise, and no fixable guard `fail`: the open items are null criteria, unverified checks and baseline failures, which no copy can fix; stop and report them;
 3. `--max-rounds` reached (default 5);
 4. the aggregate did not rise in two consecutive rounds.
 
@@ -61,4 +61,4 @@ Write `report.md` and summarise it in the reply:
 - every `unverified` criterion and every `unverified` or `fail` guard by name, with what would be needed to check it;
 - the stop rule that ended the loop.
 
-Applying the best copy over the original is the user's decision.
+Applying the best copy over the original is the user's decision. Do not apply it here.

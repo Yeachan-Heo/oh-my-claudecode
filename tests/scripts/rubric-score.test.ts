@@ -297,3 +297,63 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
     expect(step3).toMatch(/highest aggregate without a `fail` guard/);
   });
 });
+
+describe('skills/refine guards, stop rules and LICENSE', () => {
+  const skillDir = join(REPO, 'skills', 'refine');
+  const refineSkill = readFileSync(join(skillDir, 'SKILL.md'), 'utf8');
+  const refineGuards = readFileSync(join(skillDir, 'references', 'guards.md'), 'utf8');
+  const step1 = refineSkill.slice(refineSkill.indexOf('**1.'), refineSkill.indexOf('**2.'));
+  const step3 = refineSkill.slice(refineSkill.indexOf('**3.'), refineSkill.indexOf('**4.'));
+  const step4 = refineSkill.slice(refineSkill.indexOf('**4.'), refineSkill.indexOf('## Stop rules'));
+  const report = refineSkill.slice(refineSkill.indexOf('## Report'));
+  const stopRule2 = refineSkill.split('\n').find((line) => line.startsWith('2. verdict `unverified`')) ?? '';
+
+  it('rule 1: the code-change worktree carries the disk state and never touches the checkout', () => {
+    expect(step1).toMatch(/built from the state on disk/);
+    expect(refineGuards).toMatch(/uncommitted changes and untracked files are part of the artifact/);
+    expect(refineGuards).toMatch(/`git diff --binary HEAD`/);
+    expect(refineGuards).toMatch(/`git ls-files --others --exclude-standard`/);
+    expect(refineGuards).toMatch(/Do not run `git stash` or `git commit`/);
+  });
+
+  it('rule 1: a state that cannot be reproduced makes the dependent checks unverified', () => {
+    expect(refineGuards).toMatch(/cannot be reproduced exactly[^\n]*every check that depends on it is `unverified`/);
+  });
+
+  it('rule 2: restores the copy-only sentence in step 3 and the do-not-apply sentence in Report', () => {
+    expect(step3).toMatch(/The copy is the only thing it edits\./);
+    expect(report).toMatch(/Do not apply it here\./);
+  });
+
+  it('rule 3: stop rule 2 fires only when every scored criterion is 4 and no fixable guard fails', () => {
+    expect(stopRule2).toMatch(/every scored criterion is 4/);
+    expect(stopRule2).toMatch(/no fixable guard `fail`/);
+    expect(stopRule2).toMatch(/stop and report them/);
+  });
+
+  it('rule 4: only fixable fail guards are fixed, a baseline fail is reported, and tests and acceptance commands stay unchanged', () => {
+    expect(refineGuards).toMatch(/The executor fixes only fixable `fail` guards\./);
+    expect(refineGuards).toMatch(/A `fail` already present on the baseline is a found state/);
+    expect(refineGuards).toMatch(/does not keep the loop running/);
+    expect(refineGuards).toMatch(/Never change a test or an acceptance command to make a check pass\./);
+    expect(step3).toMatch(/fixable `fail` guards first/);
+  });
+
+  it('rule 4: a copy of a document with relative links is checked where it has the original path layout', () => {
+    expect(refineGuards).toMatch(/relative links is checked where the copy has the same path layout as the original/);
+  });
+
+  it('rule 5: the copy verdict follows its guards whatever the script printed', () => {
+    expect(refineGuards).toMatch(/set by its guards, whatever the script printed/);
+    expect(refineGuards).toMatch(/`fail` when any guard is `fail`;/);
+    expect(refineGuards).toMatch(/`unverified` when no guard is `fail` and any guard is `unverified`;/);
+    expect(step4).toMatch(/its verdict follows its guards/);
+  });
+
+  it('ships the MIT text with the octopus copyright line next to rubrics.json', () => {
+    const license = readFileSync(join(skillDir, 'references', 'LICENSE-claude-octopus.txt'), 'utf8');
+    expect(license).toMatch(/^MIT License\n\nCopyright \(c\) 2026 nyldn\n/);
+    expect(license).toMatch(/Permission is hereby granted, free of charge/);
+    expect(license).toMatch(/THE SOFTWARE IS PROVIDED "AS IS"/);
+  });
+});
