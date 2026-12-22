@@ -315,6 +315,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'completion-claim.mjs',
   'config-dir.mjs',
   'kernel-path.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
