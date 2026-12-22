@@ -55,7 +55,8 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   }
   const url = sttUrl(env);
   if (url) {
-    return { text: dropSilence(await postAudio(url, audioPath, env, options.lang ?? "en", timeoutMs)) };
+    const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
+    return { text: dropSilence(await postAudio(url, audioPath, env, lang, timeoutMs)) };
   }
   throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL");
 }

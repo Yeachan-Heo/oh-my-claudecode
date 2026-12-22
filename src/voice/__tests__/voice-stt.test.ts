@@ -10,7 +10,7 @@ describe("transcribe", () => {
   let dir: string;
   let audio: string;
   let server: Server | undefined;
-  const names = ["OMC_VOICE_STT_CMD", "OMC_VOICE_STT_URL", "OMC_VOICE_STT_KEY"] as const;
+  const names = ["OMC_VOICE_STT_CMD", "OMC_VOICE_STT_URL", "OMC_VOICE_STT_KEY", "OMC_VOICE_LANG"] as const;
   const saved: Record<string, string | undefined> = {};
 
   beforeEach(() => {
@@ -101,6 +101,32 @@ describe("transcribe", () => {
     const error = await failure;
     expect(error?.message).toMatch(/HTTP 401/);
     expect(error?.message).not.toContain("test-key-value");
+  });
+
+  /** Starts an endpoint that hands each request body to `onBody` and answers with a transcript; returns its URL. */
+  async function listen(onBody: (body: string) => void): Promise<string> {
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        onBody(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ text: "ok" }));
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/audio/transcriptions`;
+  }
+
+  it("sends OMC_VOICE_LANG as the language, en when it is unset, and an explicit lang over both", async () => {
+    const sent: Array<string | undefined> = [];
+    const url = await listen((body) => sent.push(/name="language"\r\n\r\n([^\r\n]*)/.exec(body)?.[1]));
+
+    await transcribe(audio, { env: { ...process.env, OMC_VOICE_STT_URL: url, OMC_VOICE_LANG: "pl" } });
+    await transcribe(audio, { env: { ...process.env, OMC_VOICE_STT_URL: url } });
+    await transcribe(audio, { env: { ...process.env, OMC_VOICE_STT_URL: url, OMC_VOICE_LANG: "pl" }, lang: "de" });
+
+    expect(sent).toEqual(["pl", "en", "de"]);
   });
 
   it("refuses to run without a recognizer", async () => {
