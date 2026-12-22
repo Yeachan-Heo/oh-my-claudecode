@@ -1,17 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { buildClaudeGoalInstruction, createUltragoalPlan, startNextUltragoal } from '../artifacts.js';
+import { join, resolve } from 'node:path';
+import {
+  buildClaudeGoalInstruction,
+  createUltragoalPlan,
+  planPathFromCwd,
+  startNextUltragoal,
+  ultragoalGoalsPath,
+  ultragoalLedgerPath,
+} from '../artifacts.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 
 describe('ultragoal plan paths shown from a git subdirectory', () => {
   let repo: string;
   let subdir: string;
+  let stateDir: string | undefined;
 
   beforeEach(async () => {
-    repo = await mkdtemp(join(tmpdir(), 'omc-ultragoal-subdir-'));
+    repo = await realpath(await mkdtemp(join(tmpdir(), 'omc-ultragoal-subdir-')));
     subdir = join(repo, 'src', 'feature');
     await mkdir(subdir, { recursive: true });
     execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'ignore' });
@@ -19,8 +28,11 @@ describe('ultragoal plan paths shown from a git subdirectory', () => {
   });
 
   afterEach(async () => {
+    delete process.env.OMC_STATE_DIR;
     clearWorktreeCache();
     await rm(repo, { recursive: true, force: true });
+    if (stateDir) await rm(stateDir, { recursive: true, force: true });
+    stateDir = undefined;
   });
 
   it('names the plan file relative to cwd, unchanged at the git root', async () => {
@@ -31,5 +43,28 @@ describe('ultragoal plan paths shown from a git subdirectory', () => {
     expect(buildClaudeGoalInstruction(goal, started.plan, repo)).toContain('Plan: .omc/ultragoal/goals.json');
     expect(buildClaudeGoalInstruction(goal, started.plan, subdir)).toContain('Plan: ../../.omc/ultragoal/goals.json');
     expect(buildClaudeGoalInstruction(goal, started.plan, subdir)).toContain('Ledger: ../../.omc/ultragoal/ledger.jsonl');
+  });
+
+  it('names the brief, goals and ledger of a multi-plan relative to cwd', async () => {
+    await createUltragoalPlan(repo, { brief: '- Build the CLI\n- Add tests', planId: 'feature-a' });
+
+    expect(planPathFromCwd(repo, 'feature-a', 'brief')).toBe('.omc/ultragoal/plans/feature-a/brief.md');
+    expect(planPathFromCwd(subdir, 'feature-a', 'brief')).toBe('../../.omc/ultragoal/plans/feature-a/brief.md');
+    expect(planPathFromCwd(subdir, 'feature-a', 'goals')).toBe('../../.omc/ultragoal/plans/feature-a/goals.json');
+    expect(planPathFromCwd(subdir, 'feature-a', 'ledger')).toBe('../../.omc/ultragoal/plans/feature-a/ledger.jsonl');
+  });
+
+  it('points at the real plan files when the state lives under OMC_STATE_DIR', async () => {
+    stateDir = await realpath(await mkdtemp(join(tmpdir(), 'omc-ultragoal-state-dir-')));
+    process.env.OMC_STATE_DIR = stateDir;
+    clearWorktreeCache();
+    await createUltragoalPlan(repo, { brief: '- Build the CLI\n- Add tests' });
+
+    const goals = resolve(subdir, planPathFromCwd(subdir, undefined, 'goals'));
+    const ledger = resolve(subdir, planPathFromCwd(subdir, undefined, 'ledger'));
+    expect(goals).toBe(ultragoalGoalsPath(repo));
+    expect(ledger).toBe(ultragoalLedgerPath(repo));
+    expect(existsSync(goals)).toBe(true);
+    expect(existsSync(ledger)).toBe(true);
   });
 });

@@ -4,12 +4,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getCheckpointPath, processPreCompact, type PreCompactInput } from '../pre-compact/index.js';
 import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../pre-compact/restore.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
+import { createUltragoalPlan, startNextUltragoal, ultragoalGoalsPath } from '../../ultragoal/artifacts.js';
 
 // The checkpoint file is written by the PreCompact hook (processPreCompact). createCompactCheckpoint only builds the object.
 function writeCheckpointViaHook(cwd: string, sessionId: string): Promise<unknown> {
@@ -22,6 +23,21 @@ function writeCheckpointViaHook(cwd: string, sessionId: string): Promise<unknown
     trigger: 'auto',
   };
   return processPreCompact(input);
+}
+
+// An ultragoal plan with an active story, and an active ultragoal session at repo: the checkpoint records the plan artifact.
+async function startUltragoalAt(repo: string, sessionId: string): Promise<void> {
+  await createUltragoalPlan(repo, { brief: '- Build the CLI\n- Add tests' });
+  await startNextUltragoal(repo);
+  const dir = join(repo, '.omc', 'state', 'sessions', sessionId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ultragoal-state.json'), JSON.stringify({ active: true, current_phase: 'executing', session_id: sessionId }));
+}
+
+async function checkpointArtifact(restoreFrom: string, sessionId: string): Promise<unknown> {
+  const candidate = await findLatestCheckpointForRestore(restoreFrom, sessionId);
+  if (!candidate.ok) throw new Error('no checkpoint found for restore');
+  return JSON.parse(readFileSync(candidate.path, 'utf-8')).active_modes.ultragoal.artifact;
 }
 
 describe('PreCompact state anchor for git subdirectories', () => {
@@ -37,6 +53,7 @@ describe('PreCompact state anchor for git subdirectories', () => {
   });
 
   afterEach(() => {
+    delete process.env.OMC_PRECOMPACT_MODES;
     clearWorktreeCache();
     rmSync(repo, { recursive: true, force: true });
   });
@@ -63,5 +80,19 @@ describe('PreCompact state anchor for git subdirectories', () => {
     await writeCheckpointViaHook(repo, 'anchor-session');
     expect(restorePreCompactCheckpoint(subdir, 'anchor-session')?.marker_status).toBe('written');
     expect(restorePreCompactCheckpoint(repo, 'anchor-session')).toBeNull();
+  });
+
+  it('records the plan artifact as an absolute path when written from a subdirectory, and restores it at the git root', async () => {
+    process.env.OMC_PRECOMPACT_MODES = '1';
+    await startUltragoalAt(repo, 'anchor-ultragoal');
+    await writeCheckpointViaHook(subdir, 'anchor-ultragoal');
+    expect(await checkpointArtifact(repo, 'anchor-ultragoal')).toBe(ultragoalGoalsPath(repo));
+  });
+
+  it('records the plan artifact relative to the git root when written at the git root', async () => {
+    process.env.OMC_PRECOMPACT_MODES = '1';
+    await startUltragoalAt(repo, 'anchor-ultragoal-root');
+    await writeCheckpointViaHook(repo, 'anchor-ultragoal-root');
+    expect(await checkpointArtifact(repo, 'anchor-ultragoal-root')).toBe('.omc/ultragoal/goals.json');
   });
 });
