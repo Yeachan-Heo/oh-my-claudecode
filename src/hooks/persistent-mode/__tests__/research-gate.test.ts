@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { checkPersistentModes } from '../index.js';
+import { processHook, type HookInput } from '../../bridge.js';
 import type { StopContext } from '../../todo-continuation/index.js';
 import { provisionStandaloneStateLockBridge } from '../../../installer/index.js';
 import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
@@ -328,6 +329,42 @@ describe('research gate with its library file missing from an installed hooks/li
     const output = stopWith({ OMC_RESEARCH_GATE: '1' });
     expect(output.decision).toBeUndefined();
     expect(output.continue).toBe(true);
+  });
+});
+
+describe('research gate re-entry through processHook', () => {
+  const sessionId = 'research-session-a';
+  const runId = 'run-bridge-reentry';
+  let repo: string;
+
+  beforeAll(async () => {
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_RESEARCH_GATE', '1');
+    repo = await initRepo();
+    const runDir = join(repo, '.omc', 'research', 'runs', runId);
+    await mkdir(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    await writeFile(join(runDir, 'run.json'), JSON.stringify({
+      researchSessionID: runId, title: 'Gate', goal: 'Gate', dataPath: null, status: 'active', createdAt: now, updatedAt: now,
+    }));
+    await writeFile(join(runDir, 'notebook.ipynb'), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+    const markerDir = join(repo, '.omc', 'state', 'sessions', sessionId);
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'research-gate-state.json'), JSON.stringify({
+      researchSessionID: runId, _meta: { sessionId }, updatedAt: now, blocks: 0, progressAtLastBlock: 0,
+    }));
+  });
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('blocks the first Stop of a turn and releases its re-entry (stop_hook_active) instead of blocking again', async () => {
+    const first = await processHook('persistent-mode', { session_id: sessionId, directory: repo, stop_hook_active: false } as HookInput);
+    expect(first.continue).toBe(false);
+    expect(first.message).toContain(runId);
+    const reentry = await processHook('persistent-mode', { session_id: sessionId, directory: repo, stop_hook_active: true } as HookInput);
+    expect(reentry.continue).toBe(true);
   });
 });
 
