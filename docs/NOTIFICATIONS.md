@@ -22,7 +22,12 @@ The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simp
 
 3. `OMC_NOTIFY=0` turns all notifications off.
 
-Without a `notifications` block, an active adapter receives every event that no `notifications.events` entry disables.
+Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
+notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
+approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
+compact-start. Two events are sent at any verbosity once they are switched on: `ask-user-question` with
+`events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
+`events.compact-start.enabled: true`. An `events` entry with `enabled: false` turns its event off.
 
 ## Who can answer
 
@@ -35,7 +40,7 @@ Without a `notifications` block, an active adapter receives every event that no 
 
 ## Handoff gate
 
-An adapter's notifications can wait until the user is away from the terminal. This is configured per adapter:
+An adapter's notifications can be held while the user is at the terminal. This is configured per adapter:
 
 - `OMC_<ID>_HANDOFF_IDLE_SECONDS`: digits. Without it, the adapter forwards every notification and
   `OMC_<ID>_HANDOFF_PRESENCE_CMD` is ignored.
@@ -43,12 +48,11 @@ An adapter's notifications can wait until the user is away from the terminal. Th
 
 With the settings present, the rules are:
 
-- Screen unlocked: the notification is held.
+- Screen unlocked: the notification is not sent, and it is not sent later.
 - Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`).
   On macOS it is read from `ioreg`.
 - Screen state unknown: the notification is sent.
-- `IDLE_SECONDS` counts from the moment the lock began, but only where the system reports that moment. No supported
-  probe reports it at present, so the countdown does not delay any notification.
+- `IDLE_SECONDS` only switches the gate on. Its value is not read, and there is no countdown.
 
 ## Replies
 
@@ -256,9 +260,13 @@ Behaviour:
   The identity is read with `buzz users get`.
 - In channels, only messages that p-tag the identity are delivered, plus replies to messages OMC posted. Direct
   messages are always delivered.
-- The first poll asks for messages from the daemon's start. Afterwards, each channel is polled from its last event,
-  with a 60 second overlap. The adapter does not check timestamps itself, so a CLI that ignores `--since` also returns
-  older messages.
+- A channel met for the first time is polled from the daemon's start. Each channel's read position (its cursor and the
+  events read in the 60 second overlap before it) is kept in `buzz-state.json`. After a restart, the first poll of a
+  channel asks from its stored cursor minus 60 seconds: messages sent while the daemon was down are delivered, and events
+  already read are not. That poll asks for up to 500 events; when the CLI returns 500, the adapter logs a WARN and the rest
+  of the backlog is not fetched. Later polls ask from the channel's last event, with the same 60 second overlap, and never
+  from before the daemon's start. The adapter does not check timestamps itself, so a CLI that ignores `--since` also
+  returns older messages.
 - A message is delivered once, by event id.
 - `OMC_BUZZ_ALLOWED_USERS` holds hex pubkeys, compared as written. Use lowercase hex. An npub entry never matches a
   sender.
