@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
@@ -763,5 +764,108 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     } finally {
       await c.stop();
     }
+  });
+});
+
+// Unit checks of the translation functions, without the proxy: model ids, refused blocks and tools, the stream translator.
+const wire = createRequire(import.meta.url)('../../../scripts/provider/lib/wire.cjs');
+
+describe('wire translation units', () => {
+  const RESP = { model: 'resp-model', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] };
+  const eventsOf = (text) => text.split('\n\n').filter(Boolean).map((block) => ({
+    event: block.split('\n')[0].slice(7),
+    data: JSON.parse(block.split('\n')[1].slice(6)),
+  }));
+
+  it('the one-million marker is ignored when the model is matched and never reaches the provider', () => {
+    const models = {
+      opus: { id: 'chat-model[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'resp-model', wireApi: 'responses' }, haiku: { id: 'plain-model', wireApi: 'chat-completions' },
+    };
+    expect(wire.wireApiFor(models, 'chat-model')).toBe('chat-completions');
+    expect(wire.wireApiFor(models, 'chat-model[1m]')).toBe('chat-completions');
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'chat-model[1m]' }, new wire.ToolIds()).body.model).toBe('chat-model');
+  });
+
+  it('a model that no tier names takes the sonnet format in a translated profile, and anthropic in a plain one', () => {
+    const translated = { opus: { id: 'a', wireApi: 'chat-completions' }, sonnet: { id: 'b', wireApi: 'responses' }, haiku: { id: 'c', wireApi: 'chat-completions' } };
+    expect(wire.wireApiFor(translated, 'other-model')).toBe('responses');
+    const plain = { opus: { id: 'a' }, sonnet: { id: 'b' }, haiku: { id: 'c' } };
+    expect(wire.wireApiFor(plain, 'other-model')).toBe('anthropic');
+  });
+
+  it('the output limit goes out as max_completion_tokens for reasoning models only', () => {
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'o3' }, new wire.ToolIds()).body.max_completion_tokens).toBe(5);
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'chat-model' }, new wire.ToolIds()).body.max_tokens).toBe(5);
+  });
+
+  it('a server tool is dropped beside function tools, and refused when it is the only or the forced tool', () => {
+    const server = { type: 'web_search_20250305', name: 'web_search' };
+    const out = wire.prepareRequest('chat-completions', { ...RESP, tools: [server, { name: 'Read', input_schema: { type: 'object' } }] }, new wire.ToolIds());
+    expect(out.body.tools.map((t) => t.function.name)).toEqual(['Read']);
+    expect(() => wire.prepareRequest('chat-completions', { ...RESP, tools: [server] }, new wire.ToolIds())).toThrow(/server tools/);
+    expect(() => wire.prepareRequest('responses', { ...RESP, tools: [server], tool_choice: { type: 'tool', name: 'web_search' } }, new wire.ToolIds())).toThrow(/server tools/);
+  });
+
+  it('a document block is refused by name, in a user message and in a tool result', () => {
+    const doc = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
+    expect(() => wire.prepareRequest('chat-completions', { ...RESP, messages: [{ role: 'user', content: [{ type: 'text', text: 'read' }, doc] }] }, new wire.ToolIds())).toThrow(/"document"/);
+    expect(() => wire.prepareRequest('responses', { ...RESP, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [doc] }] }] }, new wire.ToolIds())).toThrow(/"document"/);
+  });
+
+  it('the same provider call id in two answers gets two client ids, and each maps back to the provider id', () => {
+    const ids = new wire.ToolIds();
+    const answer = () => ({ choices: [{ message: { tool_calls: [{ id: 'call_0', function: { name: 'Read', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] });
+    const a = wire.toAnthropicResponse('chat-completions', answer(), 'm', ids);
+    const b = wire.toAnthropicResponse('chat-completions', answer(), 'm', ids);
+    expect(a.content[0].id).not.toBe(b.content[0].id);
+    expect(ids.toProvider(b.content[0].id)).toBe('call_0');
+  });
+
+  it('parallel tool calls without index get one block each, and each keeps its own arguments', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [
+      { id: 'call_a', function: { name: 'Read', arguments: '{"file_path":"/a"}' } },
+      { id: 'call_b', function: { name: 'Read', arguments: '{"file_path":"/b"}' } },
+    ] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+    text += translator.push('data: [DONE]\n\n');
+    const events = eventsOf(text);
+    const starts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+    expect(starts).toHaveLength(2);
+    expect(starts[0].data.content_block.id).not.toBe(starts[1].data.content_block.id);
+    const inputOf = (index) => events.filter((e) => e.event === 'content_block_delta' && e.data.index === index).map((e) => e.data.delta.partial_json).join('');
+    expect(JSON.parse(inputOf(starts[0].data.index))).toEqual({ file_path: '/a' });
+    expect(JSON.parse(inputOf(starts[1].data.index))).toEqual({ file_path: '/b' });
+  });
+
+  it('a stream line that is JSON but not an object ends the answer with an error', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    const events = eventsOf(translator.push('data: null\n\n'));
+    expect(events[0].event).toBe('error');
+    expect(translator.finished).toBe(true);
+  });
+
+  it('a context overflow in the stream is an invalid_request_error with the token, and a secret in its text is masked', () => {
+    const secret = 'FAKE-KEY-' + 'WIRE-STREAM-0987654321';
+    const translator = wire.createStreamTranslator('responses', { model: 'm', ids: new wire.ToolIds(), mask: (text) => text.split(secret).join('[REDACTED]') });
+    const text = translator.push(`data: ${JSON.stringify({ type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: `too long for ${secret}` } } })}\n\n`);
+    const error = eventsOf(text).find((e) => e.event === 'error');
+    expect(error.data.error.type).toBe('invalid_request_error');
+    expect(error.data.error.message).toContain('capability_rejected: prompt_too_long');
+    expect(error.data.error.message).toContain('[REDACTED]');
+    expect(text).not.toContain(secret);
+  });
+
+  it('a secret that sits past the 2000th character of an error body is masked, not cut before the mask runs', () => {
+    const secret = 'FAKE-KEY-' + 'WIRE-BODY-5566778899';
+    const body = `${'x'.repeat(1980)}${secret}`;
+    const failure = wire.classifyUpstreamError(401, body, (text) => text.split(secret).join('[REDACTED]'));
+    expect(failure.error.message).not.toContain('FAKE-KEY-');
+    expect(failure.error.message.endsWith('[REDACTED]')).toBe(true);
+  });
+
+  it('an unterminated stream line over the limit throws in the parser, which the translator turns into an error', () => {
+    expect(() => new wire.SseParser(16).push('x'.repeat(32))).toThrow(/too large/);
   });
 });
