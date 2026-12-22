@@ -300,6 +300,92 @@ describe('omc tasks ado sync', () => {
     expect(writes()).toHaveLength(0);
   });
 
+  it('keeps the link of a task the reconciliation save starts in another status, so the push sends nothing for it', async () => {
+    remote.set(2, { id: 2, rev: 3, title: 'Beta', state: 'New', changed: '2026-12-01T12:00:00Z' });
+    const sid = session();
+    await sync(sid);
+    remote.delete(1);
+    const before = writes().length;
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('deleted #1');
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Alpha', 'abandoned'],
+      ['Beta', 'in_progress'],
+    ]);
+    expect(writes()).toHaveLength(before);
+  });
+
+  it('keeps the local change of a task the save starts in another status, and sends it', async () => {
+    remote.set(2, { id: 2, rev: 3, title: 'Beta', state: 'Closed', changed: '2026-12-01T12:00:00Z' });
+    const sid = session();
+    await sync(sid);
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }]);
+    remote.set(1, { id: 1, rev: 4, title: 'Alpha', state: 'Closed', changed: '2026-12-02T10:00:00Z' });
+    const before = writes().length;
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Alpha', 'completed'],
+      ['Beta', 'in_progress'],
+    ]);
+    expect(writes().slice(before).map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Active' }]]);
+  });
+
+  it('sends the completion of the first of two tasks of one text, when the second is saved after it', async () => {
+    remote.set(1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2026-12-01T10:00:00Z' });
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    await sync(sid);
+    saveList(sid, [{ content: 'Alpha', status: 'completed' }, { content: 'Alpha', status: 'pending' }]);
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(writes().map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Closed' }]]);
+  });
+
+  it('takes a state that differs only in letter case as the same state, so a comment keeps the local change', async () => {
+    const sid = session();
+    await sync(sid);
+    saveList(sid, [{ content: 'Alpha', status: 'completed' }]);
+    remote.set(1, { id: 1, rev: 4, title: 'Alpha', state: 'active', changed: '2026-12-02T10:00:00Z' });
+
+    const result = await sync(sid, { prefer: ['ado'] });
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([['Alpha', 'completed']]);
+    expect(writes().map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Closed' }]]);
+  });
+
+  it('links a title with a colon to its work item, and sends no write', async () => {
+    remote = new Map([[1, { id: 1, rev: 3, title: 'Cache key: include locale', state: 'New', changed: '2026-12-01T10:00:00Z' }]]);
+    const sid = session();
+    await sync(sid);
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid)).toHaveLength(1);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('links a title with a trailing space to its work item, and sends no write', async () => {
+    remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha ', state: 'Active', changed: '2026-12-01T10:00:00Z' }]]);
+    const sid = session();
+    await sync(sid);
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => item.content)).toEqual(['Alpha']);
+    expect(writes()).toHaveLength(0);
+  });
+
   it('keeps the link and the task when the project list does not name the project of the work item, and warns', async () => {
     const sid = session();
     await sync(sid);

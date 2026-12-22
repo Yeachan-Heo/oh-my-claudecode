@@ -29,6 +29,29 @@ const ONE_DAY_MS = 86_400_000;
 /** A list with a task that has an id (a host task) cannot be replaced by a pull or a reconciliation: the save rewrites the ids away. */
 const hasHostTasks = (items: TaskListItem[]): boolean => items.some((item) => item.id !== undefined);
 
+/**
+ * The save of a list can store a status other than the one it was given: at most one task is in progress, so the save normalizes the rest.
+ * That is the list's own rule, not a change made here. A link that had the status the save was given takes the stored status, so the next
+ * push sends nothing for it; a link with another status keeps it, so a local change not yet sent still reaches the service. Only the first
+ * task of a text counts, as in the push.
+ */
+function alignLinkStatuses(file: LinkFile, saved: TaskListItem[], sessionId: string, env: NodeJS.ProcessEnv): void {
+  const given = new Map<string, string>();
+  for (const item of saved) {
+    const key = contentKey(item.content);
+    if (!given.has(key)) given.set(key, item.status);
+  }
+  const seen = new Set<string>();
+  for (const item of readList(sessionId, MAIN, env)?.items ?? []) {
+    const key = contentKey(item.content);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const link = file.links[key];
+    if (link === undefined || item.status === 'abandoned' || link.status !== given.get(key)) continue;
+    link.status = item.status as LocalStatus;
+  }
+}
+
 export interface PushOptions {
   dryRun: boolean;
 }
@@ -63,7 +86,7 @@ const errorText = (error: unknown): string => (error instanceof AdoError || erro
 
 /**
  * Sends the main list of the session. A task with no link is created in the initial state (the pending state of the map); when that is
- * not its state, it is moved there. A linked task is moved when the state the service had at the last sync does not stand for its status.
+ * not its state, it is moved there.
  * Each write is one request, never retried; a link is saved as soon as its work item exists, so a later failure cannot create it twice.
  * A linked task is moved only when its status differs from the status its link keeps (the one it had at the last sync), never because the
  * state of the service differs: a status the list normalized is no change. A task whose text is reworded is another task: links are by
@@ -297,7 +320,7 @@ export async function pullList(
     const link = file.links[key];
     const local = next[at];
     // a change of the service is a change of its state: a comment or an assignment moves the revision only, and keeps the local change
-    if (work.state === link.state) {
+    if (work.state.toLowerCase() === link.state.toLowerCase()) {
       file.links[key] = { ...link, rev: work.rev };
       continue;
     }
@@ -341,15 +364,7 @@ export async function pullList(
     }
   }
   if (!options.dryRun) {
-    // The save normalizes the list (at most one task in progress), so a task can be stored with another status than the pull set. That is the
-    // list's own rule, not a change made here: the link keeps the stored status, and the next push sends nothing for it.
-    const planned = new Map<string, string>(next.map((item) => [contentKey(item.content), item.status] as const));
-    for (const item of readList(sessionId, MAIN, env)?.items ?? []) {
-      const key = contentKey(item.content);
-      const link = file.links[key];
-      if (link === undefined || item.status === 'abandoned' || item.status === planned.get(key)) continue;
-      link.status = item.status as LocalStatus;
-    }
+    alignLinkStatuses(file, next, sessionId, env);
     file.last_sync = new Date().toISOString();
     file.last_sync_filters = filterKey;
     writeLinks(path, file);
@@ -440,6 +455,7 @@ export async function reconcileLinks(
     if (!recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: { items: next }, edited_by: 'user' }, env)) {
       return { code: 1, stdout: 'Not applied: the list could not be saved' };
     }
+    alignLinkStatuses(file, next, sessionId, env);
   }
   writeLinks(path, file);
   const summary = `Reconciled ${scanned} linked work items: ${gone.size} deleted, ${unreadable} unreadable, ${unconfirmed} not confirmed`;
