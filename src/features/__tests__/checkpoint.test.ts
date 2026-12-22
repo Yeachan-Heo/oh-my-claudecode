@@ -17,6 +17,7 @@ import {
   isWorktreeDirty,
   listCheckpoints,
   pruneCheckpoints,
+  recordTurnPoint,
   rollbackToCheckpoint,
 } from "../checkpoint/index.js";
 
@@ -50,6 +51,50 @@ afterEach(() => {
     const dir = tempDirs.pop();
     if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("nested repositories, turn points and pruning", () => {
+  it("leaves a nested repository out of the snapshot and keeps it through a rollback", () => {
+    const dir = makeRepo();
+    git(dir, ["init", "-q", "nested"]);
+    git(join(dir, "nested"), ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "nested"]);
+    const id = createCheckpoint(dir, "with nested");
+
+    expect(git(dir, ["ls-tree", "-r", "--name-only", id]).split("\n")).not.toContain("nested");
+    writeFileSync(join(dir, "nested", "work.txt"), "nested work\n");
+    rollbackToCheckpoint(dir, id, true);
+    expect(readFileSync(join(dir, "nested", "work.txt"), "utf8")).toBe("nested work\n");
+    expect(existsSync(join(dir, "nested", ".git"))).toBe(true);
+  });
+
+  it("writes no point for an unchanged tree, and --turn still finds the state of that turn", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const first = recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    const second = recordTurnPoint(dir, "sess1", 2, "auto t2 sess1/main: second");
+
+    expect(second).toBe(first);
+    expect(listCheckpoints(dir)).toHaveLength(1);
+    expect(checkpointIdForTurn(dir, 2)).toBe(first);
+    expect(checkpointIdForTurn(dir, 1)).toBe(first);
+
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    const third = recordTurnPoint(dir, "sess1", 3, "auto t3 sess1/main: third");
+    expect(third).not.toBe(first);
+    expect(checkpointIdForTurn(dir, 3)).toBe(third);
+  });
+
+  it("drops the turn aliases of pruned points, so no alias keeps a removed point alive", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    recordTurnPoint(dir, "sess1", 2, "auto t2 sess1/main: second");
+
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 1, maxAgeMs: Number.MAX_SAFE_INTEGER })).toBe(1);
+    expect(listCheckpoints(dir)).toHaveLength(1);
+    expect(git(dir, ["for-each-ref", "refs/omc/turns/"]).split("\n").filter(Boolean)).toHaveLength(1);
+  });
 });
 
 describe("createCheckpoint", () => {
@@ -393,14 +438,17 @@ describe("snapshots seeded from the real index", () => {
   });
 });
 
-describe("first point of a turn", () => {
-  it("writes a ref for a turn whose tree is unchanged, so --turn finds the turn", () => {
+describe("turn lookup", () => {
+  it("refuses a turn that two sessions have, lists them, and picks one with the session option", () => {
     const dir = makeRepo();
-    createCheckpoint(dir, "auto t1 s1/main: task");
-    createCheckpoint(dir, "auto t2 s1/main: task");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const a = recordTurnPoint(dir, "sA", 1, "auto t1 sA/main: a");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    const b = recordTurnPoint(dir, "sB", 1, "auto t1 sB/main: b");
 
-    expect(listCheckpoints(dir).map((entry) => entry.label).sort()).toEqual(["auto t1 s1/main: task", "auto t2 s1/main: task"]);
-    expect(checkpointIdForTurn(dir, 2)).toBe(listCheckpoints(dir).find((entry) => entry.label.startsWith("auto t2 "))?.id);
+    expect(() => checkpointIdForTurn(dir, 1)).toThrow(/exists in 2 sessions/);
+    expect(checkpointIdForTurn(dir, 1, { session: "sA" })).toBe(a);
+    expect(checkpointIdForTurn(dir, 1, { session: "sB" })).toBe(b);
   });
 });
 

@@ -11,10 +11,12 @@ import { hardenWindowsExeSearch } from './windows-search.mjs';
 hardenWindowsExeSearch();
 
 const GIT = { maxBuffer: 64 * 1024 * 1024, timeout: 30_000, windowsHide: true, encoding: 'utf8' };
-// The turn commit runs the user's git hooks, which can take a while. All git calls of the Stop path share this budget, which
-// ends before the Stop hook's own timeout (hooks/hooks.json, 10 s), so the failure cleanup (restoreIndex) and the notice still run.
-export const COMMIT_TIMEOUT_MS = 8_000;
-const RESTORE_TIMEOUT_MS = 2_000;
+// The turn commit runs the user's git hooks, which can take a while. All git calls of the Stop path share this budget.
+// The Stop hook has 10 s (hooks/hooks.json); run.cjs kills it at 9.5 s on POSIX and 8.5 s on Windows, and the Windows start
+// takes about 600 ms. The budget, the index restore (RESTORE_TIMEOUT_MS) and that start must fit 8.5 s:
+// 5000 + 2000 + 600 = 7600 ms, so the failure cleanup and the notice still run inside the hook.
+export const COMMIT_TIMEOUT_MS = 5_000;
+export const RESTORE_TIMEOUT_MS = 2_000;
 const OMC_STATE_EXCLUDE = ':(exclude,glob)**/.omc/**';
 const MID_OPERATION = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
 // Untracked files that look like credentials are never committed by the turn; they stay dirty for the user.
@@ -190,7 +192,7 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
     return { committed: commitPaths(root, changed, message, budget), failed: false };
   } catch {
     // A commit that landed before the failure (a hook killed after it) stays; restoring the index then would undo the turn.
-    const landed = headOf(root) !== headBefore;
+    const landed = headOf(root, { deadline: Date.now() + RESTORE_TIMEOUT_MS }) !== headBefore;
     if (index && !landed) restoreIndex(root, index);
     return { committed: landed, failed: !landed };
   }

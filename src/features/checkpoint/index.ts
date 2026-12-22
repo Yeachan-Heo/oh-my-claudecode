@@ -281,7 +281,10 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     const sparse = isSparseCheckout(repo);
     // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only
     // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
-    const exclusions = exclude.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude)${path}`);
+    // Nested repositories are left out with the caller's excludes: `git add` would record each as a gitlink, and a nested
+    // repository without a commit fails the whole snapshot.
+    const excluded = [...exclude, ...nestedRepositories(repo)];
+    const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude)${path}`);
     git(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
       env: tmpIndexEnv,
     });
@@ -289,16 +292,28 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
-    if (exclude.length > 0) {
-      const excluded = gitBytes(repo, ["ls-files", "-z", "--", ...exclude], { env: tmpIndexEnv });
-      if (excluded.length > 0) {
-        gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: excluded });
+    if (excluded.length > 0) {
+      const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded], { env: tmpIndexEnv });
+      if (listed.length > 0) {
+        gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: listed });
       }
     }
     return git(repo, ["write-tree"], { env: tmpIndexEnv });
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Untracked directories that hold a repository of their own (a `.git` entry inside). The snapshot leaves them out and the
+ * rollback never removes them: `git clean -fd` keeps nested repositories, which need `-ff`.
+ */
+function nestedRepositories(repo: Repo): string[] {
+  return gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"])
+    .toString("utf8")
+    .split("\0")
+    .filter((path) => path.endsWith("/") && existsSync(join(repo.cwd, path, ".git")))
+    .map((path) => path.slice(0, -1));
 }
 
 interface RefEntry {
@@ -333,11 +348,11 @@ function latestCheckpointSha(repo: Repo): string | undefined {
 function snapshotCommit(
   repo: Repo,
   label: string,
-  options: { exclude?: readonly string[]; refPrefix?: string } = {},
+  options: { exclude?: readonly string[]; refPrefix?: string; tree?: string } = {},
 ): string {
   const { exclude, refPrefix = REF_PREFIX } = options;
   const subject = label.replace(/\s+/g, " ").trim();
-  const tree = snapshotTree(repo, exclude);
+  const tree = options.tree ?? snapshotTree(repo, exclude);
 
   // Parent onto HEAD when the repository has commits; orphan trees are
   // valid snapshots for freshly-initialized repositories and shadow repositories.
@@ -364,6 +379,48 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
   return snapshotCommit(repo, label, { exclude, refPrefix }).slice(0, 12);
+}
+
+/** Ref namespace of turn aliases: `refs/omc/turns/<session>/<turn>` names the checkpoint that holds the turn's first write. */
+const TURN_PREFIX = "refs/omc/turns/";
+const TURN_REF = /^refs\/omc\/turns\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+
+function refExists(repo: Repo, ref: string): boolean {
+  try {
+    git(repo, ["rev-parse", "--verify", "--quiet", ref]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
+ * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
+ * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ */
+export function recordTurnPoint(
+  cwd: string,
+  session: string,
+  turn: number,
+  label: string,
+  options: { shadowFallback?: boolean; timeoutMs?: number } = {},
+): string {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session) || !Number.isInteger(turn) || turn < 1) {
+    throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
+  }
+  const { exclude } = checkpointRequest(label, undefined, undefined);
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  const tree = snapshotTree(repo, exclude);
+  const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
+  const newest = sessionPoints[sessionPoints.length - 1];
+  const point = newest && git(repo, ["rev-parse", `${newest.sha}^{tree}`]) === tree
+    ? newest.sha
+    : snapshotCommit(repo, label, { exclude, tree });
+  const alias = `${TURN_PREFIX}${session}/${turn}`;
+  if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
+  return point.slice(0, 12);
 }
 
 export interface CheckpointEntry {
@@ -395,10 +452,13 @@ export function checkpointIdForTurn(
   options: { shadowFallback?: boolean; session?: string } = {},
 ): string {
   const firstOfSession = new Map<string, CheckpointEntry>();
-  for (const entry of listCheckpoints(cwd, options)) {
-    const match = AUTO_TURN_LABEL.exec(entry.label);
-    if (!match || Number(match[1]) !== turn || firstOfSession.has(match[2])) continue;
-    firstOfSession.set(match[2], entry);
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
+  for (const line of turnRefs.split("\n")) {
+    const [ref, sha, createdAt, subject = ""] = line.split("\t");
+    const match = TURN_REF.exec(ref ?? "");
+    if (!match || Number(match[2]) !== turn) continue;
+    firstOfSession.set(match[1], { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") });
   }
   if (options.session !== undefined) {
     const entry = firstOfSession.get(options.session);
@@ -549,6 +609,20 @@ export function rollbackToCheckpoint(
   git(repo, ["clean", "-fd", "-e", ".omc"]);
 }
 
+/**
+ * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. A shadow
+ * repository holds nothing but checkpoints, so `gc --prune=now` frees their space at once. A user's repository is left to
+ * its own gc: its objects are not ours to prune.
+ */
+function dropDanglingAliases(repo: Repo): void {
+  const live = new Set(listRefs(repo).map((entry) => entry.sha));
+  for (const line of git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)", TURN_PREFIX]).split("\n")) {
+    const [ref, sha] = line.split("\t");
+    if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
+  }
+  if (repo.shadow) git(repo, ["gc", "--prune=now", "--quiet"]);
+}
+
 export interface PruneOptions {
   /** Only checkpoints whose label starts with this prefix are pruned, e.g. "auto ". */
   readonly prefix: string;
@@ -572,6 +646,7 @@ export function pruneCheckpoints(cwd: string, options: PruneOptions): number {
     git(repo, ["update-ref", "-d", entry.ref]);
     removed += 1;
   });
+  if (removed > 0) dropDanglingAliases(repo);
   return removed;
 }
 
