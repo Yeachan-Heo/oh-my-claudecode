@@ -17,7 +17,7 @@ const ERROR_TYPES = Object.freeze({
 });
 const OVERFLOW = /context_length_exceeded|maximum context length/i;
 const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
-// Content blocks the translation carries, and the ones it drops on purpose. Any other block is refused by its type.
+// Content blocks the translation carries, and the ones it drops on purpose. Any other block becomes a text notice (noticeBlock).
 const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
 const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
@@ -73,14 +73,22 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry is
-// refused by its type, so its content never vanishes silently.
+// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry stays
+// in the history of every later turn, so it becomes a text notice in its place: the turn goes on, and the model sees
+// that something was left out.
 function blocksOf(content) {
   const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
-  for (const block of blocks) {
-    if (!TRANSLATED_BLOCKS.has(block.type) && !DROPPED_BLOCKS.has(block.type)) throw new WireError(`content block "${block.type}" cannot be translated`);
+  return blocks.map((block) => (TRANSLATED_BLOCKS.has(block.type) || DROPPED_BLOCKS.has(block.type) ? block : noticeBlock(block)));
+}
+
+// The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
+// around it, because chat messages join their text parts without a separator.
+function noticeBlock(block) {
+  if (block.type === 'tool_reference') {
+    return { type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` };
   }
-  return blocks;
+  const type = typeof block.type === 'string' ? block.type : 'unknown';
+  return { type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` };
 }
 
 function systemText(system) {
@@ -139,6 +147,18 @@ function toolInput(text) {
   return value;
 }
 
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
+}
+
 function toolUseBlock(providerId, name, argumentsText, ids) {
   if (typeof providerId !== 'string' || providerId === '') throw new WireError('upstream tool call has no id', 502);
   return { type: 'tool_use', id: ids.toClient(providerId), name: typeof name === 'string' ? name : '', input: toolInput(argumentsText) };
@@ -187,7 +207,6 @@ function toChatRequest(body, ids) {
   if (system !== '') messages.unshift({ role: 'system', content: system });
   const out = { model: body.model, messages, stream: body.stream === true };
   if (body.max_tokens !== undefined) out.max_tokens = body.max_tokens;
-  if (isObject(body.output_config) && typeof body.output_config.effort === 'string') out.reasoning_effort = body.output_config.effort;
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) out.stop = body.stop_sequences;
   if (Array.isArray(body.tools) && body.tools.length > 0) {
@@ -245,7 +264,8 @@ function toResponsesRequest(body, ids) {
 }
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
-// Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// Fields without a provider equivalent (thinking, cache_control, metadata) are not copied. output_config.effort becomes
+// reasoning.effort on Responses only: the profile has no switch that says a chat-completions provider accepts reasoning_effort.
 function prepareRequest(wireApi, body, ids) {
   if (wireApi === 'responses') return { path: PATHS.responses, body: toResponsesRequest(body, ids) };
   if (wireApi === 'chat-completions') return { path: PATHS['chat-completions'], body: toChatRequest(body, ids) };
@@ -272,7 +292,10 @@ function chatToAnthropic(json, model, ids) {
   if (!isObject(choice) || !isObject(choice.message)) throw new WireError('upstream answer has no message', 502);
   const content = [];
   if (typeof choice.message.content === 'string' && choice.message.content !== '') content.push({ type: 'text', text: choice.message.content });
+  // An answer cut at the output limit may stop inside a call's arguments; such a call is left out, so the client never runs it.
+  const cut = choice.finish_reason === 'length';
   for (const call of Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []) {
+    if (cut && completeInput(call.function?.arguments) === null) continue;
     content.push(toolUseBlock(call.id, call.function?.name, call.function?.arguments, ids));
   }
   const usage = isObject(json.usage) ? json.usage : {};
@@ -294,12 +317,15 @@ function responsesStopReason(toolUsed, incompleteReason) {
 
 function responsesToAnthropic(json, model, ids) {
   const content = [];
+  const cut = json.incomplete_details?.reason === 'max_output_tokens';
   for (const item of Array.isArray(json.output) ? json.output : []) {
     if (item.type === 'message') {
       for (const part of Array.isArray(item.content) ? item.content : []) {
         if (part.type === 'output_text' && typeof part.text === 'string' && part.text !== '') content.push({ type: 'text', text: part.text });
       }
     } else if (item.type === 'function_call') {
+      // A call cut at the output limit is left out, as in chatToAnthropic.
+      if (cut && completeInput(item.arguments) === null) continue;
       content.push(toolUseBlock(item.call_id, item.name, item.arguments, ids));
     }
   }
