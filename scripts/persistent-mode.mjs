@@ -41,8 +41,8 @@ const SAFE_CONTINUE = { continue: true, suppressOutput: true };
 // checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
 // checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
 const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
-// Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
-// Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
+// Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the bridge
+// delegation of one Stop event is not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
 /** Shared budget for all bridge delegation attempts inside one Stop event. */

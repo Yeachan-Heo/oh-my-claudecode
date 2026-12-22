@@ -230,7 +230,7 @@ export function createPreemptiveCompactionHook(
   return {
     /**
      * PostToolUse - Check context usage after large tool outputs
-     * Returns Promise<string | null> to support active mode Jev resolution
+     * Returns the context warning text, or null when no warning applies
      */
     postToolUse: async (input: {
       tool_name: string;
@@ -288,10 +288,6 @@ export function createPreemptiveCompactionHook(
       );
 
       if (!usage.isWarning) {
-        return null;
-      }
-
-      if (usage.action === 'none' && !usage.isCritical) {
         return null;
       }
 
