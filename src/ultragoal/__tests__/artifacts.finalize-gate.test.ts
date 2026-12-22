@@ -150,6 +150,62 @@ describe('the checkpoint refuses lanes that select no finalize command', () => {
   });
 });
 
+describe('the refusal for an uncovered lane names the way out', () => {
+  it('tells the owner to add a command without a lane, or one for those lanes', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal();
+    commitOnStoryBranch(cwd, 'docs/NOTES.md');
+    process.env.OMC_FINALIZE = '1';
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/Add a command without a lane, or one for these lanes, to the finalize section of \.claude\/omc\.jsonc/);
+  });
+});
+
+// A repository with a committed finalize section and one aggregate story whose brief is split into 136 microgoals, as in the
+// aggregate reconciliation tests of artifacts.test.ts. The Claude /goal snapshot completes the task objective.
+async function startedAggregatePlan(): Promise<{ cwd: string; goalId: string; objective: string }> {
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-ultragoal-aggregate-finalize-'));
+  cleanup.push(cwd);
+  const git = (args: string[]) => execFileSync('git', args, { cwd, env: { ...process.env, ...GIT_ENV } });
+  git(['init', '-q', '-b', 'main']);
+  writeFileSync(join(cwd, '.gitignore'), '.omc/\n');
+  mkdirSync(join(cwd, '.claude'), { recursive: true });
+  writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] } }));
+  git(['add', '.gitignore', '.claude/omc.jsonc']);
+  git(['commit', '-q', '-m', 'finalize section']);
+  const objective = 'Implement the reconciler fix described in the approved ultragoal brief.';
+  await createUltragoalPlan(cwd, {
+    brief: objective,
+    goals: Array.from({ length: 136 }, (_, index) => ({ title: `Micro goal ${index + 1}`, objective: `Synthetic bookkeeping slice ${index + 1}.` })),
+  });
+  const started = await startNextUltragoal(cwd);
+  return { cwd, goalId: started.goal!.id, objective };
+}
+
+function aggregateWith(cwd: string, goalId: string, objective: string) {
+  return checkpointUltragoal(cwd, {
+    goalId,
+    status: 'complete',
+    evidence: `Actual planned work done for .omc/ultragoal/goals.json ${goalId}; validation complete; reviews clean.`,
+    claudeGoal: { goal: { objective, status: 'complete' } },
+    qualityGate: cleanQualityGate(),
+  });
+}
+
+describe('an aggregate completion needs the finalize receipts too', () => {
+  it('is refused with OMC_FINALIZE on and no receipt for HEAD', async () => {
+    const { cwd, goalId, objective } = await startedAggregatePlan();
+    process.env.OMC_FINALIZE = '1';
+    await expect(aggregateWith(cwd, goalId, objective)).rejects.toThrow(/command unit has no valid receipt for HEAD/);
+  });
+
+  it('completes with OMC_FINALIZE on once the command has a receipt for HEAD', async () => {
+    const { cwd, goalId, objective } = await startedAggregatePlan();
+    process.env.OMC_FINALIZE = '1';
+    await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd, omcRoot: join(cwd, '.omc') });
+    const plan = await aggregateWith(cwd, goalId, objective);
+    expect(plan.aggregateCompletion?.status).toBe('complete');
+  });
+});
+
 describe('an unreadable project config', () => {
   it('refuses the final completion with the parse error instead of passing with no section', async () => {
     const { cwd, goalId, objective } = await startedFinalGoal();

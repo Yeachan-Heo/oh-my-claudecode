@@ -527,6 +527,21 @@ describe("persistent-mode Stop finalize gate on the ultragoal release paths", ()
   });
 });
 
+describe("persistent-mode Stop finalize gate in a session without ultragoal", () => {
+  it("blocks a completion claim of an armed session and counts the block in finalize-gate.json", async () => {
+    const sid = "finalize-plain-count";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    const dir = path.join(await stateRoot(), "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "finalize-required.json"), "{}\n");
+    const out = json(runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "finalize-gate.json"), "utf8")).blocks).toBe(1);
+  });
+});
+
 describe("persistent-mode Stop progress with ultragoal steering", () => {
   it("releases Stop at the seventh block when only annotate_ledger rows are added between the blocks", async () => {
     const sid = "steer-annotate-only";

@@ -121,6 +121,14 @@ describe('advisor GO approves only a committed change on a clean tree', () => {
     expect(await recordAdvisorGo(repo, 'no-such-ref')).toBe(false);
     expect(existsSync(reviewFile(repo))).toBe(false);
   });
+  it('a base that is ahead of HEAD, with no commit between them, records no approval', async () => {
+    const repo = makeRepo('advisor-base-ahead');
+    commitChange(repo, 'change.ts');
+    const ahead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    execFileSync('git', ['reset', '-q', '--hard', 'HEAD~1'], { cwd: repo });
+    expect(await recordAdvisorGo(repo, ahead)).toBe(false);
+    expect(existsSync(reviewFile(repo))).toBe(false);
+  });
 });
 
 describe('advisor final gate GO', () => {
