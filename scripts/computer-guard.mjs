@@ -12,9 +12,12 @@ import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 // Matched as a substring of the lower-case application name: terminals and password managers with long names.
 export const DENIED_APPS = [
   'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'powershell', 'ghostty', 'ptyxis',
-  'urxvt', 'org.gnome.console', 'gnome-console', 'windowsterminal', 'bitwarden', 'keepass', 'keeper', '1password', 'onepassword',
-  'agilebits', 'lastpass', 'dashlane', 'enpass', 'nordpass', 'roboform', 'protonpass',
+  'urxvt', 'org.gnome.console', 'gnome-console', 'windowsterminal', 'bitwarden', 'keepass', '1password', 'onepassword',
+  'agilebits', 'lastpass', 'dashlane', 'enpass', 'nordpass', 'roboform', 'protonpass', 'proton pass', 'proton-pass', 'me.proton.pass',
+  'dev.warp.', 'co.zeit.hyper',
 ];
+// Matched at the start of a word: keeper denies Keeper, but not Bookkeeper or Timekeeper.
+const DENIED_WORD_STARTS = [/\bkeeper/];
 // Short names: matched only as the whole program name (the last part of the path, without a .exe suffix), so 'foot' does not deny
 // 'footage'.
 export const DENIED_PROGRAMS = ['cmd', 'pwsh', 'foot', 'kgx', 'bash', 'zsh', 'fish', 'sh', 'hyper', 'warp', 'wt'];
@@ -30,6 +33,7 @@ const programName = (value) => value.replace(/["']/g, '').trim().split(/[\\/]/).
 const isDeniedApp = (value) => {
   const lower = value.toLowerCase();
   if (DENIED_APPS.some(app => lower.includes(app))) return true;
+  if (DENIED_WORD_STARTS.some(pattern => pattern.test(lower))) return true;
   const ends = [value.length, ...[...value.matchAll(/\s/g)].map(space => space.index)];
   return ends.some(end => DENIED_PROGRAMS.includes(programName(value.slice(0, end))));
 };

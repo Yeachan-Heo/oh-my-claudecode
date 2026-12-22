@@ -85,6 +85,7 @@ describe('omc gui install', () => {
 
   it('exits 1 and names the unreadable config instead of claiming the sync succeeded', () => {
     vi.stubEnv('OMC_COMPUTER', '1');
+    writeFileSync(registryPath, JSON.stringify({ 'qwen-cua-driver': DRIVER_ENTRY }));
     writeFileSync(claudeConfigPath, 'not json');
 
     expect(runGuiInstall()).toBe(1);
@@ -107,6 +108,42 @@ describe('omc gui install', () => {
     expect(readFileSync(codexConfigPath, 'utf8')).toBe(manualTable);
     expect(errorSpy).not.toHaveBeenCalled();
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('synced Claude and Codex'));
+  });
+
+  it.each(['enabled = false', 'tool_timeout_sec = 30'])('refuses when the manual Codex table holds %s, which the registry does not model, and keeps it', (line) => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    const codexConfigPath = join(root, '.codex', 'config.toml');
+    const manual = [
+      '[mcp_servers.qwen-cua-driver]',
+      'command = "qwen-cua-driver"',
+      'args = ["mcp"]',
+      line,
+      '',
+      '[mcp_servers.qwen-cua-driver.env]',
+      'CUA_DRIVER_PERMISSION_MODE = "standard"',
+      '',
+    ].join('\n');
+    writeFileSync(codexConfigPath, manual);
+
+    expect(runGuiInstall()).toBe(1);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(readFileSync(codexConfigPath, 'utf8')).toBe(manual);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('different entry in the Codex MCP config'));
+  });
+
+  it('reports a manual Codex table that holds only enabled = false as kept and not synced', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    const codexConfigPath = join(root, '.codex', 'config.toml');
+    const manual = '[mcp_servers.qwen-cua-driver]\nenabled = false\n';
+    writeFileSync(codexConfigPath, manual);
+
+    expect(runGuiInstall()).toBe(1);
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('NOT synced'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('manual [mcp_servers.qwen-cua-driver] table kept'));
+    expect(readFileSync(codexConfigPath, 'utf8')).toBe(manual);
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
   });
 
   it('leaves one entry when run twice', () => {

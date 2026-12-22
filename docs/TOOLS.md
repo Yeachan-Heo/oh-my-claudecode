@@ -1499,7 +1499,7 @@ A user adds tools by putting files into the custom tool directories. They are re
 
 - the global tools directory, `tools/` under the OMC config root: `OMC_HOME/tools` when `OMC_HOME` is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc/tools` on Linux and `~/.omc/tools` on macOS and Windows;
 - each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
-- `tools/` in the project's OMC state directory (`.omc/tools/` of the git worktree, or under `OMC_STATE_DIR`), only when `OMC_TRUST_PROJECT_TOOLS=1`.
+- `tools/` in the OMC root of the project that holds the working directory (`.omc/` at the git top level, or at the workspace marker; the working directory's own `.omc/` when it is outside git and has no workspace marker; or the directory that `OMC_STATE_DIR` selects), only when `OMC_TRUST_PROJECT_TOOLS=1`. Each directory is read once.
 
 A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. `exec(program, args)` runs a program without a shell and returns its `stdout`, `stderr` and `code`; a stream larger than 8 MB fails the call. A tool is `{ name, description, schema, annotations?, handler }`:
 

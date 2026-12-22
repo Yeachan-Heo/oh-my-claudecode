@@ -92,13 +92,14 @@ describe('computer-use skill', () => {
       hooks: Array<{ args?: string[] }>;
     }>;
     const entry = hooks.find(item => item.hooks.some(hook => hook.args?.at(-1)?.endsWith('computer-guard.mjs')));
-    expect(entry?.matcher).toBe('^mcp__(?:(?!__).)*cua');
+    expect(entry?.matcher).toBe('^mcp__(?:(?!__).)*[Cc][Uu][Aa]');
     const names = {
       'mcp__qwen-cua-driver__type_text': true,
+      'mcp__CUA__type_text': true,
+      'mcp__Qwen-Cua-Driver__type_text': true,
       mcp__cua__get_window_state: true,
       mcp__my_cua__type_text: true,
       mcp__ops__evacuate_nodes: false,
-      mcp__CUA__type_text: false,
       Bash: false,
     };
     for (const [name, expected] of Object.entries(names)) {

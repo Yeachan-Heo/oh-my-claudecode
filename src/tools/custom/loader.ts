@@ -12,7 +12,13 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  getOmcRoot,
+  getProjectOmcDir,
+  getWorktreeRoot,
+} from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
@@ -50,21 +56,27 @@ export function configuredToolDirs(env: CustomToolsEnv = process.env, cwd: strin
 }
 
 /**
- * The directories read for custom tools: the global OMC tools directory, the directories of OMC_CUSTOM_TOOLS_PATHS, and
- * the tools directory of the OMC root of the worktree that holds cwd, only when OMC_TRUST_PROJECT_TOOLS=1.
+ * The directories read for custom tools, each once: the global OMC tools directory, the directories of OMC_CUSTOM_TOOLS_PATHS,
+ * and the project's tools directory, only when OMC_TRUST_PROJECT_TOOLS=1.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
   const dirs = [getGlobalOmcConfigPath('tools'), ...configuredToolDirs(env, cwd)];
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(worktreeOf(cwd, env), env), 'tools'));
-  return dirs;
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(projectToolsDir(cwd, env));
+  return [...new Set(dirs)];
 }
 
 /**
- * The worktree that holds cwd, resolved as the state of this server is (the git top level under OMC_STATE_DIR). A directory outside
- * git is its own root: resolveToWorktreeRoot falls back to the process root there, which may be another project.
+ * The tools directory of the project that holds cwd: `tools/` under the OMC root of its worktree (the git top level, or the
+ * workspace marker, or the directory that OMC_STATE_DIR selects). A directory outside git with none of those is its own root,
+ * so its own `.omc/tools` is read: never its parent, and never the global directory unless cwd is that directory.
  */
-function worktreeOf(cwd: string, env: CustomToolsEnv): string {
-  return (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? resolve(cwd);
+function projectToolsDir(cwd: string, env: CustomToolsEnv): string {
+  const absolute = resolve(cwd);
+  const worktree = env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd);
+  if (worktree || env.OMC_STATE_DIR || findWorkspaceRoot(absolute, env)) {
+    return join(getOmcRoot(worktree ?? absolute, env), 'tools');
+  }
+  return join(getProjectOmcDir(absolute), 'tools');
 }
 
 /** Runs a program without a shell, for a custom tool's module (api.exec). */

@@ -472,6 +472,21 @@ describe('document_read on docx headings, tracked changes and wrappers', () => {
     expect(result.text).toContain('# Kapitel\n\n## Abschnitt\n\nText');
   });
 
+  it('reads the text of a docx whose styles.xml is not well-formed, and does not fail on the styles part', async () => {
+    // The styles part is cut off before its end tag: it is skipped as malformed, and the body is still read.
+    const path = writeFile(
+      'broken-styles.docx',
+      buildZip([
+        { name: 'word/document.xml', data: docxDocument(docxPara('Kapitel') + docxPara('Text')) },
+        { name: 'word/styles.xml', data: `${XML_HEAD}<w:styles ${W_NS}><w:style w:type="paragraph" w:styleId="Berschrift1">` },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Kapitel');
+    expect(result.text).toContain('Text');
+  });
+
   it('skips deleted text and the source of a tracked move, and keeps the moved text once', async () => {
     const body =
       '<w:p><w:r><w:t>Keep</w:t></w:r><w:del w:id="1" w:author="a"><w:r><w:t>Removed</w:t></w:r></w:del></w:p>' +

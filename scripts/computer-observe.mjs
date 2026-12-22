@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 /**
  * Shape of the computer-use observations (opt-in OMC_COMPUTER=1). A snapshot of the qwen-cua-driver MCP server is a text block:
  * a header line, then the accessibility tree with one `[N]` element line per row. A row that carries the `focused` field is
