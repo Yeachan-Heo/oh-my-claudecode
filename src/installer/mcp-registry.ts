@@ -442,7 +442,9 @@ function codexEntriesEqual(
   codexEntry: UnifiedMcpRegistryEntry,
   registryEntry: UnifiedMcpRegistryEntry,
   typeFieldPresent: boolean,
+  unsupported: boolean,
 ): boolean {
+  if (unsupported) return false;
   if (typeFieldPresent && codexEntry.type === undefined) {
     return false;
   }
@@ -1087,7 +1089,7 @@ export function syncCodexConfigToml(
     if (!CODEX_MCP_SERVER_NAME_PATTERN.test(name) || !existingServerNames.has(name)) return false;
     const normalized = normalizeRegistryEntry(registry[name]);
     const codexEntry = manual.entries[name];
-    return !(normalized && codexEntry && codexEntriesEqual(codexEntry, normalized, manual.typeFieldsPresent.has(name)));
+    return !(normalized && codexEntry && codexEntriesEqual(codexEntry, normalized, manual.typeFieldsPresent.has(name), manual.unsupportedNames.has(name)));
   });
   const managedRegistry = Object.fromEntries(
     Object.entries(registry).filter(([name]) => (
@@ -1109,6 +1111,8 @@ export function syncCodexConfigToml(
 interface ParsedCodexMcpRegistry {
   entries: UnifiedMcpRegistry;
   typeFieldsPresent: Set<string>;
+  /** Names whose manual table holds a key the registry does not model (such as enabled = false): never in sync. */
+  unsupportedNames: Set<string>;
 }
 
 type TomlMultilineDelimiter = '"""' | "'''";
@@ -1160,6 +1164,7 @@ function stripTomlTrailingComment(value: string): string {
 function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
   const entries: UnifiedMcpRegistry = {};
   const typeFieldsPresent = new Set<string>();
+  const unsupportedNames = new Set<string>();
   const lines = content.split(/\r?\n/);
   let currentName: string | null = null;
   let currentEntry: UnifiedMcpRegistryEntry = {};
@@ -1271,6 +1276,8 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
     } else if (key === 'startup_timeout_sec') {
       const parsed = Number(value);
       if (Number.isFinite(parsed) && parsed > 0) currentEntry.timeout = parsed;
+    } else {
+      unsupportedNames.add(currentName);
     }
   }
 
@@ -1278,6 +1285,7 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
   return {
     entries: Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right))),
     typeFieldsPresent,
+    unsupportedNames,
   };
 }
 
@@ -1372,7 +1380,7 @@ export function getUnifiedMcpTargetMismatches(name: string, entry: UnifiedMcpReg
   if (existsSync(codexConfigPath)) {
     const codex = parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'));
     const codexEntry = codex.entries[name];
-    if (codexEntry && !codexEntriesEqual(codexEntry, normalized, codex.typeFieldsPresent.has(name))) mismatches.push('Codex');
+    if (codexEntry && !codexEntriesEqual(codexEntry, normalized, codex.typeFieldsPresent.has(name), codex.unsupportedNames.has(name))) mismatches.push('Codex');
   }
   return mismatches;
 }
@@ -1518,7 +1526,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);
   const codexRegistry = existsSync(codexConfigPath)
     ? parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'))
-    : { entries: {}, typeFieldsPresent: new Set<string>() };
+    : { entries: {}, typeFieldsPresent: new Set<string>(), unsupportedNames: new Set<string>() };
   const codexEntries = codexRegistry.entries;
 
   const claudeMissing: string[] = [];
@@ -1535,7 +1543,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
 
     if (!codexEntries[name]) {
       codexMissing.push(name);
-    } else if (!codexEntriesEqual(codexEntries[name], entry, codexRegistry.typeFieldsPresent.has(name))) {
+    } else if (!codexEntriesEqual(codexEntries[name], entry, codexRegistry.typeFieldsPresent.has(name), codexRegistry.unsupportedNames.has(name))) {
       codexMismatched.push(name);
     }
   }
