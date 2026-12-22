@@ -49,7 +49,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
-  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits several files in one call; apply_patch_undo reverts it.',
+  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits files; apply_patch_undo reverts it.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read and text_edit handle files in any text encoding.',
 };
 
