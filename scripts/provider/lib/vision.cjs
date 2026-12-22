@@ -22,6 +22,8 @@ const DESCRIPTION_LIMIT = 6000;
 // Output tokens: 1024 for one image; a document gets 1024 per page it sends.
 const IMAGE_MAX_TOKENS = 1024;
 const DOCUMENT_MAX_TOKENS_PER_PAGE = 1024;
+// The token budget of one PDF request grows with its pages up to this cap: a longer answer is cut short by the model's limit.
+const DOCUMENT_MAX_TOKENS = 4096;
 const INCOMPLETE_NOTE = '[answer cut short: the vision model output is incomplete]';
 const DESCRIPTION_CACHE_LIMIT = 256;
 const descriptionCache = new Map();
@@ -329,7 +331,7 @@ async function selectPdfPages(bytes, pagesText) {
 async function describePdfPages(bytes, pagesText, options) {
   const { bytes: pages, count } = await selectPages(bytes, pagesText);
   const block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pages.toString('base64') } };
-  return describeWithProfile(block, { ...options, maxTokens: DOCUMENT_MAX_TOKENS_PER_PAGE * count });
+  return describeWithProfile(block, { ...options, maxTokens: Math.min(DOCUMENT_MAX_TOKENS_PER_PAGE * count, DOCUMENT_MAX_TOKENS) });
 }
 
 module.exports = {
