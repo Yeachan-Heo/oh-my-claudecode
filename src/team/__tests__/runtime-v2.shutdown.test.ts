@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { createWorkerWorktree } from '../git-worktree.js';
 import {
   awaitWorkerLaunchAcknowledgement,
@@ -245,7 +245,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     tmuxMocks.verifyTeamTargetOwnership.mockResolvedValue({ kind: 'owned' });
     tmuxMocks.observeTeamSessionTargetPresence.mockReset();
     tmuxMocks.observeTeamSessionTargetPresence.mockResolvedValue({ kind: 'owned' });
-    repoDir = mkdtempSync(join(tmpdir(), 'omc-runtime-v2-shutdown-'));
+    repoDir = mkdtempSync(join(homedir(), 'omc-runtime-v2-shutdown-'));
     execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'pipe' });
     execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'pipe' });
