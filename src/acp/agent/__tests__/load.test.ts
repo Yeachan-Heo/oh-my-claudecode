@@ -68,6 +68,7 @@ describe('session/load (06.4)', () => {
 
     const loaded = await restarted.request('session/load', { sessionId: first.sessionId, cwd, mcpServers: [] });
     expectNoError(loaded);
+    expect(loaded.result.modes.currentModeId).toBe('default');
     expect(queryControls[1].options.resume).toBe(SDK_SESSION);
     await restarted.close();
   });

@@ -19,6 +19,14 @@ import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
 const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan'];
 
+/** Names of the modes, shown by the editor in session/new and session/load. */
+const MODE_NAMES: Record<string, string> = { default: 'Default', acceptEdits: 'Accept Edits', plan: 'Plan' };
+
+/** The mode state of a new or loaded session: the SDK starts every session in the default mode. */
+function modeState(): unknown {
+  return { currentModeId: 'default', availableModes: MODES.map((id) => ({ id, name: MODE_NAMES[id] })) };
+}
+
 export interface AcpAgentIo {
   input: Readable;
   output: Writable;
@@ -102,7 +110,7 @@ class AcpAgentServer {
   private initialize(): unknown {
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: true } },
       authMethods: [],
     };
   }
@@ -113,7 +121,7 @@ class AcpAgentServer {
     const now = new Date().toISOString();
     const record: AgentSessionRecord = { id: randomUUID(), cwd, createdAt: now, updatedAt: now };
     this.start(record, mcpServers);
-    return { sessionId: record.id };
+    return { sessionId: record.id, modes: modeState() };
   }
 
   /**
@@ -135,7 +143,7 @@ class AcpAgentServer {
       const { entries } = await readTranscript(transcript);
       for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId, update });
     }
-    return {};
+    return { modes: modeState() };
   }
 
   /** Starts the conversation of a session and keeps its record current with the Claude session id. */
@@ -219,14 +227,19 @@ function requireString(params: unknown, key: string): string {
   return value;
 }
 
-/** The text of a prompt: its text content blocks, in order. */
+/** The text of a prompt in block order: text blocks as they are, resource_link blocks as name and uri. */
 function promptText(prompt: unknown): string {
   if (!Array.isArray(prompt)) throw new JsonRpcError(-32602, 'prompt must be an array of content blocks');
-  const text = prompt
-    .filter((block) => recordOf(block).type === 'text' && typeof recordOf(block).text === 'string')
-    .map((block) => recordOf(block).text as string)
-    .join('\n');
-  if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text block');
+  const parts: string[] = [];
+  for (const block of prompt) {
+    const content = recordOf(block);
+    if (content.type === 'text' && typeof content.text === 'string') parts.push(content.text);
+    else if (content.type === 'resource_link' && typeof content.name === 'string' && typeof content.uri === 'string') {
+      parts.push(`Resource ${content.name}: ${content.uri}`);
+    }
+  }
+  const text = parts.join('\n');
+  if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text or resource_link block');
   return text;
 }
 

@@ -67,6 +67,37 @@ describe('session/new and session/prompt (06.2)', () => {
     await agent.close();
   });
 
+  it('lists the modes in session/new and sends a resource_link block to the model as name and uri, in block order', async () => {
+    const received: string[] = [];
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (text: string) {
+        received.push(text);
+        yield resultMessage('s1');
+      })) as typeof query);
+    const agent = new AgentHarness(ENV);
+    const created = await agent.request('session/new', { cwd: workdir(), mcpServers: [] });
+    expectNoError(created);
+    expect(created.result.modes).toEqual({
+      currentModeId: 'default',
+      availableModes: [
+        { id: 'default', name: 'Default' },
+        { id: 'acceptEdits', name: 'Accept Edits' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    });
+
+    const turn = await agent.request('session/prompt', {
+      sessionId: created.result.sessionId,
+      prompt: [
+        { type: 'text', text: 'fix the bug in' },
+        { type: 'resource_link', uri: 'file:///work/src/x.ts', name: 'x.ts' },
+      ],
+    });
+    expectNoError(turn);
+    expect(received).toEqual(['fix the bug in\nResource x.ts: file:///work/src/x.ts']);
+    await agent.close();
+  });
+
   it('answers session/prompt for an unknown session with -32602', async () => {
     const agent = new AgentHarness(ENV);
     const turn = await agent.request('session/prompt', { sessionId: 'nope', prompt: [{ type: 'text', text: 'hi' }] });
