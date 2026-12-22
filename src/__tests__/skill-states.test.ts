@@ -532,6 +532,23 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
     expect(existsSync(userConfig())).toBe(false);
   });
 
+  it('reads and writes the project file at the workspace root of a multi-repo layout', async () => {
+    const workspace = join(root, 'workspace');
+    const repo = join(workspace, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    await skillStatesCommand(['disable', 'tdd', '--scope', 'project'], { cwd: join(repo, 'src') });
+
+    expect(JSON.parse(readFileSync(join(workspace, '.omc', 'config.json'), 'utf-8')).skills.disabled).toEqual(['tdd']);
+    expect(existsSync(join(repo, '.omc'))).toBe(false);
+    expect(process.exitCode).toBeUndefined();
+
+    await skillStatesCommand(['list', '--json'], { cwd: join(repo, 'src') });
+    const payload = JSON.parse(String(log.mock.calls.at(-1)?.[0])) as { skills: Array<Record<string, unknown>> };
+    expect(payload.skills).toContainEqual(expect.objectContaining({ name: 'tdd', state: 'off', by: 'disabled' }));
+  });
+
   it('keeps unrelated keys of an existing config file', async () => {
     writeJson(userConfig(), { routing: { forceInherit: false } });
     await skillStatesCommand(['disable', 'tdd'], { cwd: project });

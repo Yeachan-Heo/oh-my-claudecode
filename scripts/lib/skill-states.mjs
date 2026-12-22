@@ -12,6 +12,7 @@ import { getClaudeConfigDir } from './config-dir.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
+import { projectConfigFile, sharedProjectConfigFile } from './state-root.mjs';
 
 export const SKILL_STATE_PROTECTED = Object.freeze(['cancel', 'omc-doctor', 'omc-setup', 'skill']);
 export const SKILL_STATE_LISTS = Object.freeze(['disabled', 'enabled', 'defaultDisabled']);
@@ -183,20 +184,24 @@ function ownSkillOrCommandExists(name, options) {
 }
 
 export function skillStateConfigPath(scope, options = {}) {
-  if (scope === 'project') return join(skillProjectRoot(options.cwd ?? process.cwd()), '.omc', 'config.json');
+  if (scope === 'project') return sharedProjectConfigFile(skillProjectRoot(options.cwd ?? process.cwd()));
   return join(options.configDir ?? getClaudeConfigDir(), '.omc-config.json');
 }
 
 // The config files read for a working directory, with their scope: the user file, then the `.omc/config.json` of each directory from
-// `cwd` up to its repository root, nearest first. Reads take the union of all of them. Writes go to skillStateConfigPath('project'), the root file.
+// `cwd` up to its repository root, nearest first, then the shared project file of the repository (the workspace root's in a multi-repo
+// layout). Reads take the union of all of them. Writes go to skillStateConfigPath('project'), the shared file.
 function skillStateReadFiles(options = {}) {
   const files = [{ scope: 'user', path: skillStateConfigPath('user', options) }];
   const cwd = resolve(options.cwd ?? process.cwd());
   const root = skillProjectRoot(cwd);
+  const paths = new Set();
   for (let dir = cwd; ; dir = dirname(dir)) {
-    files.push({ scope: 'project', path: join(dir, '.omc', 'config.json') });
+    paths.add(projectConfigFile(dir));
     if (dir === root) break;
   }
+  paths.add(skillStateConfigPath('project', { cwd }));
+  for (const path of paths) files.push({ scope: 'project', path });
   return files;
 }
 

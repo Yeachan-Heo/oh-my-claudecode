@@ -29,7 +29,7 @@ Usage:
   omc skills default-off <name...> [--scope user|project]
 
 Names are the registered names of the skills (omc-plan, omc-review, ...); an alias names the skill it belongs to.
-Scope defaults to user: the file <Claude config dir>/.omc-config.json. Project writes .omc/config.json in the working directory.
+Scope defaults to user: the file <Claude config dir>/.omc-config.json. Project writes .omc/config.json at the repository root, or at the workspace root in a multi-repo layout.
 At most ${MAX_NAMES_PER_COMMAND} names per command. Protected skills (${SKILL_STATE_PROTECTED.join(', ')}) cannot be changed.`;
 
 class SkillStatesError extends Error {}
