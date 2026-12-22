@@ -74,6 +74,17 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
 
   const bash = (command, env2 = ENV) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, env2);
 
+  it('the worker channel form passes a message with the word export; the same form with a key file substituted into it is refused', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const message = { team_name: 't', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'Added export of loadConfig' };
+    expect(bash(`omc team api send-message --input '${js(message)}' --json`)).toBeNull();
+    // Double quotes: the substitution is run by the shell, and the channel form refuses a $ in double quotes, so the ordinary rules judge it.
+    expect(denied(bash(`omc team api send-message --input "{\"team_name\":\"t\",\"body\":\"$(cat ${keyFile})\"}" --json`))).toBe(true);
+    // Single quotes: no substitution, but the key file path is still in the text, and the file rules keep applying to the channel form.
+    const literal = { team_name: 't', body: `$(cat ${keyFile})` };
+    expect(denied(bash(`omc team api send-message --input '${js(literal)}' --json`))).toBe(true);
+  });
+
   it('refuses reading the token files, the profile file, the accounts directory and the environment of processes', () => {
     const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
     const yes = [

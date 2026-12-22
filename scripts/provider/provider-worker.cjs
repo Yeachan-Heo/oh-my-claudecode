@@ -27,7 +27,7 @@
 // Real binary: OMC_PROVIDER_CLAUDE_BIN, then profile.claudeBinary, then the first `claude` on PATH outside the shim directories.
 // Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown, 6 local model service of the profile not ready (its last stderr lines follow the message),
 // 127 no binary or not startable, otherwise the exit code of `claude` (128 + signal number after a signal).
-const { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } = require('node:fs');
+const { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
@@ -43,7 +43,7 @@ const settingsLib = require('./lib/settings.cjs');
 const instructionsLib = require('./lib/instructions.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
-const { resolveEndpoint } = require('./lib/proxy-state.cjs');
+const { proxyDir, resolveEndpoint } = require('./lib/proxy-state.cjs');
 const localService = require('./lib/local-service.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { baselineFile, compareDigest, gitDigest, markBaselineChecked, sweepBaselines, writeBaseline } = require('./lib/git-integrity.cjs');
@@ -490,6 +490,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const accountsStateDir = poolWorker ? statePath(profile, env, 'accounts') : null;
   const accountsWorkerId = randomUUID();
   let accountLease = null; // { owner, account } from the lease until its release
+  // The settings copy of this start (the guard hook and the caller's own --settings): removed when a refusal ends the start and after the last child has ended.
+  let settingsCopy = null;
+  const removeSettingsCopy = () => { if (!settingsCopy) return; try { unlinkSync(settingsCopy); } catch { /* already gone */ } settingsCopy = null; };
   const poolEnv = {};
   const releaseAccount = () => {
     if (!accountLease) return;
@@ -523,6 +526,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   };
   if (poolWorker) {
     const refuse = (message, result, code) => {
+      removeSettingsCopy();
       record({ ...baseRow, session_id: null, result, reason: message });
       fail(code, `${message}; worker start aborted`);
     };
@@ -555,7 +559,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (copyInTree) refuse(`the state directory ${copyDir} lies inside the work tree ${copyInTree} and git does not ignore it there, so the settings copy could be committed; keep the state directory outside the work tree or ignored by git`, RESULT.ABORTED_BAD_CONFIG, 2);
     mkdirSync(copyDir, { recursive: true, mode: 0o700 });
     settingsLib.sweepCopies(copyDir);
-    settingsLib.writeSettingsCopy(copyFile, settingsLib.accountWorkerSettings(callerSettings, join(__dirname, 'provider-bash-guard.cjs'), accountsStateDir));
+    settingsLib.writeSettingsCopy(copyFile, settingsLib.accountWorkerSettings(callerSettings, { guardPath: join(__dirname, 'provider-bash-guard.cjs'), profile, accountsDir: accountsStateDir, proxyDir: proxyDir(profile, env) }));
+    settingsCopy = copyFile;
     const withoutSettings = (args) => {
       const end = args.indexOf('--');
       const head = end < 0 ? args : args.slice(0, end);
@@ -628,6 +633,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (slot) releaseSlot(slot.file);
     releaseAccount();
     if (leased) localService.release(profile, env);
+    removeSettingsCopy();
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
@@ -796,6 +802,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (slot) releaseSlot(slot.file);
     releaseAccount();
     if (leased) localService.release(profile, env);
+    removeSettingsCopy();
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);

@@ -38,6 +38,7 @@ const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
   'const home = process.env.HOME;',
+  "const i = process.argv.indexOf('--settings'); if (i >= 0) fs.copyFileSync(process.argv[i + 1], home + '/fake.settings.json');",
   'const seen = { argv: process.argv.slice(2), path: process.env.PATH || \'\', env: {}, hookConfigDir: null };',
   `for (const n of ${JSON.stringify(SEEN_NAMES)}) seen.env[n] = process.env[n] ?? null;`,
   `const secrets = {}; for (const n of ${JSON.stringify(SECRET_NAMES)}) secrets[n] = process.env[n] ?? null;`,
@@ -103,6 +104,24 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     return { dir, home, env, profile, state, seen, secrets, journal, leasesOnDisk, workers, run };
   };
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
+
+  it('the guard hook of the worker copy refuses cat of its key file and env, lets echo through, and the copy is removed when the child has ended', () => {
+    const key = keyFile('FAKE-KEY-HOOK-0123456789');
+    const f = fixture([account('a', { file: key })]);
+    const lead = { ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123' };
+    const r = f.run(lead, ['--model', 'opus']);
+    expect(r.status, r.stderr).toBe(0);
+    const seen = f.seen();
+    expect(existsSync(seen.argv[seen.argv.indexOf('--settings') + 1]), 'the settings copy is removed after the last child').toBe(false);
+    // The copy the child received (the fake claude keeps it in its home directory); its hook runs here as the child runs it.
+    const copy = JSON.parse(readFileSync(join(f.home, 'fake.settings.json'), 'utf8'));
+    const hook = copy.hooks.PreToolUse.find((entry) => entry.hooks[0].command.includes('provider-bash-guard')).hooks[0].command;
+    const hookAnswer = (command) => spawnSync(hook, { shell: true, encoding: 'utf8', input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), env: { PATH: process.env.PATH, HOME: f.home } });
+    for (const command of [`cat ${key}`, 'env']) expect(hookAnswer(command).stdout, command).toContain('"permissionDecision":"deny"');
+    const allowed = hookAnswer('echo ok');
+    expect(allowed.status).toBe(0);
+    expect(allowed.stdout).not.toContain('"permissionDecision":"deny"');
+  });
 
   it('keeps the own --settings of the caller in the account guard copy and passes one --settings', () => {
     const f = fixture([account('a', { file: keyFile('FAKE-KEY-A-0123456789') })]);

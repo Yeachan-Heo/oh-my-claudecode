@@ -207,12 +207,14 @@ function replacesUserBaseUrl(settings, baseUrl) {
 
 // The settings copy of a Claude worker of the account pool: the caller's own settings (its last --settings, when given; claude keeps only the
 // last one) with the guard hook added, and nothing else of the pool. No address and no token. The hook command carries the account marker and
-// the accounts directory: the guard reads them from its own process, because the child environment of a process transport loses the marker.
-function accountWorkerSettings(settings, guardPath, stateDir) {
+// the accounts directory and OMC_ACCOUNTS_GUARD (the guard configuration of an account session, as the lead's session carries it): the guard reads them
+// from its own process, because the child environment of a process transport loses the marker.
+function accountWorkerSettings(settings, { guardPath, profile, accountsDir, proxyDir }) {
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
-  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(stateDir)} `;
+  const guard = guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true });
+  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(accountsDir)} OMC_ACCOUNTS_GUARD=${shellQuote(guard)} `;
   hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath, assignments), timeout: 10 }] }];
   next.hooks = hooks;
   return next;
