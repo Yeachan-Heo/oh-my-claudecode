@@ -19,8 +19,12 @@ export interface InboundMessage {
   sender: string;
   messageId: string;
   text: string;
-  /** The message replies to a message the bot sent; in a conversation this counts as a mention */
+  /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
+  /** The message names this bot account (a Telegram @username mention or text mention); this counts as a mention */
+  mentionsBot?: boolean;
+  /** When the platform says the message was sent, in epoch milliseconds */
+  sentAt?: number;
 }
 
 /** A message matched to the route that covers it. */
@@ -104,6 +108,11 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
       throw new Error(`${field}.mentionPatterns[${patternIndex}] is not a valid regular expression`);
     }
   });
+
+  // Slack events carry no reply-to-bot signal here, so a mention route on Slack needs a pattern to match.
+  if (platform === "slack-bot" && activation === "mention" && mentionPatterns.length === 0) {
+    throw new Error(`${field}: a slack-bot route with activation mention needs mentionPatterns`);
+  }
 
   return {
     platform,
@@ -258,14 +267,27 @@ export class InboundBatcher {
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
 
 function isMention(message: InboundMessage, route: ReplyRoute): boolean {
-  return message.replyToBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+  return message.replyToBot === true || message.mentionsBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+}
+
+/** The longest prefix of text whose encoded form fits maxChars. */
+function fitToBudget(text: string, maxChars: number, encode: (text: string) => string): string {
+  let end = text.length;
+  while (end > 0 && encode(text.slice(0, end)).length > maxChars) end--;
+  return text.slice(0, end);
 }
 
 /**
  * The text injected for one mention: the messages since the last injection as context, then the mention. The oldest
- * context is dropped until the text fits maxChars; the mention itself is kept.
+ * context is dropped until the encoded text (prefix and escapes, as typed into the pane) fits maxChars, so the
+ * injection step never cuts the mention. A mention longer than maxChars on its own is cut at the end.
  */
-function withContext(history: readonly InboundMessage[], current: InboundMessage, maxChars: number): string {
+function withContext(
+  history: readonly InboundMessage[],
+  current: InboundMessage,
+  maxChars: number,
+  encode: (text: string) => string,
+): string {
   const currentLine = `${current.sender}: ${current.text}`;
   for (let first = 0; ; first++) {
     const entries = history.slice(first).map((message) => `${message.sender}: ${message.text}`);
@@ -273,7 +295,8 @@ function withContext(history: readonly InboundMessage[], current: InboundMessage
     if (entries.length > 0) parts.push(`[Chat messages since your last reply - for context] ${entries.join(" | ")}`);
     parts.push(`[Current message - respond to this] ${currentLine}`);
     const text = parts.join(" ");
-    if (text.length <= maxChars || first >= history.length) return text.slice(0, maxChars);
+    if (encode(text).length <= maxChars) return text;
+    if (first >= history.length) return fitToBudget(text, maxChars, encode);
   }
 }
 
@@ -287,8 +310,15 @@ export class ChatActivation {
   private readonly history = new Map<string, InboundMessage[]>();
   private readonly modes = new Map<string, ReplyRoute["activation"]>();
 
-  /** The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. */
-  consider(match: RouteMatch, messages: readonly InboundMessage[]): string[] {
+  /**
+   * The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. `encode`
+   * gives the form a text takes when it is typed into the pane, so the length budget counts what the pane receives.
+   */
+  consider(
+    match: RouteMatch,
+    messages: readonly InboundMessage[],
+    encode: (text: string) => string = (text) => text,
+  ): string[] {
     const { route, key } = match;
     const [first] = messages;
     const command = messages.length === 1 ? COMMAND_ACTIVATION.exec(first.text) : null;
@@ -299,14 +329,16 @@ export class ChatActivation {
 
     const mode = this.modes.get(key) ?? route.activation;
     if (mode === "always") {
-      return [messages.map((message) => message.text).join(" / ").slice(0, route.maxInjectChars)];
+      const text = fitToBudget(messages.map((message) => message.text).join(" / "), route.maxInjectChars, encode);
+      return text === "" ? [] : [text];
     }
 
     const history = this.history.get(key) ?? [];
     const injections: string[] = [];
     for (const message of messages) {
       if (isMention(message, route)) {
-        injections.push(withContext(history, message, route.maxInjectChars));
+        const text = withContext(history, message, route.maxInjectChars, encode);
+        if (text !== "") injections.push(text);
         history.length = 0;
       } else {
         history.push(message);

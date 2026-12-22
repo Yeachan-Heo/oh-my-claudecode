@@ -1001,8 +1001,16 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
-  // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
-  const routes = parseReplyRoutes(replyRaw?.routes);
+  // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
+  // rest of the reply configuration still starts.
+  let routes: ReturnType<typeof parseReplyRoutes> = [];
+  if (process.env.OMC_REPLY_ROUTES === "1") {
+    try {
+      routes = parseReplyRoutes(replyRaw?.routes);
+    } catch (error) {
+      console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   return {
     enabled: true,

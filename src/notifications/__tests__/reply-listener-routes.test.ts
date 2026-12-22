@@ -1,17 +1,21 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync } from "fs";
+import { hostname } from "os";
 import type { EventEmitter } from "events";
-import { parseReplyRoutes } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
   deliverRoutedMessages,
+  pollDiscord,
   pollTelegram,
+  routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
+import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
-// One fake Telegram endpoint: getUpdates returns the queued updates once, sendMessage is accepted.
+// One fake Telegram endpoint: getUpdates returns the queued updates once, getMe returns @omc_bot (id 999), sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-reply-routes-${process.pid}` }));
 
@@ -31,8 +35,12 @@ vi.mock("https", async () => {
           const res = new EventEmitter() as EventEmitter & { statusCode?: number };
           res.statusCode = 200;
           callback(res);
-          const isUpdates = String(options.path).includes("/getUpdates");
-          const body = isUpdates ? { ok: true, result: telegram.updates.splice(0) } : { ok: true, result: {} };
+          const path = String(options.path);
+          const body = path.includes("/getUpdates")
+            ? { ok: true, result: telegram.updates.splice(0) }
+            : path.endsWith("/getMe")
+              ? { ok: true, result: { id: 999, is_bot: true, first_name: "OMC", username: "omc_bot" } }
+              : { ok: true, result: {} };
           res.emit("data", Buffer.from(JSON.stringify(body)));
           res.emit("end");
         });
@@ -197,5 +205,300 @@ describe("pane titles for routed sessions", () => {
     await settle();
 
     expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["select-pane"]), expect.anything());
+  });
+
+  it("names a pane whose title is the host name, writes # as ## and cuts the title at 40 characters", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "126", target: { pane: "%10" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? hostname() : ""));
+    telegram.updates.push(update(6, 511, "Check #(id) and then run the whole test suite now", 42, 126));
+    const state = daemonState();
+
+    await pollTelegram({ ...daemonConfig(), routes }, state, rateLimiter);
+    await deliverRoutedMessages({ ...daemonConfig(), routes }, state, rateLimiter);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(tmuxExec).toHaveBeenCalledWith(
+      ["select-pane", "-t", "%10", "-T", "Check ##(id) and then run the whole test"],
+      expect.anything(),
+    );
+  });
+});
+
+describe("delivery of routed messages", () => {
+  it("takes a rate-limit token only for an injection, not for a message kept as context", async () => {
+    const routes = parseReplyRoutes([
+      {
+        platform: "telegram",
+        chat: "127",
+        target: { pane: "%11" },
+        allowFrom: ["42"],
+        activation: "mention",
+        mentionPatterns: ["@omc_bot"],
+      },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    const canProceed = vi.fn(() => true);
+    const limiter = { canProceed } as unknown as Parameters<typeof pollTelegram>[2];
+    const state = daemonState();
+
+    telegram.updates.push(update(7, 512, "just chatting", 42, 127));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(canProceed).not.toHaveBeenCalled();
+    expect(sendToPane).not.toHaveBeenCalled();
+
+    telegram.updates.push(update(8, 513, "@omc_bot status", 42, 127));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(canProceed).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not route a message sent before the daemon started, and advances the cursor past it", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "128", target: { pane: "%12" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    const old = update(9, 514, "old run", 42, 128);
+    (old.message as { date?: number }).date = 1000;
+    telegram.updates.push(old);
+    const state = { ...daemonState(), startedAt: new Date().toISOString() };
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(state.telegramLastUpdateId).toBe(9);
+  });
+});
+
+const BOT_ACCOUNT = { id: 999, is_bot: true, first_name: "OMC", username: "omc_bot" };
+const OTHER_BOT_ACCOUNT = { id: 555, is_bot: true, first_name: "Other", username: "other_bot" };
+
+function withFields(base: ReturnType<typeof update>, fields: Record<string, unknown>) {
+  return { ...base, message: { ...base.message, ...fields } };
+}
+
+function mentionRoute(chat: string, pane: string): ReplyListenerDaemonConfig {
+  return {
+    ...daemonConfig(),
+    routes: parseReplyRoutes([{ platform: "telegram", chat, target: { pane }, allowFrom: ["42"], activation: "mention" }]),
+  };
+}
+
+describe("mentions and replies on Telegram", () => {
+  it("injects a message that names the bot by @username, with no mentionPatterns", async () => {
+    const config = mentionRoute("129", "%13");
+    telegram.updates.push(
+      withFields(update(10, 515, "@omc_bot status", 42, 129), { entities: [{ type: "mention", offset: 0, length: 8 }] }),
+    );
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%13", expect.stringContaining("@omc_bot status"), true);
+  });
+
+  it("does not count a reply to another bot's message as a mention", async () => {
+    const config = mentionRoute("130", "%14");
+    telegram.updates.push(
+      withFields(update(11, 516, "run tests", 42, 130), {
+        reply_to_message: { message_id: 1, from: OTHER_BOT_ACCOUNT, text: "other bot text" },
+      }),
+    );
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("counts a reply to a message of this bot as a mention", async () => {
+    const config = mentionRoute("131", "%15");
+    telegram.updates.push(
+      withFields(update(12, 517, "run tests", 42, 131), {
+        reply_to_message: { message_id: 2, from: BOT_ACCOUNT, text: "bot text" },
+      }),
+    );
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%15", expect.stringContaining("run tests"), true);
+  });
+});
+
+describe("reply priority over routes", () => {
+  it("does not send a reply to a registered notification to the route that covers its chat", async () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "5150",
+      sessionId: "sess-priority",
+      tmuxPaneId: "%40",
+      tmuxSessionName: "omc",
+      event: "ask-user-question",
+      createdAt: new Date().toISOString(),
+    });
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%41" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    telegram.updates.push(
+      withFields(update(13, 518, "answer", 42, -1), { reply_to_message: { message_id: 5150, from: BOT_ACCOUNT, text: "question" } }),
+    );
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalledWith("%41", expect.anything(), expect.anything());
+  });
+});
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+}
+
+const DISCORD_BOT = "900000000000000001";
+const DISCORD_OTHER_BOT = "600000000000000001";
+const DISCORD_USER = "700000000000000001";
+
+/** A Discord snowflake whose timestamp is ms (epoch milliseconds). */
+function snowflakeAt(ms: number): string {
+  return String((BigInt(ms) - BigInt(1420070400000)) << BigInt(22));
+}
+
+function discordMessage(channel: string, id: string, content: string, replyTo?: { id: string; authorId: string }) {
+  return {
+    id,
+    channel_id: channel,
+    content,
+    author: { id: DISCORD_USER, username: "user7", bot: false },
+    ...(replyTo && {
+      message_reference: { message_id: replyTo.id },
+      referenced_message: { id: replyTo.id, author: { id: replyTo.authorId, bot: true } },
+    }),
+  };
+}
+
+/** Fake Discord API: /users/@me returns the bot account, the channel's messages endpoint returns the given messages. */
+function stubDiscord(channel: string, messages: unknown[]): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (url === "https://discord.com/api/v10/users/@me") {
+        return jsonResponse({ id: DISCORD_BOT, username: "omc", bot: true });
+      }
+      if (url.startsWith(`https://discord.com/api/v10/channels/${channel}/messages`)) return jsonResponse(messages);
+      throw new Error(`unexpected request: ${url}`);
+    }),
+  );
+}
+
+function discordConfig(channel: string, pane: string, activation: "mention" | "always"): ReplyListenerDaemonConfig {
+  return {
+    ...daemonConfig(),
+    discordBotToken: "discord-token",
+    discordChannelId: channel,
+    authorizedDiscordUserIds: [DISCORD_USER],
+    routes: parseReplyRoutes([{ platform: "discord-bot", chat: channel, target: { pane }, allowFrom: [DISCORD_USER], activation }]),
+  };
+}
+
+describe("chat routes on Discord", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("does not inject a reply to a message of another bot account", async () => {
+    stubDiscord("801", [discordMessage("801", snowflakeAt(Date.now()), "other bot text", { id: "5", authorId: DISCORD_OTHER_BOT })]);
+    const config = discordConfig("801", "%50", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("injects a reply to a message of this bot account", async () => {
+    stubDiscord("802", [discordMessage("802", snowflakeAt(Date.now()), "discord reply text", { id: "6", authorId: DISCORD_BOT })]);
+    const config = discordConfig("802", "%51", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%51", expect.stringContaining("discord reply text"), true);
+  });
+
+  it("does not route a message sent before the daemon started, and advances the cursor past it", async () => {
+    const oldId = snowflakeAt(Date.now() - 60_000);
+    stubDiscord("803", [discordMessage("803", oldId, "old text", { id: "7", authorId: DISCORD_BOT })]);
+    const config = discordConfig("803", "%52", "always");
+    const state = { ...daemonState(), startedAt: new Date().toISOString() };
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(state.discordLastMessageId).toBe(oldId);
+  });
+});
+
+describe("chat routes on Slack", () => {
+  const slackConfig = (chat: string, pane: string): ReplyListenerDaemonConfig => ({
+    ...daemonConfig(),
+    routes: parseReplyRoutes([
+      { platform: "slack-bot", chat, target: { pane }, allowFrom: ["U1"], activation: "mention", mentionPatterns: ["^omc\\b"] },
+    ]),
+  });
+  const slackMessage = (chat: string, messageId: string, text: string, sentAt: number): InboundMessage => ({
+    platform: "slack-bot",
+    chat,
+    senderId: "U1",
+    sender: "alice",
+    messageId,
+    text,
+    sentAt,
+  });
+
+  it("injects a message that matches a mentionPatterns entry", async () => {
+    const config = slackConfig("C901", "%60");
+    const state = daemonState();
+
+    routeInbound(slackMessage("C901", "1.1", "omc run tests", Date.now()), config, null);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledWith("%60", expect.stringContaining("omc run tests"), true);
+  });
+
+  it("keeps a message that matches no pattern as context, without injecting it", async () => {
+    const config = slackConfig("C902", "%61");
+    const state = daemonState();
+
+    routeInbound(slackMessage("C902", "1.2", "just chatting", Date.now()), config, null);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("does not route a message sent before the daemon started", async () => {
+    const config = slackConfig("C903", "%62");
+    const state = daemonState();
+    const cutoff = Date.now();
+
+    expect(routeInbound(slackMessage("C903", "1.3", "omc run tests", cutoff - 1000), config, cutoff)).toBe(true);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
   });
 });

@@ -333,7 +333,8 @@ describe("reply config", () => {
     expect(runtime.discordChannelId).toBe("top-level-channel");
   });
 
-  it("reads chat routes and rejects a telegram route without allowFrom when the config is read", async () => {
+  it("reads chat routes when OMC_REPLY_ROUTES=1", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
     mockConfigFile({
       notifications: {
         enabled: true,
@@ -350,7 +351,11 @@ describe("reply config", () => {
     });
     const { getReplyConfig } = await import("../config.js");
     expect(getReplyConfig()?.routes?.[0]).toMatchObject({ chat: "123", target: { pane: "%7" }, allowFrom: ["42"] });
+  });
 
+  it("keeps the reply listener on and disables only the routes when a route is invalid", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockConfigFile({
       notifications: {
         enabled: true,
@@ -365,9 +370,12 @@ describe("reply config", () => {
         },
       },
     });
-    vi.resetModules();
-    const { getReplyConfig: readAgain } = await import("../config.js");
-    expect(() => readAgain()).toThrow("telegram route needs allowFrom");
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).not.toBeNull();
+    expect(getReplyConfig()?.routes).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Chat routes disabled"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("telegram route needs allowFrom"));
   });
 
   it("reads the X adapter config only when it is enabled", async () => {

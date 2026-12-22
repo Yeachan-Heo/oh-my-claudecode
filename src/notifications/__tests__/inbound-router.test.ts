@@ -270,4 +270,45 @@ describe("ChatActivation", () => {
     expect(activation.consider(mentionOnly, [from("alice", "42", "/activation always")])).toEqual([]);
     expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual(["hi"]);
   });
+
+  it("clears the context after an injection, so the next mention carries only what came after it", () => {
+    const activation = new ChatActivation();
+
+    activation.consider(MATCH, [from("alice", "43", "hi")]);
+    activation.consider(MATCH, [from("carol", "45", "@omc_bot first")]);
+
+    expect(activation.consider(MATCH, [from("carol", "45", "@omc_bot second")])).toEqual([
+      "[Current message - respond to this] carol: @omc_bot second",
+    ]);
+  });
+
+  it("counts the encoded text against maxInjectChars, so context that pushes the pane text over the budget is dropped", () => {
+    const activation = new ChatActivation();
+    const route = parseReplyRoutes([
+      {
+        ...TELEGRAM_ROUTE,
+        chat: "-100",
+        allowFrom: ["42"],
+        activation: "mention",
+        mentionPatterns: ["@omc_bot"],
+        maxInjectChars: 200,
+      },
+    ])[0];
+    const narrow = { route, key: "telegram:-100", paneId: "%7" };
+    const encode = (text: string) => `[reply:telegram] ${text}`;
+
+    activation.consider(narrow, [from("alice", "43", "hi")], encode);
+    const [text] = activation.consider(narrow, [from("carol", "45", `@omc_bot ${"m".repeat(80)} END`)], encode);
+
+    expect(encode(text).length).toBeLessThanOrEqual(200);
+    expect(text.endsWith(" END")).toBe(true);
+  });
+});
+
+describe("parseReplyRoutes for slack-bot", () => {
+  it("refuses a slack-bot route in mention mode without mentionPatterns", () => {
+    expect(() =>
+      parseReplyRoutes([{ platform: "slack-bot", chat: "C1", target: { pane: "%7" }, allowFrom: ["U1"] }]),
+    ).toThrow(/needs mentionPatterns/);
+  });
 });
