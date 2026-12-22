@@ -266,10 +266,19 @@ function shimMessages(messages) {
   });
 }
 
+// The tools the model may call: none without a tools list, and none when tool_choice is none.
+function callableTools(body) {
+  if (!Array.isArray(body.tools) || (isObject(body.tool_choice) && body.tool_choice.type === 'none')) return [];
+  return body.tools.filter(isObject);
+}
+
+// True when the request lets the model call a tool; only then is the answer read for calls.
+const offersCalls = (body) => callableTools(body).length > 0;
+
 // The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
 function shimRequest(body) {
-  const tools = Array.isArray(body.tools) ? body.tools.filter(isObject) : [];
-  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools) : ''].filter((part) => part !== '');
+  const tools = callableTools(body);
+  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools, body.tool_choice) : ''].filter((part) => part !== '');
   return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
 }
 
@@ -706,6 +715,7 @@ module.exports = {
   PING_FRAME,
   wireApiFor,
   toolShimFor,
+  offersCalls,
   usesTranslation,
   prepareRequest,
   toAnthropicResponse,

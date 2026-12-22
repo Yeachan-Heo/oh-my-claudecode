@@ -785,7 +785,9 @@ function wireRoute(models, method, pathOnly, body, ids) {
   const toolShim = wire.toolShimFor(models, parsed.model);
   const prepared = wire.prepareRequest(wireApi, parsed, ids, { toolShim });
   return {
-    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids, toolShim,
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+    // The answer is read for calls only when the request offers tools (tool_choice none offers none).
+    toolShim: toolShim && wire.offersCalls(parsed),
   };
 }
 
@@ -2237,14 +2239,18 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
+// The translation the server applies: the model id, wireApi and tool shim switch of each tier, when a tier translates. A running server keeps the models it
 // started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
 // predates this field (its health document has no `translation`).
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
 const translationOf = (opts) => {
   const models = opts.profile ? opts.profile.models : null;
   if (!wire.usesTranslation(models)) return '';
-  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+  return JSON.stringify(TIER_ORDER.map((tier) => {
+    const entry = [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic'];
+    // A tier with the shim on adds a field, so switching the shim on or off changes this value and `start` replaces the server.
+    return models[tier]?.toolShim === true ? [...entry, 'toolShim'] : entry;
+  }));
 };
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
