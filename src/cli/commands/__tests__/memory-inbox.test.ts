@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -8,7 +8,22 @@ import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { inboxPathOf, readInbox, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
 import { readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../memory-inbox.js';
+
+// A failed write of the project memory file on demand. saveProjectMemory only logs such a failure, so only a write that
+// throws tells an accept that its candidate must stay in the inbox.
+const failure = vi.hoisted(() => ({ path: undefined as string | undefined }));
+vi.mock('../../../lib/atomic-write.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJson: (...args: Parameters<typeof actual.atomicWriteJson>) => {
+      if (args[0] === failure.path) throw new Error('disk full (test)');
+      return actual.atomicWriteJson(...args);
+    },
+  };
+});
 
 function createMemory(projectRoot: string): ProjectMemory {
   return {
@@ -45,9 +60,6 @@ const CANDIDATE: InboxRow = {
   trigger: 'Zapamiętaj',
   status: 'candidate',
 };
-
-// A directory without write permission cannot be used to test a failed write when the process is root or on Windows.
-const canDenyWrites = process.platform !== 'win32' && process.getuid?.() !== 0;
 
 describe('omc memory inbox', () => {
   let tempDir: string;
@@ -148,17 +160,38 @@ describe('omc memory inbox', () => {
     expect(logs.join('\n')).toContain(CANDIDATE.id);
   });
 
-  it.skipIf(!canDenyWrites)('keeps the candidate in the inbox when the project memory cannot be written', async () => {
-    const memoryDir = dirname(getMemoryPath(project));
-    chmodSync(memoryDir, 0o555);
+  it('keeps the candidate in the inbox when the project memory write fails', async () => {
+    failure.path = getMemoryPath(project);
     try {
       const { logs, logger } = captureLogger();
       expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
       expect(readInbox(project)).toEqual([CANDIDATE]);
       expect(logs.join('\n')).toContain(`Error accepting ${CANDIDATE.id}`);
     } finally {
-      chmodSync(memoryDir, 0o755);
+      failure.path = undefined;
     }
     expect((await loadProjectMemory(project))?.customNotes).toEqual([]);
+  });
+
+  it('does not flag the wiki page it writes when the write guard judges the accept', async () => {
+    // The stored page has the candidate's title and a body that differs by one word ("nie"). The write is judged against
+    // the other items only, so its own page is not a conflict.
+    ingestKnowledge(project, {
+      title: CANDIDATE.text,
+      content: 'deploy tylko w czwartek nie',
+      tags: ['memory-inbox'],
+      category: 'reference',
+      sources: [CANDIDATE.session],
+    });
+    process.env.OMC_MEMORY_GUARD = '1';
+    process.env.OMC_MEMORY_CONFLICT_POLICY = 'manual_review';
+    try {
+      expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, captureLogger().logger)).toBe(0);
+    } finally {
+      delete process.env.OMC_MEMORY_GUARD;
+      delete process.env.OMC_MEMORY_CONFLICT_POLICY;
+    }
+    expect(readPage(project, resolvePageFilename(project, CANDIDATE.text))?.frontmatter.conflicted).toBeFalsy();
+    expect(readInbox(project)).toEqual([]);
   });
 });
