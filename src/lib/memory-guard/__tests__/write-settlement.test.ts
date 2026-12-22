@@ -6,11 +6,14 @@ import { join } from 'path';
 import { guardLine, settleChangedMemoryItems } from '../guard.js';
 import { judgeWrite } from '../verdict.js';
 import { addBlacklistEntry } from '../blacklist.js';
+import { markConflict } from '../items.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
-import { memoryConflictsTool } from '../../../tools/memory-guard-tools.js';
+import { memoryBlacklistTool, memoryConflictsTool } from '../../../tools/memory-guard-tools.js';
+import { resolveProjectMemoryRoot } from '../../../hooks/project-memory/root.js';
+import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { deletePage, readPage } from '../../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { clearWorktreeCache } from '../../worktree-paths.js';
+import { clearWorktreeCache, validateWorkingDirectory } from '../../worktree-paths.js';
 import type { CustomNote, ProjectMemory } from '../../../hooks/project-memory/types.js';
 
 const THURSDAY = 'Deploy runs every week on thursday at noon in production.';
@@ -71,7 +74,7 @@ describe('write settlement under newest_wins', () => {
     const decisions = await settleChangedMemoryItems(root, previous, next);
 
     expect(next.customNotes.map(item => item.timestamp)).toEqual([2]);
-    expect(decisions.map(guardLine).join('')).toContain('newest_wins replaced the older side: note:1');
+    expect(decisions.map(guardLine).join('')).toContain(`newest_wins replaced the older side: note:1 ${JSON.stringify(THURSDAY)}`);
   });
 
   it('refuses a blacklisted text in a field other than notes and directives', async () => {
@@ -80,6 +83,59 @@ describe('write settlement under newest_wins', () => {
     next.conventions = 'the password is hunter2';
 
     await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
+  });
+
+  it('matches a blacklisted text that JSON would escape', async () => {
+    addBlacklistEntry(root, { pattern: 'say "hi"', kind: 'substring', reason: 'test' });
+    const next = memoryOf([]) as unknown as ProjectMemory & { build: string };
+    next.build = 'run: say "hi" now';
+
+    await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
+  });
+
+  it('names the key that holds a blacklisted text and the way out', async () => {
+    addBlacklistEntry(root, { pattern: 'hunter2', kind: 'substring', reason: 'test' });
+    const next = memoryOf([]) as unknown as ProjectMemory & { conventions: Record<string, string> };
+    next.conventions = { 'hunter2-key': 'value' };
+
+    await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow(
+      'in project memory key name conventions.hunter2-key',
+    );
+  });
+
+  it('does not judge a stored note again when only its key order changed', async () => {
+    const previous = memoryOf([note(1, THURSDAY)]);
+    const reordered = { content: THURSDAY, category: 'deploy', timestamp: 1 } as unknown as CustomNote;
+
+    const decisions = await settleChangedMemoryItems(root, previous, memoryOf([reordered]));
+
+    expect(decisions).toEqual([]);
+  });
+
+  it('reads the blacklist from the root project memory writes use, also for a linked worktree', async () => {
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+    const holder = realpathSync(mkdtempSync(join(tmpdir(), 'write-settlement-linked-')));
+    const worktree = join(holder, 'linked');
+    try {
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: root });
+      await memoryBlacklistTool.handler({ action: 'add', pattern: 'hunter2', reason: 'test', workingDirectory: worktree });
+      const memoryRoot = resolveProjectMemoryRoot(validateWorkingDirectory(worktree));
+
+      await expect(settleChangedMemoryItems(memoryRoot, null, memoryOf([note(1, 'the password is hunter2')])))
+        .rejects.toThrow('BLACKLISTED:');
+    } finally {
+      rmSync(holder, { recursive: true, force: true });
+    }
+  });
+
+  it('contract on a note pair withdraws the note and keeps the other', async () => {
+    const memory = memoryOf([note(1, THURSDAY), note(2, FRIDAY)]);
+    markConflict(memory, 'note:1', 'note:2');
+    await saveProjectMemory(root, memory);
+
+    await memoryConflictsTool.handler({ action: 'resolve', id: 'note:1', other: 'note:2', resolution: 'contract', workingDirectory: root });
+
+    expect((await loadProjectMemory(root))?.customNotes.map(item => item.timestamp)).toEqual([2]);
   });
 });
 

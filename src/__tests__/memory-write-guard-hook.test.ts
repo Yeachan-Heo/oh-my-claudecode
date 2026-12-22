@@ -37,6 +37,21 @@ describe('memory-write-guard hook (native memory files)', () => {
 
   const memoryFile = (name: string) => join(home, '.claude', 'projects', 'x', 'memory', name);
 
+  it('asks instead of passing when a regex blacklist entry does not compile', () => {
+    writeFileSync(join(root, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-badregex',
+      pattern: '(',
+      kind: 'regex',
+      reason: 'broken',
+      createdAt: new Date().toISOString(),
+    }]));
+
+    const out = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'harmless text' } });
+
+    expect(out?.permissionDecision).toBe('ask');
+    expect(out?.permissionDecisionReason).toContain('bl-badregex');
+  });
+
   function writeDeploySchedulePage(pageDir = join(root, '.omc', 'wiki')) {
     mkdirSync(pageDir, { recursive: true });
     writeFileSync(join(pageDir, 'deploy-schedule.md'), [
