@@ -16,9 +16,9 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'refine', maxBytes: 6000 },
   { name: 'repo-health', maxBytes: 6000 },
   { name: 'screenpipe', maxBytes: 4096 },
-  { name: 'refine', maxBytes: 6000 },
   { name: 'string-review', maxBytes: 4000 },
 ];
 
