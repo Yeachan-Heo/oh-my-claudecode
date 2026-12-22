@@ -8,7 +8,6 @@
  * The command never sends a signal. It reads /proc, so it runs on Linux only.
  */
 
-import { homedir } from 'os';
 import {
   collectProcessEvidence,
   defaultSessionRunner,
@@ -25,13 +24,27 @@ export interface SessionStuckDeps {
   platform?: NodeJS.Platform;
   runner?: SessionRunner;
   sleep?: (ms: number) => Promise<void>;
-  homeDir?: string;
+  /** Claude Code's configuration directory. Defaults to getClaudeConfigDir(). */
+  configDir?: string;
   write?: (line: string) => void;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Command lines and log text are printed only after masking: a token in an argument or a log line never reaches output. */
+// A space inside one argument ends a value for the masking rules, so for masking it is read as this mark, printed back as a space.
+const ARG_SPACE = '\u2423';
+
+/** The argument list masked as one text, so a value that holds spaces stays one value. */
+function maskArgv(argv: string[]): string {
+  return maskSecrets(argv.map((arg) => arg.split(' ').join(ARG_SPACE)).join(' ')).split(ARG_SPACE).join(' ');
+}
+
+/** Control characters other than tab become spaces: a terminal would act on an escape or a bell sequence. */
+function printable(text: string): string {
+  return text.replace(/\p{Cc}/gu, (char) => (char === '\t' ? char : ' '));
+}
+
+/** Command lines and log text are printed only after masking, with control characters removed: a token never reaches output. */
 function formatEvidence(evidence: ProcessEvidence): string[] {
   const [first, second] = evidence.samples;
   const diagnosis: Diagnosis = classifyProcess(evidence);
@@ -42,16 +55,14 @@ function formatEvidence(evidence: ProcessEvidence): string[] {
     ...diagnosis.proposals.map((proposal) => `  proposal: ${proposal}`),
   ];
   if (evidence.connections !== null) lines.push(`  connections: ${evidence.connections}`);
-  lines.push(`  command: ${maskSecrets(evidence.command)}`);
+  lines.push(`  command: ${printable(maskArgv(evidence.argv))}`);
   lines.push(`  children: ${evidence.children.length}`);
   for (const child of evidence.children) {
-    lines.push(`    pid ${child.pid}, age ${child.ageSeconds} s: ${maskSecrets(child.command)}`);
+    lines.push(`    pid ${child.pid}, age ${child.ageSeconds} s: ${printable(maskArgv(child.argv))}`);
   }
   if (evidence.logTail !== null) {
     lines.push(`  debug log, last ${evidence.logTail.length} lines:`);
-    // Masked as one text: a value on the line after its name, and a key block, span lines.
-    const masked = evidence.logTail.length > 0 ? maskSecrets(evidence.logTail.join('\n')).split('\n') : [];
-    for (const line of masked) lines.push(`    ${line}`);
+    for (const line of evidence.logTail) lines.push(`    ${printable(line)}`);
   }
   return lines;
 }
@@ -67,7 +78,7 @@ export async function sessionStuckCommand(target: string | undefined, deps: Sess
   const procRoot = deps.procRoot ?? '/proc';
   const runner = deps.runner ?? defaultSessionRunner;
   const sleep = deps.sleep ?? defaultSleep;
-  const homeDir = deps.homeDir ?? homedir();
+  const configDir = deps.configDir;
 
   const listing = listSessions(runner);
   const listed: ListedSession[] = 'sessions' in listing ? listing.sessions : [];
@@ -79,7 +90,7 @@ export async function sessionStuckCommand(target: string | undefined, deps: Sess
       return 1;
     }
     const sessionId = listed.find((session) => session.pid === pid)?.sessionId;
-    const evidence = await collectProcessEvidence(pid, { procRoot, runner, sleep, homeDir, sessionId });
+    const evidence = await collectProcessEvidence(pid, { procRoot, runner, sleep, configDir, sessionId });
     if (!evidence) {
       write(`no process with pid ${target}`);
       return 1;
@@ -92,13 +103,13 @@ export async function sessionStuckCommand(target: string | undefined, deps: Sess
     write(`cannot list sessions: ${listing.error}`);
     return 1;
   }
-  if (target !== undefined) write(`symptom: ${maskSecrets(target)}`);
+  if (target !== undefined) write(`symptom: ${printable(maskSecrets(target))}`);
   if (listed.length === 0) {
     write('no sessions listed');
     return 0;
   }
   for (const session of listed) {
-    const evidence = await collectProcessEvidence(session.pid, { procRoot, runner, sleep, homeDir, sessionId: session.sessionId });
+    const evidence = await collectProcessEvidence(session.pid, { procRoot, runner, sleep, configDir, sessionId: session.sessionId });
     if (!evidence) {
       write(`pid ${session.pid}: gone`);
       continue;

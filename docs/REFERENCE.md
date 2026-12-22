@@ -756,7 +756,7 @@ omc session stuck "no output for 10 minutes"
 - Read-only: reads `/proc` and `claude agents --json`, and never sends a signal to a process
 - A target made only of digits is a PID; any other text is a symptom description, printed and never passed to a command
 - Each process is sampled three times, 1.5 s apart, and classified as `uninterruptible`, `stopped`, `zombie`, `cpu-loop`, `network-wait-suspect` (with an open socket), or `high-rss`; child processes are listed with their age; the proposals are text only
-- Command lines and debug-log lines are masked for secrets before printing; the last 200 debug-log lines are read from `~/.claude/debug/<session-id>.txt`
+- Command lines and debug-log lines are masked for secrets before printing, and control characters (except tab) print as spaces. The debug log is read from `$CLAUDE_CONFIG_DIR/debug/<session-id>.txt` (`~/.claude/debug/<session-id>.txt` when the variable is unset); the last 200 of its lines are kept after masking the last 256 KB as one text
 - Exit codes: 0 done, 1 the PID does not exist or the session list cannot be read, 2 unsupported platform (Linux only)
 
 ### `omc checkpoint`

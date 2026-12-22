@@ -8,22 +8,35 @@
 
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { addUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { isDeepStrictEqual } from 'util';
+import { addUnifiedMcpRegistryEntry, getUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 
 const DRIVER_SERVER_NAME = 'qwen-cua-driver';
 
-/** Adds the driver to the OMC registry; returns the exit code. Refuses unless OMC_COMPUTER is exactly 1. */
+function driverEntry() {
+  return {
+    command: 'qwen-cua-driver',
+    args: ['mcp'],
+    env: { CUA_DRIVER_PERMISSION_MODE: 'standard' },
+  };
+}
+
+/**
+ * Adds the driver to the OMC registry; returns the exit code. Refuses unless OMC_COMPUTER is exactly 1.
+ * An entry already under this name that differs from the default is kept, and the command refuses.
+ */
 export function runGuiInstall(): number {
   if (process.env.OMC_COMPUTER !== '1') {
     console.error(chalk.red('Error: computer use is off. Set OMC_COMPUTER=1 to add the qwen-cua-driver MCP server; nothing was added.'));
     return 1;
   }
   try {
-    const sync = addUnifiedMcpRegistryEntry(DRIVER_SERVER_NAME, {
-      command: 'qwen-cua-driver',
-      args: ['mcp'],
-      env: { CUA_DRIVER_PERMISSION_MODE: 'standard' },
-    });
+    const existing = getUnifiedMcpRegistryEntry(DRIVER_SERVER_NAME);
+    if (existing !== undefined && !isDeepStrictEqual(existing, driverEntry())) {
+      console.error(chalk.red(`Error: ${DRIVER_SERVER_NAME} already has a different entry in the OMC MCP registry; nothing was changed. Edit the registry file to replace it.`));
+      return 1;
+    }
+    const sync = addUnifiedMcpRegistryEntry(DRIVER_SERVER_NAME, driverEntry());
     console.log(`Added ${DRIVER_SERVER_NAME} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     return 0;
   } catch (error) {

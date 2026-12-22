@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runGuiInstall } from '../gui.js';
@@ -76,6 +76,27 @@ describe('omc gui install', () => {
     expect(runGuiInstall()).toBe(0);
     expect(runGuiInstall()).toBe(0);
 
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
+  });
+
+  it('keeps a different entry already under the driver name, changes nothing and refuses', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    const custom = { command: '/opt/cua/qwen-cua-driver', args: ['mcp'], env: { CUA_DRIVER_PERMISSION_MODE: 'strict' } };
+    writeFileSync(registryPath, JSON.stringify({ 'qwen-cua-driver': custom }));
+
+    const code = runGuiInstall();
+
+    expect(code).toBe(1);
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': custom });
+    expect(existsSync(claudeConfigPath)).toBe(false);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('already has a different entry'));
+  });
+
+  it('accepts an identical entry already under the driver name', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    writeFileSync(registryPath, JSON.stringify({ 'qwen-cua-driver': DRIVER_ENTRY }));
+
+    expect(runGuiInstall()).toBe(0);
     expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
   });
 

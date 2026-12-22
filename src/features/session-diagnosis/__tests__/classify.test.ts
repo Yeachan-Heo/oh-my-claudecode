@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { classifyProcess } from '../classify.js';
-import { collectProcessEvidence, listSessions, type SessionRunner } from '../collect.js';
+import { collectProcessEvidence, defaultSessionRunner, listSessions, type SessionRunner } from '../collect.js';
 import { sessionStuckCommand } from '../../../cli/commands/session-stuck.js';
 
 const CLK_TCK = 100;
@@ -248,7 +248,7 @@ describe('session stuck: command', () => {
       platform: 'linux',
       runner,
       sleep: fx.sleep,
-      homeDir: fx.root,
+      configDir: join(fx.root, '.claude'),
       write: (line) => lines.push(line),
     });
     return { code, out: lines.join('\n'), calls };
@@ -332,7 +332,7 @@ describe('session stuck: command', () => {
       runner: fakeRunner(LISTING_EMPTY).runner,
       sleep: fx.sleep,
       sampleMs: SAMPLE_MS,
-      homeDir: fx.root,
+      configDir: join(fx.root, '.claude'),
       sessionId: 'sess1',
     });
     expect(evidence!.logTail).toEqual(['LAST LINE']);
@@ -348,11 +348,95 @@ describe('session stuck: command', () => {
       runner: fakeRunner(LISTING_EMPTY).runner,
       sleep: fx.sleep,
       sampleMs: SAMPLE_MS,
-      homeDir: fx.root,
+      configDir: join(fx.root, '.claude'),
       sessionId: '../x',
     });
     expect(evidence!.logTail).toBeNull();
     fx.cleanup();
+  });
+
+  it('keeps a password with spaces in one argument masked as one value', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0, cmdline: ['tool', '--password', 'correct horse battery'] }]);
+    const { code, out } = await runCommand('4242', fx);
+    expect(code).toBe(0);
+    expect(out).toContain('--password ***');
+    expect(out).not.toContain('correct');
+    expect(out).not.toContain('horse');
+    fx.cleanup();
+  });
+
+  it('prints control characters of the command line and the debug log as spaces', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0, cmdline: ['claude', 'a\u001b]52;c;QUJD\u0007b'] }]);
+    writeDebugLog(fx.root, 'sess1', 'INFO start\nRESULT\u001b[2J done\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('command: claude a');
+    expect(out).toContain('RESULT [2J done');
+    expect(out).not.toContain('\u001b');
+    expect(out).not.toContain('\u0007');
+    fx.cleanup();
+  });
+
+  it('masks a key block whose BEGIN line is outside the debug log window, up to its END line', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const keyLine = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7';
+    // The body alone is larger than the read window, so the window opens inside it.
+    const body = Array.from({ length: 5000 }, () => keyLine).join('\n');
+    writeDebugLog(fx.root, 'sess1', `${body}\n-----END PRIVATE KEY-----\nINFO after\n`);
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('INFO after');
+    expect(out).not.toContain(keyLine);
+    fx.cleanup();
+  });
+
+  it('masks a value whose name is one line before the last 200 lines, so the cut does not split them', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const filler = Array.from({ length: 199 }, (_, index) => `filler ${index}`);
+    // 201 lines: the name is the first, the value the second. The last 200 lines start at the value.
+    writeDebugLog(fx.root, 'sess1', ['API_TOKEN:', 'zq8Lw2Pn7Rt4', ...filler].join('\n') + '\n');
+    const evidence = await collectProcessEvidence(4242, {
+      procRoot: fx.root,
+      runner: fakeRunner(LISTING_EMPTY).runner,
+      sleep: fx.sleep,
+      sampleMs: SAMPLE_MS,
+      configDir: join(fx.root, '.claude'),
+      sessionId: 'sess1',
+    });
+    expect(evidence!.logTail).toHaveLength(200);
+    expect(evidence!.logTail!.join('\n')).not.toContain('zq8Lw2Pn7Rt4');
+    fx.cleanup();
+  });
+
+  it('returns no log tail when the read window has no line break', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    writeDebugLog(fx.root, 'sess1', 'q'.repeat(300 * 1024));
+    const evidence = await collectProcessEvidence(4242, {
+      procRoot: fx.root,
+      runner: fakeRunner(LISTING_EMPTY).runner,
+      sleep: fx.sleep,
+      sampleMs: SAMPLE_MS,
+      configDir: join(fx.root, '.claude'),
+      sessionId: 'sess1',
+    });
+    expect(evidence!.logTail).toEqual([]);
+    fx.cleanup();
+  });
+
+  it('reads the debug log from CLAUDE_CONFIG_DIR when it is set', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const configDir = join(fx.root, 'cfg');
+    mkdirSync(join(configDir, 'debug'), { recursive: true });
+    writeFileSync(join(configDir, 'debug', 'sess1.txt'), 'CONFIG DIR LOG LINE\n');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    try {
+      const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+      expect(code).toBe(0);
+      expect(out).toContain('CONFIG DIR LOG LINE');
+    } finally {
+      vi.unstubAllEnvs();
+      fx.cleanup();
+    }
   });
 
   it('reads a non-numeric argument as a symptom and never passes it to a command', async () => {
@@ -384,6 +468,15 @@ describe('session stuck: command', () => {
       expect(code).toBe(2);
       expect(lines.join('\n')).toContain('unsupported platform');
     }
+  });
+});
+
+describe('session stuck: default runner', () => {
+  it('keeps up to 16 MiB of output, so a long socket listing is not lost at the 1 MiB default', () => {
+    const size = 2 * 1024 * 1024;
+    const result = defaultSessionRunner(process.execPath, ['-e', `process.stdout.write('x'.repeat(${size}))`]);
+    expect(result.status).toBe(0);
+    expect(result.stdout.length).toBe(size);
   });
 });
 

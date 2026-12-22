@@ -7,8 +7,9 @@
 
 import { spawnSync } from 'child_process';
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'fs';
-import { homedir } from 'os';
 import { join } from 'path';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 // USER_HZ: clock ticks per second in /proc. It is 100 on every Linux architecture this runs on.
 const CLK_TCK = 100;
@@ -19,6 +20,11 @@ export const IDLE_CPU_PERCENT = 1;
 const LOG_TAIL_LINES = 200;
 // The debug log can grow large: only its last bytes are read, enough for the last lines.
 const LOG_TAIL_BYTES = 256 * 1024;
+// Socket and session listings are read whole up to this size, so a long `ss` output is not lost to the 1 MiB default.
+const SESSION_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+// A private key block (PEM, PGP or SSH2 style), recognised by its header and footer lines.
+const KEY_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 -]*PRIVATE KEY/;
+const KEY_END_LINE = /-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY/;
 
 export interface SessionRunnerResult {
   status: number | null;
@@ -29,7 +35,7 @@ export type SessionRunner = (cmd: string, args: string[]) => SessionRunnerResult
 
 /** Real runner: a bounded spawn with no shell. A command that cannot start reports a null status. */
 export const defaultSessionRunner: SessionRunner = (cmd, args) => {
-  const result = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10_000, windowsHide: true });
+  const result = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10_000, maxBuffer: SESSION_OUTPUT_MAX_BYTES, windowsHide: true });
   if (result.error) return { status: null, stdout: '' };
   return { status: result.status, stdout: result.stdout ?? '' };
 };
@@ -96,19 +102,20 @@ export interface ProcSample {
 export interface ChildEvidence {
   pid: number;
   ageSeconds: number;
-  command: string;
+  /** One entry per argument, as the kernel holds it. Not yet masked. */
+  argv: string[];
 }
 
 export interface ProcessEvidence {
   pid: number;
   ppid: number;
-  /** The command line as the kernel holds it, arguments joined by spaces. Not yet masked. */
-  command: string;
+  /** The command line as the kernel holds it: one entry per argument. Not yet masked. */
+  argv: string[];
   samples: [ProcSample, ProcSample];
   children: ChildEvidence[];
   /** Established and other sockets owned by the process; null when the network check did not run or failed. */
   connections: number | null;
-  /** The last lines of the session's debug log; null without a session id or a log file. Not yet masked. */
+  /** The last lines of the session's debug log, masked for secrets; null without a session id or a log file. */
   logTail: string[] | null;
 }
 
@@ -116,8 +123,8 @@ export interface CollectOptions {
   procRoot: string;
   runner: SessionRunner;
   sleep: (ms: number) => Promise<void>;
-  /** Where the debug log lives (`<homeDir>/.claude/debug`). Defaults to the user's home directory. */
-  homeDir?: string;
+  /** Claude Code's configuration directory, where the debug log lives. Defaults to getClaudeConfigDir(). */
+  configDir?: string;
   sessionId?: string;
   sampleMs?: number;
 }
@@ -152,11 +159,11 @@ function readRssKb(procRoot: string, pid: number): number {
   }
 }
 
-function readCommand(procRoot: string, pid: number): string {
+function readArgv(procRoot: string, pid: number): string[] {
   try {
-    return readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8').split('\0').filter((arg) => arg.length > 0).join(' ');
+    return readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8').split('\0').filter((arg) => arg.length > 0);
   } catch {
-    return '';
+    return [];
   }
 }
 
@@ -186,7 +193,7 @@ function listChildren(procRoot: string, pid: number): ChildEvidence[] {
     const stat = readStat(procRoot, childPid);
     if (!stat || stat.ppid !== pid) continue;
     const ageSeconds = uptime === null ? 0 : Math.max(0, Math.floor(uptime - stat.startTicks / CLK_TCK));
-    children.push({ pid: childPid, ageSeconds, command: readCommand(procRoot, childPid) });
+    children.push({ pid: childPid, ageSeconds, argv: readArgv(procRoot, childPid) });
   }
   return children;
 }
@@ -204,20 +211,34 @@ function countConnections(runner: SessionRunner, pid: number): number | null {
   return result.stdout.split('\n').filter((line) => line.includes(marker)).length;
 }
 
-/** The last lines of the session's debug log. The id is checked before it becomes a file name. */
-function readLogTail(homeDir: string, sessionId: string): string[] | null {
+/**
+ * Lines of a window that opens inside a key block. Before the first END line, with no BEGIN line in the window, the
+ * lines are the body of a block whose BEGIN is outside the window: they are replaced by one mark, END is kept.
+ */
+function cutKeyBodyBeforeBegin(lines: string[]): string[] {
+  const end = lines.findIndex((line) => KEY_END_LINE.test(line));
+  if (end < 0) return lines;
+  const begin = lines.findIndex((line) => KEY_BEGIN_LINE.test(line));
+  return begin >= 0 && begin < end ? lines : ['***', ...lines.slice(end)];
+}
+
+/**
+ * The last lines of the session's debug log, masked for secrets before the last lines are taken, so a secret that
+ * spans lines is masked whole. A log larger than the read window starts mid-line: that fragment is dropped after
+ * masking, so a window with no line break yields nothing. The id is checked before it becomes a file name.
+ */
+function readLogTail(configDir: string, sessionId: string): string[] | null {
   if (!SAFE_SESSION_ID.test(sessionId)) return null;
   let text = '';
+  let windowStart = 0;
   try {
-    const fd = openSync(join(homeDir, '.claude', 'debug', `${sessionId}.txt`), 'r');
+    const fd = openSync(join(configDir, 'debug', `${sessionId}.txt`), 'r');
     try {
       const size = fstatSync(fd).size;
-      const start = Math.max(0, size - LOG_TAIL_BYTES);
-      const buffer = Buffer.alloc(size - start);
-      readSync(fd, buffer, 0, buffer.length, start);
+      windowStart = Math.max(0, size - LOG_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - windowStart);
+      readSync(fd, buffer, 0, buffer.length, windowStart);
       text = buffer.toString('utf8');
-      // Read from the middle of the file, the first line is partial and is dropped.
-      if (start > 0) text = text.slice(text.indexOf('\n') + 1);
     } finally {
       closeSync(fd);
     }
@@ -226,7 +247,10 @@ function readLogTail(homeDir: string, sessionId: string): string[] | null {
   }
   const lines = text.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
-  return lines.slice(-LOG_TAIL_LINES);
+  if (lines.length === 0) return [];
+  const masked = maskSecrets(cutKeyBodyBeforeBegin(lines).join('\n')).split('\n');
+  if (windowStart > 0) masked.shift();
+  return masked.slice(-LOG_TAIL_LINES);
 }
 
 /**
@@ -253,10 +277,10 @@ export async function collectProcessEvidence(pid: number, options: CollectOption
   return {
     pid,
     ppid: readings[2].stat.ppid,
-    command: readCommand(options.procRoot, pid),
+    argv: readArgv(options.procRoot, pid),
     samples,
     children: listChildren(options.procRoot, pid),
     connections: idle ? countConnections(options.runner, pid) : null,
-    logTail: options.sessionId === undefined ? null : readLogTail(options.homeDir ?? homedir(), options.sessionId),
+    logTail: options.sessionId === undefined ? null : readLogTail(options.configDir ?? getClaudeConfigDir(), options.sessionId),
   };
 }
