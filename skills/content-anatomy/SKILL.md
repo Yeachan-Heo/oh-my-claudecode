@@ -32,17 +32,25 @@ Not for: general web research, one-page summaries, fact-checking, pages behind a
 
 ### 1. Collect and validate the URLs
 
-Ask for 1 to 5 reference URLs if the owner has not given them. Validate them before any fetch:
+Ask for 1 to 5 reference URLs if the owner has not given them. Create a run directory first. Each run gets a new one, so the files of an earlier run are never overwritten:
 
 ```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/content-anatomy" "${OMC_PLUGIN_ROOT:-}/skills/content-anatomy"; do [ -f "$H/scripts/validate-urls.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/validate-urls.mjs" URL1 [URL2 ...]
+mkdir -p .omc/content-anatomy && RUN=".omc/content-anatomy/$(date +%F-%H%M%S)" && mkdir "$RUN" && echo "$RUN"
 ```
 
-The script prints a JSON array with one record per URL: `url`, `ok`, `reason` and `fetch_url`. Exit code 1 means the argument count is wrong (none, or more than five).
+If `mkdir` fails because the directory exists, wait one second and run the command again. Write the URLs with the write tool to `<run>/urls.txt`, one per line, where `<run>` is the path the command printed. Do not put URL text in a shell command. A URL can contain `$(...)`, quotes, spaces or `&`, and the shell would run or cut it.
+
+Validate the file before any fetch:
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/content-anatomy" "${OMC_PLUGIN_ROOT:-}/skills/content-anatomy"; do [ -f "$H/scripts/validate-urls.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/validate-urls.mjs" < "<run>/urls.txt"
+```
+
+The script reads one URL per line from stdin and prints a JSON array with one record per URL: `url`, `ok`, `reason` and `fetch_url`. Exit code 1 means the file does not hold 1 to 5 URLs.
 
 - Fetch only the records with `ok: true`, and fetch their `fetch_url` (X and Twitter status links are rewritten to the FxTwitter API).
 - For each rejected record, tell the owner the URL and the `reason` (for example `https-only`, `dns-private`, `credentials`). Ask for another URL or for the text pasted directly.
-- If WebFetch reports a redirect to another host, the fetch returns no content for it. Run the validator on the new address and fetch it only if it returns `ok: true`.
+- If WebFetch reports a redirect to another host, the fetch returns no content for it. Write the new address with the write tool to `<run>/redirect.txt`, run the validator on that file as above, and fetch it only if it returns `ok: true`.
 - The DNS check is a pre-check, not a guard. The fetch tool resolves the host again, so a host that passed here can still resolve to a private address when it is fetched (DNS rebinding). `ok: true` means the answers were public when the validator asked.
 
 ### 2. Wrap every fetched page in the security frame

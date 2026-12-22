@@ -146,17 +146,30 @@ export async function validateUrls(urls, options) {
   return results;
 }
 
-async function main(args) {
-  if (args.length === 0 || args.length > MAX_URLS) {
-    process.stderr.write(`validate-urls: give 1 to ${MAX_URLS} URLs as arguments\n`);
+// URLs are read from stdin, one per line. They are never shell arguments, so text taken from a fetched
+// page cannot reach a shell, whatever the caller's quoting.
+async function readUrlLines() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks)
+    .toString('utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
+
+async function main() {
+  const urls = await readUrlLines();
+  if (urls.length === 0 || urls.length > MAX_URLS) {
+    process.stderr.write(`validate-urls: give 1 to ${MAX_URLS} URLs on stdin, one per line\n`);
     return 1;
   }
-  process.stdout.write(`${JSON.stringify(await validateUrls(args), null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(await validateUrls(urls), null, 2)}\n`);
   return 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  main(process.argv.slice(2)).then((code) => {
+  main().then((code) => {
     process.exitCode = code;
   });
 }
