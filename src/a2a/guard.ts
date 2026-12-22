@@ -32,11 +32,11 @@ const ASSIGNMENT = /\b([A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW
 /** A bare PASS, PWD or key with a colon is a word of prose when its value is harmless: "All tests pass: 1234/1234", "PWD: /root/projekt". */
 const BARE_PROSE_NAME = /^(?:PASS|PWD|KEY)$/i;
 /** Punctuation that ends a sentence or closes a bracket or emphasis after a value: "1234/1234.", "(user_id_v2)", "1234/1234**". */
-const TRAILING_PUNCTUATION = /[.!?)\]}*]+$/;
-/** The most segments of an identifier after `key`: "user_id_v2" and "feature-flag-v2" pass; "abcd-efgh-ijkl-mnop" has four. */
+const TRAILING_PUNCTUATION = '.!?)]}*';
+/** The most segments of a dashed identifier after `key`: "feature-flag-v2" passes; "abcd-efgh-ijkl-mnop" has four. */
 const IDENTIFIER_MAX_SEGMENTS = 3;
-/** What stands before a name that makes it a compound: a dash or an underscore, or one of these words and a space ("x-api-key", "api key"). */
-const COMPOUND_PREFIX = /[-_]$|(?:^|[^A-Za-z0-9_])(?:api|secret|access|private|auth|db)\s+$/i;
+/** The word before a name that makes it a compound when a space stands between them: "api key". See isCompoundName. */
+const COMPOUND_WORD = /(?:^|[^A-Za-z0-9_])(?:api|secret|access|private|auth|db)$/i;
 /** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or a path does not use. */
 const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 /** The length a path segment needs to be taken for key material. */
@@ -88,7 +88,7 @@ function hasAssignedSecret(text: string): boolean {
     const [, name = '', separator = '', value = ''] = match;
     if (separator === ':') {
       if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
-      const bare = BARE_PROSE_NAME.test(name) && !COMPOUND_PREFIX.test(text.slice(0, match.index));
+      const bare = BARE_PROSE_NAME.test(name) && !isCompoundName(text, match.index ?? 0);
       if (bare && isHarmlessBareValue(name, value)) continue;
     }
     return true;
@@ -97,26 +97,46 @@ function hasAssignedSecret(text: string): boolean {
 }
 
 /**
+ * Whether the name at `index` is a compound: a dash or an underscore stands right before it, or a COMPOUND_WORD and at least one
+ * space. Only the whitespace before the name and 8 characters are read, so the cost stays linear over a long text.
+ */
+function isCompoundName(text: string, index: number): boolean {
+  const before = text.charAt(index - 1);
+  if (before === '-' || before === '_') return true;
+  let end = index;
+  while (end > 0 && /\s/.test(text.charAt(end - 1))) end--;
+  return end < index && COMPOUND_WORD.test(text.slice(Math.max(0, end - 8), end));
+}
+
+/** Removes the punctuation at the end of a value. It reads from the end, so a long run of punctuation costs one pass. */
+function withoutTrailingPunctuation(value: string): string {
+  let end = value.length;
+  while (end > 0 && TRAILING_PUNCTUATION.includes(value.charAt(end - 1))) end--;
+  return value.slice(0, end);
+}
+
+/**
  * The values a bare PASS, PWD or key may carry with a colon, once trailing punctuation is cut: a count or a ratio ("1234/1234", any
  * length with a `/`, at most 10 digits without one), an absolute path for PWD only, and for key only an identifier (see isIdentifier).
  * A random token, a passphrase of four segments and an identifier after PASS or PWD all fail.
  */
 function isHarmlessBareValue(name: string, value: string): boolean {
-  const body = value.replace(TRAILING_PUNCTUATION, '');
+  const body = withoutTrailingPunctuation(value);
   if (/^[0-9/]+$/.test(body) && (body.includes('/') || body.length <= 10)) return true;
   if (/^PWD$/i.test(name) && /^~?\//.test(body)) return true;
   return /^KEY$/i.test(name) && isIdentifier(body);
 }
 
 /**
- * An identifier: at most IDENTIFIER_MAX_SEGMENTS segments joined by `_` or `-`, each segment letters only or at most 3 characters.
+ * An identifier of segments joined by `_` or `-`, each segment letters only or at most 3 characters. A dashed identifier has at most
+ * IDENTIFIER_MAX_SEGMENTS segments. An underscored one has no limit, but its letter segments are lower case, so "order_line_item_id"
+ * passes and "Abcd_Efgh" does not.
  */
 function isIdentifier(value: string): boolean {
   const segments = value.split(/[_-]/);
-  return (
-    segments.length <= IDENTIFIER_MAX_SEGMENTS &&
-    segments.every((segment) => /^[A-Za-z]+$/.test(segment) || /^[A-Za-z0-9]{1,3}$/.test(segment))
-  );
+  if (value.includes('-') && segments.length > IDENTIFIER_MAX_SEGMENTS) return false;
+  const letters = value.includes('_') ? /^[a-z]+$/ : /^[A-Za-z]+$/;
+  return segments.every((segment) => letters.test(segment) || /^[A-Za-z0-9]{1,3}$/.test(segment));
 }
 
 function hasMixedCase(text: string): boolean {

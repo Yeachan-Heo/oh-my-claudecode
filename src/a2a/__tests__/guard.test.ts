@@ -178,9 +178,33 @@ describe('secret scan: a bare PASS, PWD or key with a colon', () => {
     expect(scanSecrets('key: user_id_v2')).toEqual([]);
   });
 
+  it('lets an underscored identifier through with no limit on its segments, when each letter segment is lower case', () => {
+    expect(scanSecrets('foreign key: order_line_item_id')).toEqual([]);
+    expect(scanSecrets('primary key: tenant_id_user_id')).toEqual([]);
+  });
+
+  it('still flags an underscored identifier with an upper or mixed case letter segment, and a dashed one of four segments', () => {
+    expect(scanSecrets('key: Abcd_Efgh')).toContain('assigned-secret');
+    expect(scanSecrets('key: abcd-efgh-ijkl-mnop')).toContain('assigned-secret');
+  });
+
   it('lets a count of up to 10 digits through for PASS, and a count with a slash of any length', () => {
     expect(scanSecrets('pass: 1234567890')).toEqual([]);
     expect(scanSecrets('All tests pass: 1234567890123/1234')).toEqual([]);
+  });
+});
+
+describe('secret scan: long values', () => {
+  it('flags a 1 MiB run of trailing punctuation after a secret-named value within the time limit', () => {
+    const started = Date.now();
+    expect(scanSecrets(`key: ${'!'.repeat(1_000_000)}x`)).toContain('assigned-secret');
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('passes 1 MiB of bare PASS names with counts within the time limit', () => {
+    const started = Date.now();
+    expect(scanSecrets('PASS: 1234/1234 '.repeat(65_000))).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 
