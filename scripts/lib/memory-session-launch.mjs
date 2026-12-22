@@ -56,7 +56,8 @@ export function startMemoryBackupInBackground({ projectRoot, omcRoot, env = proc
   if (env.OMC_MEMORY_BACKUP !== '1' || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   const newest = newestSnapshotTime(omcRoot);
   if (newest !== null && now - newest < intervalHours(env) * HOUR_MS) return false;
-  return launchCli(['memory', 'backup', 'run', '--project', projectRoot], { env, spawn });
+  // --if-due: the child checks the interval again under the snapshot lock, so sessions that start together take one snapshot.
+  return launchCli(['memory', 'backup', 'run', '--if-due', '--project', projectRoot], { env, spawn });
 }
 
 /** Starts the import of the watch roots of the project when OMC_MEMORY_WATCH_ROOTS is set. Returns true when a child was started. */

@@ -9,6 +9,7 @@ import {
   memoryBackupStatus,
   restoreMemoryBackup,
   runMemoryBackup,
+  runMemoryBackupIfDue,
 } from '../../features/memory-bundle/backup.js';
 
 function errorMessage(error: unknown): string {
@@ -19,17 +20,21 @@ export interface MemoryBackupScope {
   project?: string;
   env?: NodeJS.ProcessEnv;
   now?: Date;
+  /** Write only when the newest snapshot is at least one interval old (the session-start launch). */
+  ifDue?: boolean;
 }
 
 function projectOf(scope: MemoryBackupScope): string {
   return resolve(scope.project ?? process.cwd());
 }
 
-/** `omc memory backup run`: writes a snapshot now and applies the retention. */
+/** `omc memory backup run [--if-due]`: writes a snapshot now (or when due) and applies the retention. */
 export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Promise<number> {
   try {
-    const result = runMemoryBackup({ projectRoot: projectOf(scope), env: scope.env, now: scope.now });
-    console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    const options = { projectRoot: projectOf(scope), env: scope.env, now: scope.now };
+    const result = scope.ifDue ? runMemoryBackupIfDue(options) : runMemoryBackup(options);
+    if (result === null) console.log('backup skipped: the newest snapshot is within the interval');
+    else console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
     return 0;
   } catch (error) {
     console.error(`memory backup failed: ${errorMessage(error)}`);
@@ -55,7 +60,7 @@ export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): 
   try {
     const status = memoryBackupStatus(projectOf(scope), scope.env ?? process.env, scope.now ?? new Date());
     console.log(`automatic snapshots: ${backupSwitchOn(scope.env ?? process.env) ? 'on' : 'off'}`);
-    console.log(`newest: ${status.newest ?? 'none'}`);
+    console.log(`newest: ${status.newest ?? 'none'}${status.newestBad ? ' BAD' : ''}`);
     if (status.ageHours !== null) console.log(`age: ${status.ageHours.toFixed(1)} h, interval ${status.intervalHours} h`);
     console.log(status.stale ? 'status: stale' : 'status: ok');
     return status.stale ? 1 : 0;
@@ -83,8 +88,9 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
   const backup = memoryCmd.command('backup').description('Snapshots of the memory set (OMC_MEMORY_BACKUP=1 takes one at session start)');
   const withProject = (command: Command) => command.option('--project <dir>', 'Project directory (default: the current one)');
   withProject(backup.command('run').description('Write a snapshot now'))
-    .action(async (options: { project?: string }) => {
-      process.exitCode = await memoryBackupRunCommand({ project: options.project });
+    .option('--if-due', 'Write only when the newest snapshot is at least one interval old')
+    .action(async (options: { project?: string; ifDue?: boolean }) => {
+      process.exitCode = await memoryBackupRunCommand({ project: options.project, ifDue: options.ifDue });
     });
   withProject(backup.command('list').description('List the snapshots, newest first; BAD marks a failed verification'))
     .action(async (options: { project?: string }) => {
