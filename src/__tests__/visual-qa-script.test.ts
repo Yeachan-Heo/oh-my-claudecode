@@ -353,6 +353,30 @@ describe('visual-qa tui-check', () => {
     expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });
   });
 
+  it('accepts a shorter panel beside a longer one when a corner marks the inner edge', () => {
+    const file = write(
+      'short-panel.txt',
+      ['│ a   │ │ long │', '│ a   │ │ long │', '└─────┘ │ long │', '┌───┐   │ long │', '│ b │   │ long │', ''].join('\n'),
+    );
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });
+  });
+
+  it('accepts a modal over a divider whose edges are corners in the rows above and below', () => {
+    const plain = `│${' one'.padEnd(12)}│${' two'.padEnd(12)}│`;
+    const top = `│   ┌${'─'.repeat(14)}┐${' '.repeat(6)}│`;
+    const prompt = `│   │${' Confirm?'.padEnd(14)}│${' '.repeat(6)}│`;
+    const bottom = `│   └${'─'.repeat(14)}┘${' '.repeat(6)}│`;
+    const file = write('modal.txt', [plain, plain, top, prompt, bottom, plain, ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });
+  });
+
+  it('reports a border that text overwrote next to another border', () => {
+    const file = write('overwrite.txt', ['│ abcdefgh ││ x │', '│ abcdefghij│ x │', '│ abcdefgh ││ x │', ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({
+      findings: [{ line: 2, rule: 'border-misaligned' }],
+    });
+  });
+
   it('does not flag an inner frame that ends above the outer-only rows', () => {
     const file = write('nested.txt', ['│ │ a │ │', '│ │ b │ │', '│ │ c │ │', '│       │', ''].join('\n'));
     expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });

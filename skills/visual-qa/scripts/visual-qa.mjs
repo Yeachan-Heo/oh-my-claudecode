@@ -21,6 +21,7 @@ const TOP_HOTSPOTS = 5;
 const IMAGE_DIFF_USAGE = 'usage: visual-qa.mjs image-diff <a.png> <b.png> [--threshold N] [--json]';
 const TUI_CHECK_USAGE = 'usage: visual-qa.mjs tui-check <terminal.txt> [--cols N] [--json]';
 const FRAME_CHARS = new Set(['│', '┃', '║']);
+const CORNER_CHARS = new Set(['┌', '┐', '└', '┘', '├', '┤']);
 const REPLACEMENT_CHAR = '\uFFFD';
 // Combining marks, kana combining marks, Hangul jungseong and jongseong, zero-width spaces and joiners,
 // variation selectors: no terminal cell each.
@@ -282,15 +283,19 @@ function cellWidth(codePoint) {
   return EMOJI_PRESENTATION.test(String.fromCodePoint(codePoint)) ? 2 : 1;
 }
 
-// Width of one line in terminal cells, and the starting cell of every frame character on it.
+// Width of one line in terminal cells, the starting cell of every frame character on it, and the character
+// that covers each cell.
 function scanLine(line) {
   let width = 0;
   const frame = new Set();
+  const cells = new Map();
   for (const char of line) {
     if (FRAME_CHARS.has(char)) frame.add(width);
-    width += cellWidth(char.codePointAt(0));
+    const cols = cellWidth(char.codePointAt(0));
+    for (let k = 0; k < cols; k++) cells.set(width + k, char);
+    width += cols;
   }
-  return { width, frame };
+  return { width, frame, cells };
 }
 
 // The reference frame of each framed line: the most common frame column set of its block, where a block
@@ -320,10 +325,24 @@ function blockReferences(scans) {
   return references;
 }
 
-// Heuristic checks for a saved TUI pane. A framed line with a border outside the columns of its block's
-// reference is reported once as a misaligned border, whatever the distance the border moved. A reference column
-// with no frame character on the line is not enough on its own: a shorter panel or an inner frame that ends above
-// the line is normal.
+// An extra frame column is an inner box edge when a neighbouring line has a corner or junction in that cell.
+function cornerNextTo(scans, index, column) {
+  return [scans[index - 1], scans[index + 1]].some(
+    (scan) => scan !== undefined && CORNER_CHARS.has(scan.cells.get(column)),
+  );
+}
+
+// A cell that holds visible text: not blank and not box drawing (U+2500 to U+257F).
+function isTextCell(char) {
+  if (char === undefined || char.trim() === '') return false;
+  const code = char.codePointAt(0);
+  return code < 0x2500 || code > 0x257f;
+}
+
+// Heuristic checks for a saved TUI pane. A framed line is compared with the reference of its block. It is reported
+// as a misaligned border when it has a column the reference lacks that is no inner box edge, or when a reference border
+// was overwritten by text next to another border. A reference column on blank space or box drawing is normal: a shorter
+// panel, or an inner frame that ends above the line.
 function tuiFindings(text, cols) {
   const findings = [];
   const lines = text.split('\n').map((raw) => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
@@ -331,13 +350,21 @@ function tuiFindings(text, cols) {
   const references = blockReferences(scans);
   lines.forEach((line, index) => {
     const number = index + 1;
-    const { width, frame } = scans[index];
+    const { width, frame, cells } = scans[index];
     if (cols !== null && width > cols) findings.push({ line: number, rule: 'overflow' });
     if (line.includes(REPLACEMENT_CHAR)) findings.push({ line: number, rule: 'replacement-char' });
     const reference = references[index];
-    const missing = reference && [...reference].some((column) => !frame.has(column));
-    if (missing && [...frame].some((column) => !reference.has(column))) {
-      findings.push({ line: number, rule: 'border-misaligned' });
+    if (reference) {
+      const missing = [...reference].filter((column) => !frame.has(column));
+      const unexplained = [...frame].filter(
+        (column) => !reference.has(column) && !cornerNextTo(scans, index, column),
+      );
+      const overwritten = missing.some(
+        (column) => isTextCell(cells.get(column)) && (frame.has(column - 1) || frame.has(column + 1)),
+      );
+      if ((missing.length > 0 && unexplained.length > 0) || overwritten) {
+        findings.push({ line: number, rule: 'border-misaligned' });
+      }
     }
   });
   return findings;
