@@ -7,11 +7,13 @@
 // (Letta Cloud video, used only with OMC_VIDEO_PROVIDER=letta; see media-letta.mjs). None of them runs through a shell.
 
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { lettaVideoAdapter, videoProviderSwitch } from './media-letta.mjs';
+import { statusFailure, transportFailure } from './media-request.mjs';
 
 const MIB = 1024 * 1024;
 const CONFIG_FILE_NAME = '.omc-config.json';
@@ -172,35 +174,28 @@ function falKeyOf(env) {
 }
 
 /**
- * An HTTP failure with its status. The caller says whether the same request may be sent again. A Retry-After in seconds
- * becomes retryAfterMs; an HTTP date is ignored. The message carries the status only.
- */
-function httpError(message, response, retryable) {
-  const seconds = Number(response.headers.get('retry-after'));
-  return Object.assign(new Error(message), {
-    status: response.status,
-    retryable,
-    retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
-  });
-}
-
-/**
- * One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. Only a 429 may be
- * sent again: a 5xx can come after fal accepted the request, and a repeat would bill the render twice.
+ * One fal queue request. A failure is classified by media-request.mjs: a non-2xx status, a refused connection or a reply that
+ * is not JSON. The message never carries the key.
  */
 async function falRequest(url, key, body, signal) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
-  const response = await fetch(url, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-    body,
-    signal: requestSignal(signal),
-  });
-  if (!response.ok) throw httpError(`fal request failed (${response.status})`, response, response.status === 429);
+  let response;
+  try {
+    response = await fetch(url, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body,
+      signal: requestSignal(signal),
+    });
+  } catch (error) {
+    throw transportFailure('fal request failed: no reply', error);
+  }
+  if (!response.ok) throw statusFailure(`fal request failed (${response.status})`, response);
   try {
     return await response.json();
   } catch {
-    throw new Error('fal returned a reply that is not JSON');
+    // A 2xx reply that is not JSON: the provider answered, so the job may exist.
+    throw Object.assign(new Error('fal returned a reply that is not JSON'), { paid: true });
   }
 }
 
@@ -212,14 +207,8 @@ const falAdapter = {
   async start({ kind, prompt, config, env, signal }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    let reply;
-    try {
-      reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
-    } catch (error) {
-      // The POST was sent: the failure ends the job, and the worker does not hand it to another provider.
-      throw Object.assign(error, { paid: true });
-    }
-    if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
+    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
+    if (typeof reply?.status_url !== 'string' || typeof reply?.response_url !== 'string') {
       throw Object.assign(new Error('fal reply has no status_url or response_url'), { paid: true });
     }
     return { statusUrl: reply.status_url, responseUrl: reply.response_url };
@@ -250,19 +239,24 @@ function videoPath(id) {
  * against a live gateway.
  */
 async function gatewayRequest(base, method, path, body, signal) {
-  const response = await fetch(`${base}/${path}`, {
-    method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: requestSignal(signal),
-  });
-  const retryable = response.status === 429 || response.status >= 500;
-  if (!response.ok) throw httpError(`gateway request failed (${response.status})`, response, retryable);
+  let response;
+  try {
+    response = await fetch(`${base}/${path}`, {
+      method,
+      headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: requestSignal(signal),
+    });
+  } catch (error) {
+    throw transportFailure('gateway request failed: no reply', error);
+  }
+  if (!response.ok) throw statusFailure(`gateway request failed (${response.status})`, response);
   if (method === 'DELETE') return {};
   try {
     return await response.json();
   } catch {
-    throw new Error('gateway returned a reply that is not JSON');
+    // A 2xx reply that is not JSON: the provider answered, so the job may exist.
+    throw Object.assign(new Error('gateway returned a reply that is not JSON'), { paid: true });
   }
 }
 
@@ -274,20 +268,15 @@ const gatewayAdapter = {
   async start({ kind, prompt, idempotencyKey, config, signal }) {
     const model = config.models[kind].gateway;
     if (!model) throw new Error(`gateway has no model for ${kind}: set media.models.${kind}.gateway`);
-    let reply;
-    try {
-      reply = await gatewayRequest(
-        config.gatewayBaseUrl,
-        'POST',
-        'videos/generations',
-        { model, prompt, idempotency_key: idempotencyKey },
-        signal,
-      );
-    } catch (error) {
-      // The POST was sent: the failure ends the job, and the worker does not hand it to another provider.
-      throw Object.assign(error, { paid: true });
-    }
-    if (typeof reply.id !== 'string' || reply.id === '') {
+    // gatewayRequest classifies a failed POST: a 5xx may have created the video, a refusal did not.
+    const reply = await gatewayRequest(
+      config.gatewayBaseUrl,
+      'POST',
+      'videos/generations',
+      { model, prompt, idempotency_key: idempotencyKey },
+      signal,
+    );
+    if (typeof reply?.id !== 'string' || reply.id === '') {
       throw Object.assign(new Error('gateway reply has no id'), { paid: true });
     }
     return { base: config.gatewayBaseUrl, id: reply.id };
@@ -324,25 +313,30 @@ const commandAdapter = {
     if (!argv) throw new Error(`command has no executable for ${kind}: set media.models.${kind}.command`);
     const [file, ...args] = argv;
     const child = spawn(file, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    const handle = { child, stdout: '', stderr: '', exit: null, spawnError: null };
+    const handle = { child, stdout: '', stderr: '', exit: null };
     child.stdout.on('data', (chunk) => {
       if (handle.stdout.length < COMMAND_OUTPUT_LIMIT) handle.stdout += chunk;
     });
     child.stderr.on('data', (chunk) => {
       if (handle.stderr.length < ERROR_EXCERPT_CHARS) handle.stderr += chunk;
     });
-    child.on('error', (error) => {
-      handle.spawnError = error;
-    });
+    // An error before the spawn event is a start failure, and the await below reports it. Later errors (a failed kill) have
+    // no caller: the listener only keeps them from ending the worker.
+    child.on('error', () => {});
     child.on('close', (code) => {
       handle.exit = { code };
     });
+    try {
+      await once(child, 'spawn');
+    } catch (error) {
+      // The program did not start (ENOENT, EACCES): no request was made, so the job may go on to the next provider.
+      throw new Error(`command could not start (${error.code ?? 'error'})`);
+    }
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({ kind, prompt }));
     return handle;
   },
   async poll(handle) {
-    if (handle.spawnError) return { state: 'failed', error: 'command could not start' };
     if (!handle.exit) return { state: 'running' };
     if (handle.exit.code === 0) return { state: 'done' };
     return { state: 'failed', error: `command exit ${handle.exit.code}: ${excerpt(handle.stderr)}` };
@@ -358,7 +352,7 @@ const commandAdapter = {
     return { file: parsed.path };
   },
   cancel(handle) {
-    if (!handle.exit && !handle.spawnError) handle.child.kill('SIGKILL');
+    if (!handle.exit) handle.child.kill('SIGKILL');
   },
 };
 

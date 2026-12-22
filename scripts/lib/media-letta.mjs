@@ -7,6 +7,7 @@
 // Letta charges the organization's credits.
 
 import { lettaSettings, lettaUrl } from './letta-client.mjs';
+import { statusFailure, transportFailure } from './media-request.mjs';
 
 /** The model of a request when the configuration does not name one. */
 export const LETTA_VIDEO_MODEL = 'bytedance/seedance-2.5';
@@ -32,14 +33,7 @@ export function videoProviderSwitch(env) {
   return 'letta';
 }
 
-/**
- * An HTTP failure with its status only, so no part of the request (the key included) reaches a message. A failed POST is
- * never retryable: a repeat of POST /v1/videos after a 429 or 5xx could create a second paid video for one job.
- */
-function httpError(message, status, method) {
-  return Object.assign(new Error(message), { status, retryable: method !== 'POST' && (status === 429 || status >= 500) });
-}
-
+/** One request to Letta. A failure is classified by media-request.mjs; no part of the request (the key included) reaches a message. */
 async function lettaRequest(settings, method, path, body, signal) {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   let response;
@@ -54,15 +48,15 @@ async function lettaRequest(settings, method, path, body, signal) {
       // The caller's signal stops the request when the job is interrupted.
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-  } catch {
-    // No reply. The message names neither the URL nor the key.
-    throw Object.assign(new Error(`Letta video request failed (${method}): no reply`), { network: true });
+  } catch (error) {
+    throw transportFailure(`Letta video request failed (${method}): no reply`, error);
   }
-  if (!response.ok) throw httpError(`Letta video request failed (${response.status})`, response.status, method);
+  if (!response.ok) throw statusFailure(`Letta video request failed (${response.status})`, response);
   try {
     return await response.json();
   } catch {
-    throw new Error('Letta returned a reply that is not JSON');
+    // A 2xx reply that is not JSON: the provider answered, so the video may exist.
+    throw Object.assign(new Error('Letta returned a reply that is not JSON'), { paid: true });
   }
 }
 
@@ -117,15 +111,13 @@ export const lettaVideoAdapter = {
     if (videoProviderSwitch(env) !== 'letta') throw new Error('letta is used only with OMC_VIDEO_PROVIDER=letta');
     const settings = lettaSettings(env);
     const model = modelOf(config);
-    const sent = await checkedParams(settings, model, params, signal);
-    let reply;
-    try {
-      reply = await lettaRequest(settings, 'POST', '/v1/videos', { model, prompt, ...sent }, signal);
-    } catch (error) {
-      // The POST was sent: the failure ends the job, and the worker does not hand it to another provider.
-      throw Object.assign(error, { paid: true });
-    }
-    if (typeof reply.id !== 'string' || reply.id === '') throw Object.assign(new Error('Letta reply has no id'), { paid: true });
+    // The model list is read before the POST: a failure there created no video, so it never marks the job as paid.
+    const sent = await checkedParams(settings, model, params, signal).catch((error) => {
+      throw Object.assign(error, { paid: false });
+    });
+    // lettaRequest classifies a failed POST: a 5xx may have created the video, a refusal did not.
+    const reply = await lettaRequest(settings, 'POST', '/v1/videos', { model, prompt, ...sent }, signal);
+    if (typeof reply?.id !== 'string' || reply.id === '') throw Object.assign(new Error('Letta reply has no id'), { paid: true });
     return { base: settings.baseUrl, id: reply.id };
   },
   async poll(handle, { env, signal }) {
@@ -135,7 +127,7 @@ export const lettaVideoAdapter = {
       reply = await lettaRequest(settings, 'GET', videoRoute(handle.id), undefined, signal);
     } catch (error) {
       // A 429, a 5xx or a lost reply is transient: the render goes on, and the attempt's deadline ends the wait.
-      if (error.network || error.status === 429 || error.status >= 500) return { state: 'running' };
+      if (error.noReply || error.status === 429 || error.status >= 500) return { state: 'running' };
       throw error;
     }
     if (reply.status === 'completed') return { state: 'done' };
