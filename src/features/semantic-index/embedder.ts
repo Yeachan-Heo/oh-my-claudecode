@@ -121,7 +121,7 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
       await wait(retryBaseMs * 2 ** attempt);
       continue;
     }
-    throw new Error(`embedding provider returned HTTP ${response.status}: ${await errorDetail(response)}`);
+    throw new Error(`embedding provider returned HTTP ${response.status}: ${await errorDetail(response, config.apiKey)}`);
   }
 }
 
@@ -131,7 +131,7 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
  * whole before it is cut, so a secret that crosses the cut is masked. A read that stops inside a token drops that partial
  * token first, so no fragment of a secret is kept.
  */
-async function errorDetail(response: Response): Promise<string> {
+async function errorDetail(response: Response, apiKey: string | undefined): Promise<string> {
   const reader = response.body?.getReader();
   if (reader === undefined) return '';
   const decoder = new TextDecoder();
@@ -157,7 +157,16 @@ async function errorDetail(response: Response): Promise<string> {
   // The partial token is dropped before masking, so a masked secret earlier in the text cannot pull its fragment into the cut.
   // The class is the union of the token characters of the patterns in scripts/provider/lib/redact.cjs (Bearer has the widest set).
   if (!finished) text = text.replace(/[A-Za-z0-9._~+/=-]+$/, '');
-  return mask(text).slice(0, ERROR_DETAIL_CHARS);
+  return displayText(text, apiKey).slice(0, ERROR_DETAIL_CHARS);
+}
+
+/**
+ * The text as it is shown or stored: the API key and the secrets are masked, and control characters (ESC, NUL and the C1
+ * range) become spaces, so provider text cannot move the cursor or set the title of a terminal.
+ */
+export function displayText(text: string, apiKey: string | undefined): string {
+  const keyed = apiKey ? text.split(apiKey).join('[REDACTED]') : text;
+  return mask(keyed).replace(/\p{Cc}/gu, ' ');
 }
 
 /** The text with secrets masked, as it is sent to a provider and as it is stored in the index. */
