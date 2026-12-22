@@ -8,6 +8,7 @@ const ROOT = process.cwd();
 const SCRIPT = join(ROOT, 'scripts', 'workflow-drift-guard.mjs');
 const QUESTION_REASON_MARKERS = ['AskUserQuestion', 'allowOther'];
 const AMBIENT_PARENT_LANE_SENTINEL = 'OMC_WORKFLOW_DRIFT_GUARD_AMBIENT_LANE';
+const QUESTION_EXEMPT_ON = { OMC_DRIFT_GUARD_QUESTION_EXEMPT: '1' };
 
 interface GuardResult {
   decision?: string;
@@ -20,6 +21,7 @@ function runGuard(input: Record<string, unknown>, env: Record<string, string> = 
   const cleanEnv = { ...process.env };
   delete cleanEnv.DISABLE_OMC;
   delete cleanEnv.OMC_SKIP_HOOKS;
+  delete cleanEnv.OMC_DRIFT_GUARD_QUESTION_EXEMPT;
   const output = execFileSync(process.execPath, [SCRIPT], {
     input: JSON.stringify(input),
     encoding: 'utf8',
@@ -563,6 +565,218 @@ describe('workflow-drift-guard Stop hook', () => {
     ].join('\n'));
 
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+  });
+
+  it('blocks an unimplemented throw whose message is a string literal', () => {
+    for (const body of [
+      'export function f() {\n  throw new Error("Not implemented");\n}\n',
+      "export function f() {\n  throw new Error('TODO: wire up');\n}\n",
+      'export function f() {\n  throw new Error(`stub`);\n}\n',
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('unimplemented throw');
+    }
+  });
+
+  it('blocks a placeholder or skipped test that sits before a trailing // comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', 'export function f() {\n  return null;// stub\n}\n', 'placeholder return'],
+      ['index.ts', 'export function f() {\n  return undefined;// TODO\n}\n', 'placeholder return'],
+      ['index.test.ts', "test.skip('x', () => {});// flaky\n", 'skipped test'],
+      ['index.test.ts', "it.only('x', () => {});// debug\n", 'focused test'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('reads code after a block comment, a spaced division and a spaced trailing comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', 'export function f() {\n  /* TODO: implement auth */\n  return 1;\n}\n', 'placeholder TODO'],
+      ['index.ts', 'export function f() {\n  return null; // stub\n  return 1;\n}\n', 'placeholder return'],
+      ['index.test.ts', "const r = a / b; test.skip('x', () => {});\n", 'skipped test'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('reads a TODO after an apostrophe inside a line comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', "export function next() {\n  // don't forget: TODO: implement auth\n  return 1;\n}\n", 'placeholder TODO'],
+      ['app.py', "# don't ship yet, TODO: implement auth\n", 'placeholder TODO'],
+      ['index.ts', "export function next() {\n  // it's a placeholder implementation for now\n  return 1;\n}\n", 'placeholder implementation'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('does not let a question clause count as an English completion claim', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Should I finish the TODO in index.ts before this is done?',
+      cwd,
+    }, QUESTION_EXEMPT_ON));
+    expect(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Should I finish the TODO first? Everything is fixed now.',
+      cwd,
+    }).decision).toBe('block');
+  });
+
+  it('keeps a dotted file name inside its clause when deciding a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['Is this done in index.ts?', 'Is the fix finished in src/a.ts?']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }, QUESTION_EXEMPT_ON));
+    }
+    expect(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Fixed in index.ts.',
+      cwd,
+    }).decision).toBe('block');
+  });
+
+  it('reads a slash after an arrow, an and-operator or a negation as a regex literal', () => {
+    for (const body of [
+      'export const hits = (lines: string[]) => lines.filter(l => /TODO: implement/.test(l));\n',
+      'export function ok(s: string) {\n  return s.length > 0 && /TODO: fix/.test(s);\n}\n',
+      'export function ok(s: string) {\n  if (!/TODO: stub/.test(s)) return 1;\n  return 2;\n}\n',
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+    }
+  });
+
+  it('does not read an unimplemented throw that sits in a string or a comment', () => {
+    for (const body of [
+      "const sample = \"throw new Error('TODO')\";\n",
+      '// throw new Error("Not implemented");\nexport const ok = 1;\n',
+      '/* throw new Error("stub"); */\nexport const ok = 2;\n',
+      '/**\n * throw new Error("Not implemented");\n */\nexport const ok = 3;\n',
+      "const fixture = 'export function f() {\\n  throw new Error(\"Not implemented\");\\n}\\n';\n",
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+    }
+  });
+
+  it('blocks a completion claim that shares a clause with a trailing question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of ['Done, want me to push?', 'Everything is fixed, anything else?']) {
+      expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+    }
+  });
+
+  it('blocks a completion claim that shares an auxiliary question clause with a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of ['Should be fixed now, can you retry?', 'Have implemented all of it, want me to push?']) {
+      expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+    }
+  });
+
+  it('passes an auxiliary question that makes no completion claim', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['Should I push the branch?', 'Have you checked the other branch?']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+    }
+  });
+
+  it('treats a question closed by brackets, quotes or !? marks as a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['(Is it done in the other file?)', '"Should I mark it done?"', 'Is it done?!', 'Is it done?"']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }, QUESTION_EXEMPT_ON));
+    }
+  });
+
+  it.each([undefined, '0'])('blocks an English completion claim inside a question clause when OMC_DRIFT_GUARD_QUESTION_EXEMPT is %s (dev behavior)', (value) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+    const env: Record<string, string> = value === undefined ? {} : { OMC_DRIFT_GUARD_QUESTION_EXEMPT: value };
+
+    for (const message of [
+      "Should I say it's fixed, can you retry?",
+      'Should now be fixed, can you retry?',
+      "Can confirm it's fixed, want me to push?",
+      'Is it done?!',
+    ]) {
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }, env);
+      expect(result.decision, message).toBe('block');
+      expect(result.reason, message).toContain('placeholder TODO');
+    }
+  });
+
+  it('keeps the question exemption for those clauses when OMC_DRIFT_GUARD_QUESTION_EXEMPT=1', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of [
+      "Should I say it's fixed, can you retry?",
+      'Should now be fixed, can you retry?',
+      "Can confirm it's fixed, want me to push?",
+      'Is it done?!',
+    ]) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }, QUESTION_EXEMPT_ON));
+    }
+  });
+
+  it('reads a TODO after an apostrophe inside a block comment', () => {
+    const cases: Array<[string, string]> = [
+      ['index.ts', "export function next() {\n  /* don't ship: TODO: implement auth */\n  return 1;\n}\n"],
+      ['index.ts', "/**\n * it's a TODO: implement auth\n */\nexport const next = 1;\n"],
+    ];
+    for (const [path, body] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('placeholder TODO');
+    }
+  });
+
+  it('reads a line comment after a path, a postfix increment or a shell home path', () => {
+    const cases: Array<[string, string]> = [
+      ['deploy.sh', './deploy.sh   # TODO: implement rollback\n'],
+      ['index.ts', 'export const half = i++ / 2; // TODO: implement follow-up\n'],
+      ['setup.sh', 'cd ~/proj # TODO: implement rollback\n'],
+    ];
+    for (const [path, body] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('placeholder TODO');
+    }
   });
 
   it.each([

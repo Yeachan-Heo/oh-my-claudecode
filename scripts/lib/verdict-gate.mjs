@@ -71,12 +71,13 @@ export function judgeVerdict(message) {
 }
 
 /** Hook output for the stop: { decision: 'block', reason } to hold the stop, or null to let the tracker run. */
-export function decideVerdictGate(data, env = process.env) {
+export function decideVerdictGate(data, env = process.env, { auditValid = false } = {}) {
   if (!verdictGateEnabled(env)) return null;
   if (!data || typeof data !== 'object' || typeof data.agent_type !== 'string') return null;
   if (!gatedAgentTypes(env).includes(bareType(data.agent_type))) return null;
   if (typeof data.last_assistant_message !== 'string') return null;
   if (data.stop_hook_active === true) return null;
+  if (auditValid) return null;
   if (judgeVerdict(data.last_assistant_message).ok) return null;
   return { decision: 'block', reason: BLOCK_REASON };
 }
