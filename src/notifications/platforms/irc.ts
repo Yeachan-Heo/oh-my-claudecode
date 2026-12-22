@@ -42,6 +42,13 @@ const IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
 const IDLE_PING_TOKEN = "omc-idle";
 /** Pause before a channel that refused the join, or kicked the listener, is joined again. */
 const REJOIN_DELAY_MS = 30_000;
+/** The first PRIVMSG lines of a send go out at once; the rest are paced, so the server's flood control does not cut them. */
+const PRIVMSG_BURST = 4;
+const PRIVMSG_PACE_MS = 1000;
+/** Sent with a PING after the lines; the server's PONG with this token means it took them all. */
+const SEND_CONFIRM_TOKEN = "omc-sent";
+/** Replies that refuse a PRIVMSG to the channel; the channel is the second parameter. */
+const SEND_REFUSED_CODES = new Set(["403", "404", "405", "477"]);
 const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
 const ACCOUNT_TAG_CAP = "account-tag";
 const SETTINGS_ERROR =
@@ -391,14 +398,31 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   }
 }
 
+/** Writes the PRIVMSG lines of a send: a short burst, then one line per pace, then the PING that confirms them. */
+function postLines(session: IrcSession, channel: string, lines: string[], paceMs: number): () => void {
+  let next = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const writeNext = (): void => {
+    timer = undefined;
+    if (next < lines.length) session.write(`PRIVMSG ${channel} :${lines[next++]}`);
+    if (next >= lines.length) {
+      session.write(`PING :${SEND_CONFIRM_TOKEN}`);
+      return;
+    }
+    timer = setTimeout(writeNext, next < PRIVMSG_BURST ? 0 : paceMs);
+  };
+  writeNext();
+  return () => clearTimeout(timer);
+}
+
 /**
- * Join the first channel as the send nick, post the text as PRIVMSG lines, and quit. Fails when the join is not
- * confirmed within the timeout.
+ * Join the first channel as the send nick, post the text as PRIVMSG lines, and quit once the server confirms them. Fails
+ * when the join is not confirmed within the timeout, when the server refuses a line, or when it never confirms.
  */
 export async function sendIrc(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; paceMs?: number } = {},
 ): Promise<NotificationResult> {
   const settings = ircSettings(env);
   if (!settings) return { platform: "irc", success: false, error: SETTINGS_ERROR };
@@ -408,39 +432,58 @@ export async function sendIrc(
   // The send connection never gives the main nick's password to NickServ: its own nick is not the one that owns it.
   const sendSettings: IrcSettings = { ...settings, nickservPassword: undefined };
   const timeout = AbortSignal.timeout(options.timeoutMs ?? SEND_TIMEOUT_MS);
+  const pace = options.paceMs ?? PRIVMSG_PACE_MS;
   for (let attempt = 0; ; attempt++) {
     const nick = sendNick(settings.nick, attempt);
     let posted = false;
+    let confirmed = false;
     let refused: string | undefined;
+    let stopPacing = () => {};
     try {
       await runIrcSession(
         sendSettings,
         nick,
         (message, session) => {
-          if (posted || refused !== undefined) return;
-          if (JOIN_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
-            refused = message.command;
-            session.quit("join refused");
+          if (confirmed || refused !== undefined) return;
+          if (!posted) {
+            if (JOIN_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
+              refused = message.command;
+              session.quit("join refused");
+              return;
+            }
+            if (message.command !== "JOIN") return;
+            if (!sameName(nickOf(message.prefix), session.nick) || !sameName(message.params[0], channel)) return;
+            posted = true;
+            stopPacing = postLines(session, channel, lines, pace);
             return;
           }
-          if (message.command !== "JOIN") return;
-          if (!sameName(nickOf(message.prefix), session.nick) || !sameName(message.params[0], channel)) return;
-          posted = true;
-          for (const line of lines) session.write(`PRIVMSG ${channel} :${line}`);
-          session.quit("sent");
+          if (message.command === "PONG" && message.params.includes(SEND_CONFIRM_TOKEN)) {
+            confirmed = true;
+            session.quit("sent");
+          } else if (SEND_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
+            refused = message.command;
+            stopPacing();
+            session.quit("message refused");
+          }
         },
         timeout,
         IDLE_TIMINGS,
       );
     } catch (error) {
+      stopPacing();
       // The send nick is taken, most likely by a send still in progress: one retry under the next send nick.
       if (attempt === 0 && String(error).includes("(433)")) continue;
       return { platform: "irc", success: false, error: `irc send failed: ${String(error)}` };
     }
+    stopPacing();
     if (refused !== undefined) {
-      return { platform: "irc", success: false, error: `irc send failed: the channel refused the join (${refused})` };
+      const stage = posted ? "message" : "join";
+      return { platform: "irc", success: false, error: `irc send failed: the channel refused the ${stage} (${refused})` };
     }
     if (!posted) return { platform: "irc", success: false, error: "irc send timed out waiting for the channel join" };
+    if (!confirmed) {
+      return { platform: "irc", success: false, error: "irc send was not confirmed by the server before the timeout" };
+    }
     return { platform: "irc", success: true };
   }
 }

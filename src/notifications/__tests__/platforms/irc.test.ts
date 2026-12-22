@@ -34,7 +34,7 @@ interface IrcStub {
 
 /** A loopback IRC server: answers NICK and USER with 001, echoes JOIN unless told not to. */
 async function startIrcStub(
-  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean; refuseFirstJoin?: boolean; nickLimit?: number } = {},
+  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean; refuseFirstJoin?: boolean; nickLimit?: number; refuseMessages?: boolean } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
   const sockets: Socket[] = [];
@@ -70,6 +70,9 @@ async function startIrcStub(
           socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
         }
         else if (command === "JOIN" && (options.echoJoin ?? true)) socket.write(`:${nick}!u@irc.test JOIN ${rest[0]}\r\n`);
+        if (command === "PRIVMSG" && options.refuseMessages && rest[0] === "#omc") {
+          socket.write(`:irc.test 404 ${nick} #omc :Cannot send to channel\r\n`);
+        }
         if (command === "CAP" && options.accountTag && rest[0] === "REQ") socket.write(":irc.test CAP * ACK :account-tag\r\n");
         if (command === "PING" && options.answerPing !== false) socket.write(`:irc.test PONG irc.test ${rest[0]}\r\n`);
         if (command === "QUIT") socket.end();
@@ -387,13 +390,33 @@ describe("irc send", () => {
 
   it("sends at most IRC_MAX_PRIVMSG_LINES lines and marks the cut", async () => {
     const stub = await startIrcStub();
-    const result = await sendIrc({ ...payload, message: "x".repeat(450 * 12) }, ircEnv(stub.port));
+    const result = await sendIrc({ ...payload, message: "x".repeat(450 * 12) }, ircEnv(stub.port), { paceMs: 1 });
     await stub.close();
 
     const privmsgs = stub.lines.filter((line) => line.startsWith("PRIVMSG #omc :"));
     expect(result.success).toBe(true);
     expect(privmsgs).toHaveLength(IRC_MAX_PRIVMSG_LINES);
     expect(privmsgs[privmsgs.length - 1]).toBe("PRIVMSG #omc :[message truncated]");
+  });
+
+  it("fails when the server refuses a line after the join, even though the join went through", async () => {
+    const stub = await startIrcStub({ refuseMessages: true });
+    const result = await sendIrc(payload, ircEnv(stub.port));
+    await stub.close();
+
+    expect(stub.lines).toContain("PRIVMSG #omc :hello");
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("404");
+  });
+
+  it("fails when the server never confirms the lines before the timeout", async () => {
+    const stub = await startIrcStub({ answerPing: false });
+    const result = await sendIrc(payload, ircEnv(stub.port), { timeoutMs: 500 });
+    await stub.close();
+
+    expect(stub.lines).toContain("PRIVMSG #omc :hello");
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not confirmed/);
   });
 
   it("reports a timeout when the channel join is never confirmed", async () => {
