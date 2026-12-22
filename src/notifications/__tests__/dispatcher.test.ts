@@ -280,6 +280,30 @@ describe("sendDiscord", () => {
     expect(body.content.startsWith(mention)).toBe(true);
   });
 
+  it("sends legacy tags on a session-end message: content and allowed_mentions", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      tagList: ["@here", "role:1", "2"],
+    };
+    await sendDiscord(config, { ...basePayload, event: "session-end", message: "done" });
+    const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(body.content).toBe("@here <@&1> <@2>\ndone");
+    expect(body.allowed_mentions).toEqual({ parse: ["everyone"], users: ["2"], roles: ["1"] });
+  });
+
+  it("sends a session-idle message without the legacy tags", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      tagList: ["@here", "role:1", "2"],
+    };
+    await sendDiscord(config, { ...basePayload, event: "session-idle", message: "done" });
+    const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(body.content).toBe("done");
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+  });
+
   it("includes username when configured", async () => {
     const config: DiscordNotificationConfig = {
       enabled: true,
