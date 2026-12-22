@@ -375,6 +375,8 @@ export class SlackSource implements ChatSource {
     while (!this.stopped && channels.length > 0) {
       for (const channel of [...channels]) {
         if (this.stopped) return;
+        // New events this pass delivered. A pass that delivered some made progress, so a failure after them does not count.
+        let delivered = 0;
         try {
           // A channel can change while the source runs (shared with another organisation, archived), so it is checked every turn.
           refuseUnreadable(await channelInfo(fetchImpl, this.options.token, channel.id));
@@ -384,13 +386,17 @@ export class SlackSource implements ChatSource {
             windowStart: this.options.windowStart,
             fetch: this.options.fetch,
             progress: this.read,
-            deliver: this.track(onEvent),
+            deliver: this.track(event => {
+              delivered += 1;
+              onEvent(event);
+            }),
             log: this.options.log,
           });
           readOnce.add(channel.id);
           failures.delete(channel.id);
         } catch (error) {
-          failures.set(channel.id, (failures.get(channel.id) ?? 0) + 1);
+          if (delivered > 0) failures.delete(channel.id);
+          else failures.set(channel.id, (failures.get(channel.id) ?? 0) + 1);
           if (!(error instanceof SlackError)) {
             // A network error, a timeout or a body that is not JSON: the next turn tries again.
             this.options.log(`Reading #${channel.name} failed: ${error instanceof Error ? error.message : String(error)}.`);

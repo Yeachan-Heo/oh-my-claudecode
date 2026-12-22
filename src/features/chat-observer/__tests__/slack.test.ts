@@ -508,6 +508,35 @@ describe('Slack threads', () => {
     expect(trace).toEqual(['Read late', 'caught-up']);
   });
 
+  it('does not count a pass that delivered a new thread towards the failure limit, so the history read waits for the clean pass', async () => {
+    // Each of the first three passes reads one new thread and then Slack limits the next one; the fourth pass is clean.
+    const threads = [1, 2, 3, 4].map(i => ({ ts: `${1734516000 + i}.000100`, thread_ts: `${1734516000 + i}.000100`, reply_count: 1, user: 'U1', text: `Thread ${i}` }));
+    let pass = 0;
+    const trace: string[] = [];
+    let source: SlackSource | undefined;
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        pass += 1;
+        // Newest first; the reader works from the oldest.
+        return { body: { ok: true, has_more: false, messages: [...threads].reverse() } };
+      },
+      'conversations.replies': (url) => {
+        const ts = url.searchParams.get('ts');
+        if (pass <= 3 && ts === threads[pass].ts) return { status: 429, body: {}, retryAfter: '0' };
+        return { body: { ok: true, messages: threads.filter(thread => thread.ts === ts) } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(event => trace.push(event.text), () => {
+      trace.push('caught-up');
+      void source?.stop();
+    });
+    expect(trace).toEqual(['Thread 1', 'Thread 2', 'Thread 3', 'Thread 4', 'caught-up']);
+  });
+
   it('calls onCaughtUp once a channel that keeps failing has failed three polls in a row, so a quiet channel is handed over before the stop', async () => {
     const handled: ChatWindow[] = [];
     let staleReads = 0;
