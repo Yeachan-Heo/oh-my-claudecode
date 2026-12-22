@@ -13,6 +13,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Readable, Writable } from 'stream';
 import { z } from 'zod';
+import { signalAdapter } from '../../acp/client.js';
+import { quoteForCmd } from '../../cli/tmux-utils.js';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 /** How long a socket-mode or tcp-mode adapter has to accept a connection. */
@@ -430,11 +432,48 @@ export async function spawnDapClient(spec: DapSpawnSpec, options: DapClientOptio
   return new DapClient(spec.name, child.stdout, child.stdin, child, null, options);
 }
 
+/**
+ * How to start an adapter command. Windows cannot start a `.cmd` or `.bat` file without a shell, so those go through
+ * cmd.exe with every value quoted for it; other commands start directly.
+ */
+export function adapterInvocation(
+  command: string,
+  args: readonly string[],
+): { command: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(command)) {
+    return { command, args: [...args], windowsVerbatimArguments: false };
+  }
+  const line = [command, ...args].map(quoteAdapterValue).join(' ');
+  return {
+    command: process.env.ComSpec || process.env.COMSPEC || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', `"${line}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/** quoteForCmd refuses these too; the check here gives a debug adapter message rather than the tmux one. */
+function quoteAdapterValue(value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error('A DAP adapter command and its arguments cannot contain NUL, CR or LF characters');
+  }
+  return quoteForCmd(value);
+}
+
 function startChild(command: string, args: string[], cwd: string): ChildProcess {
-  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const invocation = adapterInvocation(command, args);
+  const child = spawn(invocation.command, invocation.args, {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    // On POSIX the adapter owns a process group, so signalAdapter can kill a launcher's whole tree.
+    detached: process.platform !== 'win32',
+  });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
   // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
-  child.once('error', () => undefined);
+  // This listener stays for the child's life: killing a child that never started emits a second 'error' (EPERM) before
+  // the original spawn error, so a one-shot listener would leave the spawn error unhandled.
+  child.on('error', () => undefined);
   return child;
 }
 
@@ -458,16 +497,25 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   const dir = mkdtempSync(join(tmpdir(), 'omc-dap-'));
   const socketPath = join(dir, 'dap.sock');
   const args = spec.args.map((arg) => arg.split(SOCKET_PLACEHOLDER).join(socketPath));
-  const child = startChild(spec.command, args, spec.cwd);
-  const startup = drainStartupPipes(child);
+  let child: ChildProcess | undefined;
+  let startup: ReturnType<typeof drainStartupPipes> | undefined;
   try {
+    child = startChild(spec.command, args, spec.cwd);
+    startup = drainStartupPipes(child);
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
-    startup.stop();
-    destroyChildPipes(child);
-    await stopChildProcess(child);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      startup?.stop();
+      if (child) {
+        destroyChildPipes(child);
+        await stopChildProcess(child);
+      }
+    } catch {
+      // Keep the startup error; cleanup below still runs.
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     throw error;
   }
 }
@@ -480,20 +528,25 @@ function destroyChildPipes(child: ChildProcess): void {
 }
 
 /**
- * Stop a child that a DapClient has not taken ownership of: SIGTERM, then SIGKILL after the grace period. Resolves when
- * the process exits, so a failed launch does not leave an unreachable adapter running.
+ * Stop the adapter's process tree: SIGTERM, then SIGKILL after the grace period. Resolves when the launcher exits, so a failed
+ * launch does not leave an unreachable adapter running. A launcher can exit while a descendant stays in its group, so the
+ * group gets SIGKILL after the exit too.
  */
 function stopChildProcess(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  if (child.pid === undefined) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) {
+    signalAdapter(child, 'SIGKILL');
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
-    const force = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_GRACE_MS);
+    const force = setTimeout(() => signalAdapter(child, 'SIGKILL'), CHILD_KILL_GRACE_MS);
     force.unref();
-    const onExit = (): void => {
+    child.once('exit', () => {
       clearTimeout(force);
+      signalAdapter(child, 'SIGKILL');
       resolve();
-    };
-    child.once('exit', onExit);
-    if (!child.kill() && (child.exitCode !== null || child.signalCode !== null)) onExit();
+    });
+    signalAdapter(child, 'SIGTERM');
   });
 }
 
@@ -529,9 +582,14 @@ function reservePort(): Promise<number> {
   });
 }
 
-/** Retry the connection until the adapter accepts it, the adapter exits, or CONNECT_TIMEOUT_MS passes. */
-async function connectWithRetry(open: () => Socket, child: ChildProcess, name: string): Promise<Socket> {
-  const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+/** Retry the connection until the adapter accepts it, the adapter exits, or `timeoutMs` passes. */
+export async function connectWithRetry(
+  open: () => Socket,
+  child: ChildProcess,
+  name: string,
+  timeoutMs: number = CONNECT_TIMEOUT_MS,
+): Promise<Socket> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`DAP adapter ${name} is not running: it did not start, or it exited before it accepted a connection`);
@@ -539,34 +597,24 @@ async function connectWithRetry(open: () => Socket, child: ChildProcess, name: s
     const socket = open();
     try {
       await new Promise<void>((resolve, reject) => {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          socket.destroy();
-          reject(new Error('deadline passed'));
-          return;
-        }
-        // A full accept backlog can leave connect() pending without error, so the deadline applies to the attempt itself.
-        const timer = setTimeout(() => {
-          socket.destroy();
-          reject(new Error('deadline passed'));
-        }, remaining);
-        timer.unref();
-        const onError = (error: Error): void => {
+        const remaining = Math.max(1, deadline - Date.now());
+        const timer = setTimeout(() => reject(new Error(`no connection after ${remaining}ms`)), remaining);
+        const onError = (error: Error) => {
           clearTimeout(timer);
           reject(error);
         };
+        socket.once('error', onError);
         socket.once('connect', () => {
           clearTimeout(timer);
           socket.off('error', onError);
           resolve();
         });
-        socket.once('error', onError);
       });
       return socket;
     } catch {
       socket.destroy();
       if (Date.now() >= deadline) {
-        throw new Error(`DAP adapter ${name} did not accept a connection within ${CONNECT_TIMEOUT_MS}ms`);
+        throw new Error(`DAP adapter ${name} did not accept a connection within ${timeoutMs}ms`);
       }
       await new Promise((resolve) => setTimeout(resolve, CONNECT_RETRY_MS));
     }

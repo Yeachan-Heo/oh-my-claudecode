@@ -1,14 +1,18 @@
 // The fake DAP adapter that the DAP client tests run against: a Node script that speaks DAP over stdio. With
 // `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
-// `--listen-after-ms <n>`. Tests write it to a file and start it with node.
+// `--listen-after-ms <n>`; `--pre-connect-log-bytes <n>` writes that many bytes to stderr before it listens. `--pid-file
+// <path>` records its pid, `--never-listen` stays alive without listening, `--exit-before-listen-ms <n>` exits
+// before listening, and `--orphan-stdout-ms <n>` leaves a child holding stdout after the adapter exits (`--orphan-pid-file
+// <path>` records that child's pid). Tests write it to a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
-// then exits at once), x-reverse (answers, sends a reverse request, and emits reverse-answered with the success of its
-// answer). Any other request is answered with an error.
+// then exits at once), x-delayed (answers after 100 ms), x-invalid-frame (writes a framed JSON null, then answers),
+// x-invalid-json (writes a framed invalid JSON body, then answers), x-reverse (answers, sends a reverse request, and emits
+// reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
-import { writeFileSync, writeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
 // Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
@@ -78,6 +82,24 @@ function serve(input, output) {
         respond(request, {});
         process.exit(0);
         return;
+      case 'x-delayed':
+        setTimeout(() => {
+          respond(request, {});
+          emit('delayed-answered', {});
+        }, 100);
+        return;
+      case 'x-invalid-frame':
+        output.write('Content-Length: 4\r\n\r\nnull');
+        respond(request, {});
+        return;
+      case 'x-invalid-json':
+        output.write('Content-Length: 4\r\n\r\n{bad');
+        respond(request, {});
+        return;
+      case 'x-invalid-header':
+        output.write('X-Unknown: 1\r\n\r\n');
+        respond(request, {});
+        return;
       case 'x-reverse':
         respond(request, {});
         reverseSeq = send({ type: 'request', command: 'runInTerminal', arguments: {} });
@@ -108,6 +130,16 @@ function serve(input, output) {
 }
 const listenPort = option('--port');
 const listenSocket = option('--socket');
+const orphanStdoutMs = option('--orphan-stdout-ms');
+if (orphanStdoutMs !== undefined) {
+  const orphanPidFile = option('--orphan-pid-file');
+  const orphanScript =
+    (orphanPidFile !== undefined
+      ? 'require("node:fs").writeFileSync(' + JSON.stringify(orphanPidFile) + ', String(process.pid)); '
+      : '') + 'setTimeout(() => {}, ' + Number(orphanStdoutMs) + ')';
+  spawn(process.execPath, ['-e', orphanScript], { stdio: ['ignore', 'inherit', 'inherit'] });
+  process.exit(0);
+}
 // Flush a startup log before listening, as a native adapter would: a pipe with no reader fills and blocks this write.
 const startupLog = Number(option('--startup-log-bytes') ?? 0);
 if (startupLog > 0) {
@@ -119,15 +151,23 @@ if (startupLog > 0) {
     left -= size;
   }
 }
+const exitBeforeListenMs = option('--exit-before-listen-ms');
 if (args.includes('--never-listen')) {
   // Start, write the pid, and stay up without ever accepting a connection.
   setInterval(() => {}, 1000);
+} else if (exitBeforeListenMs !== undefined) {
+  setTimeout(() => process.exit(1), Number(exitBeforeListenMs));
 } else if (listenPort !== undefined || listenSocket !== undefined) {
-  setTimeout(() => {
-    const server = createServer((socket) => serve(socket, socket));
-    if (listenPort !== undefined) server.listen(Number(listenPort), '127.0.0.1');
-    else server.listen(listenSocket);
-  }, Number(option('--listen-after-ms') ?? 0));
+  const listen = () => {
+    setTimeout(() => {
+      const server = createServer((socket) => serve(socket, socket));
+      if (listenPort !== undefined) server.listen(Number(listenPort), '127.0.0.1');
+      else server.listen(listenSocket);
+    }, Number(option('--listen-after-ms') ?? 0));
+  };
+  const preConnectLogBytes = Number(option('--pre-connect-log-bytes') ?? 0);
+  if (preConnectLogBytes > 0) process.stderr.write('x'.repeat(preConnectLogBytes), listen);
+  else listen();
 } else {
   serve(process.stdin, process.stdout);
 }

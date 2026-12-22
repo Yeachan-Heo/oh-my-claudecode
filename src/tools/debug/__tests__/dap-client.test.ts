@@ -1,14 +1,20 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import type { ChildProcess } from 'child_process';
+import { EventEmitter } from 'events';
+import type { Socket } from 'net';
 import { tmpdir } from 'os';
 import { basename, join } from 'path';
+import { PassThrough } from 'stream';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  DapClient,
   DapTimeoutError,
   PORT_PLACEHOLDER,
   SOCKET_PLACEHOLDER,
+  adapterInvocation,
+  connectWithRetry,
   spawnDapClient,
   type ConnectMode,
-  type DapClient,
   type DapEvent,
   type DapSpawnSpec,
 } from '../dap-client.js';
@@ -158,6 +164,8 @@ server.listen(process.argv[2]);
 
 let work: string;
 let fakePath: string;
+let dapTmp: string;
+let savedTmpdir: string | undefined;
 const clients: DapClient[] = [];
 
 beforeAll(() => {
@@ -178,6 +186,10 @@ beforeAll(() => {
   writeFileSync(join(work, 'silent-with-pid.mjs'), SILENT_WITH_PID);
   writeFileSync(join(work, 'stubborn-socket.mjs'), STUBBORN_SOCKET_ADAPTER);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
+  // Keep the socket directories of this file alone in their own tmpdir, so a parallel test cannot look like a leak.
+  dapTmp = mkdtempSync(join(tmpdir(), 'omc-dap-test-'));
+  savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = dapTmp;
 });
 
 afterEach(async () => {
@@ -185,7 +197,10 @@ afterEach(async () => {
 });
 
 afterAll(() => {
+  if (savedTmpdir === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = savedTmpdir;
   rmSync(work, { recursive: true, force: true });
+  rmSync(dapTmp, { recursive: true, force: true });
 });
 
 function spec(name: string, args: string[], connectMode: ConnectMode = 'stdio'): DapSpawnSpec {
@@ -221,6 +236,21 @@ function adapterPid(pidFile: string): number {
   return Number(readFileSync(pidFile, 'utf8'));
 }
 
+/** True when the pid is gone or is a zombie that this container's init has not reaped yet. */
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  if (process.platform !== 'linux') return false;
+  try {
+    return /^\d+ \(.*\) Z /s.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 describe('DAP client over stdio', () => {
   it('sends a request and resolves with the response body', async () => {
     const client = await startFake();
@@ -247,6 +277,15 @@ describe('DAP client over stdio', () => {
     await expect(silent.request('initialize', {}, 50)).rejects.toBeInstanceOf(DapTimeoutError);
   });
 
+  it('ignores a response that arrives after its request timed out', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-delayed', {}, 20)).rejects.toBeInstanceOf(DapTimeoutError);
+    // The adapter emits this after it writes the late response, so the next request proves the late frame was handled.
+    await expect(client.waitForEvent(['delayed-answered'], 2_000)).resolves.toMatchObject({ event: 'delayed-answered' });
+    await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
+
   it('rejects an error response with the message the adapter sent', async () => {
     const client = await startFake();
 
@@ -271,13 +310,58 @@ describe('DAP client over stdio', () => {
   it('does not drop a response that the adapter wrote just before it exited', async () => {
     const client = await startFake();
 
-    await expect(client.request('x-exit', {})).resolves.toEqual({});
+    await expect(client.request('x-exit')).resolves.toEqual({});
+  });
+
+  it('skips a framed JSON null and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-frame')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
+  });
+
+  it('skips a malformed JSON frame and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-json')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
+  });
+
+  it('skips a header without Content-Length and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-header')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
   });
 
   it('rejects a pending request with the exit code and the stderr tail of the adapter', async () => {
     const client = await start(spec('exit-after-request', [join(work, 'exit-after-request.mjs')]));
 
     await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 3\).*missing module/);
+  });
+
+  it('reports a stdio adapter that could not start', async () => {
+    const client = await spawnDapClient({ name: 'unstartable', command: work, args: [], cwd: work, connectMode: 'stdio' });
+    clients.push(client);
+
+    await expect(client.request('initialize', {})).rejects.toThrow(/could not start/);
+    expect(client.isClosed).toBe(true);
+  });
+
+  it('closes a connection when the adapter exits but a descendant keeps stdout open', async () => {
+    const orphanPidFile = join(work, 'orphan.pid');
+    const client = await start(
+      spec('orphan', [fakePath, '--orphan-stdout-ms', '5000', '--orphan-pid-file', orphanPidFile]),
+    );
+
+    await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 0\)/);
+    expect(client.isClosed).toBe(true);
+    await vi.waitFor(() => expect(existsSync(orphanPidFile)).toBe(true), { timeout: 2_000 });
+    const orphanPid = Number(readFileSync(orphanPidFile, 'utf8'));
+
+    client.dispose();
+
+    await vi.waitFor(() => expect(processGone(orphanPid)).toBe(true), { timeout: 2_000 });
   });
 
   it('keeps delivering events when the handler throws', async () => {
@@ -497,6 +581,72 @@ describe('DAP client over stdio', () => {
   });
 });
 
+describe('DAP client transport errors', () => {
+  it('closes and rejects pending work when the reader errors', async () => {
+    const reader = new PassThrough();
+    const writer = new PassThrough();
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const client = new DapClient('erroring', reader, writer, child, null, {});
+    const pending = client.request('initialize', {}, 5_000);
+    const waiting = client.waitForEvent(['never'], 5_000);
+
+    reader.emit('error', new Error('connection reset'));
+
+    await expect(pending).rejects.toThrow('DAP transport failed: connection reset');
+    await expect(waiting).rejects.toThrow('DAP transport failed: connection reset');
+    expect(client.isClosed).toBe(true);
+  });
+});
+
+describe('starting an adapter command', () => {
+  // Switches process.platform for one call. adapterInvocation reads the platform at call time.
+  function asPlatform<T>(platform: string, run: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      return run();
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  it('starts a command directly off Windows, even one with a .cmd name', () => {
+    const invocation = asPlatform('linux', () => adapterInvocation('/tools/fake.cmd', ['--port', '1']));
+
+    expect(invocation).toEqual({ command: '/tools/fake.cmd', args: ['--port', '1'], windowsVerbatimArguments: false });
+  });
+
+  it('starts a Windows .exe directly', () => {
+    const invocation = asPlatform('win32', () => adapterInvocation('C:\\tools\\fake.exe', ['--port', '1']));
+
+    expect(invocation).toEqual({
+      command: 'C:\\tools\\fake.exe',
+      args: ['--port', '1'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('starts a Windows .cmd or .bat through cmd.exe with its values quoted', () => {
+    const savedComspec = process.env.ComSpec;
+    process.env.ComSpec = 'C:\\Windows\\System32\\cmd.exe';
+    try {
+      expect(asPlatform('win32', () => adapterInvocation('C:\\tools\\fake.cmd', ['--port', '1']))).toEqual({
+        command: 'C:\\Windows\\System32\\cmd.exe',
+        args: ['/d', '/v:off', '/s', '/c', '"C:\\tools\\fake.cmd --port 1"'],
+        windowsVerbatimArguments: true,
+      });
+      expect(
+        asPlatform('win32', () =>
+          adapterInvocation('C:\\Program Files\\fake.bat', ['--x', 'a b', '100%']),
+        ).args,
+      ).toEqual(['/d', '/v:off', '/s', '/c', '""C:\\Program Files\\fake.bat" --x "a b" "100%%""']);
+    } finally {
+      if (savedComspec === undefined) delete process.env.ComSpec;
+      else process.env.ComSpec = savedComspec;
+    }
+  });
+});
+
 describe('DAP client over tcp', () => {
   it('reports an adapter that cannot be started as not running', async () => {
     await expect(
@@ -612,9 +762,21 @@ describe('DAP client over tcp', () => {
 
     await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
   });
+
+  it('drains adapter output before waiting for the adapter to listen', async () => {
+    const client = await start(
+      spec(
+        'fake-tcp-logging',
+        [fakePath, '--port', PORT_PLACEHOLDER, '--pre-connect-log-bytes', String(1024 * 1024)],
+        'tcp',
+      ),
+    );
+
+    await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
 });
 
-describe('DAP client over a socket', () => {
+describe.skipIf(process.platform === 'win32')('DAP client over a socket', () => {
   it('sends requests to an adapter on the socket path it was given', async () => {
     const client = await start(spec('fake-socket', [fakePath, '--socket', SOCKET_PLACEHOLDER], 'socket'));
 
@@ -705,4 +867,88 @@ describe('DAP client over a socket', () => {
     },
     20_000,
   );
+
+  it('rejects an adapter that cannot start and removes its temporary directory', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-missing-cwd',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER],
+        cwd: join(work, 'no-such-directory'),
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('is not running');
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('removes the temporary directory when spawn throws synchronously', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-bad-arg',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, 'bad\0arg'],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow();
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('bounds a stalled connection attempt by the startup deadline', async () => {
+    let destroyed = 0;
+    const stalled = {
+      once: () => undefined,
+      off: () => undefined,
+      destroy: () => {
+        destroyed++;
+      },
+    } as unknown as Socket;
+    const child = { pid: 123, exitCode: null, signalCode: null } as unknown as ChildProcess;
+
+    await expect(connectWithRetry(() => stalled, child, 'stalled', 50)).rejects.toThrow(
+      'did not accept a connection within 50ms',
+    );
+    expect(destroyed).toBeGreaterThan(0);
+  });
+
+  it('rejects an adapter that exits before listening and removes its temporary directory', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-exit',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, '--exit-before-listen-ms', '100'],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('is not running');
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('kills an adapter that never listens and removes its temporary directory', async () => {
+    const before = socketDirs();
+    const pidFile = join(work, 'never-listening.pid');
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-stuck',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, '--never-listen', '--pid-file', pidFile],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('did not accept a connection within');
+
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
 });
