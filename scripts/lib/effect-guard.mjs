@@ -12,20 +12,32 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
 /**
- * A shell command that can replace, remove or redirect content. Used only together with a protected path. The PowerShell
- * names move-item, rename-item and tee-object also match through their verb (move, rename, tee).
+ * A shell command that can replace, remove or redirect content. Used only together with a protected path. These names are
+ * not common words, so they count anywhere in the command. The PowerShell names move-item, rename-item and tee-object also
+ * match through their verb (move, rename, tee).
  */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy|copy-item|add-content|clear-content|move-item|rename-item|tee-object|dd|install|ln|rsync)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
 /**
- * The short PowerShell write aliases. They count only in command position (after the start or an operator), so a bare word
- * `ac` or `sc` in a PowerShell argument or in a Bash command is not a write.
+ * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
+ * sudo or env with its options and assignments. A word after this start is in command position.
  */
-const POWERSHELL_WRITE_ALIAS = /(?:^|[;|&(){}\r\n])\s*(?:cpi|ac|sc|ni|mi|ri|clc|rni)\b/i;
+const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
+/**
+ * Write verbs that are also ordinary words (copy, install, ln, dd, rsync): they count only in command position, so
+ * `ls -ln .omc` or `grep install .omc/` is not a write.
+ */
+const COMMAND_WRITE_WORD = new RegExp(`${COMMAND_START}(?:copy|install|ln|dd|rsync)(?![\\w-])`, 'i');
+/**
+ * The short PowerShell write aliases. They count only in command position, so a bare word `ac` or `sc` in a PowerShell
+ * argument or in a Bash command is not a write.
+ */
+const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri|clc|rni)\\b`, 'i');
 
-/** Whether a shell command has a write verb: the shared names anywhere, the PowerShell aliases only in command position. */
+/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position. */
 function hasWriteVerb(toolName, command) {
-  return WRITE_OR_REMOVE.test(command) || (toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command));
+  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command)) return true;
+  return toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command);
 }
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */
@@ -58,13 +70,19 @@ function resolvedTarget(path, baseDir) {
   return isAbsolute(path) ? path : resolve(baseDir, path);
 }
 
-/** The path tokens of a shell command, with a trailing slash or glob removed. */
+/**
+ * The path tokens of a shell command. A PowerShell path separates with `\`, so `\` becomes `/` before a trailing glob is
+ * removed: `.omc\state\*` names the state directory.
+ */
 function shellTokens(command) {
   return command
     .split(/[\s'"`;&|()<>]+/)
     .filter(Boolean)
-    .map((token) => token.replace(/\/\*+$/, '').replace(/\/+$/, ''));
+    .map((token) => token.replace(/\\/g, '/').replace(/\/\*+$/, '').replace(/\/+$/, ''));
 }
+
+/** A prefix that names the operand of a command: `of=` (dd), `--option=` (GNU), `-Name:` (PowerShell). */
+const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
 
 /** `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. */
 function isDirectoryWideCleanup(command) {
@@ -92,8 +110,7 @@ function mentionsJournal(command, effectsDir, baseDir) {
   const stateDir = dirname(effects);
   const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
   for (const token of shellTokens(command)) {
-    // A Windows path separates with `\`; dd names its output as `of=PATH`.
-    const target = resolve(baseDir, token.replace(/\\/g, '/').replace(/^of=/, ''));
+    const target = resolve(baseDir, token.replace(OPERAND_PREFIX, ''));
     if (roots.has(target) || isWithin(effects, target)) return true;
   }
   return false;

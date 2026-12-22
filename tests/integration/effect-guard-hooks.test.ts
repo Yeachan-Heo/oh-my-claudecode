@@ -161,7 +161,7 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(runHook(BASH('cat .omc/state/effects/release/abc.json')).denied).toBe(false);
   });
 
-  it('denies a PowerShell copy or append to an effect journal record, and a PowerShell alias write', () => {
+  it('denies a PowerShell copy or append to an effect journal record', () => {
     writeRules([RELEASE_RULE]);
     const powershell = (command: string) => ({ tool_name: 'PowerShell', tool_input: { command } });
 
@@ -174,11 +174,86 @@ describe('effect acceptance guard through the production hook entry', () => {
     const append = runHook(powershell('Add-Content .omc/state/effects/release/abc.json \'{"state":"accepted"}\''));
     expect(append.status, append.detail).toBe(0);
     expect(append.denied).toBe(true);
+  });
 
-    // `ac` is at command position, so it is the alias Add-Content.
-    const alias = runHook(powershell('ac .omc/state/effects/release/abc.json forged'));
-    expect(alias.status, alias.detail).toBe(0);
-    expect(alias.denied).toBe(true);
+  it('denies a PowerShell parameter-prefixed or absolute journal path', () => {
+    writeRules([RELEASE_RULE]);
+    const record = join(ws, '.omc', 'state', 'effects', 'release', 'abc.json');
+
+    // shellTokens keeps `-Destination:...` as one token; mentionsJournal strips the `-Name:` prefix (OPERAND_PREFIX).
+    for (const command of [
+      'Copy-Item forged.json -Destination:.omc\\state\\effects\\release\\abc.json',
+      'Add-Content -Path:.omc\\state\\effects\\release\\abc.json -Value x',
+      `Copy-Item forged.json -LiteralPath:${record}`,
+    ]) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies a PowerShell glob over the journal state directory written with backslashes', () => {
+    writeRules([RELEASE_RULE]);
+
+    // shellTokens turns `.omc\state\*` into `.omc/state`, the state directory itself (mentionsJournal).
+    for (const command of ['Remove-Item -Recurse -Force .omc\\state\\*', 'Move-Item .omc\\state\\* C:\\tmp\\bak']) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies a PowerShell write alias in command position, after an operator, an assignment or a quoted call operator', () => {
+    writeRules([RELEASE_RULE]);
+    const record = '.omc\\state\\effects\\release\\abc.json';
+
+    for (const command of [
+      `ac .omc/state/effects/release/abc.json forged`,
+      `$null = ni -Force ${record} -Value x`,
+      `$x = sc ${record} y`,
+      `& 'ac' ${record} forged`,
+      `Get-Date; ac ${record} forged`,
+      `Get-Date | ac ${record} forged`,
+    ]) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies install, ln, rsync, copy and clear-content on the journal, also behind sudo or env', () => {
+    writeRules([RELEASE_RULE]);
+    const record = '.omc/state/effects/release/abc.json';
+
+    for (const call of [
+      BASH(`install forged.json ${record}`),
+      BASH(`sudo ln -sf /x/forged.json ${record}`),
+      BASH(`env FOO=1 rsync forged.json ${record}`),
+      { tool_name: 'PowerShell', tool_input: { command: 'copy forged.json .omc\\state\\effects\\release\\abc.json' } },
+      { tool_name: 'PowerShell', tool_input: { command: `Clear-Content ${record}` } },
+    ]) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, JSON.stringify(call)).toBe(true);
+      expect(run.reason, JSON.stringify(call)).toContain('journal');
+    }
+  });
+
+  it('denies install or ln whose GNU --target-directory= names the journal', () => {
+    writeRules([RELEASE_RULE]);
+
+    for (const command of [
+      'install --target-directory=.omc/state/effects/release forged.json',
+      'ln -sf --target-directory=.omc/state/effects/release /x/abc.json',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
   });
 
   it('denies a POSIX dd that writes an effect journal record', () => {
@@ -208,19 +283,34 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
-  it('allows PowerShell copies outside the journal and reads of it, and a Bash word ac or sc', () => {
+  it('allows PowerShell copies outside the journal and reads of it', () => {
     writeRules([RELEASE_RULE]);
     const powershell = (command: string) => ({ tool_name: 'PowerShell', tool_input: { command } });
 
     expect(runHook(powershell('Copy-Item forged.json dist/out.json')).denied).toBe(false);
+    // A drive-letter target outside the journal stays allowed: only a `-Name:` prefix is stripped, `C:` is kept.
+    expect(runHook(powershell('Copy-Item forged.json -Destination:C:\\elsewhere\\abc.json')).denied).toBe(false);
     expect(runHook(powershell('Get-Content .omc/state/effects/release/abc.json')).denied).toBe(false);
     // `sc` follows Select-String, so it is an argument, not a command.
     expect(runHook(powershell('Get-Content .omc/state/effects/release/abc.json | Select-String sc')).denied).toBe(false);
+  });
 
-    // In Bash, ac and sc are plain words: the aliases never apply to Bash.
-    const word = runHook(BASH('grep -e ac -e sc .omc/state/effects/release/abc.json'));
-    expect(word.status, word.detail).toBe(0);
-    expect(word.denied).toBe(false);
+  it('allows commands that name the journal and carry a write word only as an argument', () => {
+    writeRules([RELEASE_RULE]);
+    const calls = [
+      BASH('ls -ln .omc'),
+      BASH('grep -rn install .omc/'),
+      BASH('ls .omc && npm install'),
+      BASH('grep copy .omc/state/effects/release/abc.json'),
+      // In Bash ac is a plain word, so the PowerShell alias does not apply even after `&&`.
+      BASH('cat .omc/state/effects/release/abc.json && ac'),
+      { tool_name: 'PowerShell', tool_input: { command: 'Select-String install .omc\\state\\effects\\release\\abc.json' } },
+    ];
+    for (const call of calls) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, JSON.stringify(call)).toBe(false);
+    }
   });
 
   it('does not block cleanup of an unrelated state file below .omc', () => {
