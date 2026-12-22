@@ -37,7 +37,7 @@
  *   file is renamed before the next append (scripts/jev-resolve.mjs rotates it). Unset or not a canonical positive integer = no rotation
  * - OMC_JEV_LOG_CONTEXT=1: shadow-log lines carry the ids of the hook call
  *   (see scripts/jev-resolve.mjs) and a request_id, and their `jev` and
- *   confidence answer the first question only (see isJevLogContextEnabled)
+ *   confidence answer the first question only
  * - OMC_JEV_QUIET=1: silence the env-activation stderr warning (hook
  *   processes are one-shot, so warn-once-per-process degrades to warn-every)
  *
@@ -194,16 +194,6 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
   };
-}
-
-/**
- * OMC_JEV_LOG_CONTEXT=1 (or `true`): shadow-log lines carry the ids of the
- * hook call and a request_id, and their `jev` and confidence belong to the
- * first question only. Mirror of isJevLogContextEnabled in
- * scripts/jev-resolve.mjs.
- */
-export function isJevLogContextEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ['1', 'true'].includes(String(env.OMC_JEV_LOG_CONTEXT ?? '').trim().toLowerCase());
 }
 
 /**

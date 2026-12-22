@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { namedLauncherMode, resolveLauncherMode } from '../../scripts/jev-session.mjs';
@@ -71,6 +71,10 @@ describe('resolveJevTimeoutMs', () => {
 describe('parseJevEnv tri-state parity', () => {
   it('off when the key is absent even with OMC_JEV set', () => {
     expect(parseJevEnv('model-routing', { OMC_JEV: 'model-routing' })).toBe('off');
+  });
+
+  it('off when the key is set and OMC_JEV is unset', () => {
+    expect(parseJevEnv('model-routing', { TYPESAFE_API_KEY: 'k' })).toBe('off');
   });
 
   it('off when OMC_JEV=off', () => {
@@ -565,9 +569,51 @@ describe('resolveRequest', () => {
   it('off: zero fetch, no log', async () => {
     let fetched = false;
     const fetchFn = async () => { fetched = true; };
-    const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS }, baseEnv(), fetchFn);
+    // delegation is named-only: the model-routing entry of baseEnv does not switch it on
+    const dir = mkdtempSync(join(tmpdir(), 'jev-resolve-off-'));
+    onExit(() => rmSync(dir, { recursive: true, force: true }));
+    const result = await resolveRequest({ point: 'delegation', state: {}, questions: QUESTIONS }, baseEnv({ OMC_JEV_LOG_DIR: dir }), fetchFn);
     expect(result.mode).toBe('off');
     expect(fetched).toBe(false);
+    expect(existsSync(join(dir, 'shadow.jsonl'))).toBe(false);
+  });
+
+  it('state mask failure: one stderr line that names no part of the state; none under OMC_JEV_QUIET=1', async () => {
+    // The same state the secret-path case above omits: the mask fails and the line says so without the state.
+    const state = { task: 'Do not touch the .env handling.' };
+    const noFetch = async () => { throw new Error('no request expected'); };
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await resolveRequest({ point: 'model-routing', state, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV: 'model-routing:active' }), noFetch);
+      expect(result.mode).toBe('degraded');
+      const lines = spy.mock.calls.map((call) => call.join(' ')).filter((line) => line.startsWith('[jev] model-routing'));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('state not sent: secret path');
+      expect(lines[0]).not.toContain('Do not touch');
+      spy.mockClear();
+      await resolveRequest({ point: 'model-routing', state, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_QUIET: '1' }), noFetch);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('retry_s of a 429 with an HTTP-date Retry-After is the time up to that date', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-resolve-retry-'));
+    const breakerDir = mkdtempSync(join(tmpdir(), 'jev-resolve-breaker-'));
+    onExit(() => rmSync(dir, { recursive: true, force: true }));
+    onExit(() => rmSync(breakerDir, { recursive: true, force: true }));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-22T10:00:00.000Z'));
+      const fetchFn = async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': 'Tue, 22 Dec 2026 10:01:00 GMT' }), text: async () => '' });
+      const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV_LOG_DIR: dir, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: breakerDir }), fetchFn);
+      expect(result.mode).toBe('degraded');
+      const line = JSON.parse(readFileSync(join(dir, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
+      expect(line.error).toEqual({ status: 429, kind: 'http-429', retry_s: 60 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shadow: one fetch, one log line, heuristic preserved', async () => {
