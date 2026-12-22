@@ -136,8 +136,12 @@ export function findWorkspaceRoot(startDir?: string, env: NodeJS.ProcessEnv = pr
     return cached;
   }
 
+  // Compare canonical paths: a $HOME reached through a symlink is still $HOME.
   const home = (() => {
-    try { return resolve(homedir()); } catch { return null; }
+    try {
+      const path = resolve(homedir());
+      try { return realpathSync(path); } catch { return path; }
+    } catch { return null; }
   })();
 
   let cursor = current;
@@ -145,7 +149,7 @@ export function findWorkspaceRoot(startDir?: string, env: NodeJS.ProcessEnv = pr
   while (true) {
     // Stop before scanning $HOME (or above) so a stray ~/.omc-workspace does
     // not collapse unrelated repos under home into one shared state root.
-    if (home && cursor === home) break;
+    if (home && (cursor === home || sameCanonicalPath(cursor, home))) break;
     if (existsSync(join(cursor, WORKSPACE_MARKER))) {
       result = cursor;
       break;
@@ -276,6 +280,9 @@ function sensitiveAbsoluteRoots(): string[] {
     const drive = (home && /^[a-zA-Z]:/.exec(home))?.[0];
     if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
   } else {
+    // Subdirectories of /tmp and /private/tmp are roots only behind OMC_STATE_TMP_ROOTS_SENSITIVE=1.
+    // The exact paths stay sensitive either way (isSensitiveStateLocation).
+    if (process.env.OMC_STATE_TMP_ROOTS_SENSITIVE === '1') roots.push('/tmp', '/private/tmp');
     roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
   }
   return roots;
@@ -588,6 +595,21 @@ function canonicalizeExistingPath(path: string): string | null {
     return realpathSync(resolve(path));
   } catch {
     return null;
+  }
+}
+
+/** Real path of an existing path, or of a missing one resolved through its nearest existing ancestor. */
+function canonicalizeWithMissingTail(path: string): string {
+  const absolute = resolve(path);
+  const tail: string[] = [];
+  let existing = absolute;
+  for (;;) {
+    const real = canonicalizeExistingPath(existing);
+    if (real !== null) return join(real, ...tail);
+    const parent = dirname(existing);
+    if (parent === existing) return normalize(absolute);
+    tail.unshift(basename(existing));
+    existing = parent;
   }
 }
 
@@ -1045,9 +1067,10 @@ const siblingRetrofitWarned = new Set<string>();
 export function warnSiblingRetrofit(workspaceAnchor: string, sessionId?: string): void {
   if (siblingRetrofitWarned.has(workspaceAnchor)) return;
 
-  // Persistent per-session disk dedupe
+  // Persistent per-session disk dedupe; an unvalidated sessionId must never
+  // name a file, so the disk marker is skipped unless it passes SESSION_ID_REGEX.
   const sharedOmc = join(workspaceAnchor, OmcPaths.ROOT);
-  if (sessionId) {
+  if (sessionId && SESSION_ID_REGEX.test(sessionId)) {
     const markerPath = join(sharedOmc, 'state', `sibling-retrofit-warned-${sessionId}.json`);
     if (existsSync(markerPath)) {
       siblingRetrofitWarned.add(workspaceAnchor);
@@ -1086,7 +1109,7 @@ export function warnSiblingRetrofit(workspaceAnchor: string, sessionId?: string)
   );
 
   // Write disk marker so subsequent hook firings in the same session stay silent
-  if (sessionId) {
+  if (sessionId && SESSION_ID_REGEX.test(sessionId)) {
     try {
       const stateDir = join(sharedOmc, 'state');
       if (!existsSync(stateDir)) mkdirSync(stateDir, { recursive: true });
@@ -1548,29 +1571,37 @@ export function isValidTranscriptPath(transcriptPath: string): boolean {
     return false;
   }
 
+  // Only "~" and "~/" name the home directory; "~name" is a relative path.
+  const homeRelative = transcriptPath === '~' || transcriptPath.startsWith('~/') || transcriptPath.startsWith('~\\');
+
   // Must be absolute
-  if (!isAbsolute(transcriptPath) && !transcriptPath.startsWith('~')) {
+  if (!isAbsolute(transcriptPath) && !homeRelative) {
     return false;
   }
 
   // Expand home directory if present
   let expandedPath = transcriptPath;
-  if (transcriptPath.startsWith('~')) {
+  if (homeRelative) {
     expandedPath = join(homedir(), transcriptPath.slice(1));
   }
 
-  // Normalize and check it's within allowed directories
-  const normalized = normalize(expandedPath);
+  // Compare real paths, so a symlink under an allowed prefix cannot point outside it.
+  // A missing file is resolved through its nearest existing ancestor, so it is compared
+  // in the same form as the prefixes (e.g. /tmp and /private/tmp on macOS).
+  const real = (path: string): string => canonicalizeWithMissingTail(path);
+  const normalized = real(expandedPath);
   const home = homedir();
 
-  // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], ~/.omc/..., system temp dir
+  // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], its projects directory by real path (which may link to another disk),
+  // ~/.omc/..., system temp dir
   const allowedPrefixes = [
     getClaudeConfigDir(),
+    join(getClaudeConfigDir(), 'projects'),
     join(home, '.omc'),
     tmpdir(), // honors $TMPDIR; covers /tmp and macOS /var/folders defaults
     '/tmp',
     '/var/folders', // macOS temp
-  ];
+  ].map(real);
 
   return allowedPrefixes.some((prefix) => {
     const rel = relative(prefix, normalized);
@@ -2162,7 +2193,7 @@ export function resolveStateWorkingDirectory(workingDirectory?: string): string 
     return validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
   }
 
-  if (!workingDirectory) return process.cwd();
+  if (!workingDirectory) return validateWorkingDirectoryOrLinkedWorktree();
 
   // Run the strict resolver first so a mixed git/non-git or foreign-repository
   // request cannot be silently substituted with the startup cwd.
@@ -2352,7 +2383,8 @@ export function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory?: strin
     } catch {
       gitMetadataReal = gitMetadataDir;
     }
-    if (!sameCanonicalPath(gitMetadataReal, trustedRootReal)) {
+    // A bare container's .git file is not a broken repository of this directory.
+    if (!sameCanonicalPath(gitMetadataReal, trustedRootReal) && !isBareRepository(gitMetadataReal)) {
       throw new Error(formatGitProbeFailedMessage(workingDirectory));
     }
   }
