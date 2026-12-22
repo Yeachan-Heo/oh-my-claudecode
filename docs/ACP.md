@@ -87,7 +87,7 @@ A finished run stays readable for 10 minutes, and a named session closes after 1
 | --- | --- | --- |
 | GET | `/v1/capabilities` | What this server supports |
 | POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
-| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `run.completed`, `run.failed`, `run.cancelled` |
+| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `steer.dropped`, `run.completed`, `run.failed`, `run.cancelled` |
 | POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
 | POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running. The text is sent to the model only after the answer in progress ends, so the tools of that answer run on the original request first. If the turn ends by cancel, an error or the turn limit, the text is not sent to the model: the run then emits one `steer.dropped` event with `{text}` for each such text, before its final event (`run.completed`, `run.cancelled` or `run.failed`) |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
