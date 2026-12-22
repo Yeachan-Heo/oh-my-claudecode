@@ -232,6 +232,66 @@ describe('auto memory with the endpoint backend', () => {
     }
   }, 120000);
 
+  it('a 404 from the endpoint stops each start and charges no attempt: no session is failed after three starts', async () => {
+    const box = sandbox();
+    writeSession(box, 'gone', 20 * HOUR);
+    const srv = await endpoint({ status: 404 });
+    try {
+      const env = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] }) };
+      for (let start = 0; start < 3; start += 1) expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(extractRequests(srv)).toHaveLength(3);
+      const jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
+      expect(jobs.gone.state).toBe('pending');
+      expect(jobs.gone.attempts ?? 0).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'gone.md'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a 5xx for one session alone is charged to that session; the other sessions of its batch are extracted', async () => {
+    const box = sandbox();
+    writeSession(box, 'a', 20 * HOUR);
+    writeSession(box, 'b', 21 * HOUR);
+    writeSession(box, 'slow', 22 * HOUR, 'Done: ZZ-SLOW build.');
+    const srv = await endpoint({ rejectIf: (raw) => (raw.includes('ZZ-SLOW') ? 500 : undefined) });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'a.md'), 'utf8')).toContain('Extract of a.');
+      expect(readFileSync(join(storeOf(box), 'raw', 'b.md'), 'utf8')).toContain('Extract of b.');
+      expect(existsSync(join(storeOf(box), 'raw', 'slow.md'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).slow).toMatchObject({ state: 'pending', attempts: 1 });
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a full outage charges no session, stops at its first single request, and the next start asks another session first', async () => {
+    const box = sandbox();
+    writeSession(box, 'x', 20 * HOUR);
+    writeSession(box, 'y', 21 * HOUR);
+    writeSession(box, 'z', 22 * HOUR);
+    const srv = await endpoint({ status: 500 });
+    try {
+      const env = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 }) };
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(extractRequests(srv)).toHaveLength(2);
+      let jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
+      expect(jobs.x).toMatchObject({ state: 'pending', attempts: 0 });
+      expect(jobs.y).toBeUndefined();
+      expect(jobs.z).toBeUndefined();
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(extractRequests(srv)).toHaveLength(4);
+      jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
+      expect(jobs.y).toMatchObject({ state: 'pending', attempts: 0 });
+      expect(jobs.x).toMatchObject({ state: 'pending', attempts: 0 });
+      expect(jobs.z).toBeUndefined();
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
   it('a session still pending after three attempts is marked failed', async () => {
     const box = sandbox();
     const file = writeSession(box, 'slow', 20 * HOUR);

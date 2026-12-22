@@ -27,12 +27,13 @@ const DAILY_LIMIT = /per day|daily/i;
 const OPENROUTER_HEADERS = Object.freeze({ 'HTTP-Referer': 'https://github.com/Yeachan-Heo/oh-my-claudecode', 'X-Title': 'oh-my-claudecode' });
 
 export class ProviderCallError extends Error {
-  constructor(kind, message, { retryAt, code } = {}) {
+  constructor(kind, message, { retryAt, code, status } = {}) {
     super(mask(message));
     this.name = 'ProviderCallError';
     this.kind = kind;
     if (retryAt !== undefined) this.retryAt = retryAt;
     if (code !== undefined) this.code = code;
+    if (status !== undefined) this.status = status;
   }
 }
 
@@ -110,10 +111,10 @@ async function send(profile, attempt, messages, { fetchImpl, timeoutMs }) {
     } catch (error) {
       // The body is read under the same timer: a timeout or a dropped connection here is a transport failure, not a bad answer.
       if (!(error instanceof SyntaxError)) throw new ProviderCallError('retriable', `request failed: ${error?.name === 'AbortError' ? 'timeout' : error?.message ?? 'network error'}`);
-      throw new ProviderCallError('fatal', 'the response is not JSON');
+      throw new ProviderCallError('fatal', 'the response is not JSON', { status: response.status });
     }
     const content = body?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') throw new ProviderCallError('fatal', 'the response has no message content');
+    if (typeof content !== 'string') throw new ProviderCallError('fatal', 'the response has no message content', { status: response.status });
     return { ok: true, text: content, usage: body.usage ?? null, model: typeof body.model === 'string' ? body.model : profile.model };
   } finally {
     clearTimeout(timer);
@@ -162,7 +163,7 @@ export async function complete({ pool, messages, env = process.env, fetchImpl = 
         continue;
       }
       if (reply.status >= 500) throw new ProviderCallError('retriable', `HTTP ${reply.status}`);
-      throw new ProviderCallError('fatal', `HTTP ${reply.status}`);
+      throw new ProviderCallError('fatal', `HTTP ${reply.status}`, { status: reply.status });
     }
   }
   throw new ProviderCallError('exhausted', 'every endpoint profile is held or rejected', { retryAt: retryAt === Infinity ? now() : retryAt });

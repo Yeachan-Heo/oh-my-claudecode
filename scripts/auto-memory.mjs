@@ -223,51 +223,56 @@ async function summarize(env, dir, report, holdFile) {
   report.skills = skills.length;
 }
 
-// A fatal answer to one session's own request (the endpoint read it and refused it, e.g. too large) is that session's verdict and
-// the pass goes on. Any other failure is thrown: a claude failure (it carries claudeCall) or an endpoint error that was never sent.
-function ownVerdictOf(error, sid, failures) {
-  if (error?.kind !== 'fatal' || error.claudeCall || error.code) throw error;
-  failures.set(sid, error);
+// The endpoint's verdict on one session's own request: a status that judges its text (400, 413, 422) or a 2xx answer without usable
+// content. The pass goes on with the other sessions. Any other failure is thrown: a claude failure (it carries claudeCall), a
+// configuration error (it carries code), or an endpoint status about the endpoint itself (a wrong address, no credit, a forbidden key).
+const SESSION_VERDICT_STATUSES = new Set([400, 413, 422]);
+function isSessionVerdict(error) {
+  if (error?.kind !== 'fatal' || error.claudeCall || error.code) return false;
+  return SESSION_VERDICT_STATUSES.has(error.status) || (error.status >= 200 && error.status < 300);
 }
 
-// The extracts of one batch into `answers` (session id -> { text, costUsd }). A batch is one request; a session whose header is
-// missing in the answer is asked alone. Throws when a request fails, except a fatal answer to one session's own request (see
-// ownVerdictOf); the answers written before stay in `answers`.
-async function extractAnswers(env, batch, holdFile, answers, failures) {
-  if (batch.length === 1) {
+// The extracts of one batch into `answers` (session id -> { text, costUsd }). A batch is one request. A batch that times out, fails
+// with a 5xx or gets a verdict on the whole request is asked session by session; a session still without an answer is asked alone.
+// `pass.answered` turns true at the first answer of the pass. A session's own verdict goes into `failures`. A single request that
+// fails with a retriable error is charged to its session when the endpoint answered another request of the pass. When it answered
+// none, the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
+// Throws for every other failure; the answers written before stay in `answers`.
+async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
+  if (batch.length > 1) {
+    let shared = null;
     try {
-      const { text, costUsd } = await ask(env, EXTRACT_ROLE, extractPrompt(batch[0].condensed), holdFile);
-      answers.set(batch[0].session.sid, { text, costUsd });
+      shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
+      pass.answered = true;
     } catch (error) {
-      ownVerdictOf(error, batch[0].session.sid, failures);
+      if (!isSessionVerdict(error) && error?.kind !== 'retriable') throw error;
     }
-    return;
+    const parts = shared ? splitBatchAnswer(shared.text, batch.map((item) => item.session.sid)) : new Map();
+    let cost = shared?.costUsd ?? 0;
+    for (const { session } of batch) {
+      const text = parts.get(session.sid);
+      if (!text) continue;
+      answers.set(session.sid, { text, costUsd: cost });
+      cost = 0;
+    }
   }
-  // A batch the endpoint refuses as a whole (a fatal answer, such as a request too large for its context) is asked session by session.
-  let shared = null;
-  try {
-    shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
-  } catch (error) {
-    if (error?.kind !== 'fatal') throw error;
-  }
-  const parts = shared ? splitBatchAnswer(shared.text, batch.map((item) => item.session.sid)) : new Map();
-  let cost = shared?.costUsd ?? 0;
-  for (const { session } of batch) {
-    const text = parts.get(session.sid);
-    if (!text) continue;
-    answers.set(session.sid, { text, costUsd: cost });
-    cost = 0;
-  }
-  // The answers copied above stay even when a single request below fails; a session still without an answer is asked alone.
   for (const { session, condensed } of batch) {
     if (answers.has(session.sid)) continue;
     try {
       const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
+      pass.answered = true;
       answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
     } catch (error) {
-      ownVerdictOf(error, session.sid, failures);
+      if (isSessionVerdict(error)) {
+        failures.set(session.sid, error);
+        continue;
+      }
+      if (error?.kind !== 'retriable') throw error;
+      if (!pass.answered) return session.sid;
+      failures.set(session.sid, error);
     }
   }
+  return null;
 }
 
 // Writes the extract of every answered session of the batch and marks it done. Returns the number written.
@@ -309,14 +314,14 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
 // A session is read again when its file changed since its registry entry, or when its last attempt is to be repeated: 'retry'
 // (a failed claude call) or 'pending' (a retriable failure of the endpoint).
 const isDone = (job, session) => job?.mtimeMs === session.mtimeMs && job.state !== 'retry' && job.state !== 'pending';
-// The failed attempts of a session whose last attempt is pending for the same transcript time. A session pending after this many
-// attempts is marked failed, so it cannot hold the queue for the sessions behind it.
+// The failed attempts of a session whose own request failed, for the same transcript time. A session pending after this many attempts
+// is marked failed. A pending session waits behind the others in the queue (see rebuildStore), so it cannot hold them back.
 const MAX_PENDING_ATTEMPTS = 3;
 const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mtimeMs ? jobs[session.sid].attempts ?? 0 : 0);
 
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
-// retried by the next rebuild). A failed claude call or a retriable failure of the endpoint ends the pass.
+// retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
 async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile }) {
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
@@ -349,18 +354,23 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
-    queue.push({ session, condensed: condense(entries) });
+    queue.push({ session, condensed: condense(entries), retry: jobs[session.sid]?.state === 'pending' });
   }
+  // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it.
+  queue.sort((a, b) => Number(a.retry) - Number(b.retry));
   const batchSize = backgroundBatchSize(env);
   const endpointBackend = backgroundBackendOf(env) === 'endpoint';
+  // Whether the endpoint answered a request of this pass (see extractAnswers).
+  const pass = { answered: false };
   for (let start = 0; start < queue.length; start += batchSize) {
     const batch = queue.slice(start, start + batchSize);
     const answers = new Map();
     let failure = null;
+    let stalled = null;
     const failures = new Map();
     renewLease(dir, owner);
     try {
-      await extractAnswers(env, batch, holdFile, answers, failures);
+      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass);
     } catch (error) {
       failure = error;
     }
@@ -368,9 +378,9 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text);
     // The claude call itself failed (see claudeCall in lib/background-model.mjs); an empty answer is not a failed call.
     const claudeFailed = failure?.claudeCall === 'unstarted' || failure?.claudeCall === 'failed';
-    // An error the endpoint threw (exhausted, refused, a transport error, a 5xx, a broken profile) means no request reached the model:
-    // the pass stops and the sessions wait for the next run, uncharged. A fatal answer to a session's own request is judged per session.
-    const stops = claudeFailed || (failure !== null && failure.claudeCall === undefined);
+    // An error the endpoint threw (exhausted, refused, a broken profile) or a stall (no answer in the pass, see extractAnswers) means
+    // no request reached the model: the pass stops and the sessions wait for the next run, uncharged. A session's own verdict is judged per session.
+    const stops = claudeFailed || (failure !== null && failure.claudeCall === undefined) || stalled !== null;
     if (stops) report.unavailable = true;
     // The binary did not start: the same failure would repeat for every session, so the run stops and nothing is recorded.
     if (failure?.claudeCall === 'unstarted') break;
@@ -393,6 +403,13 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
           const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
           jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
           report[pending ? 'pending' : 'failed'] += 1;
+        } else if (stalled !== null) {
+          // The endpoint answered no request of this pass (see extractAnswers): not charged. Only the stalled session is recorded; the
+          // sessions behind it were not asked and keep their records.
+          if (session.sid === stalled) {
+            jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+            report.pending += 1;
+          }
         } else if (failure) {
           // Never sent to the model (see stops above): not charged, the next run asks it again.
           jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
