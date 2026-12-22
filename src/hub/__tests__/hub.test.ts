@@ -910,4 +910,19 @@ describe('hub page actions', () => {
     await settle();
     expect(timers.armed).toBe(1);
   });
+
+  it('does not rebuild the permission cards on a refresh when the requests did not change', async () => {
+    const { dom, tick, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: { command: 'ls' } }], errors: [] } };
+      }
+      return listings(request) ?? { data: {} };
+    });
+    const cards = () => dom.created.filter((element) => element.tagName === 'PRE');
+    const built = cards().length;
+    expect(built).toBe(1);
+    tick();
+    await settle();
+    expect(cards()).toHaveLength(built);
+  });
 });
