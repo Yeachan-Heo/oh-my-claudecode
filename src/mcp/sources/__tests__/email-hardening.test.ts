@@ -22,13 +22,16 @@ function config(overrides: Partial<EmailConfig> = {}): EmailConfig {
   return { address: AGENT, pollMs: 1000, authservId: undefined, trustFrom: false, skipAttachments: true, ...overrides };
 }
 
+/** The mailbox state directory the poll gets; the cursor lives in it. */
+const mailboxDir = (): string => join(omcRoot, 'mailbox');
+
 function setCursor(lastId: number): void {
-  mkdirSync(join(omcRoot, 'email'), { recursive: true });
-  writeFileSync(join(omcRoot, 'email', 'state.json'), JSON.stringify({ lastId }));
+  mkdirSync(mailboxDir(), { recursive: true });
+  writeFileSync(join(mailboxDir(), 'state.json'), JSON.stringify({ lastId }));
 }
 
 function cursor(): number {
-  return (JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number }).lastId;
+  return (JSON.parse(readFileSync(join(mailboxDir(), 'state.json'), 'utf8')) as { lastId: number }).lastId;
 }
 
 function mail(extraHeaders: string): string {
@@ -51,7 +54,10 @@ function poll(cfg: EmailConfig, run: HimalayaRunner, emitted: ChannelEvent[]) {
   return pollMailbox({
     config: cfg,
     omcRoot,
+    mailboxDir: mailboxDir(),
     run,
+    // The sender gate is open here: these tests cover the checks before it.
+    admits: () => true,
     emit: async (event) => {
       emitted.push(event);
       return true;
