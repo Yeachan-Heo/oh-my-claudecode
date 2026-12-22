@@ -80,6 +80,8 @@ const BLOCKED: string[] = [
   `xargs rm <<< '"x\\" /dev/null'`,
   // an unquoted here-document delimiter, <<- with a tab, and -d or -0 (the delimiter changes, the input is read with the same quote rules)
   "xargs rm <<EOF\n/dev/null\nEOF", "xargs rm <<-EOF\n\t/dev/null\nEOF", `xargs -d '\\n' rm <<< /dev/null`, 'xargs -0 rm <<< /dev/null',
+  // xargs -d and --delimiter split the input on their character (blanks and quotes are ordinary there), so a path after the delimiter is a word of its own
+  "xargs -d , rm <<< 'x,/dev/sda,y'", "xargs --delimiter=, rm <<< 'x,/dev/sda,y'", "xargs --delimiter , rm <<< 'x,/dev/sda,y'", "xargs -d, rm <<< 'x,/dev/sda,y'", "xargs -rd: rm <<< 'a:/dev/sda'", "xargs -d '\\x2c' rm <<< 'x,/dev/sda'",
   'ls /dev | xargs rm -rf', 'find /dev -name x | xargs sed -i s/a/b/',
   // long options of the wrappers with their value in the next argument, env -S, more than ten wrappers, coproc
   'sudo --user root rm /dev/null', 'sudo --chdir /tmp rm /dev/null', 'env --unset X rm /dev/null', 'env --chdir /tmp rm /dev/null', "env -S 'rm -f /dev/null'", 'env --split-string="rm /dev/null"', "env -S'rm /dev/null'",

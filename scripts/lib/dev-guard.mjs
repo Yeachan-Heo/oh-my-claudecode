@@ -226,13 +226,14 @@ export function devUnwrap(values, keywords = new Set()) { // keywords: indexes o
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
   let replace;
+  let delim; // the delimiter of xargs -d or --delimiter; undefined: the words of its input are read with the quote rules
   let dir; // the directory env -C or --chdir puts the wrapped command in (a path, null when unknown); undefined: the directory in force
   for (;;) {
     while (at < values.length && (isAssignment(values[at]) || DEV_LEADING.has(values[at]) || values[at] === 'function')) { if (isAssignment(values[at])) keyword = false; at += values[at] === 'function' ? 2 : 1; } // function NAME { ...
     if (at >= values.length) return null;
     const name = baseName(values[at]);
     const spec = Object.hasOwn(DEV_WRAPPERS, name) ? DEV_WRAPPERS[name] : null;
-    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir };
+    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
     let i = at + 1;
@@ -260,6 +261,8 @@ export function devUnwrap(values, keywords = new Set()) { // keywords: indexes o
         if (a === '-I') replace = values[i + 1];
         const m = /^(?:-I(.+)|-i(.*)|--replace(?:=(.*))?)$/.exec(a);
         if (m) replace = m[1] ?? (m[2] || m[3] || '{}');
+        const d = xargsDelimiterOf(a, values[i + 1], spec);
+        if (d !== undefined) delim = d;
       }
       if (wrapperTakesValue(spec.val, a)) i++;
       else if (!a.startsWith('--')) { // a cluster of short options: the first letter with a value takes the rest of the word, or the next word when it ends the cluster
@@ -707,8 +710,35 @@ function heredocAt(heredocs, start) {
   return index.get(start);
 }
 
+// The delimiter of xargs -d CHAR or --delimiter (attached, in a cluster of short options, or as the next word); undefined when a is not that option.
+// A letter before d that takes a value (or an optional one) ends the cluster, so a d in the value of that letter is no delimiter.
+function xargsDelimiterOf(a, next, spec) {
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (!longIs(name, '--delimiter', 3)) return undefined;
+    return eq > 0 ? a.slice(eq + 1) : next;
+  }
+  for (let k = 1; k < a.length; k++) {
+    if (a[k] === 'd') return k + 1 < a.length ? a.slice(k + 1) : next;
+    if (spec.val.includes(`-${a[k]}`) || spec.opt?.includes(a[k])) return undefined;
+  }
+  return undefined;
+}
+
+// The character xargs reads as its delimiter: one character, or a C escape (\a \b \f \n \r \t \v \\, octal \NNN, hex \xHH); null when it reads none.
+const xargsDelimiterChar = (value) => {
+  if (value.length === 1) return value;
+  const numeric = /^\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2}))$/.exec(value);
+  if (numeric) return String.fromCharCode(numeric[1] !== undefined ? parseInt(numeric[1], 8) : parseInt(numeric[2], 16));
+  const named = { '\\a': '\x07', '\\b': '\b', '\\f': '\f', '\\n': '\n', '\\r': '\r', '\\t': '\t', '\\v': '\v', '\\\\': '\\' };
+  return Object.hasOwn(named, value) ? named[value] : null;
+};
+
 // The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters are removed, and a backslash outside quotes keeps the next character (inside quotes it is an ordinary character, as GNU xargs reads it).
-const xargsWords = (text) => {
+const xargsWords = (text, delim) => {
+  const delimChar = delim === undefined ? null : xargsDelimiterChar(delim);
+  if (delimChar !== null) return text.split(delimChar); // with -d, quotes and backslashes are ordinary characters and only the delimiter ends a word
   const words = [];
   let word = '';
   let inWord = false;
@@ -726,8 +756,8 @@ const xargsWords = (text) => {
 };
 
 // The first path under /dev among the words that here-strings and here-documents hand to xargs, read from the directory in force as a feeder's word is.
-const fedDevIn = (texts) => {
-  for (const text of texts) for (const word of xargsWords(text)) { const path = devChangedIn(word); if (path) return path; }
+const fedDevIn = (texts, delim) => {
+  for (const text of texts) for (const word of xargsWords(text, delim)) { const path = devChangedIn(word); if (path) return path; }
   return null;
 };
 
@@ -783,7 +813,7 @@ function devScanTokens(tokens, heredocs, depth) {
       found = devCommand(unwrapped.name, unwrapped.args, fed, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
       const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join('/dev/\u0000')) : [...unwrapped.args, '/dev/\u0000'];
-      const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedDevIn(fed) : null); // the path xargs reads from a pipe, or from a here-string or here-document
+      const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedDevIn(fed, unwrapped.delim) : null); // the path xargs reads from a pipe, or from a here-string or here-document
       if (!found && unwrapped.xargs && feedDev && devCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: feedDev };
       devCwd = inForce;
     }
