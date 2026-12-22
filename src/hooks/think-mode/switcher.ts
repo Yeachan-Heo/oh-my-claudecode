@@ -30,6 +30,12 @@ function extractModelPrefix(modelId: string): { prefix: string; base: string } {
 }
 
 /**
+ * Amazon Bedrock Anthropic IDs (e.g. us.anthropic.claude-sonnet-4-6-v1:0) carry the
+ * provider in a dotted prefix that extractModelPrefix does not split.
+ */
+const BEDROCK_ANTHROPIC_ID = /(?:^|\.)anthropic\./;
+
+/**
  * Normalize model ID to use consistent hyphen formatting.
  * Handles version numbers like 4.5 → 4-5.
  */
@@ -118,6 +124,11 @@ export function getHighVariant(modelId: string): string | null {
 
   // Check if already high variant
   if (ALREADY_HIGH.has(base) || base.endsWith('-high')) {
+    return null;
+  }
+
+  // A bare Anthropic ID would be sent under the Bedrock provider, so leave Bedrock IDs as they are.
+  if (BEDROCK_ANTHROPIC_ID.test(base)) {
     return null;
   }
 
