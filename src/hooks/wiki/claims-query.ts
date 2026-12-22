@@ -106,8 +106,18 @@ export function searchClaims(root: string, query: string, mode: ClaimSearchMode)
     }
   };
 
-  // A confirmation repeats the claim it reaffirms, so it is not a hit of its own.
-  const matched = listLiveClaims(root).filter(claim => claim.frontmatter.relation !== 'reaffirms' && matches(claim));
+  // A confirmation repeats the claim it reaffirms, so it is not a hit of its own. Its evidence and attribution still count
+  // for that claim: a claim is a hit when it or one of its live confirmations matches.
+  const live = listLiveClaims(root);
+  const confirmations = new Map<string, Claim[]>();
+  for (const claim of live) {
+    const target = claim.frontmatter.annotates;
+    if (claim.frontmatter.relation !== 'reaffirms' || target === undefined) continue;
+    confirmations.set(target, [...(confirmations.get(target) ?? []), claim]);
+  }
+  const matched = live.filter(claim =>
+    claim.frontmatter.relation !== 'reaffirms' &&
+    (matches(claim) || (confirmations.get(claim.frontmatter.id) ?? []).some(matches)));
   if (mode === 'route-question') {
     const counts = new Map<string, number>();
     for (const claim of matched) counts.set(claim.frontmatter.subject, (counts.get(claim.frontmatter.subject) ?? 0) + 1);

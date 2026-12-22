@@ -263,8 +263,9 @@ export function listClaims(root: string): Claim[] {
 }
 
 /**
- * The claims that count: active ones, and for a reaffirms or contradicts annotation, only while the claim it annotates
- * counts too. A confirmation or a contradiction of a withdrawn, corrected or superseded claim drops out with it.
+ * The claims that count: active ones, and for a reaffirms annotation, only while the claim it confirms counts too.
+ * A confirmation of a withdrawn, corrected or superseded claim drops out with it. A contradiction stays on record: it
+ * is a statement of its own, and it stays visible when the claim it contradicts is withdrawn or replaced.
  */
 export function listLiveClaims(root: string): Claim[] {
   const all = listClaims(root);
@@ -272,7 +273,7 @@ export function listLiveClaims(root: string): Claim[] {
   const live = (claim: Claim): boolean => {
     const fm = claim.frontmatter;
     if (fm.lifecycle !== 'active') return false;
-    if (fm.relation !== 'reaffirms' && fm.relation !== 'contradicts') return true;
+    if (fm.relation !== 'reaffirms') return true;
     const target = fm.annotates === undefined ? undefined : byId.get(fm.annotates);
     return target !== undefined && live(target);
   };
@@ -446,13 +447,14 @@ function copyAddFields(fm: ClaimFrontmatter, input: ClaimWriteInput): void {
   if (input.recallProjects !== undefined) fm.recall_projects = input.recallProjects;
 }
 
-/** A new active claim that carries the fields of `base`, without the links of the claim it came from. */
+/**
+ * A new active claim that carries the fields of `base`, without the supersession links of the claim it replaces.
+ * An annotation keeps its link to the claim it annotates and its relation: a corrected confirmation still confirms it.
+ */
 function successor(base: ClaimFrontmatter, id: string, now: string, evidence: string[]): ClaimFrontmatter {
   const fm: ClaimFrontmatter = { ...base, id, revision: 1, lifecycle: 'active', evidence, recorded_at: now, updated_at: now };
   delete fm.supersedes;
   delete fm.superseded_by;
-  delete fm.annotates;
-  delete fm.relation;
   return fm;
 }
 
@@ -485,8 +487,10 @@ function addClaim(root: string, input: ClaimWriteInput): Applied {
   if (isRelation) requireRelationType(root, input.relationType);
 
   const normalized = normalizeClaimText(text);
+  // A confirmation repeats the statement of its claim, so the claim is reused, not the confirmation. An update or a
+  // contradiction states its own text, so re-adding that text reuses it.
   const existing = listLiveClaims(root).find(claim =>
-    claim.frontmatter.annotates === undefined &&
+    claim.frontmatter.relation !== 'reaffirms' &&
     claim.frontmatter.subject === subject &&
     claim.frontmatter.claim_kind === claimKind &&
     claim.frontmatter.to === to &&
@@ -533,6 +537,14 @@ function withdrawClaim(root: string, target: Claim): Applied {
 
 function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
   const text = requireString(input.text, 'text');
+  if (target.frontmatter.annotates !== undefined) {
+    if (input.to !== undefined || input.relationType !== undefined) {
+      throw new Error('correct does not change to or relationType of an annotation: an annotation keeps the relation of its claim');
+    }
+    if (target.frontmatter.relation === 'reaffirms' && normalizeClaimText(text) !== normalizeClaimText(target.text)) {
+      throw new Error('reaffirms keeps the statement of the claim: correct it with the same text');
+    }
+  }
   assertNotBlacklisted(root, guardedTexts(text, input));
   const evidence = input.evidence === undefined ? target.frontmatter.evidence : requireEvidence(root, input.evidence);
   const now = nowIso();

@@ -88,8 +88,7 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
     for (const claim of listClaims(root)) {
       const fm = claim.frontmatter;
       if (fm.lifecycle !== 'active' || fm.claim_kind !== 'relation') continue;
-      // A reaffirms or contradicts annotation is not an edge of its own: the edge is the annotated claim's.
-      if (fm.annotates !== undefined && fm.relation !== 'updates') continue;
+      // A reaffirms or contradicts annotation carries no from or to, so it is not an edge of its own.
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
       if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
       const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
