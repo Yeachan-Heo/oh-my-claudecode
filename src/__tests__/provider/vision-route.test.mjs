@@ -288,6 +288,53 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(2);
   }, 60000);
 
+  it('(d) the bridge call uses the key the gateway runs with, not the first account key of the profile', async () => {
+    const GATEWAY_KEY = 'FAKE-KEY-GATEWAY-0123456789';
+    const fake = await fakeProvider();
+    const c = newCase('bridge-key', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    writeFileSync(join(c.dir, 'gateway-key'), `${GATEWAY_KEY}\n`, { mode: 0o600 });
+    const port = await startGateway(c, fake.url, ['--api-key-file', join(c.dir, 'gateway-key')]);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    const bridged = fake.seen.filter((r) => r.parsed.model === VISION);
+    expect(bridged).toHaveLength(1);
+    expect(bridged[0].headers.authorization).toBe(`Bearer ${GATEWAY_KEY}`);
+  }, 60000);
+
+  it('(d) a cache mark on the image does not split the description cache; the mark moves to the placeholder text', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-mark', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    const marked = { ...imageTurn(), messages: [{ role: 'user', content: [{ ...IMAGE, cache_control: { type: 'ephemeral' } }, { type: 'text', text: 'what is this?' }] }] };
+    expect((await post(port, marked)).status).toBe(200);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+    const mains = fake.seen.filter((r) => r.parsed.model === MAIN);
+    expect(mains).toHaveLength(2);
+    expect(mains[0].parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]', cache_control: { type: 'ephemeral' } });
+    expect(mains[1].parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]' });
+  }, 60000);
+
+  it('(d) an image inside a tool_result of the current turn is described and replaced in place', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-tool-result', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    const body = {
+      model: MAIN,
+      max_tokens: 16,
+      tools: TOOLS,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'read the file' }] },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [IMAGE] }] },
+      ],
+    };
+    expect((await post(port, body)).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+    const main = fake.seen.find((r) => r.parsed.model === MAIN);
+    expect(main.parsed.messages[2].content[0].content).toEqual([{ type: 'text', text: '[image 1: a red square]' }]);
+    expect(imagesIn(main.parsed)).toBe(0);
+  }, 60000);
+
   it('(d) the bridge call carries the profile extraHeaders and extraBody', async () => {
     const fake = await fakeProvider();
     const c = newCase('bridge-headers', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
