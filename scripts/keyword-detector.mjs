@@ -2409,6 +2409,15 @@ async function attachPlanAttestationNotice(data, omcRoot) {
   }
 }
 
+// The skipped paths below never record the off-record switch, so an off-record command must say that it did not start.
+const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is skipped in this process, so this session still sends as usual.';
+
+async function answerSkipped(fallback) {
+  let prompt;
+  try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2418,7 +2427,7 @@ async function main() {
     process.env.DISABLE_OMC === 'true' ||
     _skipHooks.includes('keyword-detector')
   ) {
-    console.log(JSON.stringify({ continue: true }));
+    await answerSkipped({ continue: true });
     return;
   }
 
@@ -2430,7 +2439,7 @@ async function main() {
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    await answerSkipped({ continue: true, suppressOutput: true });
     return;
   }
 
