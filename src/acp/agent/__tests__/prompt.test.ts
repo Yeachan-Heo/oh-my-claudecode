@@ -98,6 +98,60 @@ describe('session/new and session/prompt (06.2)', () => {
     await agent.close();
   });
 
+  it('answers session/prompt with an error when the turn fails, and streams no end_turn', async () => {
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* () {
+        yield assistantText('s1', 'partial');
+        yield resultMessage('s1', 'error_during_execution');
+      })) as typeof query);
+    const agent = new AgentHarness(ENV);
+    const created = await agent.request('session/new', { cwd: workdir(), mcpServers: [] });
+    const turn = await agent.request('session/prompt', { sessionId: created.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    expect(turn.error.code).toBe(-32603);
+    expect(turn.result).toBeUndefined();
+    expect(agent.updates()).toContainEqual({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } });
+    await agent.close();
+  });
+
+  it('ends the turn with max_turn_requests when the SDK stops at its turn limit', async () => {
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* () {
+        yield resultMessage('s1', 'error_max_turns');
+      })) as typeof query);
+    const agent = new AgentHarness(ENV);
+    const created = await agent.request('session/new', { cwd: workdir(), mcpServers: [] });
+    const turn = await agent.request('session/prompt', { sessionId: created.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    expectNoError(turn);
+    expect(turn.result).toEqual({ stopReason: 'max_turn_requests' });
+    await agent.close();
+  });
+
+  it('reports a failed tool call as tool_call_update with status failed and its output', async () => {
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* () {
+        yield {
+          type: 'assistant',
+          session_id: 's1',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'false' } }] },
+        };
+        yield {
+          type: 'user',
+          session_id: 's1',
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'exit 1', is_error: true }] },
+        };
+        yield resultMessage('s1');
+      })) as typeof query);
+    const agent = new AgentHarness(ENV);
+    const created = await agent.request('session/new', { cwd: workdir(), mcpServers: [] });
+    const turn = await agent.request('session/prompt', { sessionId: created.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    expectNoError(turn);
+    expect(turn.result).toEqual({ stopReason: 'end_turn' });
+    expect(agent.updates()).toContainEqual(
+      expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'failed', content: expect.anything() }),
+    );
+    await agent.close();
+  });
+
   it('answers session/prompt for an unknown session with -32602', async () => {
     const agent = new AgentHarness(ENV);
     const turn = await agent.request('session/prompt', { sessionId: 'nope', prompt: [{ type: 'text', text: 'hi' }] });

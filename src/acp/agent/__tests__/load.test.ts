@@ -81,6 +81,9 @@ describe('session/load (06.4)', () => {
       join(projectDir, `${SDK_SESSION}.jsonl`),
       [
         { type: 'user', message: { role: 'user', content: 'question' } },
+        { type: 'user', isMeta: true, message: { role: 'user', content: 'Caveat: local command output, not typed by the user' } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'a.txt' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'file body' }] } },
         { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
       ].map((record) => JSON.stringify(record)).join('\n') + '\n',
     );
@@ -95,6 +98,10 @@ describe('session/load (06.4)', () => {
     const replayed = restarted.updates();
     expect(replayed).toContainEqual({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'question' } });
     expect(replayed).toContainEqual({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } });
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tu1', title: 'Read' }));
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu1', status: 'completed' }));
+    // A meta record (isMeta) is not typed by the user and is not replayed as a message.
+    expect(JSON.stringify(replayed)).not.toContain('Caveat');
     expect(vi.mocked(query).mock.calls.length).toBe(callsBefore + 1);
     // The saved question was not sent to the SDK again: only the prompt of the first session reached respond.
     await new Promise((resolve) => setTimeout(resolve, 20));

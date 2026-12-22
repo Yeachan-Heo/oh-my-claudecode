@@ -81,6 +81,8 @@ request needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to sta
 OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 ```
 
+A finished run stays readable for 10 minutes, and a named session closes after 10 minutes without a run. After that the run answers 404 and the next run with the same `session` starts a new conversation.
+
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | `/v1/capabilities` | What this server supports |
