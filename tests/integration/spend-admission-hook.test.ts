@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -23,7 +23,7 @@ interface Fixture {
 
 /** A git repo whose ledger holds `tokens` tokens in the last hour, and an empty session transcript. */
 function makeFixture(tokens: number): Fixture {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-spend-hook-'));
+  const dir = mkdtempSync(join(homedir(), 'omc-spend-hook-'));
   fixtures.push(dir);
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   const transcript = join(dir, 'transcript.jsonl');
@@ -206,6 +206,33 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     expect(output.permissionDecision).toBe('deny');
     expect(output.permissionDecisionReason).toContain('[SPEND] spend_measurement_unreadable');
     expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('refuses a launch whose ledger file cannot be written, and names the transcript it could not measure', async () => {
+    const fx = makeFixture(0);
+    writeFileSync(fx.transcript, `${JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      message: { id: 'write-1', model: 'm-x', usage: { input_tokens: 1000, output_tokens: 0 } },
+    })}\n`);
+    // The session's ledger file is a folder: the rows of the transcript cannot be appended to it.
+    mkdirSync(join(fx.dir, '.omc', 'usage', `${SESSION}.jsonl`), { recursive: true });
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_measurement_unreadable');
+    expect(output.permissionDecisionReason).toContain(fx.transcript);
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('admits a launch past an empty cursor of another session, and names that cursor on stderr', async () => {
+    const fx = makeFixture(0);
+    mkdirSync(join(fx.dir, '.omc', 'usage'), { recursive: true });
+    writeFileSync(join(fx.dir, '.omc', 'usage', 'sess-old.cursor.json'), '');
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    expect(hookOutput(result.stdout).permissionDecision).toBeUndefined();
+    expect(result.stderr).toContain('sess-old.cursor.json');
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 50000 }]);
   });
 
   it('ignores a file in the subagent folder that is not an agent transcript', async () => {

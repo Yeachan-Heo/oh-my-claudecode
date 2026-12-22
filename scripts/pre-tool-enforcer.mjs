@@ -2965,7 +2965,7 @@ function measureLaunchSpend(policy, omcRoot, data) {
   } catch {
     measured = { error: 'spend_measurement_unreadable' };
   }
-  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null } : measured.observed };
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed };
 }
 
 // Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).

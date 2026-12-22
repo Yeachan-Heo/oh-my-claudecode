@@ -1,5 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
@@ -11,6 +11,7 @@ import {
   subagentLaunchStop,
   subagentTranscriptPath,
 } from '../../scripts/lib/spend-admission.mjs';
+import { scanSessionUsage } from '../../scripts/lib/usage-ledger.mjs';
 
 const NOW = Date.parse('2026-12-18T12:00:00Z');
 const HOUR = 60 * 60 * 1000;
@@ -21,7 +22,7 @@ afterAll(() => {
 });
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-spend-admission-'));
+  const dir = mkdtempSync(join(homedir(), 'omc-spend-admission-'));
   dirs.push(dir);
   return dir;
 }
@@ -166,6 +167,27 @@ describe('measureSpend', () => {
     expect(measureSpend(args)).toEqual({ observed: 700000 });
   });
 
+  it('counts the subagents of a session that another session measures, including what they wrote since the first scan', () => {
+    const dir = tempDir();
+    const subagentLine = (id: string, tokens: number): string => JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date(NOW - HOUR).toISOString(),
+      message: { id, model: 'm-x', usage: { input_tokens: tokens, output_tokens: 0 } },
+    });
+    const sessionA = join(dir, 'sess-A.jsonl');
+    writeFileSync(sessionA, '');
+    mkdirSync(join(dir, 'sess-A', 'subagents'), { recursive: true });
+    const agentFile = join(dir, 'sess-A', 'subagents', 'agent-x.jsonl');
+    writeFileSync(agentFile, `${subagentLine('x-1', 100000)}\n`);
+    const sessionB = join(dir, 'sess-B.jsonl');
+    writeFileSync(sessionB, '');
+    const root = join(dir, '.omc');
+    const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-A', transcriptPath: sessionA })).toEqual({ observed: 100000 });
+    appendFileSync(agentFile, `${subagentLine('x-2', 50000)}\n`);
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-B', transcriptPath: sessionB })).toEqual({ observed: 150000 });
+  });
+
   it('reports only the ceiling variables that are set to a value that is not a positive number', () => {
     expect(invalidCeilingsOf({ OMC_SPEND_CEILING_TOKENS: '1e6', OMC_SPEND_CEILING_USD: '' })).toEqual(['OMC_SPEND_CEILING_TOKENS']);
     expect(invalidCeilingsOf({ OMC_SPEND_CEILING_TOKENS: '1000000' })).toEqual([]);
@@ -176,7 +198,7 @@ describe('measureSpend', () => {
     const root = ledger([]);
     const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
     const missing = join(tempDir(), 'missing.jsonl');
-    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-1', transcriptPath: missing })).toEqual({ error: 'spend_measurement_unreadable' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-1', transcriptPath: missing })).toEqual({ error: 'spend_measurement_unreadable', name: missing });
   });
 
   it('prices usd from OMC_PRICING_FILE and reports an unpriced model as spend_price_unknown', () => {
@@ -220,6 +242,16 @@ describe('subagentLaunchStop', () => {
     expect(stop?.code).toBe('spend_launch_bound_exceeded');
     expect(stop?.reason.startsWith('[SPEND] spend_launch_bound_exceeded')).toBe(true);
     expect(subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: session, agentId: 'a2', bound: 1000 })).toBeNull();
+  });
+
+  it('keeps the bound after the session scan reads the subagent under the key it stored', () => {
+    const session = subagentFixture({ a1: 1200 });
+    const root = join(tempDir(), '.omc');
+    const args = { stateRoot: root, sessionId: 'sess-1', transcriptPath: session, agentId: 'a1', bound: 1000 };
+    expect(subagentLaunchStop(args)?.code).toBe('spend_launch_bound_exceeded');
+    // The session-end scan reads the same subagent transcript under the cursor key it shares with subagentLaunchStop.
+    expect(scanSessionUsage({ stateRoot: root, key: 'sess-1', transcriptPath: session })).not.toBeNull();
+    expect(subagentLaunchStop(args)?.code).toBe('spend_launch_bound_exceeded');
   });
 
   it('treats a subagent transcript that has not been written yet as zero spend', () => {

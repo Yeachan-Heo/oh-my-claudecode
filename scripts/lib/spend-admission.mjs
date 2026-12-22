@@ -35,7 +35,7 @@ const WINDOW_MS = { '24h': 24 * HOUR_MS, '7d': 7 * 24 * HOUR_MS };
 const DEFAULT_MARGIN_TOKENS = 32000;
 const REASON_LIMIT_BYTES = 300;
 const SAFE_AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const SUBAGENT_TRANSCRIPT = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
+const SUBAGENT_TRANSCRIPT = /^agent-[A-Za-z0-9_-]{1,128}\.jsonl$/;
 const SUBAGENT_FOLDER = 'subagents';
 const CURSOR_SUFFIX = '.cursor.json';
 
@@ -44,7 +44,7 @@ const MESSAGES = {
   spend_ceiling_invalid: (r) => `${r.name} is not a positive number: set a whole number of tokens or a USD amount`,
   spend_launch_bound_unavailable: () => 'no launch bound: set OMC_SPEND_LAUNCH_BOUND_TOKENS',
   spend_launch_bound_exceeded: (r) => `this agent spent ${r.spent} tokens, its bound is ${r.bound}`,
-  spend_measurement_unreadable: () => 'the usage ledger or the transcript cannot be read',
+  spend_measurement_unreadable: (r) => (r.name ? `the usage ledger or the transcript cannot be read: ${r.name}` : 'the usage ledger or the transcript cannot be read'),
   spend_measurement_incomplete: () => 'workers of this CLI are not measured by the usage ledger',
   spend_price_unknown: (r) => `${r.model ? `model ${r.model} has no price` : 'a model has no price'}: set OMC_PRICING_FILE with a price for every model`,
   spend_usd_hard_unsupported: () => 'a USD ceiling cannot be enforced in hard mode: use OMC_SPEND_CEILING_TOKENS',
@@ -163,16 +163,17 @@ function subagentFolder(transcriptPath) {
 }
 
 /**
- * The subagent transcripts under a folder, at any depth, as {agent, path}. A name that looks like an agent transcript is
- * taken as one even when it is a directory: reading it then fails, and the caller refuses. Throws when a folder cannot be read.
+ * The subagent transcripts under a folder, at any depth, as {agent, path}. `agent` is the file name without `.jsonl`
+ * (`agent-<id>`): the key the usage ledger stores the subagent under (scanSessionUsage in usage-ledger.mjs). A name that
+ * looks like an agent transcript is taken as one even when it is a directory: reading it then fails, and the caller refuses.
+ * Throws when a folder cannot be read.
  */
 function walkSubagents(folder) {
   if (!existsSync(folder)) return [];
   const found = [];
   for (const entry of readdirSync(folder, { withFileTypes: true })) {
     const path = join(folder, entry.name);
-    const match = SUBAGENT_TRANSCRIPT.exec(entry.name);
-    if (match) found.push({ agent: match[1], path });
+    if (SUBAGENT_TRANSCRIPT.test(entry.name)) found.push({ agent: basename(entry.name, '.jsonl'), path });
     else if (entry.isDirectory()) found.push(...walkSubagents(path));
   }
   return found;
@@ -189,7 +190,7 @@ function mainTranscriptOf(path) {
 /**
  * The session transcripts the ledger knows, as {key, path}, recovered from the cursor files of the usage folder. A path
  * appears once, under the first key that scanned it, so one transcript is never read into two keys.
- * Throws when a cursor file cannot be read.
+ * A cursor file that cannot be parsed is skipped with a warning (see readCursorsOf).
  */
 function ledgerTranscripts(stateRoot) {
   const dir = usageDir(stateRoot);
@@ -198,8 +199,7 @@ function ledgerTranscripts(stateRoot) {
   for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith(CURSOR_SUFFIX)) continue;
     const key = name.slice(0, -CURSOR_SUFFIX.length);
-    const cursors = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-    for (const cursor of Object.values(cursors)) {
+    for (const cursor of Object.values(readCursorsOf(join(dir, name)))) {
       const path = mainTranscriptOf(cursor?.path);
       if (path !== null && !byPath.has(path)) byPath.set(path, key);
     }
@@ -207,10 +207,30 @@ function ledgerTranscripts(stateRoot) {
   return [...byPath].map(([path, key]) => ({ key, path }));
 }
 
+/**
+ * The cursors of one usage file. A file that cannot be parsed counts as empty, with a warning on stderr that names it: its
+ * rows are already in the ledger and repeats dedupe by message id, so one damaged cursor must not refuse every launch.
+ */
+function readCursorsOf(path) {
+  try {
+    const cursors = JSON.parse(readFileSync(path, 'utf8'));
+    if (cursors !== null && typeof cursors === 'object') return cursors;
+  } catch {
+    // reported below
+  }
+  process.stderr.write(`[SPEND] unreadable cursor file ignored: ${path}\n`);
+  return {};
+}
+
 /** The key a transcript is read under: the key that already scanned it, else the session's own key. */
 function keyOfTranscript(stateRoot, sessionId, transcriptPath) {
   const known = ledgerTranscripts(stateRoot).find((entry) => entry.path === transcriptPath);
   return known ? known.key : sessionKey(sessionId, transcriptPath);
+}
+
+/** The error of a measurement that cannot read `path`: the path rides on the error and the refusal names it. */
+function unreadableAt(path) {
+  return Object.assign(new Error(`unreadable: ${path}`), { path });
 }
 
 /**
@@ -226,11 +246,9 @@ function scanLedger({ stateRoot, sessionId, transcriptPath }) {
     else entries.push({ key: sessionKey(sessionId, transcriptPath), path: transcriptPath, required: true });
   }
   for (const { key, path, required } of entries) {
-    if ((required || existsSync(path)) && scanTranscript({ stateRoot, key, transcriptPath: path }) === null) {
-      throw new Error(`unreadable transcript: ${path}`);
-    }
+    if ((required || existsSync(path)) && scanTranscript({ stateRoot, key, transcriptPath: path }) === null) throw unreadableAt(path);
     for (const { agent, path: file } of walkSubagents(subagentFolder(path))) {
-      if (scanTranscript({ stateRoot, key, transcriptPath: file, agent }) === null) throw new Error(`unreadable subagent transcript: ${file}`);
+      if (scanTranscript({ stateRoot, key, transcriptPath: file, agent }) === null) throw unreadableAt(file);
     }
   }
 }
@@ -246,8 +264,9 @@ export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPa
   try {
     scanLedger({ stateRoot, sessionId, transcriptPath });
     rows = readUsageRows(stateRoot);
-  } catch {
-    return { error: 'spend_measurement_unreadable' };
+  } catch (error) {
+    // The path that cannot be read rides on the error (a Node file error carries it too); the refusal names it.
+    return { error: 'spend_measurement_unreadable', name: error?.path };
   }
   const since = nowMs - policy.windowMs;
   if (policy.unit === 'tokens') return { observed: sumSince(rows, since, Number.POSITIVE_INFINITY) };
@@ -286,12 +305,14 @@ export function subagentTranscriptPath(transcriptPath, agentId) {
 export function subagentLaunchStop({ stateRoot, sessionId = null, transcriptPath, agentId, bound }) {
   const unavailable = { code: 'spend_launch_bound_unavailable', reason: spendReason('spend_launch_bound_unavailable') };
   if (!transcriptPath || typeof agentId !== 'string' || !SAFE_AGENT_ID.test(agentId)) return unavailable;
+  // The ledger keys a subagent by its transcript file name (agent-<id>), the key scanSessionUsage stores it under.
+  const agent = `agent-${agentId}`;
   let rows;
   try {
     const key = keyOfTranscript(stateRoot, sessionId, transcriptPath);
-    const file = walkSubagents(subagentFolder(transcriptPath)).find((entry) => entry.agent === agentId);
-    if (file && scanTranscript({ stateRoot, key, transcriptPath: file.path, agent: agentId }) === null) return unavailable;
-    rows = readUsageRows(stateRoot, { key }).filter((row) => row.agent === agentId);
+    const file = walkSubagents(subagentFolder(transcriptPath)).find((entry) => entry.agent === agent);
+    if (file && scanTranscript({ stateRoot, key, transcriptPath: file.path, agent }) === null) return unavailable;
+    rows = readUsageRows(stateRoot, { key }).filter((row) => row.agent === agent);
   } catch {
     return unavailable;
   }
