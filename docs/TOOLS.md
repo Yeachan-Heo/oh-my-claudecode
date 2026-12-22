@@ -863,7 +863,7 @@ agent_result(id="<agent_id>", structured=true)
 
 ## Output Index
 
-Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
 
 ### Tools
 
@@ -905,7 +905,7 @@ codegraph(op="status")
 
 ## Sandbox
 
-Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `output_search` and `output_fetch` are registered with this group too, to search and read it back; `OMC_OUTPUT_INDEX=1` registers them without the group. An output that repeats is kept once, and `intent` and `queries` search only the outputs of their own call.
 
 ### Tools
 
