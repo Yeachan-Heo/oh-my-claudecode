@@ -46,7 +46,13 @@ export async function runBackgroundBuild(
     writeAutoBuildError(dbPath, new Error(refusal));
     return null;
   }
-  const release = takeBuildLock(dbPath);
+  let release: (() => void) | null;
+  try {
+    release = takeBuildLock(dbPath);
+  } catch (error) {
+    writeAutoBuildError(dbPath, error, env.OMC_SEMANTIC_API_KEY);
+    throw error;
+  }
   if (release === null) return null;
   try {
     const result = await buildIndex({ root, dbPath, config: readSemanticConfig(env) });
