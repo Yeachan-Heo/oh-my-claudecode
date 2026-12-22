@@ -22,7 +22,6 @@ import {
   untrackedFilesUnder,
   getWorktreePath,
   isInstalledRootAgentsOverlay,
-  isStackBaseEnabled,
   workerWorktreeChangesOutside,
   workerWorktreeHead,
 } from './git-worktree.js';
@@ -515,14 +514,17 @@ export async function teamWriteWorkerInbox(
 // Task operations
 // ---------------------------------------------------------------------------
 
-/** base_task_id is a named-mode, switch-gated, depends_on-only field: reject any other shape at creation. */
+/**
+ * base_task_id is a named-mode, switch-gated, depends_on-only field: reject any other shape at creation. The switch is the one
+ * stored in the team config at start, the same one the completion reads, so the creating process needs no env of its own.
+ */
 function assertStackBaseTask(
   task: { depends_on?: string[]; base_task_id?: string },
-  worktreeMode: TeamConfig['worktree_mode'],
+  config: TeamConfig,
 ): void {
   if (task.base_task_id === undefined) return;
-  if (!isStackBaseEnabled()) throw new Error('stack_base_disabled');
-  if (worktreeMode !== 'named') throw new Error('stack_base_requires_named_mode');
+  if (config.stack_base !== true) throw new Error('stack_base_disabled');
+  if (config.worktree_mode !== 'named') throw new Error('stack_base_requires_named_mode');
   if (!task.depends_on?.includes(task.base_task_id)) throw new Error('stack_base_not_dependency');
 }
 
@@ -577,7 +579,7 @@ export async function teamCreateTask(
         id: nextId,
         ...requestedDependencies,
       }, 'invalid_task_dependencies');
-      assertStackBaseTask(task, revisioned.config.worktree_mode);
+      assertStackBaseTask(task, revisioned.config);
       const created = createTaskRecord(nextId, task);
       const normalized = normalizeTaskRecord(created);
       const serializedTask = JSON.stringify(normalized, null, 2);
@@ -875,20 +877,20 @@ async function completionRefusalFor(
   wtPath: string,
   autoMerge: boolean,
 ): Promise<string | undefined> {
-  // The new .claude files are listed once, before the first commit attempt, and reused by the retries: a retry after a failed unstage
-  // would otherwise see them as already staged and commit them.
-  let claudeNewFiles: string[] | undefined;
+  // The new .claude files are listed before every commit attempt and kept across the retries: a file an earlier attempt staged no
+  // longer lists as untracked, so a retry after a failed unstage would commit it unless the earlier listing still counts.
+  const claudeNewFiles = new Set<string>();
   for (let attempt = 1; ; attempt += 1) {
     const blocked = workerWorktreeCommitBlock(wtPath);
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
-      const listed = claudeNewFiles === undefined ? untrackedFilesUnder(wtPath, ['.claude']) : { files: claudeNewFiles };
+      const listed = untrackedFilesUnder(wtPath, ['.claude']);
       if ('error' in listed) {
         commitError = listed.error;
       } else {
-        claudeNewFiles = listed.files;
-        commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], listed.files, COMPLETION_COMMIT_MESSAGE);
+        for (const file of listed.files) claudeNewFiles.add(file);
+        commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], [...claudeNewFiles], COMPLETION_COMMIT_MESSAGE);
       }
     }
     const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));

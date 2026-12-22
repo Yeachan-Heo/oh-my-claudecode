@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { TeamPaths, absPath } from '../state-paths.js';
 
 // The team PR flow at the entry point: startTeamV2 stores the flow and its base branch in the team config, and forces named worktrees.
 // Tmux and the provider launch are mocked as in runtime-v2.gemini-preflight.test.ts; git and the team state are real.
@@ -230,6 +231,45 @@ describe('runtime-v2 PR flow wiring', () => {
 
     const config = await readTeamConfig('pr-flow-off', cwd);
     expect(config?.pr_flow_base_branch).toBeUndefined();
+  });
+
+  // The stack base switch is read by the completing process from the team config, so start must store it in config.json and manifest.json.
+  it('stores the stack base switch in config.json and manifest.json when the switch is on', async () => {
+    vi.stubEnv('OMC_TEAM_STACK_BASE', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'stack-base-on',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('stack-base-on')), 'utf-8'));
+    const manifest = JSON.parse(await readFile(absPath(cwd, TeamPaths.manifest('stack-base-on')), 'utf-8'));
+    expect(config.stack_base).toBe(true);
+    expect(manifest.stack_base).toBe(true);
+  });
+
+  it('stores no stack base when the switch is off', async () => {
+    vi.stubEnv('OMC_TEAM_STACK_BASE', '');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'stack-base-off',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('stack-base-off')), 'utf-8'));
+    const manifest = JSON.parse(await readFile(absPath(cwd, TeamPaths.manifest('stack-base-off')), 'utf-8'));
+    expect(config).not.toHaveProperty('stack_base');
+    expect(manifest).not.toHaveProperty('stack_base');
   });
 
   // The worker's start: the pane env, the overlay on disk and the startup instruction follow the team's stored decision.

@@ -31,9 +31,12 @@ vi.mock('../git-worktree.js', async (importOriginal) => {
     ...actual,
     autoCommitWorkerWorktree: (...args: Parameters<typeof actual.autoCommitWorkerWorktree>) => {
       if (commitRace.stageThenLock) {
-        // The first attempt stages the work, then git's unstage fails on an index lock another process holds.
+        // The first attempt stages the work, then git's unstage fails on an index lock another process holds. The worker writes
+        // a new .claude file while that attempt fails: the retry must leave it out of the commit as well.
         commitRace.stageThenLock = false;
         execFileSync('git', ['add', '-A', '--', '.'], { cwd: args[0], stdio: 'pipe' });
+        mkdirSync(join(args[0], '.claude'), { recursive: true });
+        writeFileSync(join(args[0], '.claude', 'late.json'), '{}\n');
         return 'fatal: Unable to create index.lock: File exists.';
       }
       const error = actual.autoCommitWorkerWorktree(...args);
@@ -68,12 +71,12 @@ function enableAutoMerge(repo: string): void {
   writeFileSync(file, JSON.stringify(config, null, 2), 'utf8');
 }
 
-function writeTeamConfig(repo: string, worktreeMode: 'named' | 'detached'): void {
+function writeTeamConfig(repo: string, worktreeMode: 'named' | 'detached', stackBase = process.env.OMC_TEAM_STACK_BASE === '1'): void {
   const root = teamStateRoot(repo, teamName);
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, 'config.json'), JSON.stringify({
     // The leader stores its switch at team start: a team started with the switch carries it for every later process.
-    ...(process.env.OMC_TEAM_STACK_BASE === '1' ? { stack_base: true } : {}),
+    ...(stackBase ? { stack_base: true } : {}),
     name: teamName,
     task: 'stack base',
     agent_type: 'claude',
@@ -126,6 +129,24 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       await expect(teamCreateTask(teamName, {
         subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
       }, repo)).rejects.toThrow(/stack_base_disabled/);
+    });
+
+    it('rejects base_task_id in a team started without the switch, though the creating process carries it', async () => {
+      writeTeamConfig(repo, 'named', false);
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      await expect(teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo)).rejects.toThrow(/stack_base_disabled/);
+    });
+
+    it('accepts base_task_id in a team started with the switch, though the creating process lacks it', async () => {
+      writeTeamConfig(repo, 'named', true);
+      delete process.env.OMC_TEAM_STACK_BASE;
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      const created = await teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      expect(created).toMatchObject({ depends_on: ['1'], base_task_id: '1' });
     });
 
     it('rejects base_task_id that is not in depends_on', async () => {
@@ -594,7 +615,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(Object.keys(task?.metadata ?? {}).filter((key) => key.startsWith('worktree_completion'))).toEqual([]);
     });
 
-    it('keeps a new .claude file out of the completion commit when a retry follows a stale index lock', async () => {
+    it('keeps the new .claude files of every attempt out of the completion commit when a retry follows a stale index lock', async () => {
       writeTeamConfig(repo, 'named');
       enableAutoMerge(repo);
       const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;

@@ -387,6 +387,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
       const configPath = join(teamRoot, 'config.json');
       const config = JSON.parse(await readFile(configPath, 'utf-8'));
       config.worktree_mode = 'named';
+      config.stack_base = true;
       config.worker_count = 2;
       config.workers.push({ name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] });
       await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
