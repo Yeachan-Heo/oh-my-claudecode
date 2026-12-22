@@ -83,17 +83,28 @@ function hasListBody(text) {
 }
 
 /**
+ * The spawn arguments of `claude mcp list`. On Windows an npm install puts claude.cmd on PATH, which spawn runs only
+ * through cmd.exe; src/cli/tmux-utils.ts reaches claude the same way.
+ */
+export function mcpListCommand(platform = process.platform, env = process.env) {
+  if (platform !== 'win32') return { command: 'claude', args: ['mcp', 'list'], verbatim: false };
+  return { command: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true };
+}
+
+/**
  * Runs `claude mcp list` in cwd and stores the result. Returns the record, or null when the list could not be read
  * (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
  * Blocking: call only from the detached refresh child or the doctor command.
  */
 export function refreshMcpHealth(cwd, nowMs = Date.now()) {
-  const result = spawnSync('claude', ['mcp', 'list'], {
+  const list = mcpListCommand();
+  const result = spawnSync(list.command, list.args, {
     cwd,
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,
     windowsHide: true,
+    windowsVerbatimArguments: list.verbatim,
     env: childEnv(process.env),
   });
   if (result.error || result.status !== 0) return null;

@@ -11,6 +11,7 @@ import {
   MCP_HEALTH_NOTICE_MAX_BYTES,
   MCP_HEALTH_REFRESH_INTERVAL_MS,
   mcpHealthNotice,
+  mcpListCommand,
   parseMcpList,
   readMcpHealth,
   refreshMcpHealth,
@@ -195,6 +196,13 @@ describe('refreshMcpHealth', () => {
     const bin = fakeClaude(root, 'bin-header-only', "printf '%s\\n' 'Checking MCP server health...'\nexit 0");
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
     expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+});
+
+describe('mcpListCommand', () => {
+  it('runs claude through cmd.exe on Windows, where an npm install is claude.cmd', () => {
+    expect(mcpListCommand('win32', {})).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true });
+    expect(mcpListCommand('linux', {})).toEqual({ command: 'claude', args: ['mcp', 'list'], verbatim: false });
   });
 });
 

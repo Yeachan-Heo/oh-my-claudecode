@@ -23,6 +23,10 @@ export const MCP_HEALTH_MAX_AGE_MS: number;
 export const MCP_HEALTH_REFRESH_INTERVAL_MS: number;
 export const MCP_HEALTH_NOTICE_MAX_BYTES: number;
 
+export function mcpListCommand(
+  platform?: string,
+  env?: Record<string, string | undefined>,
+): { command: string; args: string[]; verbatim: boolean };
 export function parseMcpList(text: string): McpServerStatus[];
 export function claimMcpHealthRefresh(cwd: string, nowMs?: number): boolean;
 export function refreshMcpHealth(cwd: string, nowMs?: number): McpHealthRecord | null;
