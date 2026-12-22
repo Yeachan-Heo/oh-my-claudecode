@@ -12,6 +12,7 @@ let prompt = '';
 try { prompt = fs.readFileSync(0, 'utf8'); } catch { prompt = ''; }
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ argv: process.argv.slice(2), prompt }) + '\\n');
 if (process.env.FAKE_EDIT_PATH) fs.writeFileSync(process.env.FAKE_EDIT_PATH, process.env.FAKE_EDIT_TEXT);
+if (process.env.FAKE_REMOVE_PATH) fs.rmSync(process.env.FAKE_REMOVE_PATH, { force: true });
 if (process.env.FAKE_MODE === 'subscription') {
   process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'Claude AI usage limit reached' }) + '\\n');
   process.exit(1);
@@ -63,6 +64,7 @@ export function sandbox(): Sandbox & { restore: () => void } {
     OMC_TUNER_DAILY_CALLS: '',
     FAKE_EDIT_PATH: '',
     FAKE_EDIT_TEXT: '',
+    FAKE_REMOVE_PATH: '',
   };
   const saved = new Map<string, string | undefined>();
   for (const [key, value] of Object.entries(env)) {

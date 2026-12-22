@@ -198,6 +198,20 @@ describe('skill tuner', () => {
     expect(existsSync(backupDir('flaky'))).toBe(false);
   });
 
+  it('a skill removed while the model answered is not written back, and the run reports it', async () => {
+    setTunerMode(box.project, 'on');
+    const file = writeSkill('flaky', OLD_BODY);
+    activate('flaky', 'sess1', 'Reset the fake timers instead.');
+    process.env.FAKE_REMOVE_PATH = file;
+    setAnswer(box, NEW_BODY);
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines.join('\n')).toMatch(/changed during the call/);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(backupDir('flaky'))).toBe(false);
+  });
+
   it('revert restores the newest backup of the skill', async () => {
     setTunerMode(box.project, 'on');
     const file = writeSkill('flaky', OLD_BODY);

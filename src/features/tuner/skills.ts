@@ -106,6 +106,15 @@ export function skillProposalError(text: string, name: string, original: string)
   return null;
 }
 
+// The text of a skill file, or null when it cannot be read: a skill removed or moved during the call counts as changed.
+function readTextOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 // The answer without the code fence that the model may put around the whole file.
 function unfence(text: string): string {
   const trimmed = text.trim();
@@ -183,8 +192,8 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
       report.lines.push(`${name}: unchanged`);
       continue;
     }
-    // The skill may have been edited while the model answered. That edit is kept and the proposal is dropped.
-    if (readFileSync(skill.path, 'utf8') !== originalText) {
+    // The skill may have been edited or removed while the model answered. That change is kept and the proposal is dropped.
+    if (readTextOrNull(skill.path) !== originalText) {
       report.lines.push(`${name}: proposal refused (the skill changed during the call)`);
       continue;
     }
