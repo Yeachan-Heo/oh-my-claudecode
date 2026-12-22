@@ -201,7 +201,7 @@ describe('omc tracker commands', () => {
     });
     try {
       await buildProgram().parseAsync(
-        ['node', 'omc', 'tracker', 'dupcheck', '--title', 'Upload fails', '--body-file', join(dir, 'body.md'), '--repo', 'acme/tool', '--json'],
+        ['tracker', 'dupcheck', '--title', 'Upload fails', '--body-file', join(dir, 'body.md'), '--repo', 'acme/tool', '--json'],
         { from: 'user' },
       );
     } finally {
@@ -211,6 +211,7 @@ describe('omc tracker commands', () => {
 
     const calls = readFileSync(log, 'utf8').trim().split('\n');
     expect(calls.length).toBeGreaterThan(0);
+    expect(calls.some((call) => call.startsWith('issue list'))).toBe(true);
     for (const call of calls) expect(call).toContain('--repo acme/tool');
     expect(JSON.parse(writes.join(''))).toMatchObject({ verdict: 'none' });
     expect(process.exitCode).toBe(0);
