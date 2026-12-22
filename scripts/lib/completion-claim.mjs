@@ -11,6 +11,9 @@
 // follow the predicate ("будет готово", "готово будет").
 const ENGLISH_COMPLETION_RE = /(?<!\b(?:not|never|almost|nearly|partly|partially|isn't|aren't|wasn't|weren't|hasn't|haven't)\s+(?:[\p{L}\p{N}'-]+\s+){0,2})\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b(?!\s+(?:in|as|at)\s+(?:the\s+|a\s+)?(?:follow[- ]?ups?|later|next|future)\b)/iu;
 const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
+const QUESTION_END_RE = /\?[)\]"'”’!?]*$/u;
+const DECLARATION_AFTER_AUXILIARY = new Set(['be', 'been', 'have']);
+export const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 
 // Korean completion claims mirror the English list, e.g. 완료했다/완성했다 (done,
 // complete), 끝났다/마쳤다 (finished), 구현했다 (implemented), 고쳤다 (fixed), 해결했다
@@ -33,8 +36,16 @@ const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|�
 // boundary; \b is ASCII-only in JS anyway.
 const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
 
+// The question exemption is off unless OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. Off, an
+// English completion word anywhere in the message is a claim, as on dev.
+function questionExemptionOn() {
+  return process.env.OMC_DRIFT_GUARD_QUESTION_EXEMPT === '1';
+}
+
 export function claimsCompletion(message) {
-  if (ENGLISH_COMPLETION_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  const exempt = questionExemptionOn();
+  if (KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  if (!exempt && ENGLISH_COMPLETION_RE.test(message)) return true;
   // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
   // explicit hard breaks and new Markdown blocks as clause boundaries.
   const folded = message.replace(/\r\n?/g, '\n')
@@ -44,8 +55,24 @@ export function claimsCompletion(message) {
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.
-  for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
-    if (!clause.endsWith('?') && RUSSIAN_COMPLETION_RE.test(clause)) return true;
+  // A sentence ends at . ! ? ; (and any closing brackets or quotes after it) only
+  // before a space or the end, so `index.ts` stays whole.
+  for (const clause of plain.split(/[\r\n]|(?<=[.!?;]+[)\]"'”’]*)(?=\s|$)/u)) {
+    if (exempt && ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
+    if (!QUESTION_END_RE.test(clause) && RUSSIAN_COMPLETION_RE.test(clause)) return true;
   }
   return false;
+}
+
+// A clause ending in ? (closing brackets, quotes and !? marks may follow) is a
+// question. An English question also opens with an auxiliary, so a claim with a
+// question after it, such as "Done, want me to push?", still counts as a claim.
+// A declaration in the same clause keeps it a claim: "Should be fixed now, can you
+// retry?" and "Have implemented all of it, want me to push?" are claims.
+// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1.
+function isEnglishQuestion(clause) {
+  if (!QUESTION_END_RE.test(clause)) return false;
+  const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
+  if (!ACTION_AUXILIARIES.has(first.toLowerCase())) return false;
+  return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }

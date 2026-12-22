@@ -7,12 +7,12 @@
  * ${port}), and socket (the adapter listens on a unix socket path that replaces ${socket}).
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { once } from 'events';
 import { mkdtempSync, rmSync } from 'fs';
 import { connect, createServer, type Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Readable, Writable } from 'stream';
+import { z } from 'zod';
 import { signalAdapter } from '../../acp/client.js';
 import { quoteForCmd } from '../../cli/tmux-utils.js';
 
@@ -22,9 +22,13 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_RETRY_MS = 100;
 const MAX_BUFFER_BYTES = 50 * 1024 * 1024;
 const MAX_QUEUED_EVENTS = 1_000;
+/** Byte budget for events kept for a later waiter: output events already copied into the session must not fill the heap. */
+const MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 const STDERR_TAIL_CHARS = 4_096;
 /** Longest wait, once the adapter has exited or its output has ended, for the other one. A grandchild can keep a pipe open. */
 const EXIT_DRAIN_MS = 1_000;
+/** How long a stopped adapter gets to exit after SIGTERM before the client forces it with SIGKILL. */
+const CHILD_KILL_GRACE_MS = 1_000;
 /** Placeholders in adapter args, built from parts so the literal does not read as a template. */
 export const PORT_PLACEHOLDER = '$' + '{port}';
 export const SOCKET_PLACEHOLDER = '$' + '{socket}';
@@ -54,6 +58,8 @@ export interface DapSpawnSpec {
 
 export interface DapClientOptions {
   onEvent?: (event: DapEvent) => void;
+  /** Called once when the transport/child closes for good, so the owner can retire its state. */
+  onClose?: () => void;
 }
 
 interface DapMessage {
@@ -66,6 +72,9 @@ interface DapMessage {
   message?: string;
   body?: unknown;
 }
+
+/** A reverse request must carry a numeric seq; a malformed one is not answered. */
+const ReverseRequestSchema = z.object({ seq: z.number().int(), command: z.string().optional() });
 
 interface PendingRequest {
   command: string;
@@ -80,6 +89,11 @@ interface Waiter {
   reject: (error: Error) => void;
 }
 
+interface QueuedEvent {
+  event: DapEvent;
+  bytes: number;
+}
+
 /** One live adapter connection. Create it with spawnDapClient. */
 export class DapClient {
   readonly name: string;
@@ -88,10 +102,14 @@ export class DapClient {
   private readonly child: ChildProcess;
   private readonly socketDir: string | null;
   private readonly onEvent: ((event: DapEvent) => void) | undefined;
+  private readonly onClose: (() => void) | undefined;
   private buffer: Buffer = Buffer.alloc(0);
+  private bufferStart = 0;
+  private bufferEnd = 0;
   private nextSeq = 1;
   private readonly pending = new Map<number, PendingRequest>();
-  private readonly queue: DapEvent[] = [];
+  private readonly queue: QueuedEvent[] = [];
+  private queuedBytes = 0;
   private readonly waiters: Waiter[] = [];
   private stderrTail = '';
   private closed = false;
@@ -100,6 +118,8 @@ export class DapClient {
   private childClosed = false;
   private exitCode: number | null | undefined;
   private endTimer: ReturnType<typeof setTimeout> | null = null;
+  private stoppingChild: Promise<void> | null = null;
+  private disposing: Promise<void> | null = null;
 
   constructor(
     name: string,
@@ -108,6 +128,7 @@ export class DapClient {
     child: ChildProcess,
     socketDir: string | null,
     options: DapClientOptions,
+    initialStderrTail = '',
   ) {
     this.name = name;
     this.reader = reader;
@@ -115,6 +136,8 @@ export class DapClient {
     this.child = child;
     this.socketDir = socketDir;
     this.onEvent = options.onEvent;
+    this.onClose = options.onClose;
+    this.stderrTail = initialStderrTail;
     reader.on('data', (chunk: Buffer) => this.handleData(chunk));
     reader.on('error', (error: Error) => this.close(`DAP transport failed: ${error.message}`));
     reader.on('close', () => {
@@ -169,10 +192,11 @@ export class DapClient {
    * Rejects with DapTimeoutError when none comes within `timeoutMs`.
    */
   waitForEvent(names: readonly string[], timeoutMs: number): Promise<DapEvent> {
-    const index = this.queue.findIndex((event) => names.includes(event.event));
+    const index = this.queue.findIndex((queued) => names.includes(queued.event.event));
     if (index >= 0) {
-      const [event] = this.queue.splice(index, 1);
-      return Promise.resolve(event);
+      const [queued] = this.queue.splice(index, 1);
+      this.queuedBytes -= queued.bytes;
+      return Promise.resolve(queued.event);
     }
     if (this.closed) return Promise.reject(new Error(this.closeReason));
     return new Promise((resolve, reject) => {
@@ -199,18 +223,27 @@ export class DapClient {
   /** Drop queued events with these names (used before an action whose result is the next such event). */
   discardEvents(names: readonly string[]): void {
     for (let i = this.queue.length - 1; i >= 0; i--) {
-      if (names.includes(this.queue[i].event)) this.queue.splice(i, 1);
+      if (!names.includes(this.queue[i].event.event)) continue;
+      this.queuedBytes -= this.queue[i].bytes;
+      this.queue.splice(i, 1);
     }
   }
 
-  /** Stop the adapter: the connection and the process tree. Safe to call more than once. */
-  dispose(): void {
-    this.close(`DAP adapter ${this.name} was disposed`);
-    // The launcher can be gone while its group still holds the adapter; signal the owned group anyway.
-    signalAdapter(this.child, 'SIGKILL');
-    this.writer.destroy();
-    this.reader.destroy();
-    if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
+  /**
+   * Stop the adapter: the connection and the process. Safe to call more than once.
+   * The promise resolves once the adapter process has exited.
+   */
+  dispose(): Promise<void> {
+    this.disposing ??= (async () => {
+      this.close(`DAP adapter ${this.name} was disposed`);
+      try {
+        if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
+      } finally {
+        // The child-exit barrier must hold even when directory cleanup fails, so shutdown can wait for it.
+        await this.stopChild();
+      }
+    })();
+    return this.disposing;
   }
 
   private write(message: Record<string, unknown>): void {
@@ -219,39 +252,58 @@ export class DapClient {
   }
 
   private handleData(chunk: Buffer): void {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > MAX_BUFFER_BYTES) {
-      this.dispose();
+    this.appendToBuffer(chunk);
+    if (this.bufferEnd - this.bufferStart > MAX_BUFFER_BYTES) {
+      // Automatic cleanup must not surface a rejection (for example an rmSync EACCES) as an unhandled rejection.
+      void this.dispose().catch(() => undefined);
       return;
     }
     for (;;) {
-      const headerEnd = this.buffer.indexOf('\r\n\r\n');
+      const available = this.buffer.subarray(this.bufferStart, this.bufferEnd);
+      const headerEnd = available.indexOf('\r\n\r\n');
       if (headerEnd < 0) return;
-      const match = /Content-Length: (\d+)/i.exec(this.buffer.subarray(0, headerEnd).toString('utf8'));
+      const match = /Content-Length: (\d+)/i.exec(available.subarray(0, headerEnd).toString('utf8'));
       if (!match) {
-        this.buffer = this.buffer.subarray(headerEnd + 4);
+        this.bufferStart += headerEnd + 4;
         continue;
       }
       const start = headerEnd + 4;
       const end = start + Number(match[1]);
-      if (this.buffer.length < end) return;
-      const json = this.buffer.subarray(start, end).toString('utf8');
-      this.buffer = this.buffer.subarray(end);
-      let message: DapMessage;
+      if (available.length < end) return;
+      const json = available.subarray(start, end).toString('utf8');
+      this.bufferStart += end;
+      let parsed: unknown;
       try {
-        const parsed: unknown = JSON.parse(json);
-        // A frame that is not a JSON object is not a DAP message. A buggy adapter can send `null`, which would throw
-        // out of this stream listener when handleMessage reads its type; skip such a frame like a malformed one.
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue;
-        message = parsed as DapMessage;
+        parsed = JSON.parse(json);
       } catch {
         continue;
       }
-      this.handleMessage(message);
+      // A framed `null` or a primitive parses fine, but dispatching it would dereference `type` on a non-object.
+      if (typeof parsed !== 'object' || parsed === null) continue;
+      this.handleMessage(parsed as DapMessage, Buffer.byteLength(json, 'utf8'));
     }
   }
 
-  private handleMessage(message: DapMessage): void {
+  /** Append a fragment with amortized growth, so a large frame arriving in small chunks is not recopied each time. */
+  private appendToBuffer(chunk: Buffer): void {
+    if (this.bufferEnd + chunk.length > this.buffer.length) {
+      const pending = this.buffer.subarray(this.bufferStart, this.bufferEnd);
+      const needed = pending.length + chunk.length;
+      if (needed <= this.buffer.length) {
+        pending.copy(this.buffer, 0);
+      } else {
+        const next = Buffer.allocUnsafe(Math.max(this.buffer.length * 2, needed, 64 * 1024));
+        pending.copy(next, 0);
+        this.buffer = next;
+      }
+      this.bufferStart = 0;
+      this.bufferEnd = pending.length;
+    }
+    chunk.copy(this.buffer, this.bufferEnd);
+    this.bufferEnd += chunk.length;
+  }
+
+  private handleMessage(message: DapMessage, frameBytes: number): void {
     if (message.type === 'response') {
       if (message.request_seq === undefined) return;
       const pending = this.pending.get(message.request_seq);
@@ -259,27 +311,37 @@ export class DapClient {
       this.pending.delete(message.request_seq);
       clearTimeout(pending.timer);
       if (message.success) pending.resolve(message.body);
-      else pending.reject(new Error(message.message ?? `DAP request ${pending.command} failed`));
+      else {
+        const reason = typeof message.message === 'string' ? message.message : `DAP request ${pending.command} failed`;
+        pending.reject(new Error(reason));
+      }
       return;
     }
     if (message.type === 'event') {
-      this.deliver({ event: message.event ?? '', body: message.body });
+      this.deliver({ event: message.event ?? '', body: message.body }, frameBytes);
       return;
     }
     if (message.type === 'request') {
       // Reverse requests (runInTerminal, startDebugging) are not supported. Answer them so the adapter does not wait.
-      this.write({
-        seq: this.nextSeq++,
-        type: 'response',
-        request_seq: message.seq,
-        command: message.command,
-        success: false,
-        message: `${message.command ?? 'request'} is not supported`,
-      });
+      const reverse = ReverseRequestSchema.safeParse(message);
+      if (!reverse.success) return;
+      const command = reverse.data.command ?? 'request';
+      try {
+        this.write({
+          seq: this.nextSeq++,
+          type: 'response',
+          request_seq: reverse.data.seq,
+          command,
+          success: false,
+          message: `${command} is not supported`,
+        });
+      } catch {
+        this.close(`DAP adapter ${this.name} sent a reverse request that could not be answered`);
+      }
     }
   }
 
-  private deliver(event: DapEvent): void {
+  private deliver(event: DapEvent, frameBytes: number): void {
     try {
       this.onEvent?.(event);
     } catch {
@@ -291,8 +353,17 @@ export class DapClient {
       waiter.resolve(event);
       return;
     }
-    this.queue.push(event);
-    if (this.queue.length > MAX_QUEUED_EVENTS) this.queue.shift();
+    // Keep the newest events within both budgets: a verbose output event must not keep the heap growing past the cap.
+    // The frame size bounds what this event can retain, without serializing a body that may be deeply nested.
+    this.queue.push({ event, bytes: frameBytes });
+    this.queuedBytes += frameBytes;
+    while (this.queue.length > MAX_QUEUED_EVENTS) this.dropOldestEvent();
+    while (this.queuedBytes > MAX_QUEUED_EVENT_BYTES && this.queue.length > 1) this.dropOldestEvent();
+  }
+
+  private dropOldestEvent(): void {
+    const dropped = this.queue.shift();
+    if (dropped) this.queuedBytes -= dropped.bytes;
   }
 
   private close(reason: string): void {
@@ -306,6 +377,22 @@ export class DapClient {
     }
     this.pending.clear();
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
+    try {
+      this.onClose?.();
+    } catch {
+      // An observer must not block teardown.
+    }
+    // The client owns the adapter, so a closed transport must not leave a live child or its pipes behind (a tcp or socket
+    // adapter can keep its server running after the connection ends, and a descendant can hold stderr open).
+    destroyChildPipes(this.child);
+    this.reader.destroy();
+    this.writer.destroy();
+    void this.stopChild();
+  }
+
+  private stopChild(): Promise<void> {
+    this.stoppingChild ??= stopChildProcess(this.child);
+    return this.stoppingChild;
   }
 
   /** Ends the connection once the reader and the child are both done, or after EXIT_DRAIN_MS when they are not. */
@@ -390,35 +477,18 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
   return child;
 }
 
-/**
- * tcp and socket adapters can write startup logs before they listen. Drain both pipes until the connection exists, or a
- * full pipe blocks the adapter before it accepts a connection; the DAP channel of those modes is the socket, not stdio.
- */
-function drainBeforeConnect(child: ChildProcess): void {
-  child.stdout?.resume();
-  child.stderr?.resume();
-}
-
-/** Kill the adapter's process tree and wait for the launcher to exit, so a failed start leaves no live adapter. */
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined) return;
-  const exited =
-    child.exitCode === null && child.signalCode === null ? once(child, 'exit') : Promise.resolve();
-  // The launcher can already be gone while a descendant remains in its group.
-  signalAdapter(child, 'SIGKILL');
-  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1_000))]);
-}
-
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
   const port = await reservePort();
   const args = spec.args.map((arg) => arg.split(PORT_PLACEHOLDER).join(String(port)));
   const child = startChild(spec.command, args, spec.cwd);
-  drainBeforeConnect(child);
+  const startup = drainStartupPipes(child);
   try {
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
-    return new DapClient(spec.name, socket, socket, child, null, options);
+    return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
-    await stopChild(child).catch(() => undefined);
+    startup.stop();
+    destroyChildPipes(child);
+    await stopChildProcess(child);
     throw error;
   }
 }
@@ -428,14 +498,19 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   const socketPath = join(dir, 'dap.sock');
   const args = spec.args.map((arg) => arg.split(SOCKET_PLACEHOLDER).join(socketPath));
   let child: ChildProcess | undefined;
+  let startup: ReturnType<typeof drainStartupPipes> | undefined;
   try {
     child = startChild(spec.command, args, spec.cwd);
-    drainBeforeConnect(child);
+    startup = drainStartupPipes(child);
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
-    return new DapClient(spec.name, socket, socket, child, dir, options);
+    return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
     try {
-      if (child) await stopChild(child);
+      startup?.stop();
+      if (child) {
+        destroyChildPipes(child);
+        await stopChildProcess(child);
+      }
     } catch {
       // Keep the startup error; cleanup below still runs.
     } finally {
@@ -443,6 +518,55 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     }
     throw error;
   }
+}
+
+/** Release the child's stdio handles; a descendant can inherit one and keep it open after the child exits. */
+function destroyChildPipes(child: ChildProcess): void {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
+/**
+ * Stop the adapter's process tree: SIGTERM, then SIGKILL after the grace period. Resolves when the launcher exits, so a failed
+ * launch does not leave an unreachable adapter running. A launcher can exit while a descendant stays in its group, so the
+ * group gets SIGKILL after the exit too.
+ */
+function stopChildProcess(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) {
+    signalAdapter(child, 'SIGKILL');
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const force = setTimeout(() => signalAdapter(child, 'SIGKILL'), CHILD_KILL_GRACE_MS);
+    force.unref();
+    child.once('exit', () => {
+      clearTimeout(force);
+      signalAdapter(child, 'SIGKILL');
+      resolve();
+    });
+    signalAdapter(child, 'SIGTERM');
+  });
+}
+
+/**
+ * Drain the adapter's stdout and stderr from the moment it starts. A tcp or socket adapter writes its startup log before it
+ * listens, so without a reader a log larger than the pipe buffer would block it before the connection exists.
+ */
+function drainStartupPipes(child: ChildProcess): { stop: () => string } {
+  let tail = '';
+  const onStderr = (chunk: Buffer): void => {
+    tail = (tail + chunk.toString('utf8')).slice(-STDERR_TAIL_CHARS);
+  };
+  child.stderr?.on('data', onStderr);
+  child.stdout?.resume();
+  return {
+    stop: () => {
+      child.stderr?.off('data', onStderr);
+      return tail;
+    },
+  };
 }
 
 /** A free loopback port. The port is released before the adapter binds it, as in the other tcp-mode launchers. */
