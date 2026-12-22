@@ -58,6 +58,8 @@ psm_create_pr_worktree() {
     local alias="$2"
     local pr_number="$3"
     local pr_branch="$4"
+    # The head SHA the precheck assessed; empty when the precheck did not run. The fetched head must be that commit.
+    local assessed_sha="${5:-}"
 
     local worktree_root=$(psm_get_worktree_root)
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
@@ -77,6 +79,16 @@ psm_create_pr_worktree() {
         echo "error|Failed to fetch PR #${pr_number}"
         return 1
     }
+
+    if [[ -n "$assessed_sha" ]]; then
+        local fetched_sha
+        fetched_sha=$(git rev-parse --verify --quiet "psm-pr-${pr_number}-review^{commit}") || fetched_sha=""
+        if [[ "$fetched_sha" != "$assessed_sha" ]]; then
+            git branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+            echo "error|PR #${pr_number} head moved after the precheck (assessed ${assessed_sha}, fetched ${fetched_sha:-none}); review stopped"
+            return 1
+        fi
+    fi
 
     # Create worktree
     git worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {

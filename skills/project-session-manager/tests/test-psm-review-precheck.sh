@@ -21,6 +21,8 @@ trap cleanup EXIT
 
 export HOME="${TMPDIR_TEST}/home"
 mkdir -p "$HOME" "${TMPDIR_TEST}/bin"
+# No network: github.com clone URLs are rewritten to a path that does not exist, so a clone fails at once.
+printf '[url "file://%s/no-remote/"]\n\tinsteadOf = https://github.com/\n' "$TMPDIR_TEST" > "$HOME/.gitconfig"
 export GH_STUB_DIR="${TMPDIR_TEST}"
 export GH_LOG="${TMPDIR_TEST}/gh.log"
 export GIT_TERMINAL_PROMPT=0
@@ -79,7 +81,7 @@ if grep -q "protected_path:authority_surface" "${TMPDIR_TEST}/out1.txt"; then
 else
     fail "prints the reason code" "$(cat "${TMPDIR_TEST}/out1.txt")"
 fi
-if [[ ! -e "${HOME}/Workspace/r" && -z "$(ls -A "${HOME}/.psm/worktrees" 2>/dev/null)" ]]; then
+if [[ ! -e "${HOME}/Workspace/r" && -z "$(ls -A "${HOME}/.psm/worktrees" 2>/dev/null)" ]] && ! grep -q "Cloning repository" "${TMPDIR_TEST}/out1.txt"; then
     pass "creates no clone and no worktree"
 else
     fail "creates no clone and no worktree" "clone or worktree found under HOME"
@@ -104,5 +106,30 @@ else
 fi
 
 echo ""
+# 4. The PR head moved after the precheck assessed it: the fetched head is another commit, so no worktree is made.
+MOVED_DIR="${TMPDIR_TEST}/moved"
+mkdir -p "$MOVED_DIR" "${HOME}/Workspace/r"
+git -C "${HOME}/Workspace/r" init -q
+git -C "${HOME}/Workspace/r" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m head
+git -C "${HOME}/Workspace/r" update-ref refs/pull/7/head HEAD
+git -C "${HOME}/Workspace/r" remote add origin "${HOME}/Workspace/r"
+cat > "${MOVED_DIR}/pr.json" << 'JSON'
+{"number":7,"title":"Tidy docs","body":"","headRefName":"feat/docs","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":"docs/a.md"}],"headRefOid":"0000000000000000000000000000000000000000","isCrossRepository":true,"author":{"login":"alice"}}
+JSON
+cat > "${MOVED_DIR}/diff.txt" << 'DIFF'
+diff --git a/docs/a.md b/docs/a.md
+--- a/docs/a.md
++++ b/docs/a.md
+@@ -0,0 +1 @@
++Plain prose about the tool.
+DIFF
+GH_STUB_DIR="$MOVED_DIR" OMC_PSM_PR_PRECHECK=1 bash "$PSM" review o/r#7 --no-tmux --no-claude > "${TMPDIR_TEST}/out4.txt" 2>&1
+rc=$?
+if [[ $rc -eq 1 ]] && grep -q "head moved after the precheck" "${TMPDIR_TEST}/out4.txt" && [[ ! -d "${HOME}/.psm/worktrees/o-r/pr-7" ]]; then
+    pass "stops with exit 1 and no worktree when the fetched head is not the assessed one"
+else
+    fail "stops with exit 1 and no worktree when the fetched head is not the assessed one" "exit $rc: $(tr '\n' ' ' < "${TMPDIR_TEST}/out4.txt")"
+fi
+
 echo "Results: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]
