@@ -1419,9 +1419,11 @@ Reads GitLab. `op` selects the operation:
 | `search_mrs`, `search_issues`, `search_code`, `search_commits` | a search in the project | `query` |
 | `search_projects` | a search in all projects | `query` |
 
-`project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host.
+`project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host. The host is fixed once per call: `host`, else the environment (`GITLAB_HOST` and its siblings), else the origin remote of the working directory, else gitlab.com. A project taken from the origin remote uses the host of that remote. Every request is sent to that host.
 
 `mr`, `mr_diff` and `issue` are kept in the view memory like `github_view`, with the same `OMC_GITHUB_CACHE_*` variables; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+
+Lists are read page by page, up to 2000 entries; a list cut at that limit says so in its answer. `mr_diff` names the files GitLab leaves out (too large or collapsed) and says when GitLab's diff limits were reached.
 
 When `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` is set, requests go only to gitlab.com, to the hosts of `GITLAB_HOST`, `GITLAB_URI`, `GITLAB_URL` and `GL_HOST`, to the hosts under `hosts:` in glab's `config.yml`, and to the host of the origin remote. Any other host is refused before glab runs.
 
@@ -1431,16 +1433,16 @@ Changes GitLab, or a worktree of a merge request. `op` selects the operation:
 
 | `op` | Does | Needs |
 |------|------|-------|
-| `mr_create` | creates a merge request with `glab mr create --push=false --yes`; `body` is the description | `title` |
-| `mr_update` | updates the title, target branch, draft state or description | `iid` |
-| `mr_note` | a reply to a discussion (`discussion_id`, at least 8 characters of its id), a comment on a diff line (`path` with `line` or `old_line`), or a general note; `internal: true` for replies and general notes | `iid`, `body` |
+| `mr_create` | creates a merge request with `glab mr create --push=false --yes`; `body` is then set as its description through the API | `title` |
+| `mr_update` | updates the title, target branch or draft state with `glab mr update`; `body` becomes the description through the API | `iid` |
+| `mr_note` | a reply to a discussion (`discussion_id`, at least 8 characters of its id), a comment on a diff line (`path` with `line` or `old_line`), or a general note; `internal: true` only for a general note: with `discussion_id` it is refused before anything is sent, because GitLab would publish the reply | `iid`, `body` |
 | `mr_discussion_resolve` | resolves the discussion, or reopens it with `resolved: false` | `iid`, `discussion_id` |
 | `job_retry` | retries a job | `job_id` |
 | `ci_lint` | lints the CI configuration in `body` | `body` |
-| `mr_checkout` | makes a git worktree of the source branch under `.omc/state/gitlab-worktrees/<host>/<project>/<iid>`; a second call for the same merge request reuses it | `iid` |
+| `mr_checkout` | makes a git worktree of the merge request under `.omc/state/gitlab-worktrees/<host>/<project>/<iid>`. An existing worktree is fetched and moved to the head of the merge request by fast forward when that is possible; otherwise it is left as it is and the answer says so. A branch of the source name is created only for a source branch of the same project; a fork's branch is checked out detached | `iid` |
 | `mr_push` | pushes HEAD of that worktree to the source branch, only when origin's push remote is the source project of the merge request on the same host; never forced | `iid` |
 
-Text (`body`) goes to glab on stdin, never into an argument list. The result is framed as untrusted data.
+Text (`body`) goes to glab or to the API on stdin, never into an argument list. The git calls of `mr_checkout` and `mr_push` use `GIT_SSH_COMMAND` when it is set, else `core.sshCommand`, with `-o BatchMode=yes` added, and never wait for a terminal prompt. The result is framed as untrusted data; a failure is framed too, and cut to 2 KB.
 
 ---
 
