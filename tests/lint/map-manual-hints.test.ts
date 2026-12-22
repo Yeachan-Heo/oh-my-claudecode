@@ -23,6 +23,19 @@ describe('map rows that route to a manual-only skill', () => {
     }
   });
 
+  it('finds the four manual-only skills in the map rows, so the row check below never runs on an empty list', () => {
+    const named = new Set<string>();
+    for (const row of ROWS) {
+      for (const [, name] of row.matchAll(/`([a-z][a-z0-9-]+)`/g)) {
+        if (MANUAL_SKILLS.has(name)) named.add(name);
+      }
+    }
+    expect(ROWS.length).toBeGreaterThan(0);
+    for (const name of ['harbor', 'tech-debt-audit', 'test-audit', 'refit']) {
+      expect(named.has(name), name).toBe(true);
+    }
+  });
+
   it('gives every such row the slash command the user must run', () => {
     const missing: string[] = [];
     for (const row of ROWS) {
