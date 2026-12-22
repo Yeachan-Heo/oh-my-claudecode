@@ -64,6 +64,13 @@ describe('advanceCostForecastState', () => {
     expect(step(state, 0, 3.0).baseUsd).toBe(3.0);
   });
 
+  it('starts the base at the first read that shows the list after an empty list, so steps done before it are not counted', () => {
+    const first = step(step(null, 0, 1.0, 0), 2, 1.01);
+    expect(first).toEqual({ lastDone: 2, lastUsd: 1.01, baseUsd: 1.01, baseDone: 2, marks: [] });
+    expect(projectCostCents(101, 2, 5, first)).toBeNull();
+    expect(projectCostCents(201, 3, 5, step(first, 3, 2.01))).toBe(401);
+  });
+
   it('clears the marks and sets a new base when the cost falls (new session after /clear)', () => {
     const state = step(step(step(null, 0, 3.0), 2, 3.9), 2, 0.05);
     expect(state).toEqual({ lastDone: 2, lastUsd: 0.05, baseUsd: 0.05, baseDone: 2, marks: [] });
@@ -76,7 +83,7 @@ describe('advanceCostForecastState', () => {
 
   it('clears the marks and sets a new base for an empty list', () => {
     const state = step(step(step(null, 0, 3.0), 2, 3.9), 0, 3.95, 0);
-    expect(state).toEqual({ lastDone: 0, lastUsd: 3.95, baseUsd: 3.95, baseDone: 0, marks: [] });
+    expect(state).toEqual({ lastDone: 0, lastUsd: 3.95, baseUsd: 3.95, baseDone: 0, marks: [], awaitingList: true });
   });
 });
 
@@ -240,6 +247,12 @@ describe('updateCostForecast across HUD reads', () => {
     read(0.4, 1);
     read(0.9, 2);
     expect(read(4.8, 5)).toMatchObject({ spentCents: 480, done: 5, forecastCents: null });
+  });
+
+  it('starts the base at the first list read after an empty read, also across HUD reads', () => {
+    read(1.0, 0, settings(), 0);
+    expect(read(1.01, 2)).toMatchObject({ spentCents: 101, done: 2, forecastCents: null });
+    expect(read(2.01, 3)).toMatchObject({ spentCents: 201, done: 3, forecastCents: 401 });
   });
 
   it('clears the marks and renders nothing when the list is empty', () => {

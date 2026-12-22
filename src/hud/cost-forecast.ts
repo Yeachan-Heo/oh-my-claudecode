@@ -5,9 +5,9 @@
  * a forecast needs at least two completed steps. It is the spent cost plus the
  * average cost of a completed step times the steps still to do. The average is
  * the cost spent on the list since its base, divided by the steps completed since
- * the base. The base is the session cost and the completed count at the last read
- * before the list appeared (or at the first read of a list after a reset), so
- * spend and steps before the list are not counted. Comparisons run in whole cents.
+ * the base. The base is the session cost and the completed count at the first read
+ * that shows the list: the first read ever, the first read after an empty list, or
+ * the first read after a reset. So spend and steps before the list are not counted. Comparisons run in whole cents.
  *
  * Session cost comes from the statusline stdin (cost.total_cost_usd), which
  * restarts at /clear. A cost drop, a drop in completed steps or an empty list
@@ -42,6 +42,8 @@ export interface CostForecastState {
   /** Completed count at the base: steps done before the base are not in the average. */
   baseDone: number;
   marks: CostMark[];
+  /** Set by an empty list: the next read that shows the list sets the base to that read. */
+  awaitingList?: true;
 }
 
 export interface CostReading {
@@ -53,17 +55,21 @@ export interface CostReading {
 /**
  * Advances the marks by one HUD read. A mark is added when the completed count
  * grows. A reset clears the marks, adds none, and sets a new base to the current
- * cost and completed count: no previous state, an empty list, a cost drop (new
- * session) or a drop in the completed count (new list). While the list is empty
- * the base follows the cost and count, so it is the state at the last read before
- * the list appeared.
+ * cost and completed count: no previous state, a cost drop (new session) or a drop
+ * in the completed count (new list). An empty list clears the marks too, but leaves
+ * the base awaiting: while the list is empty the base follows the cost and count,
+ * and the first read that shows the list sets the base to that read, so steps
+ * completed before the list appeared are not counted.
  */
 export function advanceCostForecastState(
   state: CostForecastState | null,
   reading: CostReading,
 ): CostForecastState {
   const { done, total, usd } = reading;
-  if (state === null || total === 0 || done < state.lastDone || usd < state.lastUsd) {
+  if (total === 0) {
+    return { lastDone: done, lastUsd: usd, baseUsd: usd, baseDone: done, marks: [], awaitingList: true };
+  }
+  if (state === null || state.awaitingList || done < state.lastDone || usd < state.lastUsd) {
     return { lastDone: done, lastUsd: usd, baseUsd: usd, baseDone: done, marks: [] };
   }
   const marks = done > state.lastDone ? [...state.marks, { done, usd }] : state.marks;
@@ -155,7 +161,7 @@ function isUsd(value: unknown): value is number {
 
 function parseState(raw: unknown): CostForecastState | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const { lastDone, lastUsd, baseUsd, baseDone, marks } = raw as Record<string, unknown>;
+  const { lastDone, lastUsd, baseUsd, baseDone, marks, awaitingList } = raw as Record<string, unknown>;
   if (!isCount(lastDone) || !isUsd(lastUsd) || !isUsd(baseUsd) || !isCount(baseDone) || !Array.isArray(marks)) return null;
   const parsed: CostMark[] = [];
   for (const mark of marks) {
@@ -164,7 +170,8 @@ function parseState(raw: unknown): CostForecastState | null {
     if (!isCount(done) || done < 1 || !isUsd(usd)) return null;
     parsed.push({ done, usd });
   }
-  return { lastDone, lastUsd, baseUsd, baseDone, marks: parsed };
+  const state: CostForecastState = { lastDone, lastUsd, baseUsd, baseDone, marks: parsed };
+  return awaitingList === true ? { ...state, awaitingList: true } : state;
 }
 
 function readState(path: string): CostForecastState | null {
