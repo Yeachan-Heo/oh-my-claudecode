@@ -31,6 +31,7 @@ import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2378,6 +2379,7 @@ async function main() {
       console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
       return;
     }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
     if (ownership) attachSystemMessage(ownership.text);
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
