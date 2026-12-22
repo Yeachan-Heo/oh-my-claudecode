@@ -131,6 +131,78 @@ describe("QQ outbound media: sending", () => {
   });
 });
 
+describe("QQ outbound media: replies, local bytes and redirects", () => {
+  it("sends the file as a passive reply: msg_id and msg_seq 1 on the message", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqMedia({
+      chat: "group:g1",
+      url: "https://media.test/file",
+      kind: "image",
+      env: ENV,
+      fetchImpl,
+      replyTo: { messageId: "m-9" },
+    });
+
+    expect(result.success).toBe(true);
+    expect(apiCalls(calls)[1].body).toEqual({ msg_type: 7, media: { file_info: "file-info-1" }, msg_id: "m-9", msg_seq: 1 });
+  });
+
+  it("uploads a local file as its bytes, without fetching any URL", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqMedia({ chat: "group:g1", bytes: PNG, kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(true);
+    expect(calls.some((call) => call.url === "https://media.test/file")).toBe(false);
+    expect(apiCalls(calls)[0].body).toEqual({ file_type: 1, file_data: PNG.toString("base64"), srv_send_msg: false });
+  });
+
+  it("refuses voice bytes, since the platform converts only a WAV URL, and sends nothing", async () => {
+    const { fetchImpl, calls } = fakeQq(WAV);
+
+    const result = await sendQqMedia({ chat: "group:g1", bytes: WAV, kind: "voice", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/WAV https URL/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a redirect from the media URL in the result, before any upload", async () => {
+    const fetched: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      fetched.push(String(input));
+      return new Response(null, { status: 302, headers: { location: "https://elsewhere.test/file" } });
+    }) as typeof fetch;
+
+    const result = await sendQqMedia({ chat: "group:g1", url: "https://media.test/file", kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/redirect refused/);
+    expect(fetched).toEqual(["https://media.test/file"]);
+  });
+
+  it("reports a failed download in the result instead of throwing", async () => {
+    const fetchImpl = (async () => {
+      throw new TypeError("fetch failed");
+    }) as typeof fetch;
+
+    const result = await sendQqMedia({ chat: "group:g1", url: "https://media.test/file", kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/media download failed/);
+  });
+
+  it("sends a text as a passive reply when it has a reply target", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqBotChat("group:g9", "hello", ENV, fetchImpl, { messageId: "m-3" });
+
+    expect(result.success).toBe(true);
+    expect(apiCalls(calls)[0].body).toEqual({ content: "hello", msg_type: 0, msg_id: "m-3", msg_seq: 1 });
+  });
+});
+
 describe("QQ chat helpers", () => {
   it("sends text to a chat through its own messages endpoint", async () => {
     const { fetchImpl, calls } = fakeQq(PNG);

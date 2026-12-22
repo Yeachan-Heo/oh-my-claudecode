@@ -35,22 +35,27 @@ export interface PlatformAdapter {
   startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
   /** False when a pairing code must not be issued for this adapter, because its sender is not a single person. */
   readonly allowsPairing?: boolean;
-  /** Sends text to one conversation, named by its chat id (`InboundMessage.chat`). Errors are reported in the result. */
-  sendToChat?(chat: string, text: string): Promise<NotificationResult>;
-  /** Sends one media file to a conversation. Errors are reported in the result, never thrown. */
-  sendMediaToChat?(chat: string, media: ChatMedia): Promise<NotificationResult>;
+  /**
+   * Sends text to one conversation, named by its chat id (`InboundMessage.chat`). With `replyTo` the text answers that
+   * inbound message; without it the text starts a new message. Errors are reported in the result.
+   */
+  sendToChat?(chat: string, text: string, replyTo?: ReplyTarget): Promise<NotificationResult>;
+  /** Sends one media file to a conversation, with the same `replyTo` rule as sendToChat. Errors are reported in the result, never thrown. */
+  sendMediaToChat?(chat: string, media: ChatMedia, replyTo?: ReplyTarget): Promise<NotificationResult>;
   /** Scheduled sends may start a conversation with no message from the user first. Off unless set to true. */
   canColdSend?: boolean;
 }
 
-/** A file to send to a chat: the kind as the adapter names it, and an https URL the adapter may fetch. */
-export interface ChatMedia {
-  kind: string;
-  url: string;
+/** A file to send to a chat: its kind as the adapter names it, and either an https URL the platform fetches or the bytes. */
+export type ChatMedia = { kind: string; url: string } | { kind: string; bytes: Buffer };
+
+/** The inbound message a reply answers, by its platform id. Only a platform with passive replies uses it. */
+export interface ReplyTarget {
+  messageId: string;
 }
 
 /** An adapter that answers in a chat by its chat id: the group persona and the schedules need it. */
-export type ChatAdapter = PlatformAdapter & { sendToChat(chat: string, text: string): Promise<NotificationResult> };
+export type ChatAdapter = PlatformAdapter & { sendToChat: NonNullable<PlatformAdapter["sendToChat"]> };
 
 const adapters = new Map<string, PlatformAdapter>();
 for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);

@@ -8,7 +8,7 @@
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
-import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import type { InboundHandler, PlatformAdapter, ReplyTarget } from "./registry.js";
 import { openWebSocket, type WsClient, type WsOptions } from "./ws-client.js";
 
 const DEFAULT_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken";
@@ -272,12 +272,21 @@ export async function sendQqBot(
   return postQqJson({ ...settings, appId: settings.appId, clientSecret: settings.clientSecret }, path, { content: payload.message, msg_type: 0 }, fetchImpl);
 }
 
+/**
+ * The passive-reply fields of a message body: the inbound message id, and the sequence of the reply. One reply answers
+ * one message here, so the sequence is always 1. Without a target the body starts a new message.
+ */
+export function qqReplyFields(replyTo?: ReplyTarget): { msg_id?: string; msg_seq?: number } {
+  return replyTo === undefined ? {} : { msg_id: replyTo.messageId, msg_seq: 1 };
+}
+
 /** Sends text to a conversation by its chat id (`c2c:<openid>` or `group:<openid>`). */
 export async function sendQqBotChat(
   chat: string,
   text: string,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
+  replyTo?: ReplyTarget,
 ): Promise<NotificationResult> {
   const settings = qqBotSettings(env);
   if (!settings.appId || !settings.clientSecret) {
@@ -285,17 +294,24 @@ export async function sendQqBotChat(
   }
   const path = qqChatPath(chat, "messages");
   if (path === null) return { platform: "qqbot", success: false, error: "chat must be c2c:<openid> or group:<openid>" };
-  return postQqJson({ ...settings, appId: settings.appId, clientSecret: settings.clientSecret }, path, { content: text, msg_type: 0 }, fetchImpl);
+  return postQqJson(
+    { ...settings, appId: settings.appId, clientSecret: settings.clientSecret },
+    path,
+    { content: text, msg_type: 0, ...qqReplyFields(replyTo) },
+    fetchImpl,
+  );
 }
 
 export const qqBotAdapter: PlatformAdapter = {
   id: "qqbot",
+  // QQ accepts active messages to a chat; a refused one is reported in the result and logged by the caller.
+  canColdSend: true,
   send: (payload) => sendQqBot(payload),
-  sendToChat: (chat, text) => sendQqBotChat(chat, text),
-  async sendMediaToChat(chat, media) {
+  sendToChat: (chat, text, replyTo) => sendQqBotChat(chat, text, process.env, fetch, replyTo),
+  async sendMediaToChat(chat, media, replyTo) {
     // Loaded here, not imported: qq-media.ts imports this module for the API helpers.
     const { sendQqMedia } = await import("./qq-media.js");
-    return sendQqMedia({ chat, url: media.url, kind: media.kind });
+    return sendQqMedia({ chat, kind: media.kind, replyTo, ...("bytes" in media ? { bytes: media.bytes } : { url: media.url }) });
   },
   async startInbound(onMessage, signal, log) {
     const settings = qqBotSettings();
