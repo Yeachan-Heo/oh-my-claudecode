@@ -19,7 +19,7 @@ function fakeGh(stdout: string, status: number | null = 0) {
 describe("evaluateGate gh event after the deadline", () => {
   const startedAt = 0;
   const timeout = 1_000;
-  const fakeGh = (json: object) => () => ({ status: 0, stdout: JSON.stringify(json) });
+  const fakeGh = (json: object) => () => ({ status: 0, stdout: JSON.stringify(json), stderr: "" });
 
   it("expires a pull request merged after the deadline", () => {
     const run = fakeGh({ state: "MERGED", mergedAt: new Date(2_000).toISOString() });
@@ -31,6 +31,18 @@ describe("evaluateGate gh event after the deadline", () => {
     const run = fakeGh({ state: "MERGED", mergedAt: new Date(500).toISOString() });
     const result = evaluateGate({ gate: { type: "gh_pr", number: 7 }, timeout_ms: timeout }, 3_000, startedAt, run);
     expect(result.status).toBe("satisfied");
+  });
+
+  it("expires a pull request closed without a merge after the deadline", () => {
+    const run = fakeGh({ state: "CLOSED", mergedAt: null, closedAt: new Date(2_000).toISOString() });
+    const result = evaluateGate({ gate: { type: "gh_pr", number: 7 }, timeout_ms: timeout }, 3_000, startedAt, run);
+    expect(result.status).toBe("expired");
+  });
+
+  it("fails a pull request closed without a merge before the deadline", () => {
+    const run = fakeGh({ state: "CLOSED", mergedAt: null, closedAt: new Date(500).toISOString() });
+    const result = evaluateGate({ gate: { type: "gh_pr", number: 7 }, timeout_ms: timeout }, 3_000, startedAt, run);
+    expect(result.status).toBe("failed");
   });
 
   it("expires a run whose last update came after the deadline", () => {
@@ -99,7 +111,7 @@ describe("evaluateGate gh_pr", () => {
   it("asks gh for the pull request state", () => {
     const gh = fakeGh(JSON.stringify({ state: "OPEN", mergedAt: null }));
     evaluateGate(spec, START, START, gh.run);
-    expect(gh.calls).toEqual([["pr", "view", "7", "--json", "state,mergedAt"]]);
+    expect(gh.calls).toEqual([["pr", "view", "7", "--json", "state,mergedAt,closedAt"]]);
   });
 
   it("is satisfied when the pull request is merged", () => {

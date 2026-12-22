@@ -61,7 +61,7 @@ function observeGh(gate: GhGateSpec, run: GhRunner): GhObservation {
   const args =
     gate.type === "gh_run"
       ? ["run", "view", gate.run_id, "--json", "status,conclusion,updatedAt"]
-      : ["pr", "view", String(gate.number), "--json", "state,mergedAt"];
+      : ["pr", "view", String(gate.number), "--json", "state,mergedAt,closedAt"];
   if (gate.repo !== undefined) args.push("-R", gate.repo);
   const result = run(args);
   if (result.status === null) return { status: "open", diagnosis: "gh unavailable" };
@@ -81,11 +81,11 @@ function observeGh(gate: GhGateSpec, run: GhRunner): GhObservation {
     return { status: fields.conclusion === "success" ? "satisfied" : "failed", ...eventAt(fields.updatedAt) };
   }
   if (fields.state === "MERGED") return { status: "satisfied", ...eventAt(fields.mergedAt) };
-  if (fields.state === "CLOSED" && !fields.mergedAt) return { status: "failed" };
+  if (fields.state === "CLOSED" && !fields.mergedAt) return { status: "failed", ...eventAt(fields.closedAt) };
   return { status: "open" };
 }
 
-/** The time of a gh event (`mergedAt` of a pull request, `updatedAt` of a run); absent when gh gives no readable time. */
+/** The time of a gh event (`mergedAt` or `closedAt` of a pull request, `updatedAt` of a run); absent when gh gives no readable time. */
 function eventAt(value: unknown): { eventAtMs?: number } {
   if (typeof value !== "string") return {};
   const ms = Date.parse(value);
