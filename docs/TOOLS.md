@@ -1635,6 +1635,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
+| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 
 ### Binary analysis (`binary`)
 

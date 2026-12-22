@@ -58,6 +58,18 @@ describe('docs/TOOLS.md', () => {
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
   });
 
+  it('lists every opt-in group in the enabling table', () => {
+    const start = doc.indexOf('## Enabling Tool Groups');
+    const end = doc.indexOf('\n## ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[a-z-]+` \|/.test(line));
+    for (const group of OPT_IN_GROUPS) {
+      const listed = rows.some((row) => row.split('|')[1].trim() === `\`${group}\``);
+      expect(listed, `group ${group}`).toBe(true);
+    }
+  });
+
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {
     const rows = doc.split('\n').filter((line) => line.startsWith('| `'));
     for (const group of Object.keys(DISABLE_TOOLS_GROUP_MAP)) {
