@@ -109,9 +109,10 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
       clearTimeout(timer);
       resolve(null);
     });
-    child.on('close', () => {
+    child.on('close', (code) => {
       clearTimeout(timer);
-      resolve(overflow ? null : parseAdapterOutput(Buffer.concat(chunks).toString('utf8')));
+      // A non-zero exit (or a signal, code null) means the adapter failed, even when it printed a valid object.
+      resolve(overflow || code !== 0 ? null : parseAdapterOutput(Buffer.concat(chunks).toString('utf8')));
     });
     child.stdin.end(JSON.stringify(input));
   });

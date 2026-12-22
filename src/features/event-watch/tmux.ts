@@ -80,7 +80,7 @@ export async function observeTmuxPanes(
         const detail = redactTokens(line);
         await emit({
           event: 'tmux-keyword',
-          eventId: `tmux:${pane.id}:keyword:${createHash('sha256').update(line).digest('hex')}`,
+          eventId: `tmux:${pane.id}:keyword:${nowMs}:${createHash('sha256').update(line).digest('hex')}`,
           projectName: 'tmux',
           detail: `pane ${pane.id}: ${detail}`,
         });
