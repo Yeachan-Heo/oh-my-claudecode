@@ -242,6 +242,22 @@ describe('Jev profile refusals and gates', () => {
     expect(cfg.endpoint).not.toBe(DEFAULT_ENDPOINT);
   });
 
+  it('a registry file from the settings takes the settings key slots, never the process ones', async () => {
+    const processEnv = { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', OMC_ENDPOINT_KEY_2: 'user-k2' };
+    const without = fakeDollar({ env: processEnv, settingsEnv: { OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc' } });
+    without.files.set('/srv/endpoints.jsonc', REGISTRY);
+    expect(await readConfig(without.$)).toMatchObject({ mode: 'off', key: '' });
+    const withSlot = fakeDollar({ env: processEnv, settingsEnv: { OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_2: 'proj-k2' } });
+    withSlot.files.set('/srv/endpoints.jsonc', REGISTRY);
+    expect(await readConfig(withSlot.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', key: 'proj-k2' });
+  });
+
+  it('the profile name from the settings applies when the process sets the address and the key', async () => {
+    const run = fakeDollar({ env: { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'tk-proc', OMC_JEV_ENDPOINT: 'https://proc.example/v1' }, settingsEnv: { OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_2: 'k2' } });
+    run.files.set('/srv/endpoints.jsonc', REGISTRY);
+    expect(await readConfig(run.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2' });
+  });
+
   it('on Windows without HOME the registry is read under USERPROFILE, never under "undefined"', async () => {
     const env = { OMC_JEV: 'compaction:active', OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\u', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS };
     const win = fakeDollar({ env });

@@ -1178,6 +1178,8 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
+  // Whether the process names the registry file itself (see the key slots below).
+  const registryFromProcess = env.OMC_ENDPOINT_PROFILES_FILE !== undefined;
   // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
   // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
   let settingsRead;
@@ -1209,6 +1211,14 @@ export async function readConfig($) {
     const fromSettings = await settingsEnv(1000);
     if (fromSettings) {
       for (const name of profileGaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
+  }
+  // A registry file from the settings takes the settings' key slots, never the process's: a process key would go to an address the user did
+  // not set. Without a settings value a slot stays unset.
+  if (!registryFromProcess && env.OMC_ENDPOINT_PROFILES_FILE !== undefined) {
+    const fromSettings = await settingsEnv(1000);
+    for (const name of PROFILE_ENV_KEYS) {
+      if (name.startsWith('OMC_ENDPOINT_KEY_')) env[name] = typeof fromSettings?.[name] === 'string' ? fromSettings[name] : undefined;
     }
   }
   // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
