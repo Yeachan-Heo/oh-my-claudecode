@@ -79,6 +79,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `skillify/SKILL.md` | skillify | Extract reusable skill from session |
 | `ask/SKILL.md` | ask | Ask Claude, Codex, or Gemini via `omc ask` and capture an artifact |
 | `cancel/SKILL.md` | cancel | Cancel any active OMC mode |
+| `compress-file/SKILL.md` | compress-file | Compress one prompt file for a model reader; `scripts/compress-check.mjs` blocks lost rules, placeholders, code, and modals; apply only after user approval |
 | `hud/SKILL.md` | hud | Configure HUD display |
 | `omc-doctor/SKILL.md` | omc-doctor | Diagnose installation issues |
 | `omc-setup/SKILL.md` | omc-setup | One-time setup wizard |

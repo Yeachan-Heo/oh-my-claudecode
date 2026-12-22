@@ -11,6 +11,7 @@
  * its alternatives are written anchor-first for linear time (a hooks module may import only plain files of its
  * plugin, and the test of that module pins its imports). src/__tests__/jev-state-mask.test.mjs checks the two
  * expressions agree, both ways, on a corpus and on random strings, and checks the timing on long digit and dash runs.
+ * src/__tests__/jev-state-mask-lexer.test.mjs checks that SECRET_PATH agrees with the previous expression on a corpus.
  */
 
 import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
