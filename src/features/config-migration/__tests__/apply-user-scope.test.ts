@@ -760,6 +760,26 @@ describe('config migration user scope', () => {
     expect(existsSync(registryPath)).toBe(false);
   });
 
+  it('removes the file a config.toml link points to when apply created it, and keeps the link', () => {
+    const dotfile = join(testRoot, 'dotfiles', 'config.toml');
+    mkdirSync(dirname(dotfile), { recursive: true });
+    rmSync(codexPath);
+    symlinkSync(dotfile, codexPath);
+    const before = targets();
+    expect(before.codex).toBeNull();
+
+    const { id } = applyUser();
+    expect(readBytes(dotfile)).not.toBeNull();
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(lstatSync(codexPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(codexPath)).toBe(dotfile);
+    expect(existsSync(dotfile)).toBe(false);
+    expect(targets()).toEqual(before);
+  });
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('refuses before any write when config.toml is read-only, and changes no target', () => {
     chmodSync(codexPath, 0o444);
     const before = targets();

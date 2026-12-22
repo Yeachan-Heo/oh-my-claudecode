@@ -628,10 +628,17 @@ function writeUserFile(path: string, content: string | Uint8Array, snap: UserFil
   atomicReplaceUserFileSync(path, content, snap);
 }
 
-/** Writes a file back to its exact bytes from before apply, or removes it when it did not exist. */
+/**
+ * Writes a file back to its exact bytes from before apply, or removes it when it did not exist. A symbolic link stays: apply wrote
+ * through it, so the file it points to is the one that goes.
+ */
 function restoreBytes(path: string, bytes: Buffer | null, snap: UserFileSnapshot | null): void {
   if (bytes === null) {
-    rmSync(path, { force: true });
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      if (existsSync(path)) rmSync(realpathSync(path), { force: true });
+    } else {
+      rmSync(path, { force: true });
+    }
     return;
   }
   writeUserFile(path, bytes, snap);
