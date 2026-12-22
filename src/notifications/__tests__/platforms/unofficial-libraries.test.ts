@@ -335,8 +335,8 @@ function fakeZca(
   };
   const api = {
     listener: {
-      on: (event: string, handler: (...args: never[]) => void) => {
-        if (event === "message") state.messageHandler = handler as (message: unknown) => void;
+      on: (event: string, handler: (...args: unknown[]) => void) => {
+        if (event === "message") state.messageHandler = handler;
         emitter.on(event, handler);
       },
       start: () => {
