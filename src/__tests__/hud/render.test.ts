@@ -1060,7 +1060,7 @@ describe('Jev element', () => {
     expect(await render(createJevContext(null), createJevConfig(true))).toBe(before);
 
     const allOff: JevLiveState = {
-      points: [{ name: 'intent', state: 'off' }],
+      points: [{ name: 'delegation', state: 'off' }],
       breaker: undefined,
       open: undefined,
     };
@@ -1071,9 +1071,9 @@ describe('Jev element', () => {
     const until = NOW + 600_000;
     const state: JevLiveState = {
       points: [
-        { name: 'intent', state: 'active' },
+        { name: 'delegation', state: 'active' },
         { name: 'model-routing', state: 'shadow' },
-        { name: 'slop-warning', state: 'off' },
+        { name: 'session-routing', state: 'off' },
       ],
       breaker: undefined,
       open: { until, reason: 'transient', since: NOW },
@@ -1089,7 +1089,7 @@ describe('Jev element', () => {
     expect(renderJev(null)).toBeNull();
     expect(
       renderJev({
-        points: [{ name: 'intent', state: 'off' }],
+        points: [{ name: 'delegation', state: 'off' }],
         breaker: undefined,
         open: { until: NOW + 1000, reason: 'transient', since: NOW },
       }),
@@ -1099,7 +1099,7 @@ describe('Jev element', () => {
   it('does not render the element while its switch is off, even while a point runs with an open breaker', async () => {
     const before = await render(createJevContext(null), createJevConfig(false, beforeJevLayout));
     const running: JevLiveState = {
-      points: [{ name: 'intent', state: 'active' }],
+      points: [{ name: 'delegation', state: 'active' }],
       breaker: undefined,
       open: { until: NOW + 600_000, reason: 'transient', since: NOW },
     };
@@ -1110,9 +1110,9 @@ describe('Jev element', () => {
     expect(
       renderJev({
         points: [
-          { name: 'intent', state: 'active' },
+          { name: 'delegation', state: 'active' },
           { name: 'model-routing', state: 'shadow' },
-          { name: 'slop-warning', state: 'shadow' },
+          { name: 'session-routing', state: 'shadow' },
         ],
         breaker: undefined,
         open: undefined,
@@ -1124,7 +1124,7 @@ describe('Jev element', () => {
   });
 
   it('colors an open breaker yellow when only low-priority points wait, red otherwise', () => {
-    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const points: JevLiveState['points'] = [{ name: 'delegation', state: 'active' }];
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
     const all = { until: NOW + 600_000, reason: 'transient', since: NOW };
     expect(renderJev({ points, breaker: undefined, open: low })).toBe(`jev:1 active 0 shadow ${yellow('breaker open until 12:10')}`);
@@ -1132,7 +1132,7 @@ describe('Jev element', () => {
   });
 
   it('adds the local date only when the breaker runs past midnight', () => {
-    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const points: JevLiveState['points'] = [{ name: 'delegation', state: 'active' }];
     const pastMidnight = { until: new Date(2026, 11, 8, 0, 5).getTime(), reason: 'transient', since: NOW };
     expect(stripAnsi(renderJev({ points, breaker: undefined, open: pastMidnight }) ?? '')).toBe(
       'jev:1 active 0 shadow breaker open until 00:05 on 2026-12-08',
@@ -1146,7 +1146,7 @@ describe('Jev element', () => {
   });
 
   const openBreakerState = (): JevLiveState => ({
-    points: [{ name: 'intent', state: 'active' }],
+    points: [{ name: 'delegation', state: 'active' }],
     breaker: undefined,
     open: { until: NOW + 600_000, reason: 'transient', since: NOW },
   });
@@ -1207,7 +1207,7 @@ describe('Jev element', () => {
   });
 
   it('renders plain ASCII text once the color codes are removed', () => {
-    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const points: JevLiveState['points'] = [{ name: 'delegation', state: 'active' }];
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
     const text = stripAnsi(renderJev({ points, breaker: undefined, open: low }) ?? '');
     expect(text).toMatch(/^[\x20-\x7e]+$/);
