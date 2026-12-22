@@ -40,6 +40,10 @@ describe('Wiki session start notice for note conflicts', () => {
   });
 
   it('reports a conflict between two notes when the wiki directory does not exist', async () => {
+    // The note handler refuses to write without a project memory file, so the test writes one first.
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
     await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
     await new Promise(resolve => setTimeout(resolve, 5));
     await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });

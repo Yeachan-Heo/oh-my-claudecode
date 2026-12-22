@@ -535,9 +535,14 @@ function withdrawClaim(root: string, target: Claim): Applied {
   return { claimIds: [target.frontmatter.id] };
 }
 
+/** A confirmation or a contradiction: it annotates a claim and keeps the relation of that claim. */
+function isAnnotation(fm: ClaimFrontmatter): boolean {
+  return fm.annotates !== undefined && (fm.relation === 'reaffirms' || fm.relation === 'contradicts');
+}
+
 function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
   const text = requireString(input.text, 'text');
-  if (target.frontmatter.annotates !== undefined) {
+  if (isAnnotation(target.frontmatter)) {
     if (input.to !== undefined || input.relationType !== undefined) {
       throw new Error('correct does not change to or relationType of an annotation: an annotation keeps the relation of its claim');
     }
@@ -591,6 +596,10 @@ function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): App
     throw new Error('reaffirms keeps the statement of the claim: omit text');
   }
   const text = input.text === undefined ? target.text : requireString(input.text, 'text');
+  if (input.relation === 'updates' && isAnnotation(target.frontmatter) && target.frontmatter.relation === 'reaffirms'
+    && normalizeClaimText(text) !== normalizeClaimText(target.text)) {
+    throw new Error('reaffirms keeps the statement of the claim: an update of a confirmation needs the same text');
+  }
   assertNotBlacklisted(root, guardedTexts(text, input));
   const evidence = requireEvidence(root, input.evidence);
   const now = nowIso();
@@ -624,6 +633,11 @@ function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): App
     frontmatter.from = target.frontmatter.from;
     frontmatter.to = target.frontmatter.to;
     frontmatter.relation_type = target.frontmatter.relation_type;
+    if (isAnnotation(target.frontmatter)) {
+      // An update of a confirmation or contradiction stays one of the claim it annotates, so that claim keeps one live hit.
+      frontmatter.annotates = target.frontmatter.annotates;
+      frontmatter.relation = target.frontmatter.relation;
+    }
   }
   writeClaimUnsafe(root, { frontmatter, text });
   if (input.relation !== 'updates') return { claimIds: [id] };
