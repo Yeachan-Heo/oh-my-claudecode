@@ -39,3 +39,25 @@ describe('AgentSession steer (06.6)', () => {
     session.close();
   });
 });
+
+type ToolServer = { instance: { _registeredTools: Record<string, unknown> } };
+
+const toolNames = (server: ToolServer): string[] => Object.keys(server.instance._registeredTools).sort();
+
+describe('AgentSession tool server', () => {
+  it('gives two sessions in one directory their own tool server, with the same tools', () => {
+    vi.mocked(query).mockClear();
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-engine-tools-'));
+    const first = new AgentSession({ cwd });
+    const second = new AgentSession({ cwd });
+
+    const [firstServer, secondServer] = vi.mocked(query).mock.calls.map(
+      ([params]) => (params.options?.mcpServers as unknown as Record<string, ToolServer>).t,
+    );
+    expect(firstServer).not.toBe(secondServer);
+    expect(toolNames(firstServer).length).toBeGreaterThan(0);
+    expect(toolNames(secondServer)).toEqual(toolNames(firstServer));
+    first.close();
+    second.close();
+  });
+});

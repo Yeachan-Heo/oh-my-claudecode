@@ -14,6 +14,7 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { createOmcSession } from '../../index.js';
+import { createOmcToolsServer } from '../../mcp/omc-tools-server.js';
 import { AcpError } from '../jsonrpc.js';
 import { EDITOR_SERVER, type ReadEditorFile, editorServer } from './editor.js';
 import { omcPluginRoot } from './plugin-root.js';
@@ -90,6 +91,10 @@ export class AgentSession {
     this.onSessionId = options.onSessionId;
     this.onCommands = options.onCommands;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. A server
+    // shared by two sessions in one directory would send one session's tool results over the other's channel, so each
+    // conversation owns its tool server.
+    const tools = { t: createOmcToolsServer({ workingDirectory: base.cwd }) };
     const profile = options.profile ?? {};
     const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
     const sdkOptions = {
@@ -99,7 +104,7 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...editor, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...tools, ...editor, ...options.mcpServers },
       // createOmcSession() does not load the plugin; without it the session has no OMC hooks or skills.
       plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
