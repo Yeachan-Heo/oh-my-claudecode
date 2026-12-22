@@ -105,6 +105,10 @@ type RouterModule = typeof import("../inbound-router.js");
 type RoomsModule = typeof import("../room-events.js");
 type WorktreePathsModule = typeof import("../../lib/worktree-paths.js");
 
+// Fixtures in the shape the config parser accepts: a Discord user id is 17 to 20 digits, a Slack user id is U or W
+// followed by 8 to 11 of A-Z0-9. The same constant is used in the config, the messages and the events.
+const DISCORD_USER = "100000000000000001";
+const SLACK_USER = "U0123456789";
 const MB = 1024 * 1024;
 const SAVED_KEYS = [
   "OMC_HOME",
@@ -174,7 +178,7 @@ function registerReference(platform: SessionMapping["platform"], messageId: stri
 function discordMessage(id: string, referenceId: string | null, content: string, attachments: unknown[]): unknown {
   return {
     id,
-    author: { id: "U1", username: "ana" },
+    author: { id: DISCORD_USER, username: "ana" },
     content,
     ...(referenceId === null ? {} : { message_reference: { message_id: referenceId } }),
     attachments,
@@ -190,7 +194,7 @@ function discordConfig(routes?: ReplyListenerDaemonConfig["routes"]): ReplyListe
     pollIntervalMs: 10,
     discordBotToken: "discord-token",
     discordChannelId: "C1",
-    authorizedDiscordUserIds: ["U1"],
+    authorizedDiscordUserIds: [DISCORD_USER],
     authorizedSlackUserIds: [],
     routes,
   };
@@ -288,7 +292,7 @@ describe("a Discord file from the sender reaches the session", () => {
     writeConfig({
       enabled: true,
       "discord-bot": { enabled: true, botToken: "discord-token", channelId: "C1" },
-      reply: { enabled: true, authorizedDiscordUserIds: ["U1"], mediaMaxMb: 1, pollIntervalMs: 10 },
+      reply: { enabled: true, authorizedDiscordUserIds: [DISCORD_USER], mediaMaxMb: 1, pollIntervalMs: 10 },
     });
     const config = await reply.buildDaemonConfig();
     expect(config).toMatchObject({ mediaMaxMb: 1 });
@@ -342,7 +346,7 @@ describe("a Discord file from the sender reaches the session", () => {
   it("passes a file on a chat route as [attachment: omitted] and downloads nothing", async () => {
     process.env.OMC_REPLY_ROUTES = "1";
     const routes = router.parseReplyRoutes([
-      { platform: "discord-bot", chat: "C1", target: { pane: "%7" }, allowFrom: ["U1"], activation: "always" },
+      { platform: "discord-bot", chat: "C1", target: { pane: "%7" }, allowFrom: [DISCORD_USER], activation: "always" },
     ]);
     const config = discordConfig(routes);
     const state = daemonState();
@@ -363,7 +367,7 @@ describe("a Discord file from the sender reaches the session", () => {
   it("keeps a file in a room as [attachment: omitted] and never injects it", async () => {
     process.env.OMC_REPLY_ROUTES = "1";
     const routes = router.parseReplyRoutes([
-      { platform: "discord-bot", chat: "C1", target: { pane: "%8" }, allowFrom: ["U1"], activation: "always" },
+      { platform: "discord-bot", chat: "C1", target: { pane: "%8" }, allowFrom: [DISCORD_USER], activation: "always" },
     ]);
     const config = discordConfig(rooms.markRoomRoutes(routes, ["discord-bot:C1"]));
     const url = `${DISCORD_CDN}/A6/shot.png`;
@@ -389,7 +393,7 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
     writeConfig({
       enabled: true,
       "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId: "CH1" },
-      reply: { enabled: true, authorizedSlackUserIds: ["UA"], pollIntervalMs: 10 },
+      reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10 },
     });
     registerReference("slack-bot", "1700000000.000100");
     const url = "https://files.slack.com/files-pri/T1-F1/notes.txt";
@@ -413,7 +417,7 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
               type: "message",
               subtype: "file_share",
               channel: "CH1",
-              user: "UA",
+              user: SLACK_USER,
               ts: "1700000001.000200",
               thread_ts: "1700000000.000100",
               text: "",
@@ -465,7 +469,7 @@ describe("with OMC_CHANNEL_MEDIA off, a file is neither downloaded nor injected"
     writeConfig({
       enabled: true,
       "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId: "CH1" },
-      reply: { enabled: true, authorizedSlackUserIds: ["UA"], pollIntervalMs: 10 },
+      reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10 },
     });
     registerReference("slack-bot", "1700000000.000100");
     vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -488,7 +492,7 @@ describe("with OMC_CHANNEL_MEDIA off, a file is neither downloaded nor injected"
               type: "message",
               subtype: "file_share",
               channel: "CH1",
-              user: "UA",
+              user: SLACK_USER,
               ts: "1700000003.000400",
               thread_ts: "1700000000.000100",
               text: "",
@@ -502,7 +506,7 @@ describe("with OMC_CHANNEL_MEDIA off, a file is neither downloaded nor injected"
           type: "events_api",
           envelope_id: "E4",
           payload: {
-            event: { type: "message", channel: "CH1", user: "UA", ts: "1700000004.000500", thread_ts: "1700000000.000100", text: "just text" },
+            event: { type: "message", channel: "CH1", user: SLACK_USER, ts: "1700000004.000500", thread_ts: "1700000000.000100", text: "just text" },
           },
         }),
       });

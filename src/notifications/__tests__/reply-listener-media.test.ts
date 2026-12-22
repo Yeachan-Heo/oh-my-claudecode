@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
 import type { SessionMapping } from "../session-registry.js";
@@ -89,12 +90,14 @@ const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_CHANNEL_MEDIA"];
 
 type ReplyModule = typeof import("../reply-listener.js");
 type RegistryModule = typeof import("../session-registry.js");
+type WorktreePathsModule = typeof import("../../lib/worktree-paths.js");
 
 let home: string;
 let project: string;
 let oldEnv: Record<string, string | undefined>;
 let reply: ReplyModule;
 let registry: RegistryModule;
+let worktree: WorktreePathsModule;
 let consoleLog: ReturnType<typeof vi.spyOn>;
 
 /** A photo message: Telegram sends one update per photo of an album, all with the same media_group_id. */
@@ -156,15 +159,18 @@ function daemonState(): ReplyListenerState {
 }
 
 beforeAll(async () => {
-  home = mkdtempSync(join(tmpdir(), "omc-reply-media-"));
+  home = mkdtempSync(join(homedir(), "omc-reply-media-"));
   project = join(home, "project");
   mkdirSync(project, { recursive: true });
+  // A git repository, so the project's OMC root is <project>/.omc and not the non-git state directory under HOME.
+  execFileSync("git", ["init", "-q"], { cwd: project });
   oldEnv = Object.fromEntries(SAVED_KEYS.map((key) => [key, process.env[key]]));
   process.env.OMC_HOME = home;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   reply = await import("../reply-listener.js");
   registry = await import("../session-registry.js");
+  worktree = await import("../../lib/worktree-paths.js");
 });
 
 beforeEach(() => {
@@ -254,7 +260,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     rmSync(pointerFile(), { force: true });
     registry.registerMessage({
       platform: "discord-bot",
-      messageId: "d-88",
+      messageId: "900000000000000088",
       sessionId: "s1",
       tmuxPaneId: "%42",
       tmuxSessionName: "main",
@@ -264,7 +270,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     } satisfies SessionMapping);
     turnStartsOnInjection(join(home, "progress-discord.jsonl"), ["Read", "Edit"], "end");
     const messages = [
-      { id: "d-9", author: { id: "u1", username: "ala" }, content: "go on", message_reference: { message_id: "d-88" }, attachments: [] },
+      { id: "900000000000000009", author: { id: "u1", username: "ala" }, content: "go on", message_reference: { message_id: "900000000000000088" }, attachments: [] },
     ];
     const calls: Array<{ method: string; url: string }> = [];
     vi.stubGlobal(
@@ -307,6 +313,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
   /** Answers `content` from an authorized user to the Discord message `refId`, registered with `event`. Returns the reaction requests. */
   async function answerOnDiscord(
     refId: string,
+    answerId: string,
     event: "ask-user-question" | "session-idle",
     content: string,
     expected: number,
@@ -324,7 +331,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       projectPath: project,
     } satisfies SessionMapping);
     const messages = [
-      { id: `r-${refId}`, author: { id: "u1", username: "ala" }, content, message_reference: { message_id: refId }, attachments: [] },
+      { id: answerId, author: { id: "u1", username: "ala" }, content, message_reference: { message_id: refId }, attachments: [] },
     ];
     const calls: Array<{ method: string; url: string }> = [];
     vi.stubGlobal(
@@ -352,7 +359,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
   it("shows the phases of an AskUserQuestion answer, which enters the running turn, and ends on the check mark", async () => {
     rowsOnKeys(join(home, "progress-ask.jsonl"), [{ kind: "tool", tool: "Read" }, { kind: "end" }]);
 
-    expect(await answerOnDiscord("d-89", "ask-user-question", "2", 5)).toEqual(["PUT 📥", "DELETE 📥", "PUT 👀", "DELETE 👀", "PUT ✅"]);
+    expect(await answerOnDiscord("900000000000000089", "900000000000000189", "ask-user-question", "2", 5)).toEqual(["PUT 📥", "DELETE 📥", "PUT 👀", "DELETE 👀", "PUT ✅"]);
   });
 
   it("shows /stop as Stopped in place of the injection confirmation on an idle session, with no interrupt row", async () => {
@@ -361,7 +368,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     // session is not followed, so no reaction after Stopped may come; the wait is for a fourth reaction to prove it.
     rowsOnKeys(join(home, "progress-stop.jsonl"), [{ kind: "start" }, { kind: "tool", tool: "Read" }, { kind: "end" }]);
     try {
-      expect(await answerOnDiscord("d-90", "session-idle", "/stop", 4)).toEqual([
+      expect(await answerOnDiscord("900000000000000090", "900000000000000190", "session-idle", "/stop", 4)).toEqual([
         "PUT 📥",
         "DELETE 📥",
         `PUT ${reactionEmoji("discord-bot", "stopped")}`,
@@ -479,7 +486,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
 
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     const text = mockSendToPane.mock.calls[0][1];
-    const inbox = join(project, ".omc", "inbox", "601");
+    const inbox = join(worktree.getOmcRoot(project), "inbox", "601");
     expect(text).toContain("co tu jest [attachment: ");
     expect(text.split("[attachment: ")).toHaveLength(4);
     expect(text).toContain(join(inbox, "p1-u.jpg"));
@@ -497,7 +504,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
     expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(false);
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: too-large]");
-    expect(existsSync(join(project, ".omc", "inbox", "604"))).toBe(false);
+    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "604"))).toBe(false);
   });
 
   it("keeps today's behaviour without OMC_CHANNEL_MEDIA: a photo without text is not injected", async () => {
