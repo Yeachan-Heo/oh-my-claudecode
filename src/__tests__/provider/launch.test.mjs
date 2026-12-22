@@ -216,19 +216,20 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.called).toBe(false);
   });
 
-  it('(4g) copies older than 2 days (-provider.json) are removed at the start, foreign files stay', async () => {
+  it('(4g) a stale copy of a dead launcher in the state directory is removed at the start; the user files next to --settings stay (task-definition.json, worker-config.json, foreign.json)', async () => {
     const f = fixture();
-    const old = join(f.settingsDir, 'old-provider.json');
-    const foreign = join(f.settingsDir, 'foreign.json');
-    writeFileSync(old, '{}');
-    writeFileSync(foreign, '{}');
+    const copies = join(f.dir, 'state', 'copies');
+    mkdirSync(copies, { recursive: true });
+    const stale = join(copies, 'acme-2147483646.json');
     const long = new Date(Date.now() - 3 * 86400_000);
-    utimesSync(old, long, long);
-    utimesSync(foreign, long, long);
+    writeFileSync(stale, '{}');
+    utimesSync(stale, long, long);
+    const userFiles = ['task-definition.json', 'worker-config.json', 'foreign.json'].map((name) => join(f.settingsDir, name));
+    for (const file of userFiles) { writeFileSync(file, '{}'); utimesSync(file, long, long); }
     const r = await f.run(bg(f, 'p'));
     expect(r.status).toBe(0);
-    expect(existsSync(old)).toBe(false);
-    expect(existsSync(foreign)).toBe(true);
+    expect(existsSync(stale)).toBe(false);
+    for (const file of userFiles) expect(existsSync(file)).toBe(true);
   });
 
   it('(N2) a main session refuses a profile with a model whose wireApi is not anthropic: exit 2, starter not called, the reason names wireApi', async () => {
@@ -504,27 +505,75 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   it('the window probe: both levels get CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 in the env block of the settings the session reads, and the m-big window', () => {
     const f = fixture();
     const stub = join(f.dir, 'probe-claude');
-    writeFileSync(stub, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
-    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub } });
+    writeFileSync(stub, `#!/bin/sh\necho "$CLAUDE_CONFIG_DIR|$OMC_PROVIDER_STATE_DIR|$OMC_STATE_DIR" >> "${f.dir}/env-seen.txt"\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub, CLAUDE_CONFIG_DIR: join(f.dir, 'real-config'), OMC_PROVIDER_STATE_DIR: join(f.dir, 'real-state'), OMC_STATE_DIR: join(f.dir, 'real-omc') } });
     expect(r.status, r.stderr).toBe(0);
     const seen = readdirSync(f.dir).filter((n) => /^seen-\d+\.json$/.test(n)).map((n) => JSON.parse(readFileSync(join(f.dir, n), 'utf8')));
     expect(seen).toHaveLength(2);
+    expect(readFileSync(join(f.dir, 'env-seen.txt'), 'utf8').trim().split('\n')).toEqual(['||', '||']);
     for (const copy of seen) {
       expect(copy.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
       expect(copy.modelSettings['m-big'].autoCompactWindow).toBe(150000);
     }
   });
 
-  it('(N4) with both model catalog switches on, a start goes on (exit 0, claude called, the refresh does not hold the start); a refused start (no key) with them on exits 3 and does not call claude', async () => {
-    const switches = { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' };
-    const f = fixture();
-    const started = await f.run(bg(f, 'p'), switches);
-    expect(started.status, started.stderr).toBe(0);
-    expect(started.called).toBe(true);
+  it('(N4) with both model catalog switches on, a start goes on at once (exit 0, claude called); a refused start (no key) starts no refresh', async () => {
+    const stateDir = join(tmp.dir, `refresh-${++counter}`);
+    const switches = { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_STATE_DIR: stateDir };
+    // A refresh is a detached `node <model-catalog.cjs> <state dir>`: the check looks for that command line, so the test never reaches models.dev.
+    const refreshPids = () => spawnSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' }).stdout.split('\n')
+      .filter((line) => line.includes(stateDir) && line.includes('model-catalog')).map((line) => Number(line.trim().split(/\s+/)[0]));
+    // Positive control of the check: a process with the same marker in its command line is seen.
+    const control = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'model-catalog', stateDir], { stdio: 'ignore' });
+    try {
+      for (let i = 0; i < 40 && refreshPids().length === 0; i += 1) await wait(50);
+      expect(refreshPids()).toContain(control.pid);
+    } finally { control.kill('SIGKILL'); }
     const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
     const r = await refused.run(bg(refused, 'p'), switches);
     expect(r.status).toBe(3);
     expect(r.called).toBe(false);
+    expect(refreshPids()).toEqual([]);
+    const f = fixture();
+    const began = Date.now();
+    const started = await f.run(bg(f, 'p'), switches);
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
+    expect(Date.now() - began).toBeLessThan(10000);
+    for (const pid of refreshPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  });
+
+  it('the copy of a start lives in the state directory, named for the profile and the launcher pid: a session removes it when it ends, a --bg session keeps it', async () => {
+    const f = fixture();
+    const r = await f.run(['--settings', f.original, 'p']);
+    const copy = r.argv[r.argv.indexOf('--settings') + 1];
+    expect(r.status, r.stderr).toBe(0);
+    expect(copy.startsWith(`${join(f.dir, 'state', 'copies')}/`)).toBe(true);
+    expect(copy).toMatch(/\/acme-\d+\.json$/);
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(f.settingsDir, 'lane-provider.json'))).toBe(false);
+    const b = await f.run(bg(f, 'p'));
+    const kept = b.argv[b.argv.indexOf('--settings') + 1];
+    expect(b.status, b.stderr).toBe(0);
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  it('the session environment carries OMC_STATE_DIR, so the hooks of a provider session write the state of a plain session', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_STATE_DIR: join(f.dir, 'omc-state') });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.env).toContain('OMC_STATE_DIR');
+  });
+
+  it('a main session refuses a translated model of the fallback profile too: exit 2, starter not called', async () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = await f.run(bg(f, 'p'));
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('wireApi');
   });
 
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {

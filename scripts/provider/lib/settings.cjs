@@ -293,6 +293,26 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   return null;
 }
 
+// Copies of the provider launcher in its state directory: <profile>-<pid>.json, or the staging name of one. A copy older than `days` days goes
+// unless its launcher is still alive (EPERM counts as alive). Other names are left alone.
+const STATE_COPY_NAME = /^[A-Za-z0-9._-]+-(\d+)\.json(?:\.\d+\.tmp)?$/;
+function launcherAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+}
+function sweepStateCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const match = STATE_COPY_NAME.exec(name);
+    if (!match || launcherAlive(Number(match[1]))) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs < limit) unlinkSync(file);
+    } catch { /* raced with another start */ }
+  }
+}
+
 // Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
 function sweepCopies(dir, days = 2) {
   const limit = Date.now() - days * 86400_000;
@@ -753,6 +773,7 @@ module.exports = {
   removeAccountsSession,
   ACCOUNT_ENV_KEYS,
   sweepCopies,
+  sweepStateCopies,
   shimDir,
   installShims,
   resolveClaudeBinary,

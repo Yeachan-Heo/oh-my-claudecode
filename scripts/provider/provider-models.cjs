@@ -11,11 +11,19 @@
 const { isKeyless, loadProfile, ProfileError } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
 
+const { mask } = require('./lib/redact.cjs');
+
 const PROBE_TIMEOUT_MS = 3000;
+// The answer of GET /models is read up to this size; a larger one is refused (an engine on a probed port cannot exhaust the memory).
+const MODELS_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
+// C0 and C1 controls and DEL: an id with one of them would change the terminal (or the clipboard) when printed, so such an id is dropped.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
 
 // Engines on their default addresses. Ollama takes its address from OLLAMA_HOST, as Ollama itself does.
 function defaultEngines(env = process.env) {
-  const ollama = typeof env.OLLAMA_HOST === 'string' && env.OLLAMA_HOST.trim() !== '' ? env.OLLAMA_HOST.trim() : '127.0.0.1:11434';
+  const raw = typeof env.OLLAMA_HOST === 'string' && env.OLLAMA_HOST.trim() !== '' ? env.OLLAMA_HOST.trim() : '127.0.0.1:11434';
+  // Ollama reads an empty host (":11500", "http://:11500") as all interfaces; the client side of that is the loopback address.
+  const ollama = raw.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?):/i, '$1127.0.0.1:');
   // As Ollama reads it: a value with a scheme is a URL (http defaults to 80, https to 443, other schemes to 11434); a bare host:port is http on 11434.
   const hasScheme = ollama.includes('://');
   let url;
@@ -34,24 +42,58 @@ function defaultEngines(env = process.env) {
   ];
 }
 
-// Ids from GET {baseUrl}/models. Throws an Error whose message names the address and the reason, never the key.
+// Reads a response body as text, at most `limit` bytes; a longer body cancels the stream and is an error.
+async function readLimited(response, limit) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error('the answer is larger than the limit');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// Ids from GET {baseUrl}/models. Throws an Error whose message names the address and the reason, never the key. The credentials of an address
+// move to a Basic authorization header and stay out of the URL that the messages name.
 async function listModels(baseUrl, headers) {
-  const url = `${baseUrl.replace(/\/+$/, '')}/models`;
+  const target = new URL(`${baseUrl.replace(/\/+$/, '')}/models`);
+  const shown = `${target.protocol}//${target.host}${target.pathname}`;
+  if (target.username || target.password) {
+    if (!headers.authorization) {
+      headers.authorization = `Basic ${Buffer.from(`${decodeURIComponent(target.username)}:${decodeURIComponent(target.password)}`).toString('base64')}`;
+    }
+    target.username = '';
+    target.password = '';
+  }
   let response;
   try {
-    response = await fetch(url, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    response = await fetch(target, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
   } catch (error) {
-    throw new Error(`cannot reach ${url}: ${error?.cause?.code ?? error?.name ?? 'error'}`);
+    throw new Error(`cannot reach ${shown}: ${error?.cause?.code ?? error?.name ?? 'error'}`);
   }
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  if (!response.ok) throw new Error(`${shown} answered ${response.status}`);
+  let text;
+  try {
+    text = await readLimited(response, MODELS_BODY_LIMIT_BYTES);
+  } catch (error) {
+    throw new Error(`${shown} answer could not be read: ${error.message}`);
+  }
   let body;
   try {
-    body = await response.json();
+    body = JSON.parse(text);
   } catch {
-    throw new Error(`${url} answered something other than JSON`);
+    throw new Error(`${shown} answered something other than JSON`);
   }
-  if (!body || !Array.isArray(body.data)) throw new Error(`${url} has no data list of models`);
-  return body.data.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id !== '');
+  if (!body || !Array.isArray(body.data)) throw new Error(`${shown} has no data list of models`);
+  return body.data.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id !== '' && !CONTROL_CHARS.test(id));
 }
 
 // Model ids of a profile. A keyed profile sends its key through the key helper; a keyless one sends nothing.
@@ -115,10 +157,10 @@ async function main(argv, env) {
     throw new ProfileError('config', 'usage: provider-models.cjs discover --profile NAME [--file FILE] [--json] | detect [--json]');
   } catch (error) {
     if (error instanceof ProfileError) {
-      process.stderr.write(`provider-models: ${error.message}\n`);
+      process.stderr.write(`provider-models: ${mask(error.message)}\n`);
       return error.exit;
     }
-    process.stderr.write(`provider-models: ${error.message}\n`);
+    process.stderr.write(`provider-models: ${mask(error.message)}\n`);
     return 1;
   }
 }

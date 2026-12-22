@@ -2,7 +2,7 @@
 'use strict';
 // Session launcher for a provider profile. It is used as the starter of a launcher that passes
 // `--settings <file>` to `claude` (or run directly with the same arguments): it writes a copy of
-// that settings file next to the original, adds the provider environment, the key helper, a PATH
+// that settings file into the state directory of the profile, adds the provider environment, the key helper, a PATH
 // that starts with the shims (`claude` and the Bash guard hook), and starts the real `claude` with
 // the copy. The shared Claude configuration stays; only the model provider changes.
 //
@@ -21,10 +21,10 @@
 // Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 6 the local model service of the profile is not
 // ready (its last stderr lines follow the message), 127 `claude`
 // cannot be started, otherwise the exit code of `claude` (128 + signal number after a signal).
-const { chmodSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
-const { basename, dirname, join } = require('node:path');
+const { join } = require('node:path');
 const { ProfileError, loadProfile, stateDirOf, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { startCatalogRefresh } = require('./lib/model-catalog.cjs');
 const { executorEnv } = require('./lib/env.cjs');
@@ -63,7 +63,18 @@ if (profile.localService && argv.includes('--bg') && profile.localService.idleSt
 // "Local OpenAI-compatible endpoints") sets OMC_PROVIDER_TRANSLATED_MAIN=1 for its own session, and this launcher reads that variable here.
 // Nothing records a probe result; the owner sets the variable to allow a translated main session. Background tasks and workers keep the
 // translation. The variable is removed from the session by the variable allow-list.
-if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
+// The fallback profile of the account pool takes over the session when the main one runs out (provider-proxy.mjs toFallback), so its models count too.
+let fallbackProfile = null;
+if (profile.accountPool?.fallbackProfile) {
+  try {
+    fallbackProfile = loadProfile(process.env, { name: profile.accountPool.fallbackProfile, file: profile.file }).profile;
+  } catch (e) {
+    if (e instanceof ProfileError) fail(e.exit, `${e.message}; start aborted`);
+    throw e;
+  }
+}
+const sessionModels = [profile, fallbackProfile].filter(Boolean).flatMap((p) => Object.values(p.models));
+if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && sessionModels.some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
   fail(2, 'a model with wireApi other than anthropic is not allowed in the main session without OMC_PROVIDER_TRANSLATED_MAIN=1 (set by the tool-use probe for its own session); start aborted');
 }
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
@@ -84,8 +95,16 @@ if (read.error) fail(3, read.error);
     settings = JSON.parse(readFileSync(source, 'utf8'));
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('not an object');
   } catch (e) { fail(2, `the --settings file is not a JSON object (${e.message}); start aborted`); }
-  // Fixed name: a repeated start of the launcher (without flags) overwrites the same copy.
-  const copy = join(dirname(source), `${basename(source).replace(/\.json$/, '')}-provider.json`);
+  // The copy lives in the state directory of the profile, named for the profile and this launcher's pid: parallel starts never share a file,
+  // and no copy with the key is left next to the --settings file in the project.
+  const copiesDir = join(stateDirOf(profile, process.env), 'copies');
+  mkdirSync(copiesDir, { recursive: true, mode: 0o700 });
+  const copy = join(copiesDir, `${profile.name.replace(/[^A-Za-z0-9._-]/g, '_')}-${process.pid}.json`);
+  const background = argv.includes('--bg');
+  // The copy holds the provider key: a session removes it when it ends and when the start is refused after the copy was written. A background
+  // session outlives the launcher and keeps its copy until the sweep removes it (older than two days, its launcher gone).
+  const discard = () => { if (!background) { try { unlinkSync(copy); } catch { /* not there */ } } };
+  const refuse = (code, text) => { discard(); fail(code, text); };
   try {
     settingsLib.addProvider(settings, {
       profile,
@@ -112,22 +131,24 @@ if (read.error) fail(3, read.error);
   const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
   else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
-  settingsLib.sweepCopies(dirname(source));
-  writeFileSync(copy, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  chmodSync(copy, 0o600);
+  settingsLib.sweepStateCopies(copiesDir);
+  // Written under a staging name and renamed, so the copy appears whole or not at all.
+  const staging = `${copy}.${process.pid}.tmp`;
+  writeFileSync(staging, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  renameSync(staging, copy);
   argv[at + 1] = copy;
   const starter = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
-  if (!starter) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
+  if (!starter) refuse(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
   // Session slot: a session started through this launcher counts toward the profile limit. Taken before the start,
   // released when the child ends, also on a start error. A bad limit value is a configuration error (2), no slot is exit 3.
   // For a background session the starter returns right after the start, so the slot is released after a few seconds:
   // the limit counts the moments of starting a background session, not their duration.
   let slot;
   try { slot = acquireSlot(profile, process.env); } catch (e) {
-    if (e instanceof ProfileError) fail(e.exit, `${e.message}; start aborted`);
+    if (e instanceof ProfileError) refuse(e.exit, `${e.message}; start aborted`);
     throw e;
   }
-  if (!slot.ok) fail(3, slot.reason);
+  if (!slot.ok) refuse(3, slot.reason);
   // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start. It starts only for a start that is
   // allowed to go on: a refusal (keys, gate, slot, binary) downloads nothing.
   startCatalogRefresh(process.env, stateDirOf(profile, process.env));
@@ -137,6 +158,7 @@ if (read.error) fail(3, read.error);
   // A managed local model service of the profile (localService) must answer before the child starts: the start takes a lease for it,
   // and the release below (child end or start error) gives the lease back together with the slot.
   const release = () => {
+    discard();
     try { releaseSlot(slot.file); } catch { /* a failed release does not change the exit code */ }
     if (profile.localService) localService.release(profile, process.env);
   };
