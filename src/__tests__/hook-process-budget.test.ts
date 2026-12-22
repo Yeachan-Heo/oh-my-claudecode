@@ -136,10 +136,11 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
   it('run.cjs starts the observation capture child only with OMC_OBSERVATIONS=1', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-budget-obs-'));
     try {
-      // A preload records every node process: the runner itself and any child it starts (NODE_OPTIONS reaches children).
+      // A preload records the script name of every node process: the runner itself and any child it starts (NODE_OPTIONS reaches children).
+      // The name is argv[1] only: argv[2] of the runner is the hook's path, so the whole argv would name the hook in the runner's own line.
       const preload = join(root, 'record-starts.cjs');
       const log = join(root, 'starts.log');
-      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, process.argv.slice(1).join(' ') + '\\n');\n");
+      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, require('node:path').basename(process.argv[1] || '') + '\\n');\n");
       const payload = JSON.stringify({
         session_id: 'budget',
         cwd: root,
@@ -156,7 +157,7 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
           timeout: 30_000,
           env: { PATH: process.env.PATH ?? '', HOME: root, CLAUDE_PLUGIN_ROOT: REPO_ROOT, NODE_OPTIONS: `--require ${preload}`, PRELOAD_LOG: log, ...extra },
         });
-        return { status: result.status, starts: existsSync(log) ? readFileSync(log, 'utf-8') : '' };
+        return { status: result.status, starts: existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [] };
       };
 
       const off = run({});
