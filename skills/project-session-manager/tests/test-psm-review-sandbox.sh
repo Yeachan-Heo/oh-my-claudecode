@@ -59,13 +59,23 @@ export GIT_AUTHOR_NAME=psm-test GIT_AUTHOR_EMAIL=psm-test@example.invalid
 export GIT_COMMITTER_NAME=psm-test GIT_COMMITTER_EMAIL=psm-test@example.invalid
 export PATH="${BIN}:${PATH}"
 export GH_LOG=/dev/null OMC_LOG=/dev/null TMUX_LOG=/dev/null
+# verify-pr is off unless OMC_ENABLE_VERIFY_PR=1; the cases that need it set it, the negative checks set it to 0.
+export OMC_ENABLE_VERIFY_PR=1
 
 cat > "${BIN}/gh" << 'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$GH_LOG"
 case "$1" in
   pr) cat "$GH_STUB_DIR/pr.json" ;;
-  api) printf '%s' "${GH_ASSOC:-}" ;;
+  api)
+    case "$*" in
+      *pulls/*/files*)
+        # REST file listing: the previous names of renamed files, one per line. GH_FILES_FAIL=1 makes the call fail.
+        [[ "${GH_FILES_FAIL:-0}" == "1" ]] && exit 1
+        cat "$GH_STUB_DIR/previous.txt" ;;
+      *) printf '%s' "${GH_ASSOC:-}" ;;
+    esac
+    ;;
   *) exit 2 ;;
 esac
 STUB
@@ -92,23 +102,18 @@ case "$cmd" in
 esac
 STUB
 
-# omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` print the mode's Usage line.
-# Any other command prints omc's general help and exits 0, as commander does: the exit code alone proves no mode.
+# omc stands for verify-pr exec: OMC_HAS_EXEC=1 makes `verify-pr exec --help` print its Usage line.
+# Any other command prints omc's general help and exits 0, as commander does: the exit code alone proves nothing.
 # This is a stand-in: the real command ships outside this skill (omc verify-pr, src/cli/commands/verify-pr.ts).
-# Once omc has it, add checks on the real `omc verify-pr exec --help` and `omc verify-pr vm --help`.
+# Once omc has it, add checks on the real `omc verify-pr exec --help`.
 cat > "${BIN}/omc" << 'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$OMC_LOG"
-if [[ "$1" == "verify-pr" && "$3" == "--help" ]]; then
-  case "$2" in
-    exec) [[ "${OMC_HAS_EXEC:-0}" == "1" ]] && { echo "Usage: omc verify-pr exec [options] <path>"; exit 0; } ;;
-    vm) [[ "${OMC_HAS_VM:-0}" == "1" ]] && { echo "Usage: omc verify-pr vm [options] <path>"; exit 0; } ;;
-  esac
-  echo "Usage: omc [options] [command]"
-  exit 0
+if [[ "$1" == "verify-pr" && "$2" == "exec" && "$3" == "--help" ]]; then
+  [[ "${OMC_HAS_EXEC:-0}" == "1" ]] && { echo "Usage: omc verify-pr exec [options] <path>"; exit 0; }
 fi
-if [[ "$1" == "verify-pr" && "$2" == "vm" ]]; then [[ "${OMC_VM_FAIL:-0}" == "1" ]] && exit 1; exit 0; fi
-exit 2
+echo "Usage: omc [options] [command]"
+exit 0
 STUB
 
 printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN}/docker"
@@ -154,6 +159,7 @@ new_case() {
     : > "$TMUX_LOG"
     : > "$OMC_LOG"
     make_repo "$CASE_DIR"
+    : > "${CASE_DIR}/previous.txt"
     write_pr false '[{"path":"src/app.ts"}]'
 }
 
@@ -254,15 +260,15 @@ expect_eq "required escalated collaborator without verify-pr exec is refused" \
 expect_eq "required without the probe is refused" \
     "refuse||sandbox probe not confirmed: run tests/probe-review-sandbox.sh, then set OMC_PSM_REVIEW_SANDBOX_PROBE=1" \
     "$(decide required collaborator '' OMC_HAS_EXEC=1)"
-expect_eq "tiered external without verify-pr vm is refused" \
-    "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" OMC_HAS_VM=0)"
-expect_eq "tiered external with verify-pr vm runs in the VM" "ok|vm|" "$(decide tiered external '' "$PROBE" OMC_HAS_VM=1)"
+expect_eq "tiered external is refused: the VM tier is not wired yet, even with verify-pr exec" \
+    "refuse||tiered refuses this review: running in a virtual machine is not wired yet" "$(decide tiered external '' "$PROBE" OMC_HAS_EXEC=1)"
 expect_eq "tiered collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide tiered collaborator '' "$PROBE")"
-expect_eq "tiered escalated collaborator runs in the VM" "ok|vm|" \
-    "$(decide tiered collaborator path:dependency_manifest "$PROBE" OMC_HAS_VM=1)"
-expect_eq "tiered with FORCE_HARDWARE needs the VM even for a collaborator" \
-    "refuse||hardware-isolated review needs omc verify-pr vm" \
-    "$(decide tiered collaborator '' "$PROBE" OMC_PSM_REVIEW_FORCE_HARDWARE=1 OMC_HAS_VM=0)"
+expect_eq "tiered escalated collaborator is refused: the VM tier is not wired yet" \
+    "refuse||tiered refuses this review: running in a virtual machine is not wired yet" \
+    "$(decide tiered collaborator path:dependency_manifest "$PROBE")"
+expect_eq "tiered with FORCE_HARDWARE is refused for a collaborator" \
+    "refuse||tiered refuses this review: running in a virtual machine is not wired yet" \
+    "$(decide tiered collaborator '' "$PROBE" OMC_PSM_REVIEW_FORCE_HARDWARE=1)"
 expect_eq "auto without the probe stays on the host with a note" \
     "ok|host|sandbox probe not confirmed; review runs on the host without the sandbox" "$(decide auto external '')"
 expect_eq "auto external without verify-pr exec runs under the Claude Code sandbox" \
@@ -286,15 +292,20 @@ expect_eq "omc absent from PATH: the test PATH has no omc" "" "$(env PATH="$NO_O
 expect_eq "required external with omc absent from PATH is refused" \
     "refuse||external PR needs omc verify-pr exec (Docker or Podman)" "$(decide required external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
 expect_eq "tiered external with omc absent from PATH is refused" \
-    "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
+    "refuse||tiered refuses this review: running in a virtual machine is not wired yet" "$(decide tiered external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
 
 echo ""
 echo "=== verify-pr detection ==="
-# The omc stub answers an unknown command with its general help and exit 0: only the Usage line names a mode.
-expect_eq "verify-pr exec alone does not stand in for vm" "refuse||hardware-isolated review needs omc verify-pr vm" \
-    "$(decide tiered external '' "$PROBE" OMC_HAS_EXEC=1 OMC_HAS_VM=0)"
-expect_eq "verify-pr vm alone does not stand in for exec" "refuse||external PR needs omc verify-pr exec (Docker or Podman)" \
-    "$(decide required external '' "$PROBE" OMC_HAS_VM=1 OMC_HAS_EXEC=0)"
+# The omc stub answers an unknown command with its general help and exit 0: only the Usage line of verify-pr exec counts.
+expect_eq "verify-pr exec with OMC_ENABLE_VERIFY_PR unset is not available" \
+    "refuse||external PR needs omc verify-pr exec (Docker or Podman)" \
+    "$(decide required external '' "$PROBE" OMC_HAS_EXEC=1 OMC_ENABLE_VERIFY_PR=)"
+expect_eq "verify-pr exec with OMC_ENABLE_VERIFY_PR=0 is not available" \
+    "refuse||external PR needs omc verify-pr exec (Docker or Podman)" \
+    "$(decide required external '' "$PROBE" OMC_HAS_EXEC=1 OMC_ENABLE_VERIFY_PR=0)"
+expect_eq "auto external with verify-pr exec switched off runs under the sandbox with a note" \
+    "ok|cc-sandbox|omc verify-pr exec unavailable; PR code runs under the Claude Code sandbox" \
+    "$(decide auto external '' "$PROBE" OMC_HAS_EXEC=1 OMC_ENABLE_VERIFY_PR=0)"
 
 echo ""
 echo "=== bypass refusal before the probe gate ==="
@@ -319,6 +330,9 @@ expect_eq "lower-case claude.md escalates" ci_or_agent_config "$(path_rule claud
 expect_eq "upper-case .Claude agent escalates" ci_or_agent_config "$(path_rule .Claude/agents/x.md)"
 expect_eq "upper-case .CLAUDE-PLUGIN manifest escalates" ci_or_agent_config "$(path_rule .CLAUDE-PLUGIN/plugin.json)"
 expect_eq "Dockerfile keeps matching with its own case" build_or_tooling_script "$(path_rule Dockerfile)"
+expect_eq "Assets/Scripts is not a tooling path: only the agent and CI names ignore case" "" "$(path_rule Assets/Scripts/Player.cs)"
+expect_eq "wwwroot/Scripts is not a tooling path" "" "$(path_rule wwwroot/Scripts/app.js)"
+expect_eq "lower-case scripts still escalate" build_or_tooling_script "$(path_rule wwwroot/scripts/app.js)"
 expect_eq "previous path of a renamed CI file escalates" "path:ci_or_agent_config" \
     "$(rename_escalation '{"changedFiles":1,"files":[{"path":"docs/ci.yml"}]}' '.github/workflows/ci.yml')"
 
@@ -328,6 +342,11 @@ settings_autoallow_off() {
     ( HOME="${TMPDIR_TEST}/settings-home"; export HOME; source "$LIB" && psm_review_claude_args cc-sandbox 1 alias 7 >/dev/null && jq -e '.sandbox.autoAllowBashIfSandboxed == false' "${HOME}/.psm/review-sandbox/alias-pr-7.json" >/dev/null )
 }
 check "sandbox settings turn off autoAllowBashIfSandboxed" settings_autoallow_off
+
+settings_autoallow_default() {
+    ( HOME="${TMPDIR_TEST}/settings-home-clean"; export HOME; source "$LIB" && psm_review_claude_args cc-sandbox 0 alias 7 >/dev/null && jq -e '.sandbox | has("autoAllowBashIfSandboxed") | not' "${HOME}/.psm/review-sandbox/alias-pr-7.json" >/dev/null )
+}
+check "sandbox settings leave autoAllowBashIfSandboxed to Claude Code without dontAsk" settings_autoallow_default
 
 metadata_through_symlink() {
     local wt="${TMPDIR_TEST}/meta-symlink" target="${TMPDIR_TEST}/meta-target.json"
@@ -368,7 +387,8 @@ echo "=== psm review ==="
 new_case prompt-timeout
 run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER TMUX_PANE_TEXT='Do you trust the files in this folder?'
 expect_eq "prompt timeout: psm review succeeds" 0 "$RC"
-check "prompt timeout: session record names no sandbox" jq -e '.executionBoundary.backend == "none"' "$(find_worktree)/.psm-session.json"
+check "prompt timeout: session record names no confirmed sandbox" \
+    jq -e '.executionBoundary.backend == "none" and (.executionBoundary.note | contains("sandbox not confirmed"))' "$(find_worktree)/.psm-session.json"
 
 # tmux cannot create the session: the registry entry names no tmux session.
 new_case tmux-error
@@ -384,6 +404,7 @@ WT=$(find_worktree)
 check "default off: worktree created" test -d "$WT"
 check_not "default off: claude starts without sandbox settings" grep -q -F -- '--settings' "$TMUX_LOG"
 check_not "default off: no session record is written into the worktree" test -e "$WT/.psm-session.json"
+check_not "default off: the REST file listing is not called" grep -q -F -- 'pulls/7/files' "$GH_LOG"
 
 # required, collaborator: sandboxed Claude on the host, node_modules link kept.
 new_case required-collaborator
@@ -463,39 +484,54 @@ check "required external without verify-pr: message names the missing verify-pr"
     grep -q -F -- 'external PR needs omc verify-pr' "$OUT"
 check "required external without verify-pr: no worktree" test -z "$(find_worktree)"
 
-# tiered, external without verify-pr vm: refused, no worktree.
+# tiered, external, verify-pr exec available: refused, the VM tier is not wired; no worktree and no omc verify-pr vm call.
 new_case tiered-no-vm
 write_pr true '[{"path":"src/app.ts"}]'
-run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=0
-expect_eq "tiered external without verify-pr vm: exit 4" 4 "$RC"
-check "tiered external without verify-pr vm: message names the hardware tier" \
-    grep -q -F -- 'hardware-isolated review needs omc verify-pr vm' "$OUT"
-check "tiered external without verify-pr vm: no worktree" test -z "$(find_worktree)"
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_EXEC=1
+expect_eq "tiered external: exit 4" 4 "$RC"
+check "tiered external: message says the virtual machine is not wired yet" \
+    grep -q -F -- 'tiered refuses this review: running in a virtual machine is not wired yet' "$OUT"
+check "tiered external: no worktree" test -z "$(find_worktree)"
+check_not "tiered external: omc verify-pr vm is never called" grep -q -F -- 'verify-pr vm' "$OMC_LOG"
 
-# tiered, external with verify-pr vm: the worktree goes to omc verify-pr vm, no node_modules link, no host claude.
-new_case tiered-vm
-write_pr true '[{"path":"src/app.ts"}]'
-run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=1
-expect_eq "tiered external with verify-pr vm: psm review succeeds" 0 "$RC"
-WT=$(find_worktree)
-check "tiered external with verify-pr vm: worktree created" test -d "$WT"
-check "tiered external with verify-pr vm: worktree path is handed to verify-pr vm" \
-    grep -q -F -- "verify-pr vm ${WT}" "$OMC_LOG"
-check_not "tiered external with verify-pr vm: no node_modules link" test -e "$WT/node_modules"
-check_not "tiered external with verify-pr vm: claude is not started on the host" grep -q -F -- '--settings' "$TMUX_LOG"
-check "tiered external with verify-pr vm: session records vm" jq -e '.executionBoundary.backend == "vm"' "$WT/.psm-session.json"
-check_not "tiered external with verify-pr vm: no tmux attach command is printed for a session that does not exist" \
-    grep -q -F -- 'tmux attach' "$OUT"
+# tiered, escalated collaborator: refused by the same missing VM tier, no worktree.
+new_case tiered-escalated
+write_pr false '[{"path":"package.json"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER
+expect_eq "tiered escalated collaborator: exit 4" 4 "$RC"
+check "tiered escalated collaborator: no worktree" test -z "$(find_worktree)"
 
-# tiered, external, verify-pr vm fails: exit 1, but the worktree stays registered so psm kill can find it.
-new_case tiered-vm-fails
-write_pr true '[{"path":"src/app.ts"}]'
-run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=1 OMC_VM_FAIL=1
-expect_eq "tiered external with failing verify-pr vm: exit 1" 1 "$RC"
-WT=$(find_worktree)
-check "tiered external with failing verify-pr vm: worktree is still there" test -d "$WT"
-check "tiered external with failing verify-pr vm: session is registered" \
+# tiered, clean collaborator: runs in the Claude Code sandbox as before.
+new_case tiered-collaborator
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER
+expect_eq "tiered clean collaborator: psm review succeeds" 0 "$RC"
+check "tiered clean collaborator: session records cc-sandbox" jq -e '.executionBoundary.backend == "cc-sandbox"' "$(find_worktree)/.psm-session.json"
+
+
+# A PR that puts a directory at the session record path: the record cannot be written, the session is still registered.
+new_case record-dir
+( cd "${CASE_DIR}/src" && git checkout -q -b hostile && mkdir -p .psm-session.json && echo x > .psm-session.json/x && git add -A && git commit -q -m hostile && git push -q "${CASE_DIR}/origin.git" HEAD:refs/pull/7/head )
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER
+expect_eq "record path taken by a directory: psm review succeeds" 0 "$RC"
+check "record path taken by a directory: the warning names the record" grep -q -F -- 'Could not write the session record' "$OUT"
+check "record path taken by a directory: session is registered" \
     jq -e '.sessions | has("o-r:pr-7")' "${HOME}/.psm/sessions.json"
+
+# A renamed file: the previous name from the REST listing decides the escalation.
+new_case renamed-ci
+write_pr false '[{"path":"docs/ci.yml"}]'
+echo '.github/workflows/ci.yml' > "${CASE_DIR}/previous.txt"
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER OMC_HAS_EXEC=1
+expect_eq "renamed CI file: psm review succeeds with verify-pr exec" 0 "$RC"
+check "renamed CI file: the previous name is an escalation reason" \
+    jq -e '.executionBoundary.escalationReasons | index("path:ci_or_agent_config") != null' "$(find_worktree)/.psm-session.json"
+
+# The REST file listing fails: the PR is escalated as files_unverified, not passed as clean.
+new_case files-unverified
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER GH_FILES_FAIL=1 OMC_HAS_EXEC=1
+expect_eq "files listing failure: psm review succeeds with verify-pr exec" 0 "$RC"
+check "files listing failure: files_unverified is an escalation reason" \
+    jq -e '.executionBoundary.escalationReasons | index("files_unverified") != null' "$(find_worktree)/.psm-session.json"
 
 # auto without the probe: host with a disclosed note, no sandbox settings.
 new_case auto-no-probe

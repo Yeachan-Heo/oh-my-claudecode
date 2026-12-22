@@ -255,7 +255,11 @@ cmd_review() {
         review_trust=$(psm_review_trust "$repo" "$pr_number" "$pr_info")
     fi
     review_previous_rc=0
-    review_previous=$(psm_review_previous_paths "$repo" "$pr_number") || review_previous_rc=$?
+    review_previous=""
+    # The REST listing is only needed to decide the boundary; with the switch off it is not called.
+    if [[ "$review_mode" != "off" ]]; then
+        review_previous=$(psm_review_previous_paths "$repo" "$pr_number") || review_previous_rc=$?
+    fi
     review_escalations=$(psm_review_escalations "$pr_info" "$precheck_rc" "${review_previous:-}" | sort -u)
     if [[ "$review_previous_rc" -ne 0 ]]; then
         # Renamed files stay unknown without the REST listing: the PR is escalated, not passed as clean.
@@ -345,19 +349,9 @@ cmd_review() {
     # Create tmux session
     local session_id="${alias}:pr-${pr_number}"
     local session_name=$(psm_tmux_name_from_id "$session_id")
-    local review_vm_failed=0 review_started=0
+    local review_started=0
 
-    if [[ "$review_backend" == "vm" ]]; then
-        log_info "Running PR #${pr_number} in the hardware-isolated tier (omc verify-pr vm)..."
-        omc verify-pr vm "$worktree_path" || {
-            log_error "omc verify-pr vm failed for PR #${pr_number}"
-            review_vm_failed=1
-            review_note="${review_note:+${review_note}; }omc verify-pr vm failed"
-        }
-        # The vm tier starts no Claude Code session, so there is no tmux session to attach to.
-        session_name=""
-        log_info "No Claude Code session is started for PR #${pr_number} in the vm tier."
-    elif [[ "$no_tmux" != "true" ]]; then
+    if [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
         local tmux_result
         # The function returns 1 on error or an existing session; the status is read from its output below, so set -e must not end the review here.
@@ -380,25 +374,27 @@ cmd_review() {
                 local launch_result launch_status launch_session launch_prompt
                 launch_result=$(psm_launch_claude "$session_name" "$context_rel" "$review_claude_args") || true
                 IFS='|' read -r launch_status launch_session launch_prompt <<< "$launch_result"
-                if [[ "$launch_status" == "launched" && "$launch_prompt" != "prompt-timeout" ]]; then
+                # Without a context file nothing waits for Claude's prompt, so the start is not confirmed.
+                if [[ "$launch_status" == "launched" && "$launch_prompt" != "prompt-timeout" && -n "$context_rel" ]]; then
                     review_started=1
                 else
-                    log_warn "Claude's prompt did not appear for PR #${pr_number}"
+                    log_warn "Claude's prompt was not confirmed for PR #${pr_number}"
                 fi
             fi
         fi
     fi
 
-    # The record names only the sandbox that runs: a sandboxed backend without a started Claude session is recorded as none.
+    # A sandboxed backend whose Claude start is not confirmed is recorded as none with that note: the sandbox may still run.
     if [[ "$review_backend" == "cc-sandbox" || "$review_backend" == "container" ]] && [[ "$review_started" -ne 1 ]]; then
         review_backend=none
-        review_note="${review_note:+${review_note}; }no sandboxed Claude session was started"
+        review_note="${review_note:+${review_note}; }sandbox not confirmed"
         log_warn "$review_note"
     fi
     # Session record in the worktree: where the PR code runs and why (executionBoundary). Not written with the switch off.
+    # The worktree holds PR code, so a record that cannot be written only warns: the session is still registered for psm kill.
     if [[ "$review_mode" != "off" ]]; then
         review_boundary=$(psm_review_boundary_json "$review_mode" "$review_trust" "$review_backend" "$review_note" "$review_escalations")
-        psm_write_session_metadata "$worktree_path" "$(jq -n --arg id "${alias}:pr-${pr_number}" --argjson boundary "$review_boundary" '{id: $id, type: "review", executionBoundary: $boundary}')"
+        psm_write_session_metadata "$worktree_path" "$(jq -n --arg id "${alias}:pr-${pr_number}" --argjson boundary "$review_boundary" '{id: $id, type: "review", executionBoundary: $boundary}')" || log_warn "Could not write the session record for PR #${pr_number}"
     fi
 
     # Create session metadata
@@ -412,12 +408,6 @@ cmd_review() {
 
     # Add to registry
     psm_add_session "$session_id" "review" "$alias" "pr-${pr_number}" "$head_branch" "$base_branch" "$session_name" "$worktree_path" "$local_path" "$metadata" "github" "${repo}#${pr_number}"
-
-    # A failed vm run stays registered, so psm kill can remove the worktree.
-    if [[ "$review_vm_failed" -eq 1 ]]; then
-        log_error "Worktree and registry entry ${session_id} are kept; psm kill ${session_id} removes them"
-        return 1
-    fi
 
     # Output summary
     echo ""

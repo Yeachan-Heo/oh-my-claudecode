@@ -52,18 +52,37 @@ psm_review_previous_paths() {
 # The path list follows the review design of qwen-code (Apache-2.0, docs/design/2026-11-24-review-tiered-sandbox.md).
 # Usage: psm_review_path_rule <path>
 psm_review_path_rule() {
-    # Case-insensitive: .Claude/ and CLAUDE.md name the same files on macOS, Windows and GitHub.
-    ( shopt -s nocasematch; _psm_review_path_rule "$1" )
+    local path="$1"
+    # Case-insensitive for the agent and CI config names only: .Claude/ and CLAUDE.md name the same files on macOS, Windows and GitHub.
+    # The other rules stay case-sensitive, so Assets/Scripts/ is not a tooling path.
+    if ( shopt -s nocasematch; _psm_review_is_config_path "$path" ); then
+        echo ci_or_agent_config
+        return 0
+    fi
+    _psm_review_other_rule "$path"
 }
 
-_psm_review_path_rule() {
+# Agent and CI config paths. The caller matches them case-insensitively.
+_psm_review_is_config_path() {
     local path="$1"
     local base="${path##*/}"
     case "$path" in
         .github/*|.claude/*|.claude-plugin/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|*/.claude-plugin/*|.husky/*|.gitmodules|.gitattributes)
-            echo ci_or_agent_config
             return 0
             ;;
+    esac
+    case "$base" in
+        CLAUDE.md|CLAUDE.local.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_psm_review_other_rule() {
+    local path="$1"
+    local base="${path##*/}"
+    case "$path" in
         patches/*|.mvn/*)
             echo dependency_manifest
             return 0
@@ -74,10 +93,6 @@ _psm_review_path_rule() {
             ;;
     esac
     case "$base" in
-        CLAUDE.md|CLAUDE.local.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
-            echo ci_or_agent_config
-            return 0
-            ;;
         package.json|package-lock.json|pnpm-lock.yaml|yarn.lock|bun.lock|bun.lockb|.npmrc|.yarnrc|.yarnrc.yml|.pnpmfile.cjs|.pnpmfile.mjs|pom.xml|Cargo.toml|Cargo.lock|go.mod|go.sum|pyproject.toml|setup.py|requirements*.txt|Gemfile|Gemfile.lock|build.gradle*|settings.gradle*|gradlew|gradlew.bat|mvnw|mvnw.cmd)
             echo dependency_manifest
             return 0
@@ -116,24 +131,23 @@ psm_review_escalations() {
     return 0
 }
 
-# Whether omc ships a verify-pr mode: exec runs PR code in a container (needs Docker or Podman), vm in a microVM.
-# Usage: psm_verify_pr_available <exec|vm>
+# Whether omc verify-pr exec is usable: it runs PR code in a container (needs Docker or Podman).
+# verify-pr stays off unless OMC_ENABLE_VERIFY_PR=1; its help prints a Usage line even while it is off.
+# Usage: psm_verify_pr_available
 psm_verify_pr_available() {
-    local mode="$1"
+    [[ "${OMC_ENABLE_VERIFY_PR:-}" == "1" ]] || return 1
     command -v omc >/dev/null 2>&1 || return 1
-    # An unknown command makes omc print its general help with exit 0, so only a Usage line of verify-pr naming the mode proves the mode.
+    # An unknown command makes omc print its general help with exit 0, so only a Usage line of verify-pr exec proves the mode.
     local help
-    help=$(omc verify-pr "$mode" --help 2>&1) || return 1
-    grep -Eq "^Usage: .*verify-pr.* ${mode}( |\$)" <<< "$help" || return 1
-    if [[ "$mode" == "exec" ]]; then
-        command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 1
-    fi
+    help=$(omc verify-pr exec --help 2>&1) || return 1
+    grep -Eq "^Usage: .*verify-pr.* exec( |\$)" <<< "$help" || return 1
+    command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 1
     return 0
 }
 
 # Execution boundary of a review, decided before anything is cloned or created.
 # Usage: psm_review_decide <mode> <trust> <escalations, one per line or empty>
-# Prints one line: ok|<backend>|<note> or refuse||<message>. Backend: host | cc-sandbox | container | vm.
+# Prints one line: ok|<backend>|<note> or refuse||<message>. Backend: host | cc-sandbox | container.
 # The probe gate OMC_PSM_REVIEW_SANDBOX_PROBE=1 is set by the owner after tests/probe-review-sandbox.sh passed on the host.
 psm_review_decide() {
     local mode="$1"
@@ -182,7 +196,7 @@ psm_review_decide() {
         auto)
             if [[ "$risky" -eq 0 ]]; then
                 echo "ok|cc-sandbox|"
-            elif psm_verify_pr_available exec; then
+            elif psm_verify_pr_available; then
                 echo "ok|container|"
             else
                 echo "ok|cc-sandbox|omc verify-pr exec unavailable; PR code runs under the Claude Code sandbox"
@@ -191,19 +205,18 @@ psm_review_decide() {
         required)
             if [[ "$risky" -eq 0 ]]; then
                 echo "ok|cc-sandbox|"
-            elif psm_verify_pr_available exec; then
+            elif psm_verify_pr_available; then
                 echo "ok|container|"
             else
                 echo "refuse||${subject} PR needs omc verify-pr exec (Docker or Podman)"
             fi
             ;;
         tiered)
+            # The hardware tier (omc verify-pr vm) is not wired yet, so every review that would need it is refused.
             if [[ "$risky" -eq 0 && "${OMC_PSM_REVIEW_FORCE_HARDWARE:-}" != "1" ]]; then
                 echo "ok|cc-sandbox|"
-            elif psm_verify_pr_available vm; then
-                echo "ok|vm|"
             else
-                echo "refuse||hardware-isolated review needs omc verify-pr vm"
+                echo "refuse||tiered refuses this review: running in a virtual machine is not wired yet"
             fi
             ;;
     esac
@@ -216,7 +229,7 @@ psm_review_decide() {
 # the worktree, and user-level allow rules still apply (--setting-sources user); the sandbox settings are the barrier.
 # PR code runs only through omc verify-pr exec.
 # Usage: psm_review_claude_args <backend> <dont_ask 0|1> <alias> <pr_number>
-# Prints the argument string; prints nothing for host and vm, which start no sandboxed session.
+# Prints the argument string; prints nothing for host, which starts no sandboxed session.
 psm_review_claude_args() {
     local backend="$1"
     local dont_ask="$2"
@@ -232,7 +245,12 @@ psm_review_claude_args() {
     dir="${HOME}/.psm/review-sandbox"
     settings="${dir}/${alias}-pr-${pr_number}.json"
     mkdir -p "$dir"
-    printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"autoAllowBashIfSandboxed":false}}' > "$settings"
+    # Bash commands are asked for in the session only for a review that runs in dontAsk mode; otherwise the Claude Code default applies.
+    if [[ "$dont_ask" == "1" ]]; then
+        printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"autoAllowBashIfSandboxed":false}}' > "$settings"
+    else
+        printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' > "$settings"
+    fi
 
     args="--settings $(printf '%q' "$settings") --setting-sources user"
     if [[ "$dont_ask" == "1" ]]; then
