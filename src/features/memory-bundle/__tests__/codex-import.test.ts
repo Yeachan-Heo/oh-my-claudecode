@@ -117,6 +117,27 @@ describeIfPosix('omc memory import --from codex', () => {
     expect(contents).toContain('Second notes body.');
   });
 
+  it('re-importing the same sections stores nothing and counts all 20 as unchanged', async () => {
+    expect(await memoryImportFromCommand('codex', { project, dir })).toBe(0);
+    expect(logged.at(-1)).toBe('20 written, 0 unchanged');
+    logged.length = 0;
+    expect(await memoryImportFromCommand('codex', { project, dir })).toBe(0);
+    expect(logged.at(-1)).toBe('0 written, 20 unchanged');
+    expect(await readAllPages(project)).toHaveLength(20);
+  });
+
+  it('keeps headings that differ only in case or punctuation as three pages', async () => {
+    const variants = tempDir('omc-codex-variants-');
+    writeText(join(variants, 'MEMORY.md'), '## Notes\n\nFirst body.\n\n## notes\n\nSecond body.\n\n## Notes:\n\nThird body.\n');
+    expect(await memoryImportFromCommand('codex', { project, dir: variants })).toBe(0);
+    const pages = await readAllPages(project);
+    expect(pages).toHaveLength(3);
+    const contents = pages.map((page) => page.content).join('\n');
+    expect(contents).toContain('First body.');
+    expect(contents).toContain('Second body.');
+    expect(contents).toContain('Third body.');
+  });
+
   it('removes private blocks from the sections when OMC_PRIVATE_TAGS=1', async () => {
     vi.stubEnv('OMC_PRIVATE_TAGS', '1');
     const secret = tempDir('omc-codex-private-');

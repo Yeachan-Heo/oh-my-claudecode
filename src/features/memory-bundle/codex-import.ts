@@ -25,7 +25,9 @@ export interface CodexSection {
   number: number;
   source: string;
   title: string;
-  /** How many sections of the same file have this title up to this one, so this one is 1 for the first. */
+  /** The heading without case, punctuation and spacing differences: variants of one heading share it. */
+  heading: string;
+  /** How many sections of the same file have this heading up to this one, so this one is 1 for the first. */
   occurrence: number;
   text: string;
   tokens: number;
@@ -57,6 +59,11 @@ function splitSections(text: string): Array<{ title: string; text: string }> {
   return sections;
 }
 
+/** The heading without case and punctuation: `## Notes`, `## notes` and `## Notes:` share it, as their page titles share a slug. */
+function headingKey(title: string): string {
+  return title.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+}
+
 /** The sections of a Codex memory folder, numbered in order. A file without headings is one section of its own. */
 export function codexSections(dir: string): CodexSection[] {
   const root = resolve(dir);
@@ -77,12 +84,14 @@ export function codexSections(dir: string): CodexSection[] {
     const occurrences = new Map<string, number>();
     for (const part of found) {
       if (part.text === '') continue;
-      const occurrence = (occurrences.get(part.title) ?? 0) + 1;
-      occurrences.set(part.title, occurrence);
+      const heading = headingKey(part.title);
+      const occurrence = (occurrences.get(heading) ?? 0) + 1;
+      occurrences.set(heading, occurrence);
       sections.push({
         number: sections.length + 1,
         source: file,
         title: part.title,
+        heading,
         occurrence,
         text: part.text,
         tokens: estimateTokens(part.text),
@@ -194,7 +203,7 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
       title: `codex ${section.source} ${section.title}`,
       tags: ['imported', 'codex'],
       content: section.text,
-      source: `import:codex:${normalizedDigest(section.occurrence === 1 ? section.source : `${section.source}\n${section.title}\n${section.occurrence}`).slice(0, 12)}`,
+      source: `import:codex:${normalizedDigest(`${section.source}\n${section.heading}\n${section.occurrence}`).slice(0, 12)}`,
     }));
     if (options.dryRun === true) {
       const versions = importedVersions(options.projectRoot, 'codex');
