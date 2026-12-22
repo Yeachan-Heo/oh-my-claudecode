@@ -3578,6 +3578,7 @@ export async function buildRecoveryPaneContext(
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
       : {}),
+    ...(isWorkerBinaryAttestEnabled() ? { attestationRequired: true } : {}),
     cwd: workerCwd,
     env: providerEnv,
     timeoutMs: 300_000,
@@ -6691,6 +6692,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 replacement_generation: sagaInput.replacementGeneration,
                 pane_attempt_id: paneAttemptId,
               },
+              // The gate's attestation is what the pane's bootstrap spec must carry when the switch requires it.
+              ...(pending.gate.binaryAttestation
+                ? { binaryAttestation: pending.gate.binaryAttestation }
+                : {}),
               ...(ownershipResult.ownership.tmuxServerIdentity
                 ? {
                     tmuxServerIdentity:
