@@ -789,6 +789,21 @@ omc session export <id> --format md --out session.md
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
 
+### `omc memory inbox` and `omc memory recall-log`
+
+Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
+
+```bash
+omc memory inbox list [--json]
+omc memory inbox accept <id> [--as note|directive|wiki]
+omc memory inbox reject <id>
+omc memory recall-log [--tail [count]]
+```
+
+- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: the directive list is full (20 directives) or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
+- `reject` removes the candidate without writing it anywhere.
+- `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
+
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
 With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
