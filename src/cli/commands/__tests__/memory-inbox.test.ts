@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { inboxPathOf, readInbox, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
@@ -45,6 +45,9 @@ const CANDIDATE: InboxRow = {
   trigger: 'Zapamiętaj',
   status: 'candidate',
 };
+
+// A directory without write permission cannot be used to test a failed write when the process is root or on Windows.
+const canDenyWrites = process.platform !== 'win32' && process.getuid?.() !== 0;
 
 describe('omc memory inbox', () => {
   let tempDir: string;
@@ -143,5 +146,19 @@ describe('omc memory inbox', () => {
     expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'directive', workingDirectory: project }, logger)).toBe(1);
     expect(readInbox(project)).toEqual([CANDIDATE]);
     expect(logs.join('\n')).toContain(CANDIDATE.id);
+  });
+
+  it.skipIf(!canDenyWrites)('keeps the candidate in the inbox when the project memory cannot be written', async () => {
+    const memoryDir = dirname(getMemoryPath(project));
+    chmodSync(memoryDir, 0o555);
+    try {
+      const { logs, logger } = captureLogger();
+      expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+      expect(readInbox(project)).toEqual([CANDIDATE]);
+      expect(logs.join('\n')).toContain(`Error accepting ${CANDIDATE.id}`);
+    } finally {
+      chmodSync(memoryDir, 0o755);
+    }
+    expect((await loadProjectMemory(project))?.customNotes).toEqual([]);
   });
 });
