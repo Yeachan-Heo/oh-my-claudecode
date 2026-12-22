@@ -45,10 +45,10 @@ function dialLoopback(port: number): Promise<Socket> {
   });
 }
 
-function connectVia(port: number, authority: string): Promise<{ status: number; socket: Socket }> {
+function connectVia(port: number, authority: string): Promise<{ status: number; socket: Socket; head: Buffer }> {
   return new Promise((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, method: 'CONNECT', path: authority });
-    req.once('connect', (response, socket) => resolve({ status: response.statusCode ?? 0, socket }));
+    req.once('connect', (response, socket, head) => resolve({ status: response.statusCode ?? 0, socket, head }));
     req.once('error', reject);
     req.end();
   });
@@ -231,12 +231,13 @@ describe('egress proxy', () => {
       dial: () => dialLoopback(upstreamPort),
     });
 
-    const { status, socket } = await connectVia(proxy.port, 'example.test:443');
+    const { status, socket, head } = await connectVia(proxy.port, 'example.test:443');
     expect(status).toBe(200);
     socket.pause();
     await new Promise((done) => setTimeout(done, 300));
 
-    let received = 0;
+    // Bytes that arrive in the same read as the 200 response are handed over as `head`, not as socket data.
+    let received = head.length;
     await new Promise<void>((done) => {
       socket.on('data', (chunk: Buffer) => {
         received += chunk.length;
