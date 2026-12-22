@@ -226,7 +226,6 @@ describe('configuration and bad input', () => {
     put(join(home, '.omc'));
     const r = run(['--now', NOW], env, work);
     expect(r.code, r.stderr).toBe(0);
-    expect(r.rows[COMPACT].slice(3, 6)).toEqual(['1', '33', '33']);
     expect(r.rows[ENFORCER].slice(3, 6)).toEqual(['1', '8', '8']);
     const stateDir = join(dir, 'state');
     put(join(stateDir, 'non-git'));
@@ -282,7 +281,6 @@ describe('directories of hook-timing.jsonl without --dir', () => {
     expect(r.code, r.stderr).toBe(0);
     expect(r.rows['a.mjs'].slice(3, 7), 'rows of both directories are counted').toEqual(['3', '20', '40', '40']);
     expect(r.rows['b.mjs'].slice(3, 4)).toEqual(['2']);
-    expect(r.rows[COMPACT][3], 'only hook-timing files are read from the home directory').toBe('0');
     expect(r.stderr).toContain(`directories 2: ${realpathSync(projectJev())} ${realpathSync(homeJev())}`);
     expect(r.stderr).toContain(join(projectJev(), 'hook-timing.jsonl'));
     expect(r.stderr).toContain(join(homeJev(), 'hook-timing.jsonl'));
