@@ -7,7 +7,7 @@
 // compared when they are literal branch names (origin/HEAD and HEAD by default). Any other command is not checked.
 // A command that cannot be split is searched for the text of gh pr create. With exactly one such create, its literal --base and --head (long
 // form) on the same line are compared; otherwise only the current branch is compared, and the refusal asks for a separate call or the ACK.
-// Exports: evaluatePrAuthorityGate(command, cwd) -> null (no decision) or { reason } for a deny.
+// Exports: evaluatePrAuthorityGate(command, cwd, tool) -> null (no decision) or { reason } for a deny; tool is Bash (default) or PowerShell.
 
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -16,6 +16,8 @@ import { splitSimpleCommands } from './bash-segments.mjs';
 import { decodedWordValue, tokenizeBash } from './shell-parse.mjs';
 
 const ACK = 'OMC_PR_AUTHORITY_ACK=1';
+// PowerShell has no ACK=1 assignment: the ACK is $env:OMC_PR_AUTHORITY_ACK=1 on the line directly before one gh pr create, in the same call.
+const POWERSHELL_ACK = /\$env:OMC_PR_AUTHORITY_ACK=(["']?)1\1[ \t]*(?:;|\r?\n)[ \t]*(?=(?:\S*[\\/])?gh(?:\.exe)?[ \t]+pr[ \t]+(?:create|new)\b)/gi;
 const DEFAULT_BASE = 'origin/HEAD';
 // A hung git (a fsmonitor, a slow mount) must not stall the hook that waits for this gate. The timeout is a read failure, so the call is denied.
 const GIT_TIMEOUT_MS = 5000;
@@ -83,12 +85,24 @@ function refuse(message) {
 // A settings file that exists but is not valid JSON. The gate cannot compare it, so the call is refused with a reason that names it.
 class InvalidSettingsError extends Error {}
 
-function widenedReason(file) {
-  return `This branch adds an allow rule or a hook to ${file.slice(0, 200)}, or sets a key that runs code or widens access, or removes a deny or ask rule from it, so gh pr create is refused. Maintainers review those changes. Put OMC_PR_AUTHORITY_ACK=1 in front of the command to open the pull request anyway.`;
+// The ACK as the tool reads it: PowerShell takes the $env: form written directly before gh pr create.
+function ackPhrase(tool) {
+  return tool === 'PowerShell'
+    ? '$env:OMC_PR_AUTHORITY_ACK=1; directly before gh pr create in the same call'
+    : 'OMC_PR_AUTHORITY_ACK=1 in front of the command';
+}
+
+function widenedReason(file, tool) {
+  return `This branch adds an allow rule or a hook to ${file.slice(0, 200)}, or sets a key that runs code or widens access, or removes a deny or ask rule from it, so gh pr create is refused. Maintainers review those changes. Put ${ackPhrase(tool)} to open the pull request anyway.`;
 }
 
 function baseName(word) {
   return word.slice(word.lastIndexOf('/') + 1);
+}
+
+// gh as the command word: gh, or gh.exe as Windows names it. The case of the name is not compared.
+function isGhName(word) {
+  return /^gh(?:\.exe)?$/i.test(baseName(word));
 }
 
 // The index of the command word of a segment, past wrappers, NAME=value words, options and the duration of timeout; -1 when there is none.
@@ -117,10 +131,10 @@ function commandName(words) {
 }
 
 // The words of a segment from gh on, and the action after pr (create, new, checkout, ...); null when the segment does not run gh pr.
-// A path such as /usr/bin/gh counts as gh, and gh's own -R or --repo option may come before pr.
+// A path such as /usr/bin/gh or gh.exe counts as gh, and gh's own -R or --repo option may come before pr.
 function ghPr(words) {
   const start = commandIndex(words);
-  if (start < 0 || baseName(words[start]) !== 'gh') return null;
+  if (start < 0 || !isGhName(words[start])) return null;
   let next = start + 1;
   while (next < words.length) {
     const word = words[next];
@@ -440,9 +454,9 @@ function ackBefore(text, index) {
 }
 
 // The check of the current branch alone: HEAD against origin/HEAD, as a plain pull request is compared.
-function checkCurrentBranch(cwd) {
+function checkCurrentBranch(cwd, tool) {
   const widened = widenedFile(cwd, DEFAULT_BASE, undefined);
-  if (widened) refuse(widenedReason(widened.file));
+  if (widened) refuse(widenedReason(widened.file, tool));
 }
 
 // Whether an index lies inside a backtick command substitution: an odd number of unescaped backticks come before it.
@@ -471,13 +485,14 @@ function unreadableWords(command, index) {
   return words;
 }
 
-const UNREADABLE =
-  'The command cannot be read exactly, so gh pr create is refused. Run gh pr create in a separate call without substitutions, or put OMC_PR_AUTHORITY_ACK=1 in front of the command.';
+function unreadableMessage(tool) {
+  return `The command cannot be read exactly, so gh pr create is refused. Run gh pr create in a separate call without substitutions, or put ${ackPhrase(tool)}.`;
+}
 
 // A command the splitter cannot read. Its text is searched for gh pr create; a match in a gh issue create, or with the ACK in front of it, is not
 // checked. With exactly one such create, its literal --base and --head are compared; otherwise the default base and the current branch are
 // compared. A base or head that does not resolve is refused with the reason for an unreadable command.
-function checkUnreadable(command, cwd) {
+function checkUnreadable(command, cwd, tool) {
   const creates = [...command.matchAll(PR_CREATE_TEXT)].filter(
     (match) => !ISSUE_CREATE_START.test(match[0]) && !ackBefore(command, match.index),
   );
@@ -491,16 +506,16 @@ function checkUnreadable(command, cwd) {
       branchOption(words, '--head', '-H', undefined),
     );
   } catch (error) {
-    if (error instanceof Refusal) refuse(UNREADABLE);
+    if (error instanceof Refusal) refuse(unreadableMessage(tool));
     throw error;
   }
-  if (widened) refuse(widenedReason(widened.file));
+  if (widened) refuse(widenedReason(widened.file, tool));
 }
 
-function checkPrCreate(command, cwd) {
+function checkPrCreate(command, cwd, tool) {
   const parsed = splitSimpleCommands(command, { newlineSeparates: true });
   if (!parsed.ok) {
-    checkUnreadable(command, cwd);
+    checkUnreadable(command, cwd, tool);
     return;
   }
   const quotedTilde = /["']~/.test(command);
@@ -519,7 +534,7 @@ function checkPrCreate(command, cwd) {
     }
     checkSteps(dir, steps);
     if (!isCreate) {
-      checkCurrentBranch(dir);
+      checkCurrentBranch(dir, tool);
       continue;
     }
     const widened = widenedFile(
@@ -527,19 +542,25 @@ function checkPrCreate(command, cwd) {
       branchOption(pr.words, '--base', '-B', DEFAULT_BASE),
       branchOption(pr.words, '--head', '-H', undefined),
     );
-    if (widened) refuse(widenedReason(widened.file));
+    if (widened) refuse(widenedReason(widened.file, tool));
   }
 }
 
-export function evaluatePrAuthorityGate(command, cwd) {
+// PowerShell reads $env:OMC_PR_AUTHORITY_ACK=1 as a command word, which the splitter refuses. Directly before gh pr create it becomes the
+// bash form, so the same check reads it; anywhere else the text stays as written and the command is unreadable.
+function powerShellAck(command) {
+  return command.replace(POWERSHELL_ACK, 'OMC_PR_AUTHORITY_ACK=1 ');
+}
+
+export function evaluatePrAuthorityGate(command, cwd, tool = 'Bash') {
   try {
-    checkPrCreate(readableText(command), cwd);
+    checkPrCreate(readableText(tool === 'PowerShell' ? powerShellAck(command) : command), cwd, tool);
     return null;
   } catch (error) {
     if (error instanceof Refusal) return { reason: `[PR AUTHORITY] ${error.message}` };
     if (error instanceof InvalidSettingsError) {
       return {
-        reason: `[PR AUTHORITY] ${error.message}, so the gate cannot compare it and gh pr create is refused. Fix the JSON, or put OMC_PR_AUTHORITY_ACK=1 in front of the command to open the pull request anyway.`,
+        reason: `[PR AUTHORITY] ${error.message}, so the gate cannot compare it and gh pr create is refused. Fix the JSON, or put ${ackPhrase(tool)} to open the pull request anyway.`,
       };
     }
     // The git state cannot be read (no repository, a timeout, a missing commit), so the pull request is not opened.

@@ -265,6 +265,28 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 gh pr create --fill', widenRepo))).toBe('allow');
   });
 
+  it.each(['1', "'1'", '"1"'])('lets gh pr create through in a PowerShell call with $env:OMC_PR_AUTHORITY_ACK=%s on the line before it', (value) => {
+    expect(decisionOf(callBash(`$env:OMC_PR_AUTHORITY_ACK=${value}; gh pr create --base main --fill`, widenRepo, '1', 'PowerShell'))).toBe('allow');
+  });
+
+  it('takes the PowerShell ACK only from the line directly before gh pr create, and not in Bash', () => {
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; gh pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('allow');
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; Write-Output x; gh pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; gh pr create --base main --fill', widenRepo))).toBe('deny');
+  });
+
+  it('names the $env: form in the refusal of a PowerShell call and keeps the Bash wording', () => {
+    const powerShell = callBash('gh pr create --base main --fill', widenRepo, '1', 'PowerShell');
+    expect(decisionOf(powerShell)).toBe('deny');
+    expect(reasonOf(powerShell)).toContain('$env:OMC_PR_AUTHORITY_ACK=1; directly before gh pr create');
+    expect(reasonOf(callBash('gh pr create --base main --fill', widenRepo))).not.toContain('$env:');
+  });
+
+  it('reads gh.exe in a PowerShell call as gh', () => {
+    expect(decisionOf(callBash('gh.exe pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('gh.exe pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
+  });
+
   it('refuses from a subdirectory of the repository, where the settings path is read from the root', () => {
     const result = callBash('gh pr create --fill', join(widenRepo, 'packages', 'x'));
     expect(decisionOf(result)).toBe('deny');

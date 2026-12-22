@@ -3796,7 +3796,7 @@ async function main() {
         const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
         const bashInput = data.toolInput || data.tool_input || {};
         const gate = typeof bashInput.command === 'string'
-          ? evaluatePrAuthorityGate(bashInput.command, typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory)
+          ? evaluatePrAuthorityGate(bashInput.command, typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory, toolName)
           : null;
         if (gate) {
           emitPreToolUseOutput({
