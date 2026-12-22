@@ -194,8 +194,9 @@ describe('model extraction', () => {
     const window = windowOf([event({ id: 'm1', ts: T0, text: 'deploy with sk-ant-api03-abcdefghijklmnop please' })]);
     await extractNotes(window, {}, run);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).not.toContain('abcdefghijklmnop');
-    expect(prompts[0]).toContain('sk-ant-api****');
+    // Nothing of the secret after its sk- prefix reaches the prompt, and the mask is there, whatever the prefix looks like.
+    for (const part of ['ant-api03', 'abcdefghijklmnop']) expect(prompts[0]).not.toContain(part);
+    expect(prompts[0]).toContain('****');
   });
 
   it('returns no notes when the model answers NONE', async () => {
