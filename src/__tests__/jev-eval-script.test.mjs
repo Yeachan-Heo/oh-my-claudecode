@@ -31,18 +31,18 @@ function entry(point, mode, heuristic, jev, durationMs, state = null) {
 const FIXTURE = [
   // interleaved points: model-routing and intent alternate
   entry('model-routing', 'shadow', 'haiku', { type: 'choice', choice: 'haiku' }, 40),
-  entry('intent', 'shadow', 'build', { type: 'choice', choice: 'build' }, 10, { prompt: 'add a hook' }),
+  entry('model-routing', 'shadow', 'build', { type: 'choice', choice: 'build' }, 10, { prompt: 'add a hook' }),
   entry('model-routing', 'degraded', 'haiku', null, 60),
-  entry('intent', 'shadow', 'build', { type: 'choice', choice: 'query' }, 20, { prompt: 'add a hook' }),
+  entry('model-routing', 'shadow', 'build', { type: 'choice', choice: 'query' }, 20, { prompt: 'add a hook' }),
   // twin boolean vs Jev Noul: comparable, agrees
-  entry('intent', 'shadow', true, { type: 'noul', noul: true }, 30),
+  entry('model-routing', 'shadow', true, { type: 'noul', noul: true }, 30),
   // twin number vs Jev Score: comparable, agrees
-  entry('intent', 'shadow', 3, { type: 'score', score: 3 }, 40),
+  entry('model-routing', 'shadow', 3, { type: 'score', score: 3 }, 40),
   // twin string vs Jev Score: incommensurable -> nonComparable, not disagreement
-  entry('intent', 'shadow', 'build', { type: 'score', score: 3 }, 50),
+  entry('model-routing', 'shadow', 'build', { type: 'score', score: 3 }, 50),
   // malformed lines: unparseable, and parsed but unattributable
   'not json at all',
-  JSON.stringify({ point: 'intent', mode: 7, heuristic: 'x', jev: null, durationMs: 1 }),
+  JSON.stringify({ point: 'model-routing', mode: 7, heuristic: 'x', jev: null, durationMs: 1 }),
 ].join('\n') + '\n';
 
 function writeFixture(name, text) {
@@ -102,7 +102,7 @@ describe('analyzeLog per-point stats', () => {
   });
 
   it('produces correct stats for intent', () => {
-    const intent = report.points.find((p) => p.point === 'intent');
+    const intent = report.points.find((p) => p.point === 'model-routing');
     expect(intent).toBeDefined();
     expect(intent.requests).toBe(5);
     expect(intent.modes).toEqual({ shadow: 5, active: 0, degraded: 0, off: 0, cap: 0, 'circuit-open': 0 });
@@ -133,7 +133,7 @@ describe('analyzeLog per-point stats', () => {
 
   it('bounds disagreement example state at 200 chars', () => {
     const longState = { prompt: 'x'.repeat(500) };
-    const text = entry('intent', 'shadow', 'a', { type: 'choice', choice: 'b' }, 1, longState) + '\n';
+    const text = entry('model-routing', 'shadow', 'a', { type: 'choice', choice: 'b' }, 1, longState) + '\n';
     const r = analyzeLog(text, 'long.jsonl');
     expect(r.points[0].disagreements[0].state.length).toBeLessThanOrEqual(203); // 200 + '...'
   });
@@ -149,17 +149,16 @@ describe('analyzeLog per-point stats', () => {
 describe('calls held back by the cap or an open breaker', () => {
   it('count in their mode but not as latency samples', () => {
     const text = [
-      entry('slop-warning', 'shadow', false, { type: 'noul', noul: false }, 1000),
-      entry('slop-warning', 'circuit-open', false, null, 2),
-      entry('slop-warning', 'cap', false, null, 3),
-      entry('task-size', 'circuit-open', 'small', null, 1),
+      entry('model-routing', 'shadow', false, { type: 'noul', noul: false }, 1000),
+      entry('model-routing', 'circuit-open', false, null, 2),
+      entry('model-routing', 'cap', false, null, 3),
     ].join('\n') + '\n';
     const report = analyzeLog(text, 'held-back.jsonl');
-    const slop = report.points.find((p) => p.point === 'slop-warning');
+    const slop = report.points.find((p) => p.point === 'model-routing');
     expect(slop.requests).toBe(3);
     expect(slop.modes).toMatchObject({ shadow: 1, cap: 1, 'circuit-open': 1 });
     expect(slop.durationMs).toEqual({ mean: 1000, p95: 1000 });
-    const taskSize = report.points.find((p) => p.point === 'task-size');
+    const taskSize = report.points.find((p) => p.point === 'model-routing');
     expect(taskSize.durationMs).toEqual({ mean: 0, p95: 0 });
   });
 });
@@ -172,7 +171,7 @@ describe('CLI surface', () => {
     expect(Object.keys(report)).toEqual(['logPath', 'totalLines', 'malformed', 'points']);
     expect(report.totalLines).toBe(9);
     expect(report.malformed).toBe(2);
-    const intent = report.points.find((p) => p.point === 'intent');
+    const intent = report.points.find((p) => p.point === 'model-routing');
     expect(intent.agreementRate).toBe(0.75);
     expect(intent.durationMs.p95).toBe(50);
   });
