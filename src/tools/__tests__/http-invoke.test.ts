@@ -80,6 +80,14 @@ const fakeTools: ToolDef[] = [
     handler: async () => ({ content: [{ type: 'text', text: 'ssh read' }] }),
   },
   {
+    name: 'fake_desktop_read',
+    description: 'read-only tool of the desktop group',
+    schema: {},
+    category: TOOL_CATEGORIES.DESKTOP,
+    annotations: { readOnlyHint: true },
+    handler: async () => ({ content: [{ type: 'text', text: 'desktop read' }] }),
+  },
+  {
     name: 'fake_secret',
     description: 'tool of the secrets group',
     schema: {},
@@ -142,6 +150,11 @@ describe('invokeTool', () => {
   it('keeps tools of an opt-in group out of the default read-only set', async () => {
     expect((await invokeTool({ tool: 'fake_ssh_read' }, policy())).status).toBe(404);
     expect((await invokeTool({ tool: 'fake_ssh_read' }, policy({ allow: new Set(['fake_ssh_read']) }))).status).toBe(200);
+  });
+
+  it('keeps desktop tools out of the default read-only set, as it does the opt-in groups', async () => {
+    expect((await invokeTool({ tool: 'fake_desktop_read' }, policy())).status).toBe(404);
+    expect((await invokeTool({ tool: 'fake_desktop_read' }, policy({ allow: new Set(['fake_desktop_read']) }))).status).toBe(200);
   });
 
   it('answers 400 for a body that is not a valid request', async () => {

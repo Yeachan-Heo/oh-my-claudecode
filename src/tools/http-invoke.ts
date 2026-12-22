@@ -2,13 +2,14 @@
  * HTTP tool invoke endpoint. invokeTool decides whether a registry tool may run for a request and runs it; the local
  * server (startToolsHttpServer) and `omc tools call` both go through it, so they answer alike.
  *
- * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in groups), when it is named in
+ * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
  * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. python_repl and the secrets group never run here.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from 'node:http';
+import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 
@@ -18,8 +19,11 @@ export const READ_ONLY_TOOL_NAMES: readonly string[] = ['notepad_read'];
 /** Never reachable over HTTP, even when named in OMC_TOOLS_HTTP_ALLOW. */
 const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl']);
 const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
-/** Opt-in groups need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. */
-const OPT_IN_CATEGORIES: ReadonlySet<string> = new Set(OPT_IN_GROUPS);
+/**
+ * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
+ * other applications' windows, and their own switch (OMC_DESKTOP) is set for the session, not for HTTP clients.
+ */
+const OPT_IN_CATEGORIES: ReadonlySet<string> = new Set([...OPT_IN_GROUPS, TOOL_CATEGORIES.DESKTOP]);
 
 export type ToolResult = Awaited<ReturnType<ToolDef['handler']>>;
 

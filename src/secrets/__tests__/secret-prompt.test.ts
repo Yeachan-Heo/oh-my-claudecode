@@ -62,6 +62,13 @@ describe('readHiddenValue with keys that are not text', () => {
     await expect(pending).resolves.toBe('sk-123');
   });
 
+  it('keeps a one-line value whose Enter is pasted inside the bracketed paste', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~sk-123\r\x1b[201~');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
   it('drops a key sequence that arrives split across two data events', async () => {
     const tty = new FakeTty();
     const pending = readHiddenValue('Value', asStream(tty), output);
@@ -75,6 +82,22 @@ describe('readHiddenValue with keys that are not text', () => {
     const pending = readHiddenValue('Value', asStream(tty), output);
     tty.type('sk-1\x1b\r');
     await expect(pending).resolves.toBe('sk-1');
+  });
+});
+
+describe('readHiddenValue with a value pasted over several lines', () => {
+  it('refuses the paste and says to pass a multi-line value with --value-file, instead of keeping its first line', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('-----BEGIN PRIVATE KEY-----\rMIIEvQ\r');
+    await expect(pending).rejects.toThrow('--value-file');
+  });
+
+  it('accepts a line end that arrives as CR and LF in one data event', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-123\r\n');
+    await expect(pending).resolves.toBe('sk-123');
   });
 });
 

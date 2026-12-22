@@ -7,7 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolDef } from '../../../mcp/tool-registry.js';
+import { disconnectAll } from '../../../tools/lsp/client.js';
 import { toolsCommand } from '../tools-serve.js';
+
+// The call closes the language servers a tool may have started. The mock records that call and starts nothing.
+vi.mock('../../../tools/lsp/client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../tools/lsp/client.js')>()),
+  disconnectAll: vi.fn(async () => undefined),
+}));
 
 // A tool that is not read-only and has no category: only OMC_TOOLS_HTTP_ALLOW lets the policy run it, so a test that runs it
 // proves that the CLI reads the allow list.
@@ -97,6 +104,12 @@ describe('omc tools call', () => {
     expect(body.ok).toBe(true);
     expect(body.result.isError).not.toBe(true);
     expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('closes the language servers after the call, also when the policy refuses the tool', async () => {
+    vi.mocked(disconnectAll).mockClear();
+    await toolsCommand({ env: {} }).parseAsync(['call', 'state_clear', '--args', '{}'], { from: 'user' });
+    expect(disconnectAll).toHaveBeenCalledTimes(1);
   });
 
   it('exits 1 with a message when --args is not JSON', async () => {
