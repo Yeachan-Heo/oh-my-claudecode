@@ -1326,6 +1326,7 @@ export function setGateStates(path, stateOf, env = process.env) {
     record.rev = revOf(readRecord(path).record) + 1;
     if (!publishJson(path, record, current, env)) return;
     written = true;
+    if (journalOn(env) && f.listChanged) appendJournal(record, f.last, env);
     for (const name of f.absorbed) {
       if (!owned()) return;
       try { unlinkSync(join(eventsDir(path), name)); } catch { /* removed by an earlier fold */ }
