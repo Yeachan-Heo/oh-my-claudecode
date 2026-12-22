@@ -138,9 +138,12 @@ async function runSession({ profile, env }) {
   }
 }
 
-/** Quotes one argument for cmd.exe. A quote, a percent sign or a bang cannot pass through cmd.exe unchanged, so it is refused. */
+/**
+ * Quotes one argument for cmd.exe. A quote, a percent sign or a line break cannot pass through cmd.exe unchanged, so it is
+ * refused. A bang passes unchanged while delayed expansion is off, which is cmd.exe's default, so it is not refused.
+ */
 function quoteForCmd(arg) {
-  if (/[\r\n\0"%!]/.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
+  if (/[\r\n\0"%]/.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
   return arg === '' || /[\s&|<>()^]/.test(arg) ? `"${arg}"` : arg;
 }
 
@@ -153,28 +156,31 @@ export function claudeInvocation(args, platform = process.platform) {
   return { file: ['claude', ...args.map(quoteForCmd)].join(' '), args: [], shell: true };
 }
 
-function runClaude(args, options) {
-  const invocation = claudeInvocation(args);
+function runClaude(invocation, options) {
   return spawnSync(invocation.file, invocation.args, { ...options, shell: invocation.shell });
 }
 
 // Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
 // can be a checked-in or local entry this launcher did not add, and refuses when the name sits in several scopes.
-function registerServer(env, profile) {
-  // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
-  // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
-  const previous = runClaude(['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'ignore', env });
-  if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
+function registerServer(env, profile, platform) {
   // The registered command carries the profile, so every session the server starts uses the profile named at enable.
   const runArgs = profile === undefined ? ['run'] : ['run', '--profile', profile];
-  return runClaude(['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs], {
-    stdio: 'inherit',
-    env,
-  });
+  // Built before anything is removed: a refused argument stops the enable with the earlier entry still registered.
+  const add = claudeInvocation(
+    ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs],
+    platform,
+  );
+  // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
+  // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
+  const remove = claudeInvocation(['mcp', 'remove', '--scope', 'user', SERVER_NAME], platform);
+  const previous = runClaude(remove, { stdio: 'ignore', env });
+  if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
+  return runClaude(add, { stdio: 'inherit', env });
 }
 
-function unregisterServer(env) {
-  return runClaude(['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'inherit', env });
+function unregisterServer(env, platform) {
+  const remove = claudeInvocation(['mcp', 'remove', '--scope', 'user', SERVER_NAME], platform);
+  return runClaude(remove, { stdio: 'inherit', env });
 }
 
 async function deepCheck({ profile, env, out, npx }) {
@@ -273,6 +279,7 @@ export async function main(argv, {
   cwd = process.cwd(),
   out = (line) => console.log(line),
   nodeVersion = process.versions.node,
+  platform = process.platform,
 } = {}) {
   const options = parseArgs(argv);
   const problem = nodeProblem(nodeVersion);
@@ -282,12 +289,12 @@ export async function main(argv, {
     return 1;
   }
   if (options.command === 'enable') {
-    const result = registerServer(env, options.profile);
+    const result = registerServer(env, options.profile, platform);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
     return result.status ?? 1;
   }
   if (options.command === 'disable') {
-    const result = unregisterServer(env);
+    const result = unregisterServer(env, platform);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
     return result.status ?? 1;
   }
