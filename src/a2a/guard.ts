@@ -84,7 +84,7 @@ function hasAssignedSecret(text: string): boolean {
     const [, name = '', separator = '', value = ''] = match;
     if (separator === ':') {
       if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
-      const bare = BARE_PROSE_NAME.test(name) && !COMPOUND_PREFIX.test(text.slice(0, match.index ?? 0));
+      const bare = BARE_PROSE_NAME.test(name) && !COMPOUND_PREFIX.test(text.slice(0, match.index));
       if (bare && isHarmlessBareValue(name, value)) continue;
     }
     return true;
