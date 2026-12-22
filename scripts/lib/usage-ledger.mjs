@@ -150,6 +150,34 @@ function saveCursors(dir, key, cursors) {
   renameSync(tmp, cursorPath);
 }
 
+/** True when the ledger file ends inside a line (an interrupted append). Reads one byte. */
+function endsMidLine(file) {
+  let size;
+  try {
+    size = statSync(file).size;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (size === 0) return false;
+  const fd = openSync(file, 'r');
+  try {
+    const last = Buffer.alloc(1);
+    readSync(fd, last, 0, 1, size - 1);
+    return last[0] !== NEWLINE;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Appends rows to a session ledger. A torn last line is closed first, so the new rows stay parseable. */
+function appendRows(dir, key, rows) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${key}.jsonl`);
+  const lead = endsMidLine(file) ? '\n' : '';
+  appendFileSync(file, `${lead}${rows.map((row) => `${JSON.stringify(row)}\n`).join('')}`, 'utf8');
+}
+
 /**
  * Appends the rows of one transcript that were not read yet and moves its
  * cursor in `cursors` (agent -> cursor). A transcript whose path, inode, size
@@ -157,7 +185,8 @@ function saveCursors(dir, key, cursors) {
  * cursors are saved, so an interrupted scan only repeats rows, and the reader
  * drops repeats by message id.
  * @returns {{ appended: number, offset: number, changed: boolean } | null} null
- *   when the transcript is missing or unreadable; the caller degrades.
+ *   when the transcript is missing or unreadable. A failed write throws; the
+ *   exported scans turn that into null and keep the cursors where they were.
  */
 function scanInto({ dir, key, cursors, transcriptPath, agent }) {
   let info;
@@ -181,10 +210,7 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
   } catch {
     return null;
   }
-  if (scanned.rows.length > 0) {
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, `${key}.jsonl`), scanned.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
-  }
+  if (scanned.rows.length > 0) appendRows(dir, key, scanned.rows);
   cursors[agent] = { path: transcriptPath, inode: info.ino, size: info.size, mtimeMs: info.mtimeMs, offset: scanned.offset };
   return { appended: scanned.rows.length, offset: scanned.offset, changed: true };
 }
@@ -192,15 +218,21 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
 /**
  * Appends the usage of one transcript that was not read yet.
  * @returns {{ appended: number, offset: number } | null} null when the
- *   transcript is missing or unreadable; the caller degrades.
+ *   transcript is missing or unreadable, or the ledger cannot be written; the
+ *   caller degrades.
  */
 export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' }) {
   if (!transcriptPath) return null;
   const dir = usageDir(stateRoot);
   const cursors = readJsonFile(cursorPathOf(dir, key), {});
-  const result = scanInto({ dir, key, cursors, transcriptPath, agent });
-  if (result !== null && result.changed) saveCursors(dir, key, cursors);
-  return result === null ? null : { appended: result.appended, offset: result.offset };
+  try {
+    const result = scanInto({ dir, key, cursors, transcriptPath, agent });
+    if (result === null) return null;
+    if (result.changed) saveCursors(dir, key, cursors);
+    return { appended: result.appended, offset: result.offset };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -208,28 +240,33 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
  * (<dir>/<session>/subagents/agent-*.jsonl). Each subagent file has its own
  * cursor, keyed by its file name, and its rows carry that name as `agent`.
  * The cursors are read once and saved once, and only when a file changed.
- * null when the main transcript is missing or unreadable; the caller degrades.
+ * null when the main transcript is missing or unreadable, or the ledger cannot
+ * be written; the caller degrades.
  */
 export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
   if (!transcriptPath) return null;
   const dir = usageDir(stateRoot);
   const cursors = readJsonFile(cursorPathOf(dir, key), {});
-  const main = scanInto({ dir, key, cursors, transcriptPath, agent: 'main' });
-  if (main === null) return null;
-  let changed = main.changed;
-  const subagentDir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
-  let names = [];
   try {
-    names = readdirSync(subagentDir);
+    const main = scanInto({ dir, key, cursors, transcriptPath, agent: 'main' });
+    if (main === null) return null;
+    let changed = main.changed;
+    const subagentDir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
+    let names = [];
+    try {
+      names = readdirSync(subagentDir);
+    } catch {
+      // A session without subagents has no subagent directory.
+    }
+    for (const name of names.filter((entry) => /^agent-.+\.jsonl$/.test(entry)).sort()) {
+      const scanned = scanInto({ dir, key, cursors, transcriptPath: join(subagentDir, name), agent: name.slice(0, -'.jsonl'.length) });
+      if (scanned !== null && scanned.changed) changed = true;
+    }
+    if (changed) saveCursors(dir, key, cursors);
+    return main;
   } catch {
-    // A session without subagents has no subagent directory.
+    return null;
   }
-  for (const name of names.filter((entry) => /^agent-.+\.jsonl$/.test(entry)).sort()) {
-    const scanned = scanInto({ dir, key, cursors, transcriptPath: join(subagentDir, name), agent: name.slice(0, -'.jsonl'.length) });
-    if (scanned !== null && scanned.changed) changed = true;
-  }
-  if (changed) saveCursors(dir, key, cursors);
-  return main;
 }
 
 /**

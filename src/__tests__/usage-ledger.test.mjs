@@ -1,5 +1,5 @@
 // Usage ledger (scripts/lib/usage-ledger.mjs): incremental transcript scan, goal attribution, pricing.
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -67,6 +67,49 @@ describe('usage ledger scan', () => {
     writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: 'secret prompt' } })}\n${assistant('m1', '2026-12-18T10:00:00Z', { output_tokens: 1 })}\n`);
     scanTranscript({ stateRoot: root, key: 'k', transcriptPath: transcript });
     expect(readFileSync(join(root, 'usage', 'k.jsonl'), 'utf8')).not.toContain('secret prompt');
+  });
+
+  it('closes a torn last ledger line before appending, so the next scan keeps every new message', () => {
+    const root = tempRoot();
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, `${assistant('m1', '2026-12-18T10:00:00Z', { output_tokens: 10 })}\n`);
+    const key = sessionKey('s2', transcript);
+    scanTranscript({ stateRoot: root, key, transcriptPath: transcript });
+    // An interrupted append: the ledger row is cut before its newline.
+    appendFileSync(join(root, 'usage', `${key}.jsonl`), '{"ts":"2026-12-18T10:00');
+    appendFileSync(transcript, `${assistant('m2', '2026-12-18T10:01:00Z', { output_tokens: 7 })}\n`);
+    appendFileSync(transcript, `${assistant('m3', '2026-12-18T10:02:00Z', { output_tokens: 3 })}\n`);
+    scanTranscript({ stateRoot: root, key, transcriptPath: transcript });
+    const sum = sumRows(readUsageRows(root, { key }));
+    expect(sum.output).toBe(10 + 7 + 3);
+    expect(sum.messages).toBe(3);
+  });
+
+  it('returns null without throwing when the ledger cannot be written, and does not save a cursor', () => {
+    const root = tempRoot();
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, `${assistant('m1', '2026-12-18T10:00:00Z', { output_tokens: 10 })}\n`);
+    const key = sessionKey('s3', transcript);
+    // A directory where the ledger file belongs: the append fails whatever the permissions.
+    mkdirSync(join(root, 'usage', `${key}.jsonl`), { recursive: true });
+    expect(scanTranscript({ stateRoot: root, key, transcriptPath: transcript })).toBeNull();
+    expect(existsSync(join(root, 'usage', `${key}.cursor.json`))).toBe(false);
+    rmSync(join(root, 'usage', `${key}.jsonl`), { recursive: true });
+    expect(scanTranscript({ stateRoot: root, key, transcriptPath: transcript }).appended).toBe(1);
+    expect(sumRows(readUsageRows(root, { key })).messages).toBe(1);
+  });
+
+  it('returns null when the cursor cannot be saved, and the repeated rows drop out by message id', () => {
+    const root = tempRoot();
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, `${assistant('m1', '2026-12-18T10:00:00Z', { output_tokens: 10 })}\n`);
+    const key = sessionKey('s4', transcript);
+    // A directory where the cursor file belongs: the rows are appended, then the cursor rename fails.
+    mkdirSync(join(root, 'usage', `${key}.cursor.json`), { recursive: true });
+    expect(scanTranscript({ stateRoot: root, key, transcriptPath: transcript })).toBeNull();
+    rmSync(join(root, 'usage', `${key}.cursor.json`), { recursive: true });
+    expect(scanTranscript({ stateRoot: root, key, transcriptPath: transcript }).appended).toBe(1);
+    expect(sumRows(readUsageRows(root, { key })).messages).toBe(1);
   });
 });
 
