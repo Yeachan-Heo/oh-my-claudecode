@@ -58,14 +58,16 @@ function get(port: number, path: string): Promise<Reply> {
 }
 
 /** An event stream: resolves at the response headers; text keeps growing while it is open. */
-function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string; close: () => void }> {
+function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string; ended: () => boolean; close: () => void }> {
   return new Promise((resolve, reject) => {
     let text = '';
+    let ended = false;
     const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res: IncomingMessage) => {
       res.setEncoding('utf8');
       res.on('data', (chunk: string) => { text += chunk; });
       res.on('error', () => { /* a stream closed by the test */ });
-      const stream = { status: res.statusCode ?? 0, text: () => text, close: () => req.destroy() };
+      res.on('end', () => { ended = true; });
+      const stream = { status: res.statusCode ?? 0, text: () => text, ended: () => ended, close: () => req.destroy() };
       opened.push(stream);
       resolve(stream);
     });
@@ -236,6 +238,9 @@ describe('omc tasks events serve', () => {
     const text = stream.text();
     expect(text).toContain('event: truncated');
     expect(text).toContain('"floor":10');
+    // the stream closes after the truncated event: it does not keep its slot of the 48 streams
+    await waitFor(() => stream.ended(), 2000);
+    expect(stream.ended()).toBe(true);
   }, 10_000);
 
   it('stops reading the journal while the response is full, and goes on at drain', async () => {
