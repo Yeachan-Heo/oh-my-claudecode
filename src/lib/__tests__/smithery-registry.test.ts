@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSmitheryStdioConfig,
+  getSchemaInputs,
   getSmitheryServer,
+  hasUrlPassword,
   resolveSmitheryServerConfig,
   searchSmitheryRegistry,
   SmitheryRegistryError,
@@ -213,18 +215,43 @@ describe('smithery registry search', () => {
       () => new Response(JSON.stringify({ error: 'bad\u001b[2Jhost' }), { status: 500 }),
     );
 
-    const results = await searchSmitheryRegistry('demo', { onDetailError });
-
-    expect(results).toEqual([]);
+    // The only detail read failed and nothing matched: that is a failed search, not an empty one.
+    await expect(searchSmitheryRegistry('demo', { onDetailError })).rejects.toThrow('bad [2Jhost');
     expect(onDetailError).toHaveBeenCalledWith('acme/demo', 'bad [2Jhost');
+  });
+
+  it('fails a search with no match when one detail read failed, even beside a server that is simply missing', async () => {
+    const onDetailError = vi.fn();
+    stubRegistryEntries([entry('demo', 2), entry('other', 1)], (path) => (
+      path === 'acme/demo' ? new Response('', { status: 500 }) : new Response('', { status: 404 })
+    ));
+
+    await expect(searchSmitheryRegistry('acme', { onDetailError })).rejects.toBeInstanceOf(SmitheryRegistryError);
+    expect(onDetailError).toHaveBeenCalledWith('acme/demo', expect.any(String));
+  });
+
+  it.each([401, 429])('stops the whole search at a %s detail response, before the next batch is read', async (status) => {
+    const onDetailError = vi.fn();
+    // Nine entries: the first batch holds eight, so a ninth detail read would start only in a second batch.
+    const servers = Array.from({ length: 9 }, (_, index) => entry(`s${index + 1}`, 9 - index));
+    const fetchMock = stubRegistryEntries(servers, (path) => (path === 'acme/s1'
+      ? new Response('', { status })
+      : new Response(JSON.stringify(detailsFor(path)), { status: 200 })));
+
+    const error = await searchSmitheryRegistry('acme', { onDetailError }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SmitheryRegistryError);
+    expect((error as SmitheryRegistryError).status).toBe(status);
+    expect(onDetailError).not.toHaveBeenCalled();
+    const detailPaths = fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname);
+    expect(detailPaths).not.toContain('/servers/acme/s9');
   });
 
   it('reports a detail body that is not JSON to onDetailError', async () => {
     const onDetailError = vi.fn();
     stubRegistryEntries([entry('demo', 1)], () => new Response('<html>', { status: 200 }));
 
-    await searchSmitheryRegistry('demo', { onDetailError });
-
+    await expect(searchSmitheryRegistry('demo', { onDetailError })).rejects.toBeInstanceOf(SmitheryRegistryError);
     expect(onDetailError).toHaveBeenCalledWith('acme/demo', 'Smithery server lookup returned a response that is not JSON');
   });
 
@@ -242,6 +269,52 @@ describe('smithery registry search', () => {
     expect(result?.display.description).toHaveLength(500);
   });
 
+  it('strips format characters from display text', async () => {
+    stubRegistryEntries([entry('demo', 1)], (path) => new Response(JSON.stringify({
+      qualifiedName: `@${path}`,
+      displayName: 'Demo\u202eevil',
+      connections: [{ type: 'stdio', configSchema: {} }],
+    }), { status: 200 }));
+
+    const [result] = await searchSmitheryRegistry('demo');
+
+    expect(result?.display.displayName).toBe('Demo evil');
+  });
+
+  it('drops a server whose input key holds a control or format character', async () => {
+    stubRegistryEntries([entry('demo', 1)], (path) => new Response(JSON.stringify({
+      qualifiedName: `@${path}`,
+      connections: [{ type: 'stdio', configSchema: { properties: { 'api\u202eKey': { type: 'string' } } } }],
+    }), { status: 200 }));
+
+    expect(await searchSmitheryRegistry('demo')).toEqual([]);
+  });
+
+  it('keeps the search going when only some detail reads fail', async () => {
+    stubRegistryEntries(
+      [entry('demo', 2), entry('other', 1)],
+      (path) => (path === 'acme/demo'
+        ? new Response('', { status: 500 })
+        : new Response(JSON.stringify(detailsFor(path)), { status: 200 })),
+    );
+
+    const results = await searchSmitheryRegistry('acme');
+
+    expect(results.map((result) => result.name)).toEqual(['acme/other']);
+  });
+
+  it('reports an identity without its format characters', async () => {
+    const onDetailError = vi.fn();
+    stubRegistryEntries(
+      [{ id: 'id-x', qualifiedName: 'acme/de\u202fmo', namespace: 'acme', slug: 'de\u202fmo', useCount: 1 }],
+      () => new Response('', { status: 500 }),
+    );
+
+    await expect(searchSmitheryRegistry('acme', { onDetailError })).rejects.toThrow();
+
+    expect(onDetailError).toHaveBeenCalledWith('acme/de mo', expect.any(String));
+  });
+
   it('uses the registry host for every request', async () => {
     const fetchMock = stubRegistry();
 
@@ -253,9 +326,100 @@ describe('smithery registry search', () => {
   });
 });
 
+describe('smithery server names', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['@../admin', '../x', './x', '@a/..', '%2e%2e/x', '@a/%2E%2E', '@a/%2e', '@a/', '@/b', '@a/%2Fb'])(
+    'refuses the name %s before any address is built',
+    async (name) => {
+      const fetchMock = stubRegistryEntries([], () => new Response('{}', { status: 200 }));
+
+      await expect(getSmitheryServer(name)).rejects.toBeInstanceOf(SmitheryRegistryError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['@scope/name', 'scope/name'],
+    ['name', 'name'],
+    ['a.b', 'a.b'],
+  ])('still requests %s from /servers/%s', async (name, path) => {
+    const fetchMock = stubRegistryEntries([], () => new Response(JSON.stringify({
+      qualifiedName: '@scope/name',
+      connections: [{ type: 'stdio', configSchema: {} }],
+    }), { status: 200 }));
+
+    expect(await getSmitheryServer(name)).not.toBeNull();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(`${REGISTRY}/servers/${path}`);
+  });
+
+  it('does not request a detail path built from a registry entry whose names are dot segments', async () => {
+    const fetchMock = stubRegistryEntries(
+      [{ id: 'id-dots', qualifiedName: '../x', namespace: '..', slug: '..', useCount: 1 }],
+      () => new Response('{}', { status: 200 }),
+    );
+
+    expect(await searchSmitheryRegistry('x')).toEqual([]);
+    expect(fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual(['/servers']);
+  });
+});
+
 describe('smithery server configuration', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('refuses a server whose registry name holds a control character', async () => {
+    stubRegistryEntries([], () => new Response(JSON.stringify({
+      qualifiedName: '@acme/demo\u001b[2J',
+      connections: [{ type: 'stdio', configSchema: {} }],
+    }), { status: 200 }));
+
+    expect(await getSmitheryServer('@acme/demo')).toBeNull();
+  });
+
+  it.each([
+    'apiKey',
+    'privateKey',
+    'accessKey',
+    'passphrase',
+    'passwd',
+    'credentials',
+    'authorization',
+    'cookie',
+    'dsn',
+    'sentryDsn',
+    'sentrydsn',
+    'pgdsn',
+    'SENTRY_DSNURL',
+    'databaseUrl',
+    'connectionString',
+  ])('treats the input %s as sensitive', (key) => {
+    const [input] = getSchemaInputs({ properties: { [key]: { type: 'string' } } });
+
+    expect(input?.sensitive).toBe(true);
+  });
+
+  it.each(['sortKey', 'primaryKey', 'publicKey', 'partitionKey', 'fieldsName', 'boardsNamespace'])('keeps the input %s visible', (key) => {
+    const [input] = getSchemaInputs({ properties: { [key]: { type: 'string' } } });
+
+    expect(input?.sensitive).toBe(false);
+  });
+
+  it('keeps an ordinary input visible', () => {
+    const [input] = getSchemaInputs({ properties: { timeoutSec: { type: 'number' } } });
+
+    expect(input?.sensitive).toBe(false);
+  });
+
+  it('recognizes a URL value whose userinfo holds a password', () => {
+    expect(hasUrlPassword('postgres://admin:haslo@db/x')).toBe(true);
+    expect(hasUrlPassword('redis://:haslo@db:6379')).toBe(true);
+    expect(hasUrlPassword('https://mcp.example.com/mcp')).toBe(false);
+    expect(hasUrlPassword('https://token@mcp.example.com/mcp')).toBe(false);
+    expect(hasUrlPassword('not a url')).toBe(false);
   });
 
   const httpConnection = (deploymentUrl: string) => ({
