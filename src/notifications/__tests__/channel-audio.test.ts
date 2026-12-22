@@ -131,7 +131,7 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("[voice] run tests");
+    expect(text).toBe(`${reply.PARTS_SEPARATOR}[voice] run tests`);
     expect(stt.calls).toHaveLength(1);
     expect(existsSync(join(project, ".omc", "inbox", "900"))).toBe(false);
   });
@@ -156,7 +156,7 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("[voice] run tests");
+    expect(text).toBe(`${reply.PARTS_SEPARATOR}[voice] run tests`);
     const fetchMock = vi.mocked(globalThis.fetch);
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
     expect(init.headers.Authorization).toBe("Bearer xoxb-test");
@@ -174,6 +174,6 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("listen [voice] run tests");
+    expect(text).toBe(`listen${reply.PARTS_SEPARATOR}[voice] run tests`);
   });
 });
