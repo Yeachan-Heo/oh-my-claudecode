@@ -25,6 +25,11 @@ export declare function recordSkillActivated(directory: string, sessionId: strin
  */
 export declare function recordSkillInvoked(directory: string, sessionId: string, skillName: string): void;
 /**
+ * Record a failed tool call (tool_error event). errorClass comes from scripts/lib/tool-error-class.mjs,
+ * shellClass is the shell-checks subclass of a Bash or PowerShell error, when there is one.
+ */
+export declare function recordToolError(directory: string, sessionId: string, tool: string, errorClass: string, errorExcerpt: string, shellClass?: string): void;
+/**
  * Record a mode change event
  */
 export declare function recordModeChange(directory: string, sessionId: string, fromMode: string, toMode: string): void;

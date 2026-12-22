@@ -7,6 +7,8 @@ import {
   writePrd,
   findPrdPath,
   getPrdStatus,
+  getPrdCompletionStatus,
+  shouldCompleteByPrd,
   getSessionPrdPath,
   markStoryComplete,
   getStoryGoverningCriteriaRevision,
@@ -251,6 +253,31 @@ describe('Ralph PRD Module', () => {
       expect(status.incompleteIds).toEqual([]);
     });
 
+    it('should not report allComplete for a PRD with no stories', () => {
+      const prd: PRD = {
+        project: 'Test',
+        branchName: 'test',
+        description: 'Test',
+        userStories: []
+      };
+
+      const status = getPrdStatus(prd);
+      expect(status.total).toBe(0);
+      expect(status.allComplete).toBe(false);
+    });
+
+    it('shouldCompleteByPrd is false for a PRD with no stories', () => {
+      writePrd(testDir, {
+        project: 'Test',
+        branchName: 'test',
+        description: 'Test',
+        userStories: []
+      });
+
+      expect(getPrdCompletionStatus(testDir)).toMatchObject({ hasPrd: true, allComplete: false });
+      expect(shouldCompleteByPrd(testDir)).toBe(false);
+    });
+
     it('should sort pending stories by priority', () => {
       const prd: PRD = {
         project: 'Test',
@@ -277,7 +304,7 @@ describe('Ralph PRD Module', () => {
 
       const status = getPrdStatus(prd);
       expect(status.total).toBe(0);
-      expect(status.allComplete).toBe(true);
+      expect(status.allComplete).toBe(false);
       expect(status.nextStory).toBeNull();
     });
   });

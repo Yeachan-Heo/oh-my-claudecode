@@ -22,7 +22,7 @@ const NODE = process.execPath;
 const SCRIPT = join(root, 'scripts', 'jev-eval.mjs');
 
 const tmp = mkdtempSync(join(tmpdir(), 'jev-eval-test-'));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 function entry(point, mode, heuristic, jev, durationMs, state = null) {
   return JSON.stringify({ ts: '2026-09-21T00:00:00.000Z', point, mode, state, heuristic, jev, durationMs });

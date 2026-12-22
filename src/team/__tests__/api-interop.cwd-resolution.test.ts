@@ -340,6 +340,28 @@ describe('team api working-directory resolution', () => {
     });
   });
 
+  it('does not return a recovery outcome that belongs to another team', async () => {
+    const seeded = await seedTeamState();
+    seedRecoveryPhase(cwd, 'leader-recovery', 7, seeded.instanceId);
+
+    await expect(executeTeamApiOperation('read-recovery-result', {
+      team_name: teamName,
+      request_id: 'request-a',
+    }, cwd)).resolves.toMatchObject({
+      ok: true,
+      data: { outcome: { team_name: teamName } },
+    });
+
+    await expect(executeTeamApiOperation('read-recovery-result', {
+      team_name: 'other-team',
+      request_id: 'request-a',
+    }, cwd)).resolves.toMatchObject({
+      ok: false,
+      operation: 'read-recovery-result',
+      error: { code: 'recovery_result_not_found' },
+    });
+  });
+
   it('claims tasks using config workers even when manifest workers are stale', async () => {
     const seeded = await seedTeamState();
     await writeFile(join(seeded.root, 'manifest.json'), JSON.stringify({

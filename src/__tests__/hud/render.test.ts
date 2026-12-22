@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
@@ -625,6 +628,39 @@ describe('layout element ordering', () => {
     elementOrder,
   });
 
+  it('renders the account pool line only when the context carries an account view', async () => {
+    const plain = stripAnsi(await render(createMockContext(), createLayoutConfig()));
+    expect(plain).not.toContain('pool:');
+
+    const inSession = stripAnsi(await render({
+      ...createMockContext(),
+      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, gatewayDown: true },
+    }, createLayoutConfig()));
+    expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
+  });
+
+  it('leaves the login account label out of an account session, also when the pool line is off', async () => {
+    // The login label names the host login; in an account session it is not the pool account, so it is never shown there.
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-render-login-'));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'login@example.com' } }));
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const savedApiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      const base = createLayoutConfig();
+      const withLogin: HudConfig = { ...base, elements: { ...base.elements, account: true, accountPool: false } };
+      const outside = stripAnsi(await render(createMockContext(), withLogin));
+      expect(outside).toContain('login@example.com');
+      const inSession = stripAnsi(await render({ ...createMockContext(), accountSession: true, accountPool: null }, withLogin));
+      expect(inSession).not.toContain('login@example.com');
+    } finally {
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+      if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = savedApiKey;
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
   it('uses DEFAULT_ELEMENT_ORDER when no layout is configured', async () => {
     const context = createMockContext();
     const config = createLayoutConfig(); // no layout
@@ -992,7 +1028,7 @@ describe('Jev element', () => {
   // The main line as it was before the Jev element existed, written out rather than derived from the current defaults.
   // The next test pins the current list to this one plus 'jev', so any other change to the defaults fails there.
   const beforeJevMain = [
-    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
     'callCounts', 'lastTool', 'sessionSummary',

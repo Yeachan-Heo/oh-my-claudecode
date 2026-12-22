@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { dirname, isAbsolute, join, resolve, sep } from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -151,8 +151,61 @@ function placeId() {
   return `${machine}|${namespace}`;
 }
 // Only a record that names this very place is local. A record without the field (made by the previous publisher, possibly on another machine
-// of a shared profile during a rolling update) has an unknown origin and is foreign: never judged by a local probe, never removed as gone.
+// of a shared profile during a rolling update) has an unknown origin and is foreign: never judged by a local probe, removed only past FOREIGN_RECORD_MAX_AGE_MS.
 // When this machine cannot name itself, no record can be compared with it, so every record is foreign.
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old. SessionStart publishes
+// the record and the session's hooks renew it while the owner runs, so a live session stays inside this bound.
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// A hook refreshes its session's record at most once a day: enough to keep a live foreign session well inside the bound without probing the
+// machine id (a subprocess on Windows and macOS) on every hook invocation.
+const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
+const RECORD_LOCK_MAX_AGE_MS = 30_000;
+// A lock path that holds no regular file (a FIFO would block the read, a dangling link makes it fail and be retried) is never opened.
+function lockSnapshot(path) {
+  const stats = lstatSync(path);
+  return { stats, content: stats.isFile() ? readFileSync(path, 'utf8') : null };
+}
+function sameLock(a, b) {
+  return a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino && a.stats.mtimeMs === b.stats.mtimeMs && a.content === b.content;
+}
+function withRecordLock(path, action) {
+  const lock = `${path}.lock`;
+  const token = `${process.pid}:${randomUUID()}`;
+  const deadline = Date.now() + 250;
+  for (;;) {
+    let fd;
+    try {
+      fd = openSync(lock, 'wx', 0o600);
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return undefined;
+      let observed = null;
+      try { observed = lockSnapshot(lock); } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      if (observed && !observed.stats.isFile()) return undefined;
+      if (observed && Date.now() - observed.stats.mtimeMs > RECORD_LOCK_MAX_AGE_MS) {
+        try {
+          if (sameLock(observed, lockSnapshot(lock))) { unlinkSync(lock); continue; }
+        } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      }
+      if (Date.now() >= deadline) return undefined;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      continue;
+    }
+    try {
+      writeSync(fd, token);
+      closeSync(fd);
+      break;
+    } catch {
+      try { closeSync(fd); } catch {}
+      try { unlinkSync(lock); } catch {}
+      return undefined;
+    }
+  }
+  try { return action(); }
+  finally {
+    try { if (readFileSync(lock, 'utf8') === token) unlinkSync(lock); } catch {}
+  }
+}
 export function isForeignOwner(record) {
   return typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -173,6 +226,58 @@ function fileName(root, pid, start, place) { return `${createHash('sha256').upda
 // readOccupiedPluginRoots() accepts a previously returned identities map to
 // verify records without spawning a second host (pids absent from the map are
 // kept conservatively — the record survives unless proven stale otherwise).
+// Renew the record of the session that runs this hook. Only an existing record of this owner (same place, pid and root) is refreshed; a
+// session's SessionStart is the sole publisher. Returns true when such a record exists, false when there is none.
+export function renewCacheOccupancy(pluginRoot, configDir, pid) {
+  const root = pathIdentity(pluginRoot || '');
+  const configured = Number(process.env.OMC_SESSION_OWNER_PID);
+  const owner = Number.isSafeInteger(pid) && pid > 0
+    ? pid
+    : (Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid);
+  if (!root || !Number.isSafeInteger(owner) || owner <= 0) return false;
+  const dir = registryDir(configDir);
+  let names;
+  try { names = readdirSync(dir).filter(name => typeof name === 'string' && NAME.test(name)); }
+  catch { return false; }
+  const now = Date.now();
+  const candidates = [];
+  for (const name of names) {
+    const path = join(dir, name);
+    let record;
+    try {
+      if (!lstatSync(path).isFile()) continue;
+      record = JSON.parse(readFileSync(path, 'utf8'));
+    } catch { continue; }
+    if (record?.version !== 1 || record.pid !== owner || typeof record.processStartIdentity !== 'string' || !record.processStartIdentity || typeof record.pluginRoot !== 'string' || pathIdentity(record.pluginRoot) !== root) continue;
+    candidates.push({ path, record });
+  }
+  if (!candidates.length) return false;
+  let host;
+  let matched = false;
+  for (const { path, record } of candidates) {
+    const updated = Date.parse(record.updatedAt);
+    const fresh = Number.isFinite(updated) && now - updated >= -300000 && now - updated < RENEW_INTERVAL_MS;
+    if (fresh) { matched = true; continue; }
+    host ??= placeId();
+    if (record.host !== host) continue;
+    matched = true;
+    withRecordLock(path, () => {
+      let current;
+      try { current = JSON.parse(readFileSync(path, 'utf8')); } catch { return; }
+      if (current?.version !== 1 || current.pid !== owner || typeof current.processStartIdentity !== 'string' || !current.processStartIdentity || typeof current.pluginRoot !== 'string' || pathIdentity(current.pluginRoot) !== root) return;
+      const currentUpdated = Date.parse(current.updatedAt);
+      const currentFresh = Number.isFinite(currentUpdated) && now - currentUpdated >= -300000 && now - currentUpdated < RENEW_INTERVAL_MS;
+      if (currentFresh || current.host !== host) return;
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(temp, JSON.stringify({ ...current, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+        renameSync(temp, path);
+      } catch { try { unlinkSync(temp); } catch {} }
+    });
+  }
+  return matched;
+}
+
 export function publishCacheOccupancy(pluginRoot, configDir, pid = process.ppid, precomputedIdentity, probeTimeoutMs = 3000) {
   const root = pathIdentity(pluginRoot || '');
   const start = typeof precomputedIdentity === 'string' && precomputedIdentity.length > 0
@@ -270,13 +375,40 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
         records,
       ));
   for (const { path, record } of records) {
-    const current = currentIdentities.get(record.pid);
-    if ((windows && stale(record)) || (current && current !== record.processStartIdentity && !isForeignOwner(record))) {
+    let activeRecord = record;
+    // Checked here, after the machine is named: judging a foreign record reads the machine id, which must not spawn the naming program early.
+    if (isForeignOwner(activeRecord) && Date.now() - Date.parse(activeRecord.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+      const outcome = withRecordLock(path, () => {
+        let current;
+        try { current = JSON.parse(readFileSync(path, 'utf8')); } catch (error) {
+          if (error?.code === 'ENOENT') return { removed: true, record: null };
+          unavailable = true;
+          return { removed: false, record };
+        }
+        if (!current || typeof current !== 'object' || current.version !== 1 || !Number.isSafeInteger(current.pid) || typeof current.processStartIdentity !== 'string' || !current.processStartIdentity || typeof current.pluginRoot !== 'string' || !Number.isFinite(Date.parse(current.updatedAt))) {
+          unavailable = true;
+          return { removed: false, record };
+        }
+        if (isForeignOwner(current) && Date.now() - Date.parse(current.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+          try { unlinkSync(path); return { removed: true, record: null }; } catch { return { removed: false, record: null }; }
+        }
+        return { removed: false, record: current };
+      });
+      if (outcome === undefined) {
+        // The lock is held by a writer: keep the record conservatively rather than delete from the stale snapshot.
+      } else if (outcome.removed || !outcome.record) {
+        continue;
+      } else {
+        activeRecord = outcome.record;
+      }
+    }
+    const current = currentIdentities.get(activeRecord.pid);
+    if ((windows && stale(activeRecord)) || (current && current !== activeRecord.processStartIdentity && !isForeignOwner(activeRecord))) {
       try { unlinkSync(path); } catch {}
       continue;
     }
-    if (isUnmappableForeignRoot(record, configDir)) unavailable = true;
-    roots.add(pathIdentity(record.pluginRoot));
+    if (isUnmappableForeignRoot(activeRecord, configDir)) unavailable = true;
+    roots.add(pathIdentity(activeRecord.pluginRoot));
   }
   return { roots, unavailable, identities: currentIdentities };
 }

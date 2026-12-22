@@ -30,8 +30,43 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets('clone https://deploy:hunter2zz@example.com/repo.git')).toBe('clone https://deploy:***@example.com/repo.git');
   });
 
+  it('masks the password of a URL whose user name is empty', () => {
+    expect(maskHighConfidenceSecrets('redis://:hunter2zz@127.0.0.1:6379/0')).toBe('redis://:***@127.0.0.1:6379/0');
+  });
+
+  it('masks the password of a URL longer than 1024 characters', () => {
+    expect(maskHighConfidenceSecrets(`clone https://deploy:${'x'.repeat(1100)}@example.com/repo.git`)).toBe('clone https://deploy:***@example.com/repo.git');
+  });
+
+  it('masks a password of 10 million characters with no slash', () => {
+    expect(maskHighConfidenceSecrets(`https://ada:${'p'.repeat(10_000_000)}@example.com`)).toBe('https://ada:***@example.com');
+  }, 120_000);
+
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    expect(() => maskHighConfidenceSecrets('-----BEGIN ' + 'A '.repeat(5_000_000))).not.toThrow();
+  }, 300_000);
+
+  it('masks a password of 40 million characters with slashes', () => {
+    expect(maskHighConfidenceSecrets(`https://ada:${'p/'.repeat(20_000_000)}@example.com`)).toBe('https://ada:***@example.com');
+  }, 300_000);
+
+  it('masks a token prefix that follows an underscore', () => {
+    expect(maskHighConfidenceSecrets('env_sk-abcdefghijklmnopqrstuvwx')).toBe('env_sk-***');
+    expect(maskHighConfidenceSecrets(`x_${GITHUB_TOKEN}`)).toBe('x_ghp_***');
+    expect(maskHighConfidenceSecrets('_AKIAIOSFODNN7EXAMPLE')).toBe('_AKIA***');
+  });
+
+  it('masks the hf, npm, live key, gsk and xai shapes that follow an underscore', () => {
+    expect(maskHighConfidenceSecrets('x_hf_0123456789abcdef')).toBe('x_hf_***');
+    expect(maskHighConfidenceSecrets('x_npm_0123456789abcdef')).toBe('x_npm_***');
+    expect(maskHighConfidenceSecrets('a_sk_live_0123456789abcdef')).toBe('a_sk_live_***');
+    expect(maskHighConfidenceSecrets('a_gsk_abcdefghijklmnopqrst')).toBe('a_gsk_***');
+    expect(maskHighConfidenceSecrets('a_xai-abcdefghijklmnopqrst')).toBe('a_xai-***');
+  });
+
   it('masks Authorization and Cookie header values and bearer tokens', () => {
     expect(maskHighConfidenceSecrets('Authorization: Bearer abcdefghijklmnop')).toBe('Authorization: Bearer ***');
+    expect(maskHighConfidenceSecrets('Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOp')).toBe('Authorization: ***');
     expect(maskHighConfidenceSecrets('Cookie: session=abc123; other=1')).toBe('Cookie: ***');
     expect(maskHighConfidenceSecrets('{"Cookie":"sid=abc123"}')).toBe('{"Cookie":"***"}');
     expect(maskHighConfidenceSecrets('curl -H "x" bearer abcdefghijklmnop')).toBe('curl -H "x" bearer ***');
@@ -81,5 +116,11 @@ describe('maskHighConfidenceSecrets: ordinary text stays byte for byte', () => {
     ['a UUID', '123e4567-e89b-12d3-a456-426614174000'],
   ])('%s', (_label, text) => {
     expect(maskHighConfidenceSecrets(text)).toBe(text);
+  });
+});
+
+describe('URL password in the high-confidence profile: an empty user', () => {
+  it('masks the password of a URL with an empty user', () => {
+    expect(maskHighConfidenceSecrets('redis://:swordfish9@127.0.0.1:6379/0')).toBe('redis://:***@127.0.0.1:6379/0');
   });
 });

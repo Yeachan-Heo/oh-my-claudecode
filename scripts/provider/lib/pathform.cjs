@@ -65,14 +65,19 @@ function parentOf(base, platform = process.platform) {
 }
 
 // The containment of a path in a root, the way the platform names its paths: on Windows both
-// separators and no letter case (realpath and resolve keep the case of the input there, so a task
-// root resolved as C:\Repo holds a file asked by c:\repo\notes.md), elsewhere the slash and the
-// case. The judgement runs on whole segments, so a root that ends in separators (a drive root C:\)
-// contains through its last segment and a name that merely extends the root (C:\repository against
-// C:\repo) stays outside.
-function pathWithin(path, root, platform = process.platform) {
-  if (!isWindows(platform)) return path === root || path.startsWith(`${root}/`);
-  const segments = (p) => canonicalPath(p, platform).toLowerCase().split('/').filter((segment) => segment !== '');
+// separators and, by default, no letter case (realpath and resolve keep the case of the input
+// there, so a task root resolved as C:\Repo holds a file asked by c:\repo\notes.md), elsewhere
+// the slash and the case. Callers whose paths come from a native resolver that returns the
+// actual on-disk casing (Windows case-sensitive directories distinguish C:\tasks\repo from
+// C:\tasks\REPO) pass { caseInsensitive: false }. The judgement runs on whole segments, so a
+// root that ends in separators (a drive root C:\) contains through its last segment and a
+// name that merely extends the root (C:\repository against C:\repo) stays outside.
+function pathWithin(path, root, platform = process.platform, { caseInsensitive = isWindows(platform) } = {}) {
+  if (!isWindows(platform)) return /^\/+$/.test(root) ? path.startsWith('/') : path === root || path.startsWith(`${root}/`);
+  const segments = (p) => {
+    const parts = canonicalPath(p, platform).split('/').filter((segment) => segment !== '');
+    return caseInsensitive ? parts.map((segment) => segment.toLowerCase()) : parts;
+  };
   const p = segments(path);
   const r = segments(root);
   return r.length > 0 && r.length <= p.length && r.every((segment, i) => p[i] === segment);

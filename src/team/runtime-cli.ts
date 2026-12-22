@@ -561,7 +561,9 @@ export async function runPersistentRecoveryOwnerLoop(
       const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
       await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
         await assertTeamInstanceUnderLock(binding);
-        await reconcileServices(current.config, input.cwd);
+        // Re-read under the lock: execute() above may have committed a new config.
+        const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+        await reconcileServices(latest?.config ?? current.config, input.cwd);
       });
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
@@ -622,7 +624,7 @@ export async function runPersistentRecoveryOwnerLoop(
       process.stderr.write(`[runtime-cli/v2] recovery owner monitor maintenance failed: ${error}\n`);
     }
     if (snapshot) {
-      const outstanding = snapshot.tasks.pending + snapshot.tasks.in_progress > 0;
+      const outstanding = snapshot.tasks.pending + snapshot.tasks.blocked + snapshot.tasks.in_progress > 0;
       const evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
       try {
         const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
@@ -969,7 +971,7 @@ export function createRuntimeStartupShutdownBarrier(): RuntimeStartupShutdownBar
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const startTime = Date.now();
   const logLeaderNudgeEventFailure = createSwallowedErrorLogger(
     'team.runtime-cli main appendTeamEvent failed',
@@ -1246,7 +1248,7 @@ async function main(): Promise<void> {
       }
 
       // Terminal check via task counts
-      const v2Observed = snap.tasks.pending + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
+      const v2Observed = snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
       if (v2Observed !== expectedTaskCount) {
         mismatchStreak += 1;
         process.stderr.write(
@@ -1260,11 +1262,6 @@ async function main(): Promise<void> {
         continue;
       }
       mismatchStreak = 0;
-
-      if (snap.phase === 'completed') {
-        await exitWithoutShutdown('complete');
-        return;
-      }
 
       if (snap.phase === 'failed') {
         await exitWithoutShutdown('failed');
@@ -1299,7 +1296,7 @@ async function main(): Promise<void> {
 
       // An all-dead team can be resumed by a replacement owner. Keep the durable
       // state intact for the full recovery grace interval before terminal cleanup.
-      const hasOutstanding = (snap.tasks.pending + snap.tasks.in_progress) > 0;
+      const hasOutstanding = (snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress) > 0;
       const evidence = classifyAllDeadRecoveryEvidence(paneRefresh, snap.workers, hasOutstanding);
       const grace = await updateAllDeadRecoveryGrace(teamName, cwd, evidence, Date.now(), instanceId);
       if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null
@@ -1320,7 +1317,9 @@ async function runRecoveryGateFromEnvironment(): Promise<void> {
   if (!raw) throw new Error('OMC_RECOVERY_GATE_SPEC is required');
   const gate = JSON.parse(raw) as RecoveryActivationGate;
   const result = await runWorkerActivationGate(gate);
-  if (result.outcome !== 'ran') throw new Error(`recovery_gate_${result.outcome}`);
+  if (result.outcome !== 'ran') throw new Error(
+    result.outcome === 'binary_attestation_failed' ? result.error : `recovery_gate_${result.outcome}`
+  );
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);
 }
@@ -1339,6 +1338,7 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
   }
   const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
   const result = await runWorkerLaunchBootstrap(spec);
+  if (result.outcome === 'binary_attestation_failed') throw new Error(result.error);
   if (result.outcome !== 'ran') throw new Error(`worker_launch_${result.outcome}`);
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);
