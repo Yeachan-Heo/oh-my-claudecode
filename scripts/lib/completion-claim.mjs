@@ -96,7 +96,8 @@ function declaresBeforeQuestion(clause) {
   const parts = clause.split(',');
   for (let i = 1; i < parts.length; i++) {
     const [first = ''] = parts[i].replace(/^[\s("'“‘\[*_~]+/u, '').split(/\s+/u);
-    if (ACTION_AUXILIARIES.has(first.toLowerCase()) && SUBJECT_PRONOUN_RE.test(parts.slice(0, i).join(','))) return true;
+    const word = first.toLowerCase();
+    if ((ACTION_AUXILIARIES.has(word) || word === 'want') && SUBJECT_PRONOUN_RE.test(parts.slice(0, i).join(','))) return true;
   }
   return false;
 }
@@ -111,7 +112,7 @@ function isEnglishQuestion(clause) {
   if (opener === 'want') return true;
   // A wh-question is a question, unless a declaration comes before its final question: "When all tests passed I marked it done,
   // shall I push?" is a claim.
-  if (WH_OPENERS.has(opener)) return !declaresBeforeQuestion(clause);
+  if (WH_OPENERS.has(opener)) return ACTION_AUXILIARIES.has(second) || !declaresBeforeQuestion(clause);
   if (!ACTION_AUXILIARIES.has(opener)) return false;
   return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }

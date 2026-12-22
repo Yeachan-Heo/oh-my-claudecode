@@ -137,7 +137,7 @@ describe('finalize end gate', () => {
     expect(changed.systemMessage).toBeTruthy();
   });
 
-  it('a malformed project config releases the stop and says that the file cannot be read', () => {
+  it('a malformed project config blocks within the block limit and says that the file cannot be read', () => {
     const { repo, omcRoot } = makeProject();
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
     requireFinalize(omcRoot, 's9');
@@ -147,8 +147,11 @@ describe('finalize end gate', () => {
     expect(out.reason).not.toContain('no finalize commands are configured');
     out.count();
     expect(JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's9', 'finalize-gate.json'), 'utf8')).blocks).toBe(1);
-    out.count();
-    out.count();
+    for (let i = 0; i < 2; i++) {
+      const again = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
+      expect(again).toMatchObject({ decision: 'block' });
+      again.count();
+    }
     const released = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
     expect(released).toMatchObject({ continue: true, suppressOutput: true });
     expect(released.systemMessage).toContain('3 blocks for this commit');
@@ -179,13 +182,15 @@ describe('finalize end gate', () => {
     requireFinalize(omcRoot, 's10');
     const question = { last_assistant_message: 'Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
-    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?', 'Which tasks are completed?', 'How many tests are fixed?', 'Which one is done?', 'Who marked it done?', "What if it's already fixed?"]) {
+    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?', 'Which tasks are completed?', 'How many tests are fixed?', 'Which one is done?', 'Who marked it done?', "What if it's already fixed?", 'How should we mark it done, is there a flag?']) {
       expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: { last_assistant_message: text }, reentry: false }), text).toBeNull();
     }
     const doneWantPush = { last_assistant_message: 'Done, want me to push?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: doneWantPush, reentry: false })).toMatchObject({ decision: 'block' });
     const whenDone = { last_assistant_message: 'When all tests passed I marked it done, shall I push?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: whenDone, reentry: false })).toMatchObject({ decision: 'block' });
+    const whenWant = { last_assistant_message: 'When I finished the refactor I marked it done, want me to push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: whenWant, reentry: false })).toMatchObject({ decision: 'block' });
     const claim = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: claim, reentry: false })).toMatchObject({ decision: 'block' });
   });
