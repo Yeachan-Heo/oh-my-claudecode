@@ -28,6 +28,8 @@ const MAX_SEARCH_LIMIT = 50;
 const MAX_QUERY_TERMS = 16;
 const DEFAULT_FETCH_LIMIT = 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const BUSY_TIMEOUT_MS = 5000;
+const WAL_RETRY_MS = 10;
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}\.db$/;
 const KIND_PATTERN = /^(tool|run|doc):\S/;
@@ -155,12 +157,27 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
+// SQLite answers SQLITE_BUSY without calling the busy handler when another process switches the same new file to WAL, so the
+// switch is retried until the busy timeout has passed.
+function switchToWal(db) {
+  const deadline = performance.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      if (error?.code !== 'SQLITE_BUSY' || performance.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_RETRY_MS);
+    }
+  }
+}
+
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
-    db.pragma('busy_timeout = 5000');
-    db.pragma('journal_mode = WAL');
+    db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    switchToWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
     return db;
