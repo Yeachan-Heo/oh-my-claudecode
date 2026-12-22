@@ -28,7 +28,6 @@ import {
   getClaudeMcpConfigPath,
   getCodexConfigPath,
 } from '../../installer/mcp-registry.js';
-import { quoteForCmd } from '../tmux-utils.js';
 import { integerOption } from '../utils/integer-option.js';
 
 const execFileAsync = promisify(execFile);
@@ -206,13 +205,50 @@ function readableByOthers(paths: readonly string[]): string[] {
   });
 }
 
+/**
+ * One argument in the MSVCRT rules that node and claude read on Windows: each quote is escaped with a backslash and the
+ * backslashes before it are doubled, so JSON inside JSON arrives unchanged. Quoted when empty or when it holds a space,
+ * a tab or a quote; otherwise bare. A `%` is kept as it is: cmd.exe has no escape for it on a command line.
+ */
+export function quoteMsvcrtArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) throw new Error('A Windows command argument cannot contain NUL, CR or LF characters');
+  if (arg.length > 0 && !/[ \t"]/.test(arg)) return arg;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const char of arg) {
+    if (char === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    quoted += char === '"' ? '\\'.repeat(backslashes * 2 + 1) + '"' : '\\'.repeat(backslashes) + char;
+    backslashes = 0;
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
+}
+
+/**
+ * The command line for `cmd /d /s /c`. cmd.exe does not follow backslash rules: its quote state flips on every `"`, so a
+ * metacharacter outside those quotes (`& | < > ( ) ^`) gets a caret. Without the caret a value could end a quoted part early
+ * and run the rest of the line as a command.
+ */
+export function buildWindowsCmdLine(command: string, args: readonly string[]): string {
+  let inQuotes = false;
+  let line = '';
+  for (const char of [command, ...args.map(quoteMsvcrtArg)].join(' ')) {
+    if (char === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && '&|<>()^'.includes(char)) line += '^';
+    line += char;
+  }
+  return line;
+}
+
 async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, timeoutMs: number): Promise<void> {
   const args = ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)];
   try {
     if (process.platform === 'win32') {
       // On Windows claude is an npm .cmd shim, which execFile cannot start directly, so cmd.exe runs it as the other launchers do.
       const comspec = process.env.COMSPEC || 'cmd.exe';
-      const commandLine = ['claude', ...args].map(quoteForCmd).join(' ');
+      const commandLine = buildWindowsCmdLine('claude', args);
       await execFileAsync(comspec, ['/d', '/s', '/c', commandLine], { timeout: timeoutMs, windowsVerbatimArguments: true });
     } else {
       await execFileAsync('claude', args, { timeout: timeoutMs });
@@ -309,10 +345,16 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     }
     const sync = addUnifiedMcpRegistryEntry(name, config);
     // The registry entry is written in any case; a target the sync could not write is reported by name, and the command fails.
+    // Only the added name makes the sync fail. A manual Codex table of another name is not this add's concern, so it is information.
     const notSynced = [
       ...sync.unreadablePaths.map((path) => `${path}: not valid JSON, left unchanged`),
-      ...sync.codexSkippedNames.map((skipped) => `${sync.codexConfigPath}: manual [mcp_servers.${skipped}] table kept, no entry written`),
+      ...sync.codexSkippedNames
+        .filter((skipped) => skipped === name)
+        .map((skipped) => `${sync.codexConfigPath}: manual [mcp_servers.${skipped}] table kept, no entry written`),
     ];
+    for (const skipped of sync.codexSkippedNames) {
+      if (skipped !== name) console.log(`Info: ${sync.codexConfigPath} keeps its manual [mcp_servers.${skipped}] table; ${skipped} is not changed by this add.`);
+    }
     const verb = replaces ? 'Replaced' : 'Added';
     if (notSynced.length > 0) {
       console.log(`${verb} ${name} in the OMC MCP registry (${sync.registryPath}), but NOT synced to:`);

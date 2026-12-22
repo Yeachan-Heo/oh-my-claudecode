@@ -19,6 +19,65 @@ function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   return fetchMock;
 }
 
+/** cmd.exe on a `cmd /d /s /c` line: a caret outside quotes is dropped, and the quote state flips on every `"`. Throws on an unquoted operator. */
+function cmdPass(line: string): string {
+  let inQuotes = false;
+  let out = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (!inQuotes && char === '^') {
+      out += line[i + 1] ?? '';
+      i += 1;
+      continue;
+    }
+    if (char === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && '&|<>()'.includes(char)) throw new Error(`cmd.exe reads an unquoted ${char} in: ${line}`);
+    out += char;
+  }
+  return out;
+}
+
+/** Splits a command line by the MSVCRT argv rules node reads: 2n backslashes before a quote give n backslashes and a quote toggle, 2n+1 give n backslashes and a literal quote. */
+function msvcrtArgv(line: string): string[] {
+  const args: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    while (line[i] === ' ' || line[i] === '\t') i += 1;
+    if (i >= line.length) break;
+    let arg = '';
+    let inQuotes = false;
+    while (i < line.length) {
+      const char = line[i];
+      if (char === '\\') {
+        let backslashes = 0;
+        while (line[i] === '\\') {
+          backslashes += 1;
+          i += 1;
+        }
+        if (line[i] === '"') {
+          arg += '\\'.repeat(Math.floor(backslashes / 2));
+          if (backslashes % 2 === 1) arg += '"';
+          else inQuotes = !inQuotes;
+          i += 1;
+        } else {
+          arg += '\\'.repeat(backslashes);
+        }
+        continue;
+      }
+      if (char === '"') {
+        inQuotes = !inQuotes;
+      } else if (!inQuotes && (char === ' ' || char === '\t')) {
+        break;
+      } else {
+        arg += char;
+      }
+      i += 1;
+    }
+    args.push(arg);
+  }
+  return args;
+}
+
 describe('omc mcp search', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -208,8 +267,37 @@ describe('omc mcp add', () => {
       .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
 
     expect(code).toBe(0);
-    const quotedJson = `"${JSON.stringify(plainConfig).replace(/"/g, '""')}"`;
-    expect(claudeCalls()).toEqual([['/d', '/s', '/c', `claude mcp add-json --scope project acme-plain ${quotedJson}`]]);
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'add-json', '--scope', 'project', 'acme-plain', JSON.stringify(plainConfig)]);
+  });
+
+  it('on Windows hands claude the same arguments as elsewhere, when the JSON inside JSON holds quotes, backslashes, cmd.exe operators and %', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/tricky',
+      connections: [{ type: 'stdio', configSchema: { required: ['region', 'mode'], properties: { region: { type: 'string' }, mode: { type: 'string' } } } }],
+    }), { status: 200 })));
+    const input = ['region=eu "quoted" \\ & | < > ( ) ^ end\\', 'mode=a%20b'];
+
+    expect(await runMcpAdd('@acme/tricky', { scope: 'project', yes: true, input })).toBe(0);
+    const expected = claudeCalls()[0];
+    expect(expected).toHaveLength(6);
+    rmSync(callLog, { force: true });
+
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const code = await runMcpAdd('@acme/tricky', { scope: 'project', yes: true, input })
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(code).toBe(0);
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', ...expected]);
+    expect(expected[5]).toContain('a%20b');
   });
 
   it('stops a hung claude mcp add-json at the timeout and adds nothing', async () => {
@@ -220,6 +308,30 @@ describe('omc mcp add', () => {
 
     expect(code).toBe(1);
     expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('did not finish within 0.2 s; nothing was added.'));
+  });
+
+  it('treats an empty ~/.claude.json like a missing one, so the first add goes through', async () => {
+    writeFileSync(claudeConfigPath(), ' \n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8'))).toHaveProperty(['mcpServers', 'acme-plain']);
+    expect(printed()).toContain('synced Claude and Codex config');
+  });
+
+  it('exits 0 when a manual Codex table of another name is kept, and names it only as information', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ 'other-name': { command: 'other-cmd' } }));
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.other-name]\ncommand = "manual"\n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain('other-name is not changed by this add');
+    expect(printed()).toContain('synced Claude and Codex config');
+    expect(printed()).not.toContain('NOT synced');
   });
 
   it('stops the first add before writing the registry when the Claude config is not valid JSON', async () => {

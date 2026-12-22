@@ -1277,7 +1277,7 @@ export function syncUnifiedMcpRegistryTargets(
   const existingRegistryPath = findExistingUnifiedMcpRegistryPath();
   // A registry or Claude config that exists but is not valid JSON must stay untouched: read as {}, it would delete managed servers.
   const registryReadable = !existingRegistryPath || isReadableJsonFile(existingRegistryPath);
-  const claudeConfigReadable = !existsSync(claudeConfigPath) || isReadableJsonFile(claudeConfigPath);
+  const claudeConfigReadable = !existsSync(claudeConfigPath) || isReadableClaudeConfig(claudeConfigPath);
   const claudeWritable = registryReadable && claudeConfigReadable;
   const unreadablePaths = [
     ...(!registryReadable && existingRegistryPath ? [existingRegistryPath] : []),
@@ -1376,7 +1376,7 @@ export function addUnifiedMcpRegistryEntry(
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
   // The first add bootstraps the registry from the Claude config. Read as {}, a corrupt Claude config would bootstrap an
   // empty registry whose servers never come back, so it stops the add before anything is written.
-  if (!existingPath && existsSync(claudeConfigPath) && !isReadableJsonFile(claudeConfigPath)) {
+  if (!existingPath && existsSync(claudeConfigPath) && !isReadableClaudeConfig(claudeConfigPath)) {
     throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
   }
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
@@ -1443,6 +1443,16 @@ function isReadableJsonFile(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** An empty or whitespace-only Claude config holds no servers, so it is read like a missing file. */
+function isReadableClaudeConfig(path: string): boolean {
+  try {
+    if (readFileSync(path, 'utf-8').trim() === '') return true;
+  } catch {
+    return false;
+  }
+  return isReadableJsonFile(path);
 }
 
 // The same first-existing lookup that loadOrBootstrapRegistry uses, so sync and inspect read the same file.
