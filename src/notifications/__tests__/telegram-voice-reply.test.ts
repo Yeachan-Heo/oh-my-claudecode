@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { TelegramNotificationConfig } from "../types.js";
+import type { DispatchResult, NotificationPlatform, TelegramNotificationConfig } from "../types.js";
 
 // One fake Telegram endpoint: every request is recorded with its path and body. sendMessage and sendVoice succeed.
 const telegram = vi.hoisted(() => ({
@@ -61,7 +61,13 @@ vi.mock("../tmux.js", async (importOriginal) => ({
   getCurrentTmuxSession: () => "main",
 }));
 
-import { sendTelegramVoice } from "../dispatcher.js";
+import { dispatchNotifications, sendTelegramVoice } from "../dispatcher.js";
+
+// The real dispatch runs unless a test queues its result, so a dispatch timeout can be produced without waiting for it.
+vi.mock("../dispatcher.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dispatcher.js")>();
+  return { ...actual, dispatchNotifications: vi.fn(actual.dispatchNotifications) };
+});
 
 // Loaded in beforeAll: the reply listener reads its state directory when it is first imported, so OMC_HOME must be set first.
 let notify: typeof import("../index.js").notify;
@@ -188,6 +194,43 @@ describe("sendTelegramVoice", () => {
     expect(result.success).toBe(false);
     expect(result.error).toBe("Cannot read file (ENOENT)");
     expect(telegram.requests).toHaveLength(0);
+  });
+});
+
+describe("session-idle voice note after a dispatch timeout", () => {
+  const timedOut: DispatchResult = {
+    event: "session-idle",
+    anySuccess: false,
+    results: [{ platform: "unknown" as NotificationPlatform, success: false, error: "Dispatch timeout" }],
+  };
+
+  it("logs why no voice note was sent, because the timed-out result carries no Telegram message id to reply to", async () => {
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(0);
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain(
+      "Dispatch timeout: no Telegram text result, so no voice note was sent",
+    );
+    expect(readFileSync(join(home, "state", "reply-listener.log"), "utf-8")).toContain(
+      "voice reply not sent: Dispatch timeout: no Telegram text result",
+    );
+  });
+
+  it("logs nothing about the voice note when Telegram is off for session-idle", async () => {
+    mockGetNotificationConfig.mockReturnValueOnce({
+      enabled: true,
+      telegram: telegramConfig,
+      events: { "session-idle": { enabled: true, telegram: { enabled: false } } },
+    });
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("Dispatch timeout");
   });
 });
 

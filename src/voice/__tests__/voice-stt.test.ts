@@ -128,6 +128,31 @@ describe("transcribe", () => {
     expect(seen.body).toContain('name="file"');
   });
 
+  it("refuses a redirect, so the recording never reaches the redirect target", async () => {
+    let targetHits = 0;
+    const target = createServer((_req, res) => {
+      targetHits++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ text: "leaked" }));
+    });
+    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const targetPort = (target.address() as AddressInfo).port;
+      server = createServer((_req, res) => {
+        res.writeHead(307, { location: `http://127.0.0.1:${targetPort}/v1/audio/transcriptions` });
+        res.end();
+      });
+      await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+      const port = (server.address() as AddressInfo).port;
+      const env = { ...process.env, OMC_VOICE_STT_URL: `http://127.0.0.1:${port}/v1/audio/transcriptions` };
+
+      await expect(transcribe(audio, { env })).rejects.toThrow(/unreachable/);
+      expect(targetHits).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => target.close(() => resolve()));
+    }
+  });
+
   it("fails on an HTTP error without echoing the key", async () => {
     server = createServer((_req, res) => {
       res.writeHead(401);
