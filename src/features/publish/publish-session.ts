@@ -1,5 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { cloudflarePagesSettings, createCloudflarePagesProvider, publishSwitchOn } from '../../tools/artifact/cloudflare-pages.js';
 import { collectArtifactFiles, publishArtifact } from '../../tools/artifact/core.js';
@@ -30,7 +29,7 @@ export interface PublishSessionResult {
 async function destinationOf(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<string> {
   try {
     const target = await createCloudflarePagesProvider({ env, fetchFn }).target();
-    if (target === 'cloudflare-pages:local') return 'nothing is sent (no Cloudflare credentials; a local record is kept)';
+    if (target === 'cloudflare-pages:local') return 'nothing is sent (no Cloudflare credentials; a local record is kept, and a session that is already published is refused)';
     return `expected https://${cloudflarePagesSettings(env).projectName ?? ''}.pages.dev (the URL is printed after publishing)`;
   } catch (error) {
     return `unknown (${error instanceof Error ? error.message : String(error)})`;
@@ -81,7 +80,10 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   const masked = redactSession(session);
   const destination = await destinationOf(input.env, input.fetchFn);
 
-  const dir = mkdtempSync(join(tmpdir(), 'omc-publish-'));
+  // The page is staged under the project's state folder: a strict tool-path rule (OMC_SECURITY=strict) refuses folders outside it.
+  const stateDir = join(input.projectRoot, '.omc');
+  mkdirSync(stateDir, { recursive: true });
+  const dir = mkdtempSync(join(stateDir, 'publish-'));
   try {
     for (const [name, content] of Object.entries(renderSessionPage(masked.session))) {
       writeFileSync(join(dir, name), content);

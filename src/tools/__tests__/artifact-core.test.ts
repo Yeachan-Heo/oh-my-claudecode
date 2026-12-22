@@ -292,6 +292,7 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     expect(local.status).toBe('local');
     expect(local.url).toBe('');
 
+    calls.length = 0;
     status = 'published';
     target = 'fake:two';
     const moved = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
@@ -303,10 +304,14 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
   it('refuses a local record over a published receipt and keeps the published receipt', async () => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok' });
     await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    // A provider without credentials has another target, so the pinned check refuses the local record before any publish.
+    const pinned = target;
     status = 'local';
+    target = 'fake:local';
     const local = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    target = pinned;
     expect(local.isError).toBe(true);
-    expect(local.text).toContain('published');
+    expect(local.text).toContain('pinned to');
     const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as ArtifactReceipt;
     expect(receipt.status).toBe('published');
     expect(receipt.url).toBe('https://fake.test/demo/index.html');

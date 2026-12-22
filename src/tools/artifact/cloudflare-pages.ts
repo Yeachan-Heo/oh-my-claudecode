@@ -105,6 +105,28 @@ function resultOf(payload: Payload): Payload {
   return payload.result && typeof payload.result === 'object' ? (payload.result as Payload) : {};
 }
 
+/** The strings of a list kept in a receipt's state; anything else is not a deployment. */
+function stringsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+/** Deletes one deployment, with its branch alias forced. A deployment that is already gone counts as deleted. */
+async function deleteDeployment(fetchFn: typeof fetch, c: Credentials, name: string, id: string): Promise<void> {
+  try {
+    // force: Cloudflare refuses a non-production deployment that has an active alias unless it is forced. The id is the
+    // one a receipt names, so only the page of one session is removed.
+    await call(
+      fetchFn,
+      'DELETE',
+      `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(name)}/deployments/${encodeURIComponent(id)}?force=true`,
+      c.apiToken,
+    );
+  } catch (error) {
+    if (error instanceof CloudflareApiError && error.status === 404) return;
+    throw error;
+  }
+}
+
 /** Files grouped into upload requests that stay under the batch limits. */
 function batches(files: readonly ArtifactFile[]): ArtifactFile[][] {
   const out: ArtifactFile[][] = [];
@@ -219,29 +241,37 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       if (typeof url !== 'string' || typeof deploymentId !== 'string') {
         throw new Error('Cloudflare Pages returned no deployment URL or ID.');
       }
+      // A new publish replaces the page of the session: the previous deployment goes once the new one is up. A deployment
+      // that Cloudflare refuses to delete stays in the state, and the next remove deletes it.
+      const previous = (request.previous?.state ?? {}) as Record<string, unknown>;
+      const sameProject = previous.project === p.name;
+      const superseded = sameProject
+        ? [...(typeof previous.deploymentId === 'string' ? [previous.deploymentId] : []), ...stringsOf(previous.retired)]
+        : [];
+      const retired: string[] = [];
+      for (const id of superseded) {
+        try {
+          await deleteDeployment(fetchFn, p, p.name, id);
+        } catch {
+          retired.push(id);
+        }
+      }
       return {
         status: 'published',
         url,
         objects: request.files.map((file) => file.path),
-        state: { project: p.name, deploymentId },
+        state: { project: p.name, deploymentId, retired },
       };
     },
     async remove(receipt: ArtifactReceipt): Promise<void> {
-      const state = (receipt.state ?? {}) as { project?: unknown; deploymentId?: unknown };
+      const state = (receipt.state ?? {}) as { project?: unknown; deploymentId?: unknown; retired?: unknown };
       const name = state.project;
       const deploymentId = state.deploymentId;
       if (typeof name !== 'string' || typeof deploymentId !== 'string') {
         throw new Error(`The receipt of ${receipt.id} does not name a Cloudflare Pages deployment.`);
       }
       const c = credentials();
-      await call(
-        fetchFn,
-        'DELETE',
-        // force: Cloudflare refuses a non-production deployment that has an active alias unless it is forced. The id is the
-        // one this receipt names, so only the page of this session is removed.
-        `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(name)}/deployments/${encodeURIComponent(deploymentId)}?force=true`,
-        c.apiToken,
-      );
+      for (const id of [deploymentId, ...stringsOf(state.retired)]) await deleteDeployment(fetchFn, c, name, id);
     },
   };
 }

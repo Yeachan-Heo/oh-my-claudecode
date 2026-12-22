@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { cloudflarePagesAssetId, createCloudflarePagesProvider } from '../../../tools/artifact/cloudflare-pages.js';
-import { deleteArtifact } from '../../../tools/artifact/core.js';
+import { deleteArtifact, type ArtifactReceipt } from '../../../tools/artifact/core.js';
 import { artifactProviders } from '../../../tools/artifact/providers.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
@@ -161,7 +162,7 @@ function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof 
     if (method === 'POST' && path === '/accounts/acc/pages/projects/omc-demo/deployments') {
       return json(200, { success: true, result: { id: 'dep-1', url: 'https://omc-demo.pages.dev' } });
     }
-    if (method === 'DELETE' && path === '/accounts/acc/pages/projects/omc-demo/deployments/dep-1') {
+    if (method === 'DELETE' && path.startsWith('/accounts/acc/pages/projects/omc-demo/deployments/')) {
       const status = options.deleteStatus ?? 200;
       return status >= 400 ? failed(status) : json(200, { success: true, result: {} });
     }
@@ -489,6 +490,88 @@ describe('T3d a published session is removed through the production provider map
     await expect(deleteArtifact('session-abc', { root, providers })).rejects.toThrow('is not configured');
     expect(existsSync(receiptFile())).toBe(true);
   });
+});
+
+describe('T3e a new publish replaces the previous page of the session', () => {
+  const index = [{ path: 'index.html', bytes: Buffer.from('hi') }];
+  const previous = (state: Record<string, unknown>): ArtifactReceipt => ({
+    id: 'session-abc',
+    status: 'published',
+    provider: 'cloudflare-pages',
+    target: 'cloudflare-pages:acc/omc-demo',
+    url: 'https://omc-demo.pages.dev',
+    objects: ['index.html'],
+    state,
+    updated: '2026-12-20T10:00:00.000Z',
+  });
+
+  it('deletes the deployment the previous receipt names, after the new deployment is created', async () => {
+    const { fetchFn, calls } = cloudflareFake();
+    const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish({
+      ...publishRequest(index),
+      previous: previous({ project: 'omc-demo', deploymentId: 'dep-0' }),
+    });
+    const order = calls.map((call) => `${call.method} ${call.path}`);
+    const created = order.indexOf('POST /accounts/acc/pages/projects/omc-demo/deployments');
+    expect(order.indexOf('DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-0')).toBeGreaterThan(created);
+    expect(result.state).toEqual({ project: 'omc-demo', deploymentId: 'dep-1', retired: [] });
+  });
+
+  it('keeps a previous deployment that Cloudflare refuses to delete, and the next remove deletes it', async () => {
+    const refused = cloudflareFake({ deleteStatus: 400, failure: 'refused' });
+    const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: refused.fetchFn }).publish({
+      ...publishRequest(index),
+      previous: previous({ project: 'omc-demo', deploymentId: 'dep-0', retired: ['dep-00'] }),
+    });
+    expect(result.state).toEqual({ project: 'omc-demo', deploymentId: 'dep-1', retired: ['dep-0', 'dep-00'] });
+
+    const later = cloudflareFake();
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: later.fetchFn }).remove(
+      previous({ project: 'omc-demo', deploymentId: 'dep-1', retired: ['dep-0', 'dep-00'] }),
+    );
+    expect(later.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1',
+      'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-0',
+      'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-00',
+    ]);
+  });
+});
+
+describe('T7 omc publish through the program', () => {
+  const repoRoot = join(__dirname, '..', '..', '..', '..');
+  const CLOUD_VARS = ['CLAUDE_CONFIG_DIR', 'CLOUDFLARE_ACCOUNT_ID', 'CF_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN', 'CLOUDFLARE_PAGES_PROJECT_NAME', 'OMC_PUBLISH_CREATE_PROJECT', 'OMC_SECURITY'];
+
+  /** Runs `omc publish` as the CLI does, with no Cloudflare credentials, so nothing leaves the machine. */
+  const runPublish = (args: string[]) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root, OMC_PUBLISH: '1' };
+    for (const name of CLOUD_VARS) delete env[name];
+    return spawnSync(
+      process.execPath,
+      ['--import', join(repoRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs'), join(repoRoot, 'src', 'cli', 'index.ts'), 'publish', ...args],
+      { cwd: root, env, encoding: 'utf-8', timeout: 120_000 },
+    );
+  };
+
+  beforeEach(() => {
+    const claudeDir = join(root, '.claude', 'projects', encodeProjectPath(root));
+    mkdirSync(claudeDir, { recursive: true });
+    writeJsonl(join(claudeDir, 'abc.jsonl'), [{ type: 'user', sessionId: 'abc', message: { role: 'user', content: 'hello there' } }]);
+  });
+
+  it('exits 2 and writes nothing without --yes, and records the session locally with --yes', () => {
+    const consent = runPublish(['abc']);
+    expect(consent.status).toBe(2);
+    expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
+
+    const confirmed = runPublish(['abc', '--yes']);
+    expect(confirmed.status).toBe(0);
+    expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(true);
+  }, 180_000);
+
+  it('refuses an invalid session id even with --yes, and writes nothing', () => {
+    expect(runPublish(['../abc', '--yes']).status).toBe(1);
+    expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
+  }, 180_000);
 });
 
 describe('T6 records that are not what the user typed', () => {
