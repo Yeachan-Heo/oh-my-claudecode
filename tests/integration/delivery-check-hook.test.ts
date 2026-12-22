@@ -129,6 +129,21 @@ describe('deliveryTargets', () => {
   it('marks a push after a cd in a pipeline as uncertain', () => {
     expect(deliveryTargets('echo x | cd /work/repo && git push', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true }]);
   });
+
+  it.each([
+    ['a multi-line subshell with a cd', '(\n  cd ../inne\n  make\n)\ngit push'],
+    ['a subshell with semicolons', '(true; cd ../inne; true); git push'],
+    ['a subshell after a comment with an apostrophe', "# it's a rebuild\n(cd ../inne && make)\ngit push"],
+    ['a subshell with a cd the reading cannot resolve', '(cd "$dir" && make)\ngit push'],
+  ])('keeps the directory of the shell after %s, which the subshell leaves', (_name, command) => {
+    expect(deliveryTargets(command, '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: false }]);
+  });
+
+  it('follows a cd inside the subshell that holds the push', () => {
+    expect(deliveryTargets('(cd /work/repo && git push origin main)', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
 });
 
 describe('delivery check hook', () => {
@@ -285,6 +300,56 @@ describe('delivery check hook', () => {
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('separate call');
     expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a revert', 'git revert HEAD --no-edit && git push origin main'],
+    ['an am', 'git am p.patch && git push origin main'],
+    ['a gh pr checkout', 'gh pr checkout 12 && git push origin main'],
+    ['a commit under a directory option of a command substitution', 'git -C "$(git rev-parse --show-toplevel)" commit -m x && git push origin main'],
+    ['a reset to a revision', 'git reset --hard HEAD~1 && git push origin main'],
+  ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a commit whose message names push', 'git commit -m "$(cat <<\'EOF\'\nExplain how git push is guarded\nEOF\n)"'],
+    ['a commit before a gh pr create whose title names a merge', 'git commit -m x && gh pr create --title "fix merge conflict"'],
+    ['a commit before an echo that names a push', 'git commit -m x && echo "then git push"'],
+  ])('does not run the check for %s, which publishes nothing', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a checkout of a path', 'git checkout -- README.md && git push origin main'],
+    ['a reset of a path', 'git reset HEAD README.md && git push origin main'],
+    ['a log search for merge', 'git log --grep merge && git push origin main'],
+    ['a config write', 'git config pull.rebase true && git push origin main'],
+  ])('checks a push after %s, which does not move HEAD', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it('checks a push after a subshell in the repository the call runs in', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('(\n  cd /nonexistent-omc-dir\n  true\n)\ngit push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
   });
 
   it('checks a push that no HEAD move precedes in the same call', () => {
