@@ -86,13 +86,19 @@ export function m2RepoDir(roundDir: string, arm: JavaArm): string {
 }
 
 /**
+ * A build `<extensions>` list that holds `<extension>`. A comment in the list ends at its own first `-->`: a lazy
+ * `<!--[\s\S]*?-->` may run on past that `-->` and backtrack exponentially when no `<extension` follows.
+ */
+const BUILD_EXTENSIONS = /<extensions>(?:\s|<!--(?:(?!-->)[\s\S])*-->)*<extension[\s/>][\s\S]*?<\/extensions>/g;
+
+/**
  * Removes `<repositories>` and `<pluginRepositories>`, and the build `<extensions>` (the ones that list `<extension>`,
  * so a plugin's `<extensions>true</extensions>` stays). A regex strip, not an XML parser.
  */
 export function stripPomRepositories(xml: string): string {
   return xml
     .replace(/<(pluginRepositories|repositories)>[\s\S]*?<\/\1>/g, '')
-    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(/<extensions>(?:\s|<!--[\s\S]*?-->)*<extension[\s/>][\s\S]*?<\/extensions>/g, ''));
+    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(BUILD_EXTENSIONS, ''));
 }
 
 /** Settings the seed and the battery get: one mirror for every repository, and no credentials. */

@@ -521,6 +521,24 @@ describe('verify-pr java profile', () => {
     expect(stripped).toContain('<extensions>true</extensions>');
   });
 
+  it('strips build extensions behind dozens of comments, one of them closed right before the extension', () => {
+    const comments = Array.from({ length: 40 }, (_, index) => `<!-- note ${index} -->`).join('');
+    const pom = `<project><build><extensions>${comments}<!-- wagon --><extension><artifactId>wagon</artifactId></extension></extensions>`
+      + '<plugins><plugin><extensions>true</extensions></plugin></plugins></build></project>';
+    const stripped = stripPomRepositories(pom);
+    expect(stripped).not.toContain('note 0');
+    expect(stripped).not.toContain('wagon');
+    expect(stripped).toContain('<extensions>true</extensions>');
+  });
+
+  it('leaves a build extensions list of dozens of comments without an extension, and does not backtrack', () => {
+    const pom = `<project><build><extensions>${'<!---->'.repeat(30)}true</extensions><plugins/></build></project>`;
+    const started = performance.now();
+    const stripped = stripPomRepositories(pom);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(stripped).toBe(pom);
+  });
+
   it('reads rootless from the podman field when docker answers no SecurityOptions (a podman-docker shim)', () => {
     const previous = process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS;
     process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS = '1';
