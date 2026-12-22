@@ -1,13 +1,16 @@
 /**
- * Container round for verify-pr. The PR code runs only inside a container that holds the PR clone read-write and
- * nothing else. Secrets never enter the container: the host builds the environment from an allowlist and scrubs
- * the docker client's own environment too. The container gets a random nonce file; the host keeps only its hash
+ * Execution for verify-pr rounds. A container round runs the PR code only inside a container that holds the PR clone
+ * read-write and nothing else. Secrets never enter the container: the host builds the environment from an allowlist and
+ * scrubs the docker client's own environment too. The container gets a random nonce file; the host keeps only its hash
  * (boundary-gate.json) and checks it before each exec, so a replaced nonce stops the round.
  *
- * This is process enforcement, not a system boundary: the PR code shares the container with its own nonce.
+ * A vm or host round runs its commands on this machine, in the PR clone, once the maintainer has approved it in prepare.
+ * It has no container, so `start` refuses it and `stop` has nothing to remove. Its exec logs have the same numbering.
+ *
+ * The container is process enforcement, not a system boundary: the PR code shares the container with its own nonce.
  */
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
@@ -18,14 +21,16 @@ import type { PrepareContext } from './prepare.js';
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
+/** The only host variables forwarded into the container; `CI=1` is set literally. PATH is not forwarded: the image's own PATH finds sleep, sh and node. */
+const FORWARDED_ENV = ['LANG'];
+/** Host-side limit on the detached `run` call; it stops a hung docker client, the container itself keeps running. */
 const START_TIMEOUT_MS = 120_000;
-/** The only host variables forwarded into the container; `CI=1` is set literally. */
-const FORWARDED_ENV = ['PATH', 'LANG'];
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
 const HOST_FILES = new Set(['boundary.json', 'boundary-gate.json', 'comments-before.json', 'context.json']);
 /** Machine-validated counts: the checker parses them and their keys (such as `pass`) read as credentials to the masker. */
 const STRUCTURED_FILES = new Set(['assertions.json', 'mutations.json']);
 const SECRET_ENV = /^(ANTHROPIC_|GH_TOKEN$|GITHUB_TOKEN$)|_API_KEY$|_TOKEN$|_SECRET$/;
+const OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 
 export interface ContainerGate {
   mode: 'container';
@@ -40,6 +45,14 @@ export interface ExecResult {
   logFile: string;
 }
 
+interface Outcome {
+  exitCode: number;
+  timedOut: boolean;
+  runtimeError?: string;
+  stdout: string;
+  stderr: string;
+}
+
 /** The docker client sees the host environment minus every secret-shaped variable. */
 export function scrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -49,13 +62,13 @@ export function scrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   return env;
 }
 
-function runtimeCall(runtime: ContainerRuntime, args: readonly string[], input?: string, timeoutMs?: number) {
+function runtimeCall(runtime: ContainerRuntime, args: readonly string[], input?: string, timeoutMs?: number): SpawnSyncReturns<string> {
   return spawnSync(runtime, [...args], {
     encoding: 'utf8',
     env: scrubbedEnv(),
     input,
     timeout: timeoutMs,
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: OUTPUT_MAX_BYTES,
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
 }
@@ -66,17 +79,32 @@ function readGate(roundDir: string): ContainerGate {
   return JSON.parse(readFileSync(path, 'utf8')) as ContainerGate;
 }
 
-/** Builds and starts the sleeping container, writes the nonce into it, and writes the gate and boundary files. */
+/**
+ * A round is a container round once `start` has written its gate. A round without a gate is a host or vm round when its
+ * boundary.json names one of those modes, since prepare writes that file. Anything else is treated as a container round,
+ * so exec refuses it with the request to run `start`.
+ */
+function isContainerRound(roundDir: string): boolean {
+  if (existsSync(join(roundDir, 'boundary-gate.json'))) return true;
+  const path = join(roundDir, 'boundary.json');
+  if (!existsSync(path)) return true;
+  const boundary = JSON.parse(readFileSync(path, 'utf8')) as { mode?: unknown };
+  return boundary.mode !== 'host' && boundary.mode !== 'vm';
+}
+
+/** Builds and starts the detached container, writes the nonce into it, and writes the gate and boundary files. */
 export function startContainer(options: {
   context: PrepareContext;
   runtime: ContainerRuntime;
   uid: number;
   gid: number;
   image?: string;
-  /** Host-side limit on the `run` call: it stops a hung docker client, the container itself is detached. */
-  startTimeoutMs?: number;
 }): ContainerGate {
   const { context, runtime } = options;
+  // A host or vm round keeps its approved mode: start must not write a container gate over it.
+  if (context.executionApproval.mode !== 'container') {
+    throw new Error(`start is for container rounds only; this round runs in ${context.executionApproval.mode} mode`);
+  }
   const image = options.image ?? CONTAINER_IMAGE;
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
   const [subcommand, ...rest] = buildContainerRunArgv({
@@ -91,10 +119,10 @@ export function startContainer(options: {
     gid: options.gid,
     providerArgv: ['sleep', 'infinity'],
   });
-  // Detached: a foreground `run` would hold this call until the sleeping container ends, which it never does.
-  const run = runtimeCall(runtime, [subcommand, '-d', ...rest], undefined, options.startTimeoutMs ?? START_TIMEOUT_MS);
+  // Detached: a foreground `run` holds this call until the container ends, and the sleeping container never ends.
+  const run = runtimeCall(runtime, [subcommand, '-d', ...rest], undefined, START_TIMEOUT_MS);
   if (run.status !== 0) {
-    // A run that hit its limit may still have created the container; remove it by name.
+    // A run that hit its limit may have created the container already: remove it by name.
     runtimeCall(runtime, ['rm', '-f', name]);
     throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
   }
@@ -119,46 +147,84 @@ export function startContainer(options: {
   }
 }
 
-/** Runs one command in the started container, in the PR clone, after checking the nonce. Output is wrapped in a log. */
-export function execInContainer(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+function outcomeOf(result: SpawnSyncReturns<string>): Outcome {
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' || result.status === 124;
+  const runtimeFailed = result.error !== undefined && !timedOut;
+  return {
+    exitCode: timedOut ? 124 : runtimeFailed ? 125 : (result.status ?? 1),
+    timedOut,
+    runtimeError: runtimeFailed ? (result.error?.message ?? 'unknown') : undefined,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  };
+}
+
+/** Writes the next logs/exec-<n>.log of the round: the optional header lines first, then the command, its output and exit code. */
+function writeExecLog(roundDir: string, header: readonly string[], argv: readonly string[], timeoutSec: number, outcome: Outcome): ExecResult {
+  const logsDir = join(roundDir, 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const logFile = `exec-${readdirSync(logsDir).filter((file) => file.startsWith('exec-')).length + 1}.log`;
+  const body = [
+    ...header,
+    `$ ${argv.join(' ')}`,
+    ...(outcome.timedOut ? [`timed out after ${timeoutSec}s`] : []),
+    ...(outcome.runtimeError !== undefined ? [`runtime error: ${outcome.runtimeError}`] : []),
+    outcome.stdout,
+    outcome.stderr,
+    `exit ${outcome.exitCode}`,
+    '',
+  ].join('\n');
+  writeFileSync(join(logsDir, logFile), body);
+  return { exitCode: outcome.exitCode, logFile };
+}
+
+/** Runs one command for a container round, in its started container, after checking the nonce. */
+function execInGate(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
   const gate = readGate(options.roundDir);
   const nonceRead = runtimeCall(gate.runtime, ['exec', gate.name, 'sh', '-c', `cat "$HOME/${NONCE_FILE}"`]);
   if (nonceRead.status !== 0) throw new Error(`container nonce read failed: ${(nonceRead.stderr ?? nonceRead.error?.message ?? '').trim()}`);
   const nonce = nonceRead.stdout.trim();
   if (sha256Hex(nonce) !== gate.nonceSha256) throw new Error('container nonce does not match boundary-gate.json');
 
-  const workspace = join(options.roundDir, 'clone');
   // `timeout` runs inside the container, so the command itself is stopped; 124 is its timeout exit code. The host-side
   // limit is only a backstop for a docker client that hangs.
   const result = runtimeCall(
     gate.runtime,
-    ['exec', '-w', workspace, gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
+    ['exec', '-w', join(options.roundDir, 'clone'), gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
     undefined,
     (options.timeoutSec + 10) * 1000,
   );
-  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' || result.status === 124;
-  const runtimeFailed = result.error !== undefined && !timedOut;
-  const exitCode = timedOut ? 124 : runtimeFailed ? 125 : (result.status ?? 1);
-
-  const logsDir = join(options.roundDir, 'logs');
-  mkdirSync(logsDir, { recursive: true });
-  const logFile = `exec-${readdirSync(logsDir).filter((file) => file.startsWith('exec-')).length + 1}.log`;
-  const body = [
-    `container-nonce: ${nonce}`,
-    `$ ${options.argv.join(' ')}`,
-    ...(timedOut ? [`timed out after ${options.timeoutSec}s`] : []),
-    ...(runtimeFailed ? [`runtime error: ${result.error?.message ?? 'unknown'}`] : []),
-    result.stdout ?? '',
-    result.stderr ?? '',
-    `exit ${exitCode}`,
-    '',
-  ].join('\n');
-  writeFileSync(join(logsDir, logFile), body);
-  return { exitCode, logFile };
+  return writeExecLog(options.roundDir, [`container-nonce: ${nonce}`], options.argv, options.timeoutSec, outcomeOf(result));
 }
 
-/** Removes the container by name; a container that is already gone is not an error. */
+/** Runs one command for a host or vm round on this machine, in the PR clone, with the secret variables removed. */
+function execOnHost(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+  const [command, ...args] = options.argv;
+  if (command === undefined) throw new Error('exec needs a command');
+  const result = spawnSync(command, args, {
+    cwd: join(options.roundDir, 'clone'),
+    encoding: 'utf8',
+    env: scrubbedEnv(),
+    timeout: options.timeoutSec * 1000,
+    killSignal: 'SIGKILL',
+    maxBuffer: OUTPUT_MAX_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return writeExecLog(options.roundDir, [], options.argv, options.timeoutSec, outcomeOf(result));
+}
+
+/**
+ * Runs one command for the round, with its numbered exec log: in the started container for a container round, on this
+ * machine in the PR clone for a host or vm round.
+ */
+export function execInContainer(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+  if (options.argv.length === 0) throw new Error('exec needs a command');
+  return isContainerRound(options.roundDir) ? execInGate(options) : execOnHost(options);
+}
+
+/** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
 export function removeContainer(roundDir: string): void {
+  if (!isContainerRound(roundDir)) return;
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }
@@ -199,7 +265,10 @@ function structuredStrings(raw: string): string {
   return values.join('\n');
 }
 
-/** Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped. */
+/**
+ * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped.
+ * Git object ids are kept (keepGitHashes): the report's `Verified head` and mutations.json carry them, and they are not secrets.
+ */
 export function scanArtifacts(roundDir: string): string[] {
   const nonceHash = gateNonceHash(roundDir);
   const flagged: string[] = [];
@@ -211,7 +280,6 @@ export function scanArtifacts(roundDir: string): string[] {
     const text = STRUCTURED_FILES.has(name)
       ? structuredStrings(raw)
       : raw.split('\n').filter((line) => !isGateNonceLine(line, nonceHash)).join('\n');
-    // Git object ids are kept: a 40 or 64 hex id is not a secret, and the report's verified head and mutations.json carry them.
     if (maskSecrets(text, { keepGitHashes: true }) !== text) flagged.push(name);
   }
   return flagged.sort();

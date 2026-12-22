@@ -9,7 +9,7 @@ import { execInContainer, removeContainer, scanArtifacts, startContainer } from 
 import { prepareRound } from '../prepare.js';
 import { publishRound } from '../publish.js';
 import { readLedger } from '../../verification-ledger/ledger.js';
-import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from './fakes.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
 
 let root: string;
 let binDir: string;
@@ -78,7 +78,7 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(base.exitCode).toBe(0);
 
     writeFileSync(join(roundDir, 'verdict.txt'), 'merge-ready\n');
-    writeFileSync(join(roundDir, 'report.md'), 'PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed.\n');
+    writeFileSync(join(roundDir, 'report.md'), `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${origin.headSha}\`\n`);
     writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1 }));
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
 
@@ -99,7 +99,9 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     const entries = await readLedger(ledgerPath);
     expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
 
+    const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8')) as { name: string };
     removeContainer(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
     expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
   });
 

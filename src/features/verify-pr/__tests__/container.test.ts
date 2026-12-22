@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { execInContainer, scanArtifacts, startContainer } from '../container.js';
+import { execInContainer, removeContainer, scanArtifacts, startContainer } from '../container.js';
 import type { PrepareContext } from '../prepare.js';
 import { installFakeTools, prependPath, readDockerCalls } from './fakes.js';
 
@@ -79,16 +79,25 @@ describe('verify-pr container', () => {
   });
 
   it('starts the container detached, so the start call returns while the container keeps running', () => {
-    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000, startTimeoutMs: 2000 });
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     expect(runArgs().slice(0, 2)).toEqual(['run', '-d']);
   });
 
-  it('forwards only the allowlisted environment into the container', () => {
+  it('mounts only the PR clone, read-write, and nothing else', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const args = runArgs();
-    expect(args).toContain('CI=1');
-    expect(args).toContain('HOME=/tmp/home');
-    expect(args.filter((arg) => arg === '-e')).toHaveLength(4);
+    const clone = join(roundDir, 'clone');
+    const mounts = args.flatMap((arg, index) => (args[index - 1] === '-v' ? [arg] : []));
+    expect(mounts).toEqual([`${clone}:${clone}:rw`]);
+    expect(args[args.indexOf('-w') + 1]).toBe(clone);
+  });
+
+  it('forwards only the allowlisted environment into the container, and not the host PATH', () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    const args = runArgs();
+    const forwarded = args.flatMap((arg, index) => (args[index - 1] === '-e' ? [arg] : []));
+    expect(forwarded).toEqual(['HOME=/tmp/home', 'LANG', 'CI=1']);
+    expect(args.some((arg) => arg === 'PATH' || arg.startsWith('PATH='))).toBe(false);
   });
 
   it('keeps secrets out of the docker client process environment', () => {
@@ -188,5 +197,72 @@ describe('verify-pr container', () => {
     expect(() => startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 })).toThrow(/nonce write failed/);
     expect(readDockerCalls(binDir).some((call) => call.args[0] === 'rm')).toBe(true);
     expect(existsSync(join(roundDir, 'boundary-gate.json'))).toBe(false);
+  });
+
+  it('runs the command through docker exec in the PR clone, bounded by timeout inside the container', () => {
+    const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const last = readDockerCalls(binDir).at(-1);
+    expect(last?.args).toEqual(['exec', '-w', join(roundDir, 'clone'), gate.name, 'timeout', '-k', '5', '30', 'node', '-e', 'process.exit(0)']);
+  });
+
+  it('removes the container by its gate name on stop', () => {
+    const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    removeContainer(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
+  });
+});
+
+describe('verify-pr host and vm rounds', () => {
+  function hostRound(mode: 'host' | 'vm'): PrepareContext {
+    const base = context();
+    const approval = { ...base.executionApproval, mode, source: 'local-trusted-head', basis: 'maintainer-local-run', by: 'alice', permission: 'write', reason: 'trusted head' };
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
+    return { ...base, executionApproval: approval as PrepareContext['executionApproval'] };
+  }
+
+  it('refuses start for a host round, so the round keeps its approved mode', () => {
+    const hostCtx = hostRound('host');
+    expect(() => startContainer({ context: hostCtx, runtime: 'docker', uid: 1000, gid: 1000 })).toThrow(/container rounds only/);
+    expect(readDockerCalls(binDir)).toEqual([]);
+    expect(JSON.parse(readFileSync(join(roundDir, 'boundary.json'), 'utf8')).mode).toBe('host');
+  });
+
+  it('runs exec on this machine in the PR clone, writes its numbered log, and makes no docker call', () => {
+    hostRound('vm');
+    const result = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(process.cwd()); process.exit(3)'] });
+    expect(result).toEqual({ exitCode: 3, logFile: 'exec-1.log' });
+    const log = readFileSync(join(roundDir, 'logs', 'exec-1.log'), 'utf8');
+    expect(log.startsWith('$ node')).toBe(true);
+    expect(log).toContain(join(roundDir, 'clone'));
+    expect(log).not.toContain('container-nonce');
+    expect(log.trimEnd().endsWith('exit 3')).toBe(true);
+    expect(readDockerCalls(binDir)).toEqual([]);
+  });
+
+  it('numbers the logs of a host round after the ones before it', () => {
+    hostRound('host');
+    execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const second = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    expect(second.logFile).toBe('exec-2.log');
+  });
+
+  it('times out a host command, records exit 124 and the timeout in its log', () => {
+    hostRound('host');
+    const result = execInContainer({ roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    expect(result.exitCode).toBe(124);
+    expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('timed out after 1s');
+  });
+
+  it('does not pass the secret variables to a host command', () => {
+    hostRound('host');
+    const result = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(String(process.env.GH_TOKEN))'] });
+    expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('undefined');
+  });
+
+  it('stop has nothing to remove for a host round and makes no docker call', () => {
+    hostRound('host');
+    removeContainer(roundDir);
+    expect(readDockerCalls(binDir)).toEqual([]);
   });
 });
