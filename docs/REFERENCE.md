@@ -910,14 +910,15 @@ OMC_MCP_CALL=1 omc mcp call docs lookup --args '{"topic":"stdio"}'
 OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 ```
 
-- Servers come from the `mcpServers` of the Claude config (`CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`) and from the project `.mcp.json`; a project server overrides a user server of the same name
+- Servers come from the `mcpServers` of the Claude config (`CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`) and from the project `.mcp.json`; a project server overrides a user server of the same name. Servers that `claude mcp add` stored with local scope (its default) and servers from plugins are not read, so they are missing from the list; re-add them with `--scope user` or run them ad hoc with `--stdio` or `--url`
 - A project `.mcp.json` server runs only with `--allow-project-servers`; without it the command exits `2`
-- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it
-- Transports: `command` (stdio), `url` (streamable HTTP), `type: "sse"` (SSE); `type: "ws"` is refused
-- `${VAR}` in command, args, env, url and headers is read from the environment; an unset variable exits `2`
-- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
+- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it; `--url` is a streamable HTTP server, so SSE needs a configured server with `type: "sse"`
+- Transports: `command` (stdio), `url` (streamable HTTP; `type: "streamable-http"` is the same), `type: "sse"` (SSE); `type: "ws"` is refused. Any other `type` makes that entry `unsupported` in `servers`; `tools` and `call` refuse it, and the other entries are still listed
+- A stdio server gets only the MCP SDK's default variables (basics such as `HOME`, `PATH` and `USER`) and its `env` block; other shell variables, such as a token or a proxy setting, are not passed. Pass them in `env` with `${VAR}`
+- `${VAR}` and `${VAR:-default}` in command, args, env, url and headers are read from the environment; `${VAR:-default}` uses the literal default when `VAR` is unset or empty. An unset variable without a default exits `2`
+- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources and transports only, never env or header values
-- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
+- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
 
 ### `omc docs export`
 
