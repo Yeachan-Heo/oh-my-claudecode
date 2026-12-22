@@ -665,6 +665,16 @@ describe('model-contract', () => {
       expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
     });
 
+    it('passes the transparent proxy marker to a Claude worker only', () => {
+      const session = {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:18787',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787',
+        OMC_PROXY_TRANSPARENT: '1',
+      };
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', session).OMC_PROXY_TRANSPARENT).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'codex', session).OMC_PROXY_TRANSPARENT).toBeUndefined();
+    });
+
     it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
         CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
