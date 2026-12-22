@@ -329,6 +329,21 @@ describe('doc-sync scan', () => {
     expect(result.docs).toHaveLength(30);
   });
 
+  it('reports a mapped page past the 30-file cap when it is passed with --doc', () => {
+    const cwd = makeRepo();
+    for (let i = 0; i < 31; i++) write(cwd, `note-${String(i).padStart(2, '0')}.md`, '# Note\n');
+    write(cwd, 'zz/REFERENCE.md', '# Reference\n\nEntry point: `src/old.ts`.\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'docs']);
+    appendFileSync(join(cwd, 'zz/REFERENCE.md'), '\nUnreviewed local note.\n');
+    expect(scan(cwd).docs.map((d) => d.path)).not.toContain('zz/REFERENCE.md');
+    const result = scan(cwd, ['--doc', 'zz/REFERENCE.md']);
+    expect(result.capped).toBe(true);
+    expect(result.docs).toHaveLength(31);
+    expect(result.docs.find((d) => d.path === 'zz/REFERENCE.md')?.dirty).toBe(true);
+    expect(run(cwd, ['scan', '--doc', 'missing.md']).status).toBe(1);
+  });
+
   it('uses HEAD~1 as the comparison base when the current branch is main', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);

@@ -433,9 +433,12 @@ function staleFindings(text, facts, docPath) {
 
 function scan(args) {
   let explicitBase;
+  const extraDocs = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--base' && i + 1 < args.length) {
       explicitBase = args[++i];
+    } else if (args[i] === '--doc' && i + 1 < args.length) {
+      extraDocs.push(args[++i]);
     } else {
       fail(`unknown or incomplete option for scan: ${args[i]}`);
     }
@@ -448,7 +451,12 @@ function scan(args) {
   const facts = diffFacts(base);
   const dirty = dirtyDocs();
   const found = findMarkdownDocs();
-  const docs = found.slice(0, DOC_CAP).map((path) => {
+  // A --doc page is reported even past the cap, so a page the caller maps is never skipped for sorting late.
+  for (const path of extraDocs) {
+    if (!found.includes(path)) fail(`--doc is not a scanned document (tracked Markdown, depth up to ${DOC_DEPTH}): ${path}`);
+  }
+  const selected = [...new Set([...found.slice(0, DOC_CAP), ...extraDocs])];
+  const docs = selected.map((path) => {
     const text = readFileSync(path, 'utf8');
     return {
       path,
@@ -505,7 +513,7 @@ try {
   } else if (command === 'pr-section') {
     prSection(rest);
   } else {
-    fail('usage: doc-sync-scan.mjs scan [--base REF] | pr-section --body-file FILE --section-file FILE');
+    fail('usage: doc-sync-scan.mjs scan [--base REF] [--doc PATH]... | pr-section --body-file FILE --section-file FILE');
   }
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
