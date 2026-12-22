@@ -47,6 +47,11 @@ export interface EnsureWorkerWorktreeOptions {
   mode?: TeamWorktreeMode;
   baseRef?: string;
   requireCleanLeader?: boolean;
+  /**
+   * Named mode only: the branch the worker worktree checks out. An existing branch is checked out as it is;
+   * a missing one is created from baseRef. Replaces the worker branch omc-team/<team>/<worker>.
+   */
+  resumeBranch?: string;
 }
 
 export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
@@ -96,6 +101,23 @@ export function getWorktreePath(repoRoot: string, teamName: string, workerName: 
   return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
 }
 
+/**
+ * Resolve the current branch of the repo at cwd (`git branch --show-current`).
+ * Throws when cwd is not a git repo or HEAD is detached.
+ */
+export function resolveLeaderBranch(cwd: string): string {
+  const out = execFileSync('git', ['branch', '--show-current'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  }).trim();
+  if (!out) {
+    throw new Error('a non-detached leader branch is required (git branch --show-current returned empty)');
+  }
+  return out;
+}
+
 /** Get branch name for a worker. */
 export function getBranchName(teamName: string, workerName: string): string {
   return `omc-team/${sanitizeName(teamName)}/${sanitizeName(workerName)}`;
@@ -103,6 +125,24 @@ export function getBranchName(teamName: string, workerName: string): string {
 
 function git(repoRoot: string, args: string[], cwd = repoRoot): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
+}
+
+function localBranchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function originBranchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isInsideGitRepo(repoRoot: string): boolean {
@@ -392,6 +432,44 @@ function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 
+/** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
+export function workerWorktreeHead(wtPath: string): string | undefined {
+  try {
+    if (!existsSync(wtPath)) return undefined;
+    return git(wtPath, ['rev-parse', '--verify', 'HEAD'], wtPath) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a worker worktree changed since its baseline commit: a tracked or untracked file differs, or a commit was made after that
+ * commit. A task baseline is the worker worktree's HEAD when the task was claimed; without one, the worktree creation commit is used.
+ * The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
+ * baseline commit or the worktree cannot be read: the caller then treats the task as changed.
+ */
+export function workerWorktreeChanged(
+  repoRoot: string,
+  teamName: string,
+  workerName: string,
+  wtPath: string,
+  baseCommitOverride?: string,
+): boolean | undefined {
+  try {
+    if (!existsSync(wtPath)) return undefined;
+    const baseCommit = baseCommitOverride || readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+    if (!baseCommit) return undefined;
+    // The root AGENTS.md is the leader-installed overlay and .omc/state/sessions is hook bookkeeping (read dedup and other session
+    // state), neither of which is a worker change that needs a pull request.
+    const excluded = ['--', '.', ':(exclude)AGENTS.md', ':(exclude).omc/state/sessions'];
+    const uncommitted = git(repoRoot, ['status', '--porcelain', ...excluded], wtPath);
+    const sinceBase = git(repoRoot, ['diff', '--name-only', baseCommit, ...excluded], wtPath);
+    return uncommitted !== '' || sinceBase !== '';
+  } catch {
+    return undefined;
+  }
+}
+
 
 function listRootAgentsBackupIssues(repoRoot: string, teamName: string, entries: WorktreeInfo[]): WorktreeMetadataReadIssue[] {
   const workersDir = join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');
@@ -491,6 +569,9 @@ export function ensureWorkerWorktree(
 ): EnsureWorkerWorktreeResult | null {
   const mode = options.mode ?? 'disabled';
   if (mode === 'disabled') return null;
+  if (options.resumeBranch !== undefined && mode !== 'named') {
+    throw new Error('resume_branch_requires_named_mode');
+  }
 
   if (!isInsideGitRepo(repoRoot)) {
     throw new Error(`not_a_git_repository: ${repoRoot}`);
@@ -500,7 +581,9 @@ export function ensureWorkerWorktree(
   }
 
   const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-  const branch = mode === 'named' ? getBranchName(teamName, workerName) : 'HEAD';
+  const branch = mode === 'named'
+    ? (options.resumeBranch ?? getBranchName(teamName, workerName))
+    : 'HEAD';
   validateResolvedPath(wtPath, join(getOmcRoot(repoRoot), 'team'));
 
   try {
@@ -529,8 +612,13 @@ export function ensureWorkerWorktree(
   const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
+  // A resumed branch that exists only on origin starts from its remote commit: the work the user named, not the leader's HEAD.
   const args = mode === 'named'
-    ? ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD']
+    ? (options.resumeBranch !== undefined && localBranchExists(repoRoot, branch)
+      ? ['worktree', 'add', wtPath, branch]
+      : options.resumeBranch !== undefined && originBranchExists(repoRoot, branch)
+        ? ['worktree', 'add', '-b', branch, wtPath, `origin/${branch}`]
+        : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
     : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
 

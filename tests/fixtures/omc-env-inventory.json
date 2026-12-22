@@ -934,8 +934,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_PR_FLOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_RESUME_BRANCH",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_ROLE_OVERRIDES",
