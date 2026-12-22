@@ -1,6 +1,7 @@
 import { InvalidArgumentError } from 'commander';
 import { bindPullRequest, type GhRunner, unbindPullRequest } from '../../features/session-pr/bind.js';
 import { parsePrNumber, parsePrReference } from '../../features/session-pr/refs.js';
+import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import {
   listPullRequestBindings,
   requireSessionPrSwitch,
@@ -49,7 +50,7 @@ export function prBindCommand(reference: string, options: PrCommandOptions = {})
     const sessionId = requireSession(options.session);
     const parsed = parsePrReference(reference);
     const result = bindPullRequest({
-      directory: options.cwd ?? process.cwd(),
+      directory: options.cwd ?? resolveToWorktreeRoot(process.cwd()),
       sessionId,
       reference: parsed,
       gh: options.gh,
@@ -69,7 +70,7 @@ export function prListCommand(options: PrListOptions = {}): number {
   try {
     requireSessionPrSwitch();
     const entries = listPullRequestBindings({
-      directory: options.cwd ?? process.cwd(),
+      directory: options.cwd ?? resolveToWorktreeRoot(process.cwd()),
       sessionId: options.session,
       prNumber: options.pr === undefined ? undefined : parsePrNumber(options.pr),
     });
@@ -88,7 +89,7 @@ export function prUnbindCommand(reference: string, options: PrCommandOptions = {
     requireSessionPrSwitch();
     const sessionId = requireSession(options.session);
     const number = parsePrNumber(reference);
-    const removed = unbindPullRequest({ directory: options.cwd ?? process.cwd(), sessionId, number });
+    const removed = unbindPullRequest({ directory: options.cwd ?? resolveToWorktreeRoot(process.cwd()), sessionId, number });
     if (!removed) {
       throw new Error(`Pull request #${number} is not bound to session ${sessionId}`);
     }

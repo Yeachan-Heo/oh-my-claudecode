@@ -242,6 +242,23 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
+/** Current project roots: the working tree, the literal directory, its main repository and its Claude worktree parent. */
+function currentProjectRootsOf(currentProjectRoot: string, literalWorkingDirectory: string): string[] {
+  return [currentProjectRoot, literalWorkingDirectory]
+    .concat(getMainRepoRoot(currentProjectRoot) ?? [])
+    .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
+    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+}
+
+/** Roots a current-project search covers. `session search --pr` reads session bindings from the same roots. */
+export function resolveCurrentSearchRoots(options: { workingDirectory?: string; workspaceOnly?: boolean }): string[] {
+  const workspace = options.workspaceOnly ? resolveWorkspaceScope(options.workingDirectory) : undefined;
+  if (workspace) return [workspace.root];
+  const workingDirectory = validateWorkingDirectory(options.workingDirectory);
+  const literalWorkingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : workingDirectory;
+  return currentProjectRootsOf(resolveToWorktreeRoot(workingDirectory), literalWorkingDirectory);
+}
+
 export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
@@ -667,10 +684,7 @@ export async function searchSessionHistory(
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
   const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
 
-  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory]
-    .concat(getMainRepoRoot(currentProjectRoot) ?? [])
-    .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
-    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+  const currentProjectRoots = workspace ? [workspace.root] : currentProjectRootsOf(currentProjectRoot, literalWorkingDirectory);
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 

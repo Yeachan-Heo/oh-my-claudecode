@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,7 @@ const ENV_KEYS = [
   'OMC_STATE_DIR',
   'OMC_DISABLE_MULTIREPO',
   'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_SESSION_ID',
   'CLAUDE_SESSION_ID',
   'CLAUDECODE_SESSION_ID',
 ] as const;
@@ -49,6 +50,7 @@ beforeEach(() => {
   process.env.OMC_STATE_DIR = '';
   process.env.OMC_DISABLE_MULTIREPO = '1';
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.CLAUDE_SESSION_ID;
   delete process.env.CLAUDECODE_SESSION_ID;
 });
@@ -193,6 +195,20 @@ describe('omc pr command', () => {
     expect(existsSync(bindingFile('S9'))).toBe(true);
   });
 
+  it('takes the session from CLAUDE_CODE_SESSION_ID first and skips empty launch ids', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.CLAUDE_CODE_SESSION_ID = 'S7';
+    process.env.CLAUDE_SESSION_ID = 'S9';
+
+    expect(prBindCommand('123', { cwd: root, gh: ghStub() })).toBe(0);
+    expect(existsSync(bindingFile('S7'))).toBe(true);
+    expect(existsSync(bindingFile('S9'))).toBe(false);
+
+    process.env.CLAUDE_CODE_SESSION_ID = '  ';
+    expect(prBindCommand('123', { cwd: root, gh: ghStub() })).toBe(0);
+    expect(existsSync(bindingFile('S9'))).toBe(true);
+  });
+
   it('exits 1 when no session id can be resolved', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -254,5 +270,52 @@ describe('omc session search --pr', () => {
     await expect(
       sessionSearchCommand('deploy', { pr: 123, workingDirectory: root }, { log: vi.fn() }),
     ).rejects.toThrow('OMC_SESSION_PR');
+  });
+});
+
+describe('omc pr and omc session search through the CLI', () => {
+  it.skipIf(process.platform === 'win32')('binds from a subdirectory to the repository root and filters search with --pr', async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-cli-')));
+    const sub = join(repo, 'src');
+    const binDir = join(root, 'bin');
+    const originalCwd = process.cwd();
+    const savedPath = process.env.PATH;
+    try {
+      execFileSync('git', ['init', '-q', repo]);
+      mkdirSync(sub);
+      // A stub gh on PATH answers the pull request lookup that `pr bind` runs.
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'gh'), `#!/bin/sh\necho '${JSON.stringify(PR_123)}'\n`);
+      chmodSync(join(binDir, 'gh'), 0o755);
+      process.env.PATH = `${binDir}:${savedPath}`;
+      process.env.CLAUDE_CODE_SESSION_ID = 'S1';
+      const projectDir = join(root, 'claude', 'projects', encodeProjectPath(repo));
+      writeTranscript(join(projectDir, 'S1.jsonl'), [
+        { sessionId: 'S1', cwd: repo, message: { role: 'assistant', content: 'deploy staging' } },
+      ]);
+      writeTranscript(join(projectDir, 'S2.jsonl'), [
+        { sessionId: 'S2', cwd: repo, message: { role: 'assistant', content: 'deploy production' } },
+      ]);
+      process.chdir(sub);
+
+      vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+      vi.resetModules();
+      const { buildProgram } = await import('../cli/index.js');
+      vi.unstubAllEnvs();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      await buildProgram().parseAsync(['node', 'omc', 'pr', 'bind', '123']);
+      expect(existsSync(join(repo, '.omc', 'state', 'sessions', 'S1', 'pr.json'))).toBe(true);
+      expect(existsSync(join(sub, '.omc'))).toBe(false);
+
+      log.mockClear();
+      await buildProgram().parseAsync(['node', 'omc', 'session', 'search', 'deploy', '--pr', '123', '--json']);
+      const report = JSON.parse(String(log.mock.calls[0][0])) as { results: Array<{ sessionId: string }> };
+      expect(report.results.map((result) => result.sessionId)).toEqual(['S1']);
+    } finally {
+      process.env.PATH = savedPath;
+      process.chdir(originalCwd);
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });

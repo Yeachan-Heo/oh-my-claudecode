@@ -30,11 +30,13 @@ export function requireSessionPrSwitch(): void {
   }
 }
 
-/** Session id from `--session`, else the launch session id Claude Code exports. */
+/** Launch session id variables in precedence order. Claude Code exports CLAUDE_CODE_SESSION_ID to Bash. */
+const LAUNCH_SESSION_ID_ENV = ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID'] as const;
+
+/** Session id from `--session`, else the first non-empty launch session id variable. */
 export function resolveSessionId(explicit?: string): string | undefined {
   const candidate = explicit
-    ?? process.env.CLAUDE_SESSION_ID?.trim()
-    ?? process.env.CLAUDECODE_SESSION_ID?.trim();
+    ?? LAUNCH_SESSION_ID_ENV.map((key) => process.env[key]?.trim()).find((value) => !!value);
   if (!candidate) return undefined;
   validateSessionId(candidate);
   return candidate;
