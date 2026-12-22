@@ -253,7 +253,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
     // without a running gateway the start ends before any key is read.
     const gateway = subscriptionNeedsGateway(profile);
-    if (!endpoint.viaProxy && (gateway || translatesModels(profile))) {
+    // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback), so its translated models count too.
+    let fallback = null;
+    if (profile.accountPool?.fallbackProfile) {
+      try { fallback = loadProfile(env, { name: profile.accountPool.fallbackProfile, file: profile.file }).profile; } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    }
+    if (!endpoint.viaProxy && (gateway || translatesModels(profile) || (fallback !== null && translatesModels(fallback)))) {
       const reason = gateway
         ? 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted'
         : 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; worker start aborted';

@@ -241,11 +241,47 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
   });
 
-  it('(N3) the probe switch lets a main session start with a translated wire format: the starter is called', async () => {
-    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
-    const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+  // Runs body with a running gateway of the fixture: the pid, port and client token files that a started proxy leaves.
+  async function withGateway(f, body) {
+    const proxyDir = join(f.dir, 'state', 'proxy');
+    mkdirSync(proxyDir, { recursive: true });
+    const stub = stubProxyProcess(proxyDir);
+    try {
+      writeFileSync(join(proxyDir, 'proxy.pid'), String(stub.pid));
+      writeFileSync(join(proxyDir, 'proxy.port'), '33177');
+      writeFileSync(join(proxyDir, 'client-token'), `${'ab'.repeat(32)}\n`, { mode: 0o600 });
+      return await body();
+    } finally { await stub.stop(); }
+  }
+  const TRANSLATED_MODELS = { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } };
+
+  it('(N3) the probe switch lets a main session start with a translated wire format through a running gateway: the starter is called', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    const r = await withGateway(f, () => f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' }));
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
+  });
+
+  it('(N3b) a translated profile without a running gateway is refused even with the probe switch: exit 3, starter not called, the reason names the gateway', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('account gateway');
+  });
+
+  it('(N3c) a translated fallback profile of the account pool needs the gateway too: without it exit 3 and starter not called; with it the start goes on', async () => {
+    const f = fixture({ accountPool: { enabled: true, fallbackProfile: 'backup' } });
+    const doc = JSON.parse(readFileSync(f.file, 'utf8'));
+    doc.profiles.backup = { ...doc.profiles.acme, accountPool: { enabled: true }, models: TRANSLATED_MODELS, stateDir: join(f.dir, 'state-backup') };
+    writeFileSync(f.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const refused = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(refused.status).toBe(3);
+    expect(refused.called).toBe(false);
+    expect(refused.stderr).toContain('account gateway');
+    const started = await withGateway(f, () => f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' }));
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
   });
 
   it('(11) the env allow-list of the session starter: sensitive variables do not pass; TERM, COLORTERM, SSH_AUTH_SOCK, CLAUDE_CONFIG_DIR, XDG_RUNTIME_DIR and the OMC_JEV prefix do; OTHER_VARIABLE does not', async () => {

@@ -79,8 +79,8 @@ if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && sessionModels.some((entr
 }
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
 if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
-// A profile that translates its models is answered only through the gateway too: without a running gateway the start ends here.
-if (!endpoint.viaProxy && translatesModels(profile)) fail(3, 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; start aborted');
+// A profile that translates its models, or whose fallback profile does, is answered only through the gateway too: without a running gateway the start ends here.
+if (!endpoint.viaProxy && (translatesModels(profile) || (fallbackProfile !== null && translatesModels(fallbackProfile)))) fail(3, 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);
