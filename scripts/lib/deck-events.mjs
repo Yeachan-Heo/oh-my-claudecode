@@ -9,7 +9,7 @@
  * One file holds one pending action per session: a second request in the same session replaces the first. Text in an
  * entry goes through the secret mask (maskSecrets). The host PID comes from resolveHostPid.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -133,9 +133,51 @@ export function clearDeckEntry(sessionId, tool = null) {
   }
 }
 
+/**
+ * Takes the entry of a session out of its file, so that one reply at a time can answer it: a second claim finds no file.
+ * Returns the claim with the entry as read from the claimed file (it may be invalid), or null when there is no entry.
+ */
+export function claimDeckEntry(sessionId) {
+  const path = deckEntryPath(sessionId);
+  if (!path) return null;
+  const claimPath = `${path}.claim-${randomUUID()}`;
+  try {
+    renameSync(path, claimPath);
+  } catch {
+    return null;
+  }
+  let entry = null;
+  try {
+    entry = JSON.parse(readFileSync(claimPath, 'utf8'));
+  } catch {
+    entry = null;
+  }
+  return { path, claimPath, entry };
+}
+
+/** Puts a claimed entry back into its file. A newer entry written meanwhile keeps the file name, and the claim is dropped. */
+export function releaseDeckEntry(claim) {
+  try {
+    linkSync(claim.claimPath, claim.path);
+  } catch {
+    // A newer entry holds the file name, or the link failed: the claim is dropped either way, so no key is sent for it.
+  }
+  consumeDeckEntry(claim);
+}
+
+/** Removes a claimed entry: its action was answered, or the host shows it is no longer waiting. */
+export function consumeDeckEntry(claim) {
+  try {
+    unlinkSync(claim.claimPath);
+  } catch {
+    // Already removed.
+  }
+}
+
 /** The pending action a hook event names: a permission request, or an idle prompt Notification. Null for any other event. */
 export function deckEventForHook(data) {
-  if (data?.hook_event_name === 'PermissionRequest') {
+  // AskUserQuestion is answered by the question entry that PreToolUse writes. Its permission dialog must not replace that entry.
+  if (data?.hook_event_name === 'PermissionRequest' && data.tool_name !== 'AskUserQuestion') {
     return {
       kind: 'permission',
       toolName: typeof data.tool_name === 'string' ? data.tool_name : null,

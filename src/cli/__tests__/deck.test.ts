@@ -66,8 +66,8 @@ function sendCalls(): string[] {
   return cmuxCalls().filter((line) => line.startsWith('send-key-surface'));
 }
 
-// The host row shape of src/coordinator/turns.ts: a blocked session carries state 'blocked' and a waitingFor text.
-const waitingPermission = [{ sessionId: SESSION, state: 'blocked', status: 'idle', waitingFor: 'permission: Bash' }];
+// The host row of an interactive session in `claude agents --json`: status 'waiting' and waitingFor 'permission prompt'.
+const waitingPermission = [{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt' }];
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-deck-'));
@@ -205,9 +205,36 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(existsSync(entryFile())).toBe(false);
   });
 
+  it('sends for a permission when the interactive row waits for a permission prompt', async () => {
+    writeEntry();
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt' }]);
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('removes a permission entry when the interactive row is busy, and sends nothing', async () => {
+    writeEntry();
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'busy' }]);
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(sendCalls()).toEqual([]);
+    expect(existsSync(entryFile())).toBe(false);
+  });
+
+  it('answers once when two replies with the same id run at the same time', async () => {
+    writeEntry();
+    const [first, second] = await Promise.all([
+      deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv()),
+      deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv()),
+    ]);
+    expect([first.exitCode, second.exitCode].sort()).toEqual([0, 2]);
+    expect(sendCalls()).toHaveLength(1);
+  });
+
   it('refuses a permission entry when the host waits for a question, and keeps the entry', async () => {
     writeEntry();
-    setAgents([{ sessionId: SESSION, state: 'blocked', status: 'idle', waitingFor: 'question: Which?' }]);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(2);
     expect(sendCalls()).toEqual([]);
@@ -216,7 +243,7 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
 
   it('refuses without removing the entry when the waitingFor text has an unknown shape', async () => {
     writeEntry();
-    setAgents([{ sessionId: SESSION, state: 'blocked', status: 'waiting', waitingFor: 'waiting for approval' }]);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'waiting for approval' }]);
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(2);
     expect(sendCalls()).toEqual([]);
@@ -241,7 +268,7 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
 
   it('sends for a question when the screen shows the question text with other spacing', async () => {
     writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?' });
-    setAgents([{ sessionId: SESSION, state: 'blocked', status: 'idle', waitingFor: 'question: Which branch?' }]);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
     process.env.FAKE_CMUX_SCREEN = 'Which   branch?\n  1. main';
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(0);
@@ -250,7 +277,7 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
 
   it('sends for the first of two questions when the screen shows it', async () => {
     writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?\nWhich env?' });
-    setAgents([{ sessionId: SESSION, state: 'blocked', status: 'idle', waitingFor: 'question: Which branch?' }]);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
     process.env.FAKE_CMUX_SCREEN = 'Which branch?\n  1. main\n  2. dev';
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(0);

@@ -16,10 +16,12 @@ describe('streamdeck-cmux skill', () => {
   });
 
   it('lists the eleven safety invariants as numbered lines and no twelfth', () => {
+    const start = SKILL.indexOf('## Safety invariants');
+    const invariants = SKILL.slice(start, SKILL.indexOf('\n## ', start + 1));
     for (let number = 1; number <= 11; number++) {
-      expect(SKILL).toMatch(new RegExp(`^${number}\\. `, 'm'));
+      expect(invariants).toMatch(new RegExp(`^${number}\\. `, 'm'));
     }
-    expect(SKILL).not.toMatch(/^12\. /m);
+    expect(invariants).not.toMatch(/^12\. /m);
   });
 
   it('drives the panel through omc deck status and omc deck reply, not an SDK socket', () => {

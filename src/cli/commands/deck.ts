@@ -5,11 +5,14 @@
 
 import { existsSync, readdirSync } from 'node:fs';
 import {
+  claimDeckEntry,
   clearDeckEntry,
+  consumeDeckEntry,
   deckEnabled,
   deckMatchText,
   isDeckEntry,
   readDeckEntry,
+  releaseDeckEntry,
   type DeckEntry,
   type DeckKind,
 } from '../../../scripts/lib/deck-events.mjs';
@@ -118,23 +121,28 @@ function readAgents(env: NodeJS.ProcessEnv): HostAgent[] | null {
 }
 
 /**
- * What the host shows for the session. A blocked session has state 'blocked' and a waitingFor text `permission: <tool>` or
- * `question: <text>` (src/coordinator/turns.ts); an idle session has status 'idle'.
+ * What the host shows for the session, from its row of `claude agents --json` (agent view: "Read session state").
+ * An interactive session has `status`. `waiting` names what it waits for in `waitingFor`: `permission prompt` for a
+ * permission, `input needed` for a question. `busy` and `idle` mean it waits for nothing. A background session has `state`
+ * and no `status`; its waiting value is not verified here, so it does not match.
  * - 'match': the host waits for this kind of action.
- * - 'stale': the host shows no such wait, so the entry is removed.
- * - 'mismatch': the host waits for another kind, or with a text of another shape; the entry stays and the reply is refused.
+ * - 'stale': the host is busy or idle and waits for nothing: the entry is removed.
+ * - 'mismatch': the host waits for another kind, shows a value this command does not know, or has no `status`: the entry
+ *   stays and the reply is refused.
  */
 type HostState = 'match' | 'stale' | 'mismatch';
 
+const WAITING_FOR: Partial<Record<DeckKind, string>> = { permission: 'permission prompt', question: 'input needed' };
+
 function hostStateFor(agent: HostAgent | undefined, kind: DeckKind): HostState {
   if (!agent) return 'stale';
-  if (agent.state === 'blocked') {
-    const reason = typeof agent.waitingFor === 'string' ? agent.waitingFor : '';
-    const prefix = kind === 'permission' ? 'permission: ' : kind === 'question' ? 'question: ' : null;
-    if (prefix === null) return 'mismatch';
-    return reason.startsWith(prefix) ? 'match' : 'mismatch';
+  if (agent.status === 'waiting') {
+    const expected = WAITING_FOR[kind];
+    return expected !== undefined && agent.waitingFor === expected ? 'match' : 'mismatch';
   }
-  return kind === 'idle' && agent.status === 'idle' ? 'match' : 'stale';
+  if (agent.status === 'idle') return kind === 'idle' ? 'match' : 'stale';
+  if (agent.status === 'busy') return 'stale';
+  return 'mismatch';
 }
 
 /**
@@ -164,46 +172,46 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Sends one key to the cmux surface of a pending action, after five checks. Every refusal is exit code 2 and sends no key.
- * A refusal at check 4 for a stale entry also removes the entry. A successful send removes the entry it answered. A missing
- * cmux binary is exit code 1.
- */
-export async function deckReply(
-  session: string,
-  options: { id: string; key: string },
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<DeckReplyResult> {
-  const refuse = (message: string): DeckReplyResult => ({ exitCode: EXIT_REFUSED, message });
-  if (!deckEnabled()) return refuse('deck.enabled is off in .omc-config.json: nothing was sent');
-  if (!DECK_KEYS.has(options.key)) return refuse(`unknown key "${options.key}": use 1, 2, 3, 4, enter, esc or shift+tab`);
+interface ReplyOutcome {
+  result: DeckReplyResult;
+  /** True when the claimed entry is answered or stale and is removed. Otherwise it goes back to its file. */
+  removeEntry: boolean;
+}
 
-  const entry = readDeckEntry(session);
-  if (!isDeckEntry(entry)) return refuse(`no pending action for session ${session}`);
+/** The five checks and the send, for an entry this reply has claimed. */
+async function checkAndSend(
+  session: string,
+  entry: DeckEntry,
+  options: { id: string; key: string },
+  env: NodeJS.ProcessEnv,
+): Promise<ReplyOutcome> {
+  const kept = (message: string): ReplyOutcome => ({ result: { exitCode: EXIT_REFUSED, message }, removeEntry: false });
 
   // 1. The id names the action the operator saw.
-  if (entry.id !== options.id) return refuse(`the pending action of ${session} has another id; read deck status again`);
+  if (entry.id !== options.id) return kept(`the pending action of ${session} has another id; read deck status again`);
 
   // 2. The entry names the cmux surface and its workspace.
   const surface = entry.cmux?.CMUX_SURFACE_ID ?? '';
   const workspace = entry.cmux?.CMUX_WORKSPACE_ID ?? '';
-  if (!surface) return refuse('the entry has no CMUX_SURFACE_ID: the session is not in cmux');
-  if (!workspace) return refuse('the entry has no CMUX_WORKSPACE_ID');
+  if (!surface) return kept('the entry has no CMUX_SURFACE_ID: the session is not in cmux');
+  if (!workspace) return kept('the entry has no CMUX_WORKSPACE_ID');
 
   // 3. The host process that owns the session is alive.
-  if (!processAlive(entry.host_pid)) return refuse(`the host process ${entry.host_pid} of session ${session} is not running`);
+  if (!processAlive(entry.host_pid)) return kept(`the host process ${entry.host_pid} of session ${session} is not running`);
 
   // 4. The host lists the session as waiting for this kind of action.
   const agents = readAgents(env);
-  if (agents === null) return refuse('claude agents --json could not be read: nothing was sent');
+  if (agents === null) return kept('claude agents --json could not be read: nothing was sent');
   const agent = agents.find((row) => row.sessionId === session || row.id === session);
   const hostState = hostStateFor(agent, entry.kind);
   if (hostState === 'stale') {
-    clearDeckEntry(session);
-    return refuse(`the host does not show session ${session} waiting for ${entry.kind}: the entry was removed`);
+    return {
+      result: { exitCode: EXIT_REFUSED, message: `the host does not show session ${session} waiting for ${entry.kind}: the entry was removed` },
+      removeEntry: true,
+    };
   }
   if (hostState === 'mismatch') {
-    return refuse(`the host of session ${session} waits for something other than ${entry.kind}: nothing was sent`);
+    return kept(`the host of session ${session} waits for something other than ${entry.kind}: nothing was sent`);
   }
 
   // 5. The screen of the surface shows this session's action.
@@ -211,20 +219,52 @@ export async function deckReply(
   try {
     screen = await cmuxCaptureSurface(surface, workspace);
   } catch (error) {
-    if (isMissingCmux(error)) return { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' };
-    return { exitCode: EXIT_ERROR, message: `cmux read-screen failed: ${errorText(error)}` };
+    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, removeEntry: false };
+    return { result: { exitCode: EXIT_ERROR, message: `cmux read-screen failed: ${errorText(error)}` }, removeEntry: false };
   }
-  if (!screenShowsAction(entry, screen)) return refuse('the surface does not show this pending action: nothing was sent');
+  if (!screenShowsAction(entry, screen)) return kept('the surface does not show this pending action: nothing was sent');
 
   try {
     await cmuxSendSurfaceKey(surface, options.key, workspace);
   } catch (error) {
-    if (isMissingCmux(error)) return { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' };
-    return { exitCode: EXIT_ERROR, message: `cmux send-key failed: ${errorText(error)}` };
+    if (isMissingCmux(error)) return { result: { exitCode: EXIT_ERROR, message: 'cmux is not in PATH' }, removeEntry: false };
+    return { result: { exitCode: EXIT_ERROR, message: `cmux send-key failed: ${errorText(error)}` }, removeEntry: false };
   }
-  // The key answers the entry. Remove it unless a newer entry with another id took its place meanwhile.
-  if (readDeckEntry(session)?.id === entry.id) clearDeckEntry(session);
-  return { exitCode: 0, message: `sent ${options.key} to session ${session}` };
+  return { result: { exitCode: 0, message: `sent ${options.key} to session ${session}` }, removeEntry: true };
+}
+
+/**
+ * Sends one key to the cmux surface of a pending action, after five checks. Every refusal is exit code 2 and sends no key.
+ * A refusal at check 4 for a stale entry removes the entry. A successful send removes the entry it answered. A missing
+ * cmux binary is exit code 1. The entry is claimed before the checks, so a reply that runs at the same time finds no entry
+ * and sends nothing; every other outcome returns the entry to its file.
+ */
+export async function deckReply(
+  session: string,
+  options: { id: string; key: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DeckReplyResult> {
+  if (!deckEnabled()) return { exitCode: EXIT_REFUSED, message: 'deck.enabled is off in .omc-config.json: nothing was sent' };
+  if (!DECK_KEYS.has(options.key)) {
+    return { exitCode: EXIT_REFUSED, message: `unknown key "${options.key}": use 1, 2, 3, 4, enter, esc or shift+tab` };
+  }
+
+  const claim = claimDeckEntry(session);
+  if (!claim) {
+    return {
+      exitCode: EXIT_REFUSED,
+      message: `no pending action for session ${session}, or another reply is answering it: nothing was sent`,
+    };
+  }
+  if (!isDeckEntry(claim.entry)) {
+    releaseDeckEntry(claim);
+    return { exitCode: EXIT_REFUSED, message: `no pending action for session ${session}` };
+  }
+
+  const outcome = await checkAndSend(session, claim.entry, options, env);
+  if (outcome.removeEntry) consumeDeckEntry(claim);
+  else releaseDeckEntry(claim);
+  return outcome.result;
 }
 
 function parseReplyArgs(args: string[]): { session?: string; id?: string; key?: string } {

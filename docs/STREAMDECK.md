@@ -56,9 +56,9 @@ exits with code 1.
 1. The `--id` matches the current entry of the session. A stale id is refused.
 2. The entry names `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID`. A missing one is refused and the refusal names it.
 3. The host process of the entry is alive.
-4. `claude agents --json` shows the session waiting for this kind of action. A blocked session has `state` `blocked` and a
-   `waitingFor` text `permission: <tool>` or `question: <text>` (the shape in src/coordinator/turns.ts); an idle session has
-   `status` `idle`. When the host shows no such wait at all, the entry is removed and the command is refused. When the host
+4. `claude agents --json` shows the session waiting for this kind of action. An interactive session has `status`
+   `waiting` with `waitingFor` `permission prompt` (a permission) or `input needed` (a question). A busy or idle session has
+   `status` `busy` or `idle`. A background session has `state` and no `status`: its waiting value is not verified, so the reply is refused. When the host shows no such wait at all, the entry is removed and the command is refused. When the host
    waits for another kind, or with a text of another shape, the command is refused and the entry stays.
 5. `cmuxCaptureSurface` reads the screen of the surface and checks that it shows this session's action: the idle prompt
    for `idle` (`paneLooksReady`); the first line of the question for `question`, compared after secret masking and

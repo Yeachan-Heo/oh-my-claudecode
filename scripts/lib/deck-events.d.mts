@@ -50,6 +50,16 @@ export function writeDeckEntry(input: {
  */
 export function clearDeckEntry(sessionId: string, tool?: { toolUseId?: string | null; toolName?: string | null } | null): boolean;
 
+export interface DeckClaim {
+  path: string;
+  claimPath: string;
+  entry: unknown;
+}
+
+export function claimDeckEntry(sessionId: string): DeckClaim | null;
+export function releaseDeckEntry(claim: DeckClaim): void;
+export function consumeDeckEntry(claim: DeckClaim): void;
+
 /** The pending action a hook event names, or null for any other event. */
 export function deckEventForHook(
   data: Record<string, unknown> | null | undefined,

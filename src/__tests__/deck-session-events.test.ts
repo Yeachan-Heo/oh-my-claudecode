@@ -217,6 +217,15 @@ describe('session-events deck entry (cleanup in the existing hooks)', () => {
     expect(existsSync(entryPath())).toBe(false);
   });
 
+  it('keeps a pending question when the permission dialog of AskUserQuestion follows it', () => {
+    enableDeck(true);
+    writeEntry('question', { tool_name: 'AskUserQuestion', question: 'Which branch?' });
+    runHook('session-events.mjs', ['deck'], { hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: { questions: [] } }, cmuxEnv);
+    const entry = JSON.parse(readFileSync(entryPath(), 'utf8'));
+    expect(entry.kind).toBe('question');
+    expect(entry.question).toBe('Which branch?');
+  });
+
   it('AskUserQuestion writes a question entry through the pre-tool enforcer', () => {
     enableDeck(true);
     runHook('pre-tool-enforcer.mjs', [], {
