@@ -31,6 +31,15 @@ import { fileURLToPath, pathToFileURL } from 'url';
 hardenWindowsExeSearch();
 
 const __filename = fileURLToPath(import.meta.url);
+
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs, so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+]);
 const __dirname = dirname(__filename);
 
 // Dynamic import for the shared stdin module (use pathToFileURL for Windows compatibility, #524)
@@ -2106,6 +2115,24 @@ async function main() {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       commitTaskSizeNotes();
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: () => scanProjectFiles(directory),
+          state: readWorkContextMode(await resolveOmcStateRoot(directory)),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {

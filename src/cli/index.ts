@@ -60,7 +60,6 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
@@ -73,6 +72,7 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -258,7 +258,6 @@ Requirements:
     await interopCommand();
   });
 
-
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
  */
@@ -281,6 +280,20 @@ program
   .allowUnknownOption()
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
@@ -313,19 +326,6 @@ docsCmd
   .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
   .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
     process.exit(docsExportCommand(file, options));
-  });
-
-/**
- * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
- */
-program
-  .command('sparkshell [args...]')
-  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
-  .action(async (args: string[]) => {
-    process.exitCode = await sparkshellCommand(args || []);
   });
 
 

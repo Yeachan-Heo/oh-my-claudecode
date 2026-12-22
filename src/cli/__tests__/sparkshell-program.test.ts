@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// `omc sparkshell` wraps any command, so Commander must not read the wrapped command's -h or --help as its own help request.
+// `omc sparkshell` wraps any command: Commander must not read the wrapped command's -h or --help as its own help request,
+// and must keep a `--` that belongs to the wrapped command.
 const mocks = vi.hoisted(() => ({
   sparkshellCommand: vi.fn(),
 }));
@@ -19,11 +20,11 @@ async function parse(args: string[]): Promise<void> {
   await buildProgram().parseAsync(['node', 'omc', ...args]);
 }
 
-/** The arguments the program hands to sparkshellCommand, without the `--` separator that Commander may keep. */
+/** The arguments the program hands to sparkshellCommand, exactly as typed after `sparkshell`. */
 function handedArgs(): string[] {
   expect(mocks.sparkshellCommand).toHaveBeenCalledTimes(1);
   const [args] = mocks.sparkshellCommand.mock.calls[0] as [string[]];
-  return args.filter((arg) => arg !== '--');
+  return args;
 }
 
 describe('omc sparkshell through the real program', () => {
@@ -53,7 +54,7 @@ describe('omc sparkshell through the real program', () => {
   it('hands the wrapped command with its -h flag to sparkshell, not Commander help', async () => {
     await parse(['sparkshell', '--model', 'haiku', '--', 'df', '-h']);
 
-    expect(handedArgs()).toEqual(['--model', 'haiku', 'df', '-h']);
+    expect(handedArgs()).toEqual(['--model', 'haiku', '--', 'df', '-h']);
   });
 
   it('hands a wrapped command with --help to sparkshell when no option comes before it', async () => {
@@ -66,5 +67,17 @@ describe('omc sparkshell through the real program', () => {
     await parse(['sparkshell', '--help']);
 
     expect(handedArgs()).toEqual(['--help']);
+  });
+
+  it('keeps a -- that belongs to the wrapped command, after the command has started', async () => {
+    await parse(['sparkshell', 'git', 'checkout', '--', 'README.md']);
+
+    expect(handedArgs()).toEqual(['git', 'checkout', '--', 'README.md']);
+  });
+
+  it('keeps a -- of the wrapped command when the separator before the command is given', async () => {
+    await parse(['sparkshell', '--', 'npm', 'run', 'test', '--', '--watch']);
+
+    expect(handedArgs()).toEqual(['npm', 'run', 'test', '--', '--watch']);
   });
 });
