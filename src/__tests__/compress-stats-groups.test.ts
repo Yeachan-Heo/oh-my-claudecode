@@ -4,7 +4,7 @@
  * reads them from its own config directory (CLAUDE_CONFIG_DIR).
  */
 
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -357,4 +357,98 @@ describe('the rtk rules in the CLI bundle', () => {
       rmSync(pkg, { recursive: true, force: true });
     }
   });
+});
+
+// Runs `omc <args>` through the CLI parser and returns the code the command passes to process.exit. The program is a singleton
+// and commander keeps option values between parses, so each run imports the CLI as a fresh module.
+class CliExit extends Error {
+  constructor(readonly code: number) {
+    super(`exit:${code}`);
+  }
+}
+
+async function runCli(args: string[]): Promise<number> {
+  vi.resetModules();
+  const { buildProgram } = await import('../cli/index.js');
+  const exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new CliExit(Number(code ?? 0));
+  });
+  try {
+    await buildProgram().parseAsync(['node', 'omc', ...args], { from: 'node' });
+  } catch (error) {
+    if (error instanceof CliExit) return error.code;
+    throw error;
+  } finally {
+    exit.mockRestore();
+  }
+  throw new Error(`omc ${args.join(' ')} did not exit`);
+}
+
+describe('omc compress stats through the CLI parser', () => {
+  const env = ['HOME', 'XDG_CONFIG_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_CLI_SKIP_PARSE'] as const;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of env) saved[key] = process.env[key];
+    // Each test has its own home directory, under the root that is removed after the file.
+    const home = mkdtempSync(join(root, 'cli-home-'));
+    process.env.HOME = home;
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude-config');
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+  });
+
+  afterEach(() => {
+    for (const key of env) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+  });
+
+  // The transcript of the working directory, which the CLI reads from CLAUDE_CONFIG_DIR.
+  const writeTranscript = (lines: unknown[]) => {
+    const dir = claudeProjectDir(process.cwd());
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session-cli.jsonl'), lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  };
+  const bashCall = (id: string, command: string) => ({
+    type: 'assistant',
+    timestamp: '2026-12-17T12:00:00Z',
+    message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+  });
+  const bashResult = (id: string, bytes: number) => ({
+    type: 'user',
+    timestamp: '2026-12-17T12:00:01Z',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x'.repeat(bytes) }] },
+  });
+
+  it('--discover --json prints the uncut Bash calls of the transcripts of the working directory', async () => {
+    writeTranscript([bashCall('c1', 'zz-cli-tool run'), bashResult('c1', 4000)]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await runCli(['compress', 'stats', '--discover', '--json'])).toBe(0);
+    expect(JSON.parse(printed(log))).toEqual([{ command: 'zz-cli-tool run', calls: 1, bytes: 4000 }]);
+  }, 60_000);
+
+  it('--discover --csv exits 1 with the message that --discover takes only --json', async () => {
+    writeTranscript([bashCall('c2', 'zz-cli-tool run'), bashResult('c2', 4000)]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await runCli(['compress', 'stats', '--discover', '--csv'])).toBe(1);
+    expect(log).not.toHaveBeenCalled();
+    expect(printed(error)).toContain('--discover takes only --json');
+  }, 60_000);
+
+  it('--by day --csv prints the CSV header and the row of today', async () => {
+    const now = new Date();
+    const file = savingsLogPath(getOmcRoot(process.cwd()));
+    mkdirSync(dirname(file), { recursive: true });
+    const rows = [row(now.toISOString(), 1000, 400), row(now.toISOString(), 2000, 1000, 'uv-sync')];
+    writeFileSync(file, rows.map((item) => JSON.stringify(item)).join('\n') + '\n');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await runCli(['compress', 'stats', '--by', 'day', '--csv', '--since', '7d'])).toBe(0);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    expect(printed(log).split('\n')).toEqual(['day,before,after,saved,pct', `${day},3000,1400,1600,53.3`]);
+  }, 60_000);
 });

@@ -18,6 +18,36 @@ In file included from /usr/include/header-9.h:10:
                  from main.c:1:
                  from main.c:1:
                  from main.c:1:
+                 from /usr/include/detail/header-00.h:1:
+                 from /usr/include/detail/header-01.h:2:
+                 from /usr/include/detail/header-02.h:3:
+                 from /usr/include/detail/header-03.h:4:
+                 from /usr/include/detail/header-04.h:5:
+                 from /usr/include/detail/header-05.h:6:
+                 from /usr/include/detail/header-06.h:7:
+                 from /usr/include/detail/header-07.h:8:
+                 from /usr/include/detail/header-08.h:9:
+                 from /usr/include/detail/header-09.h:10:
+                 from /usr/include/detail/header-10.h:11:
+                 from /usr/include/detail/header-11.h:12:
+                 from /usr/include/detail/header-12.h:13:
+                 from /usr/include/detail/header-13.h:14:
+                 from /usr/include/detail/header-14.h:15:
+                 from /usr/include/detail/header-15.h:16:
+                 from /usr/include/detail/header-16.h:17:
+                 from /usr/include/detail/header-17.h:18:
+                 from /usr/include/detail/header-18.h:19:
+                 from /usr/include/detail/header-19.h:20:
+                 from /usr/include/detail/header-20.h:21:
+                 from /usr/include/detail/header-21.h:22:
+                 from /usr/include/detail/header-22.h:23:
+                 from /usr/include/detail/header-23.h:24:
+                 from /usr/include/detail/header-24.h:25:
+                 from /usr/include/detail/header-25.h:26:
+                 from /usr/include/detail/header-26.h:27:
+                 from /usr/include/detail/header-27.h:28:
+                 from /usr/include/detail/header-28.h:29:
+                 from /usr/include/detail/header-29.h:30:
 main.c:10:5: warning: unused variable 'v0' [-Wunused-variable]
     int v0 = 0;
         ^

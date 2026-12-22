@@ -5,13 +5,14 @@
  * of its own sample output.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { commandFilters, filterFor } from '../../scripts/lib/command-filters/index.mjs';
+import { commandFilters, filterFor, runCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 import { applyChain, applyCompressRules, compileChain, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../../scripts/lib/tool-output-compress.mjs';
 import { loadRtkRules } from '../../scripts/lib/command-filters/rtk-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
@@ -61,10 +62,24 @@ describe('rtk rule files', () => {
     }
   });
 
-  it.each(rules.map((rule) => [rule.id, rule] as const))('%s cuts at least 20% of its sample output', (id, rule) => {
+  // The runtime gate of the hook: the sample must save the generic minimum on the real path, not only be cut by the filter.
+  it.each(rules.map((rule) => [rule.id, rule] as const))('%s cuts its sample output through the runtime gate', (id, rule) => {
     const sample = readFileSync(new URL(rule.savings.file, FIXTURES), 'utf8');
-    const out = filterFor(rule.savings.command).apply(sample);
-    expect(bytes(out), id).toBeLessThanOrEqual(bytes(sample) * 0.8);
+    const cut = runCommandFilter(rule.savings.command, sample);
+    expect(cut?.id, id).toBe(id);
+    expect(bytes(sample) - bytes(cut.text), id).toBeGreaterThanOrEqual(COMPRESS_MIN_SAVED_BYTES);
+    expect(bytes(cut.text), id).toBeLessThanOrEqual(bytes(sample) * (1 - COMPRESS_MIN_SAVED_RATIO));
+  });
+
+  it('du keeps the total line of its listing at the end of the cut', () => {
+    const du = rules.find((rule) => rule.id === 'du') as RtkRuleFile;
+    const sample = readFileSync(new URL(du.savings.file, FIXTURES), 'utf8');
+    const cut = runCommandFilter(du.savings.command, sample);
+    expect(cut?.id).toBe('du');
+    const sampleLines = sample.trimEnd().split('\n');
+    const cutLines = cut.text.split('\n');
+    expect(cutLines[cutLines.length - 1]).toBe(sampleLines[sampleLines.length - 1]);
+    expect(cut.text).toContain('lines elided');
   });
 
   it('registers every rule in the command filter registry', () => {
@@ -337,4 +352,87 @@ describe('PostToolUse: a command rule names itself in the savings log', () => {
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
+});
+
+// Runs `omc <args>` through the CLI parser and returns the code the command passes to process.exit. The program is a singleton
+// and commander keeps option values between parses, so each run imports the CLI as a fresh module.
+class CliExit extends Error {
+  constructor(readonly code: number) {
+    super(`exit:${code}`);
+  }
+}
+
+async function runCli(args: string[]): Promise<number> {
+  vi.resetModules();
+  const { buildProgram } = await import('../cli/index.js');
+  const exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new CliExit(Number(code ?? 0));
+  });
+  try {
+    await buildProgram().parseAsync(['node', 'omc', ...args], { from: 'node' });
+  } catch (error) {
+    if (error instanceof CliExit) return error.code;
+    throw error;
+  } finally {
+    exit.mockRestore();
+  }
+  throw new Error(`omc ${args.join(' ')} did not exit`);
+}
+
+describe('omc compress rules test through the CLI parser', () => {
+  const env = ['HOME', 'XDG_CONFIG_HOME', 'OMC_CLI_SKIP_PARSE'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let root = '';
+  let home = '';
+
+  beforeEach(() => {
+    for (const key of env) saved[key] = process.env[key];
+    // The home directory is a directory of its own under the real home directory, so the user rules file is not the real one.
+    root = mkdtempSync(join(homedir(), 'omc-rules-cli-'));
+    home = join(root, 'home');
+    mkdirSync(home);
+    process.env.HOME = home;
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+  });
+
+  afterEach(() => {
+    for (const key of env) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const logged = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((args) => args.join(' ')).join('\n');
+
+  it('runs every built-in test without --rule', async () => {
+    const total = rules.reduce((sum, rule) => sum + rule.tests.length, 0);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await runCli(['compress', 'rules', 'test'])).toBe(0);
+    expect(logged(log)).toContain(`${total} rule test(s) passed`);
+  }, 60_000);
+
+  it('--rule runs the tests of that rule only', async () => {
+    const uvSync = rules.find((rule) => rule.id === 'uv-sync') as RtkRuleFile;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await runCli(['compress', 'rules', 'test', '--rule', 'uv-sync'])).toBe(0);
+    expect(logged(log)).toContain(`${uvSync.tests.length} rule test(s) passed`);
+  }, 60_000);
+
+  it('--rule with a name that no rule has exits 1', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await runCli(['compress', 'rules', 'test', '--rule', 'no-such-rule'])).toBe(1);
+    expect(logged(error)).toContain('no rule named no-such-rule');
+  }, 60_000);
+
+  it('exits 1 when the user rules file does not load', async () => {
+    mkdirSync(join(home, '.config', 'claude-omc'), { recursive: true });
+    writeFileSync(join(home, '.config', 'claude-omc', 'compress-rules.json'), '{"rules": [');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await runCli(['compress', 'rules', 'test'])).toBe(1);
+    expect(logged(log)).toContain('user rules not applied');
+    expect(logged(log)).not.toContain('rule test(s) passed');
+  }, 60_000);
 });
