@@ -1,37 +1,46 @@
 /**
  * Mailbox source of the omc-channel server. Each poll lists the newest envelopes of the agent's mailbox through the
  * himalaya CLI and sends each envelope above the saved cursor as a channel event, oldest first. The first poll only
- * sets the cursor, so mail that arrived before the source started is not sent. The source runs only when OMC_EMAIL=1
- * and is a singleton: one session polls the mailbox at a time. Replies to mail the source emitted go out through
- * himalaya too, in the thread of that mail.
+ * sets the cursor, so mail that arrived before the source started is not sent. The source runs only when OMC_EMAIL=1.
+ * One session polls a mailbox at a time, for all projects of the user: the lease, the cursor and the threads of a
+ * mailbox live in the global OMC state directory, under the mailbox address. Replies to mail the source emitted go out
+ * through himalaya too, in the thread of that mail.
  */
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactTokens } from '../../notifications/redact.js';
 import { registerSourceReply } from '../../notifications/channel-actions.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
+import { acquireLease, LEASE_REFRESH_MS, processLeaseOwner, refreshLease, releaseLease } from '../channel-lease.js';
 import {
   authenticationResult,
   bodyText,
+  decodeHeaderWords,
   dropReason,
+  type EmailEnvelope,
   headerValue,
+  messageIdOf,
   parseEnvelopeList,
   parseMessage,
   replyMessage,
   replySubject,
   senderAddress,
-  type EmailEnvelope,
 } from './email-message.js';
 
 const DEFAULT_POLL_SECONDS = 15;
 const ENVELOPE_PAGE_SIZE = 100;
 const HIMALAYA_TIMEOUT_MS = 120_000;
 const HIMALAYA_MAX_BYTES = 64 * 1024 * 1024;
+/** Threads kept per mailbox. The oldest go first. */
+const MAX_THREADS = 500;
+/** The himalaya line the source is written for: the 3.x commands and the --json shapes of 3.0.0. */
+const HIMALAYA_REQUIRED = 'himalaya 3.x';
 
 let warnedNoAuthserv = false;
 
-/** The mail that the source emitted in this session, by chat id. A reply goes only to its sender. */
+/** The mail that the source emitted, by chat id. A reply goes only to its sender. Kept in threads.json of the mailbox. */
 interface EmailThread {
   to: string;
   subject: string;
@@ -39,7 +48,8 @@ interface EmailThread {
   references: string;
 }
 
-const threads = new Map<string, EmailThread>();
+/** The mailbox state directory of this session. Set by the source factory; replies read the threads from it. */
+let mailboxDir: string | undefined;
 let ownAddress: string | undefined;
 
 /** A himalaya read of one message that failed. The poll stops there and keeps the cursor, so the next poll reads it again. */
@@ -112,8 +122,13 @@ export type HimalayaRunner = (args: readonly string[], stdin?: string) => Promis
 
 export interface MailboxPoll {
   config: EmailConfig;
+  /** The OMC root of the project: attachments are saved under it. */
   omcRoot: string;
+  /** The global state directory of the mailbox: the cursor and the threads. */
+  mailboxDir: string;
   run: HimalayaRunner;
+  /** The sender gate. Mail from a sender it refuses is not read further: no attachment is saved and no thread kept. */
+  admits: (sender: string) => boolean;
   emit: ChannelSourceContext['emit'];
   log: (line: string) => void;
 }
@@ -129,16 +144,14 @@ interface EmailState {
  * given up; a failed list leaves it where it was, so the next poll retries.
  */
 export async function pollMailbox(poll: MailboxPoll): Promise<void> {
-  const statePath = join(poll.omcRoot, 'email', 'state.json');
-  const envelopes = parseEnvelopeList(
-    await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
-  );
+  const statePath = join(poll.mailboxDir, 'state.json');
   const state = readState(statePath);
   if (state === undefined) {
-    writeState(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
+    const { envelopes } = parseEnvelopeList(await poll.run(listCommand(undefined)));
+    writeJson(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
     return;
   }
-  const fresh = envelopes.filter((envelope) => envelope.id > state.lastId).sort((a, b) => a.id - b.id);
+  const fresh = await newEnvelopes(poll, state.lastId);
   for (const envelope of fresh) {
     try {
       await handleEnvelope(envelope, poll);
@@ -156,8 +169,50 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
         poll.log(`email ${envelope.id} given up after ${failures} failed reads: ${errorMessage(error)}`);
       }
     }
-    writeState(statePath, { lastId: envelope.id });
+    writeJson(statePath, { lastId: envelope.id });
   }
+}
+
+/** Fails with one readable line unless the himalaya on PATH is the 3.x line. The source calls it once, at start. */
+export async function checkHimalaya(run: HimalayaRunner): Promise<void> {
+  let output: string;
+  try {
+    output = await run(['--version']);
+  } catch (error) {
+    throw new Error(`${HIMALAYA_REQUIRED} is required: ${errorMessage(error)}`);
+  }
+  if (/(\d+)\.\d+\.\d+/.exec(output)?.[1] !== '3') {
+    throw new Error(`${HIMALAYA_REQUIRED} is required, found: ${output.trim().split('\n')[0] || 'no version'}`);
+  }
+}
+
+/** The himalaya command that lists one page of envelopes, newest first. The attachment flag is asked for, or the listing does not say. */
+function listCommand(page: string | undefined): string[] {
+  return [
+    'envelope',
+    'list',
+    '--page-size',
+    String(ENVELOPE_PAGE_SIZE),
+    '--has-attachment',
+    ...(page === undefined ? [] : ['--page-token', page]),
+    '--json',
+  ];
+}
+
+/**
+ * The envelopes above the cursor, oldest first. The listing runs newest first, one page at a time, and the walk stops at the
+ * first page whose oldest id is not above the cursor plus one: every envelope below that page is already handled.
+ */
+async function newEnvelopes(poll: MailboxPoll, lastId: number): Promise<EmailEnvelope[]> {
+  const found = new Map<number, EmailEnvelope>();
+  let page: string | undefined;
+  do {
+    const listing = parseEnvelopeList(await poll.run(listCommand(page)));
+    for (const envelope of listing.envelopes) found.set(envelope.id, envelope);
+    const oldest = listing.envelopes.reduce((min, envelope) => Math.min(min, envelope.id), Number.POSITIVE_INFINITY);
+    page = listing.envelopes.length > 0 && oldest > lastId + 1 ? listing.nextPage : undefined;
+  } while (page !== undefined);
+  return [...found.values()].filter((envelope) => envelope.id > lastId).sort((a, b) => a.id - b.id);
 }
 
 async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promise<void> {
@@ -189,6 +244,10 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
       return;
     }
   }
+  if (!poll.admits(sender)) {
+    log(`email ${envelope.id} dropped: sender not allowed`);
+    return;
+  }
   let attachments: string | undefined;
   if (envelope.hasAttachment && !config.skipAttachments) {
     try {
@@ -197,8 +256,8 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
       log(`email ${envelope.id} attachments not saved: ${errorMessage(error)}`);
     }
   }
-  const subject = headerValue(message.headers, 'subject') ?? '';
-  const messageId = headerValue(message.headers, 'message-id');
+  const subject = decodeHeaderWords(headerValue(message.headers, 'subject') ?? '');
+  const messageId = messageIdOf(headerValue(message.headers, 'message-id'));
   const chatId = messageId ?? `email-${envelope.id}`;
   const lines = [`From: ${sender}`, `Subject: ${subject}`];
   if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
@@ -208,13 +267,21 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     eventId: `email-${envelope.id}`,
     meta: { chat_id: chatId, email_id: envelope.id },
   };
-  threads.set(chatId, { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' });
-  if (!(await poll.emit(event))) threads.delete(chatId);
+  // The thread is stored before the event goes out, so a reply that follows at once finds it. A refused event gives the
+  // previous thread of this chat id back.
+  const previous = readThreads(poll.mailboxDir)[chatId];
+  storeThread(poll.mailboxDir, chatId, {
+    to: sender,
+    subject,
+    messageId,
+    references: headerValue(message.headers, 'references') ?? '',
+  });
+  if (!(await poll.emit(event))) storeThread(poll.mailboxDir, chatId, previous);
 }
 
 async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
   try {
-    return await poll.run(['message', 'export', String(id), '--full']);
+    return await poll.run(['message', 'read', String(id), '--raw']);
   } catch (error) {
     throw new ReadFailed(errorMessage(error));
   }
@@ -222,13 +289,13 @@ async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
 
 /** Sends a reply in the thread of an emitted mail. The recipient is the sender of that mail, never the model's choice. */
 async function replyToEmail(chatId: string, text: string): Promise<string> {
-  const thread = threads.get(chatId);
+  const thread = mailboxDir === undefined ? undefined : readThreads(mailboxDir)[chatId];
   if (thread === undefined || ownAddress === undefined) {
     throw new Error(`no mail thread for chat_id ${chatId} in this session`);
   }
   const references = [thread.references, thread.messageId].filter((value) => value !== '').join(' ');
   await runHimalaya(
-    ['template', 'send'],
+    ['message', 'send'],
     replyMessage({
       from: ownAddress,
       to: thread.to,
@@ -241,26 +308,54 @@ async function replyToEmail(chatId: string, text: string): Promise<string> {
   return 'sent';
 }
 
-/** Saves the attachments of one message under the state directory and returns that directory. */
+/** Saves the attachments of one message under the OMC root of the project and returns that directory. */
 async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Promise<string> {
   const dir = join(poll.omcRoot, 'email', String(envelope.id));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  await poll.run(['attachment', 'download', String(envelope.id), '--downloads-dir', dir]);
+  await poll.run(['attachment', 'download', String(envelope.id), '--dir', dir]);
   return dir;
 }
 
-/** The source factory: polls at once and then every pollMs until the server stops. */
+/**
+ * The source factory: checks that himalaya is the 3.x line, then runs the mailbox. A failed check logs one error and the
+ * source stays off; the other sources are not affected.
+ */
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
   ownAddress = config.address;
+  const dir = getGlobalOmcStatePath('email', encodeURIComponent(config.address));
+  mailboxDir = dir;
+  checkHimalaya(runHimalaya)
+    .then(() => {
+      if (!ctx.signal.aborted) startMailbox(ctx, config, dir);
+    })
+    .catch((error: unknown) => {
+      console.error(`[omc-channel] email: ${errorMessage(error)}`);
+    });
+}
+
+/**
+ * Takes the lease of the mailbox, polls at once and then every pollMs until the server stops. A session that finds the
+ * lease held by another one (in any project) logs it and stays idle.
+ */
+function startMailbox(ctx: ChannelSourceContext, config: EmailConfig, dir: string): void {
+  const leasePath = join(dir, 'lease.json');
+  if (!acquireLease(leasePath, processLeaseOwner)) {
+    console.error(`[omc-channel] email: the mailbox ${config.address} is polled by another session`);
+    return;
+  }
+  const admits = ctx.admits ?? (() => false);
+  let held = true;
   let running = false;
   const tick = (): void => {
-    if (running) return;
+    if (!held || running) return;
     running = true;
     pollMailbox({
       config,
       omcRoot: ctx.omcRoot,
+      mailboxDir: dir,
       run: runHimalaya,
+      admits,
       emit: ctx.emit,
       log: (line) => console.error(`[omc-channel] ${line}`),
     })
@@ -273,7 +368,22 @@ function emailSource(ctx: ChannelSourceContext): void {
   };
   tick();
   const timer = setInterval(tick, config.pollMs);
-  ctx.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+  const refresh = setInterval(() => {
+    if (refreshLease(leasePath, processLeaseOwner)) return;
+    held = false;
+    clearInterval(timer);
+    clearInterval(refresh);
+    console.error(`[omc-channel] email: lost the lease of ${config.address}; stopping`);
+  }, LEASE_REFRESH_MS);
+  ctx.signal.addEventListener(
+    'abort',
+    () => {
+      clearInterval(timer);
+      clearInterval(refresh);
+      releaseLease(leasePath, processLeaseOwner);
+    },
+    { once: true },
+  );
 }
 
 /** True when OMC_EMAIL=1 asks for the mailbox source. The server registers it only then. */
@@ -287,25 +397,43 @@ export function registerEmailSource(): void {
   registerSourceReply('email', replyToEmail);
 }
 
+function readThreads(dir: string): Record<string, EmailThread> {
+  return (readJson(join(dir, 'threads.json')) ?? {}) as Record<string, EmailThread>;
+}
+
+/** Sets the thread of a chat id, or removes it when `thread` is undefined. The oldest threads beyond MAX_THREADS go. */
+function storeThread(dir: string, chatId: string, thread: EmailThread | undefined): void {
+  const threads = readThreads(dir);
+  delete threads[chatId];
+  if (thread !== undefined) threads[chatId] = thread;
+  const keys = Object.keys(threads);
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_THREADS))) delete threads[key];
+  writeJson(join(dir, 'threads.json'), threads);
+}
+
 function readState(path: string): EmailState | undefined {
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-  const parsed = JSON.parse(text) as Partial<EmailState>;
+  const parsed = readJson(path) as Partial<EmailState> | undefined;
+  if (parsed === undefined) return undefined;
   if (typeof parsed.lastId !== 'number' || !Number.isSafeInteger(parsed.lastId) || parsed.lastId < 0) {
     throw new Error(`${path} has no valid lastId`);
   }
   return { lastId: parsed.lastId };
 }
 
-function writeState(path: string, state: EmailState): void {
+/** The parsed JSON file, or undefined when it does not exist. */
+function readJson(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function writeJson(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const staged = `${path}.tmp`;
-  writeFileSync(staged, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  writeFileSync(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   renameSync(staged, path);
 }
 
