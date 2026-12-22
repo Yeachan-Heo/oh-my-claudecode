@@ -75,6 +75,7 @@ describe('Windows HUD Platform Fixes (#739)', () => {
 
     const buildScripts = [
       'scripts/build-mcp-server.mjs',
+      'scripts/build-lsp-daemon.mjs',
     ];
 
     for (const script of buildScripts) {
@@ -84,6 +85,17 @@ describe('Windows HUD Platform Fixes (#739)', () => {
         expect(content).not.toMatch(/NODE_PATH \? ':' \+ process\.env\.NODE_PATH/);
       });
     }
+
+    it('scripts/build-lsp-daemon.mjs hardens Windows executable search before the npm lookup', () => {
+      const content = readFileSync(join(packageRoot, 'scripts/build-lsp-daemon.mjs'), 'utf-8');
+      const bannerStart = content.indexOf('const banner =');
+      const hardening = content.indexOf('NoDefaultCurrentDirectoryInExePath');
+      const npmLookup = content.indexOf('npm root -g');
+
+      expect(bannerStart).toBeGreaterThanOrEqual(0);
+      expect(hardening).toBeGreaterThan(bannerStart);
+      expect(npmLookup).toBeGreaterThan(hardening);
+    });
   });
 
   // =========================================================================
