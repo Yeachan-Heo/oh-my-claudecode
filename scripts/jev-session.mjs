@@ -47,12 +47,13 @@ import { maskSecrets } from './lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER as SHARED_PATH_MARKER, privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
 import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
-import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
+import { jevSessionStrict, resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { countSessions, poolEnabled, releaseSession, reserveSession, sessionLimit } from './lib/jev-pool.mjs';
 import { appendRegularFile, readRegularFile } from './lib/regular-file.mjs';
 import { checkTrust, parseBackgroundId, quote, resolveStartDir, runBackgroundCommand, settingsPathFor, writeSettings } from './lib/bg-session.mjs';
 
 const POINT = 'session-routing';
+// OMC_JEV_SESSION_STRICT=1 (jevSessionStrict) also turns on the trust walk from the real path with the worktree listing.
 const ROLES = ['coordinator', 'worker'];
 const BRIEF_MAX_BYTES = 400_000;
 const MODES = ['shadow', 'active', 'off'];
@@ -105,20 +106,23 @@ function parseArgs(argv) {
 
 // The mode of the point from OMC_JEV: undefined when the point is not named (the default is then shadow), else shadow, active or off.
 export function namedLauncherMode(env = process.env) {
+  const strict = jevSessionStrict(env);
   let mode;
   for (const entry of String(env.OMC_JEV || '').split(',')) {
     const token = entry.trim();
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
     if (name !== POINT) continue;
-    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const suffix = colon === -1 ? '' : strict ? token.slice(colon + 1).trim().toLowerCase() : token.slice(colon + 1).toLowerCase();
+    if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(suffix)) continue; // as parseJevCore: other suffixes are ignored
     mode = suffix === 'active' ? 'active' : suffix === 'off' ? 'off' : 'shadow';
   }
   return mode;
 }
 
 export function resolveLauncherMode({ mode: modeArg }, env = process.env) {
-  if (String(env.OMC_JEV || '').trim() === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
+  const globalOff = String(env.OMC_JEV || '').trim();
+  if ((jevSessionStrict(env) ? globalOff.toLowerCase() : globalOff) === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
   const wanted = modeArg || env.OMC_JEV_SESSION_MODE || namedLauncherMode(env) || 'shadow';
   return MODES.includes(wanted) ? wanted : 'shadow'; // a bad value never turns active on
 }
