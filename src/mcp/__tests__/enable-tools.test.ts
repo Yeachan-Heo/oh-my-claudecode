@@ -193,6 +193,16 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
+    expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
+  });
+
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
       'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, path, geoip, acp, binary, memory-directives, artifact',

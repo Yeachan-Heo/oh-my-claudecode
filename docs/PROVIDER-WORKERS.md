@@ -70,6 +70,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 |---|---|---|
 | `OMC_PROVIDER_PROFILES_FILE` | `$XDG_CONFIG_HOME/claude-omc/providers.jsonc`, else `$HOME/.config/claude-omc/providers.jsonc` | All tools: path of the profiles file. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
+| `OMC_PROVIDER_IMPORT` | unset (off) | `provider-import` only: `1` turns the import command on. See "Importing a provider". |
 | `OMC_MOA` | unset (off) | Provider proxy and `omc moa list`: `1` serves the `claude-moa-<preset>` models (see "Mixture of agents"). Read when the proxy starts. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
@@ -224,6 +225,18 @@ The `cleaned` stamp holds only while the absence of a team state of the task is 
 The idempotence of a repeated `reject` asks the same state: a rejected record over no team state of the task (the absence proven) prints its row and ends with 0, while a rejected record whose team state exists (the team outlived the stamp that the reject of the starting task wrote, or the shutdown of the first rejection was preserved) takes the shutdown again and the row reports its outcome (exit code 0 removed, 5 preserved, 1 failed); the row then carries the timestamp of this re-applied rejection. Over an unknown lookup the fast path does not run either: the decision is recorded and the row decides honestly (exit code 1 with `shutdown.outcome` `skipped` when the recorded name cannot be vouched for because the names under the state root cannot be listed, or `failed` when a shutdown by a name that proves its own state cannot confirm the removal; the record unstamped).
 
 A task file that exists but is not valid JSON (an empty file included) or is valid JSON that is not a task record (no string `id`) is never taken for a missing one: `status`, `result`, `kill`, `reject` and `_start` end with exit code 1 naming the task (not exit code 2), `list` prints an error row for it and exits 1, and `sweep` reports it as `failed`; the file stays on disk exactly as it is.
+
+## Importing a provider
+
+`node scripts/provider/provider-import.cjs <link>` writes a provider from a deep link (`omc://provider?...` or `ccr://provider?...`, the format of claude-code-router, MIT). The command is off unless `OMC_PROVIDER_IMPORT=1` is set.
+
+- Sources: one link (`name`, `base_url`, `protocol`, `models`, or `payload` as JSON or base64url JSON, or `manifest`), `--manifest URL` (https, no redirects, 10 s, 128 KiB) or `--file PATH`.
+- A key is never read from the input. An `api_key` field in a link, payload or manifest is refused. Give the key with `--key-env NAME` or `--key-file PATH` (providers), or `--key-slot N` (endpoints).
+- Protocols: `anthropic_messages` (no `wireApi`), `openai_chat_completions` (`wireApi: chat-completions`), `openai_responses` (`wireApi: responses`). Gemini protocols are refused.
+- Models: `opus:ID,sonnet:ID,haiku:ID`, or one model for every tier, or several models with `--opus`, `--sonnet` and optionally `--haiku`.
+- `--target endpoints` writes an `openai-chat` profile to `endpoints.jsonc` (the endpoint registry); it takes only `openai_chat_completions` and `--key-slot`.
+- Addresses must be https. The import checks that the name resolves only to public addresses before it fetches; this is a best-effort pre-check, because the fetch resolves the name again and a DNS answer that changes between the two lookups is not caught. The preview lists the fields it does not import (icon, source, account usage).
+- Without a terminal and without `--yes` the command prints the preview and exits 3. On a terminal it asks first. Writing keeps the comments of the file and a `.bak` copy; a profile that does not load is rolled back.
 
 ## Exit codes
 

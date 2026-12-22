@@ -1,0 +1,315 @@
+/* global process, Response */
+// Provider import: a deep link, a manifest or a local manifest file becomes a profile in providers.jsonc (or an endpoint in endpoints.jsonc).
+// Covers the gate, the refusals (keys in the input, private addresses, unsupported protocols), the preview and consent, and the write
+// with a backup and a rollback when the written profile does not load.
+import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { createRequire } from 'node:module';
+import { ReadableStream } from 'node:stream/web';
+import { makeTmp } from './_helpers.mjs';
+import { loadEndpointRegistry } from '../../../scripts/lib/endpoint-profiles.mjs';
+
+const require = createRequire(import.meta.url);
+const { main } = require('../../../scripts/provider/provider-import.cjs');
+const { loadProfile, stripJsoncComments } = require('../../../scripts/provider/lib/profile.cjs');
+
+const LINK_EXAMPLE = 'omc://provider?name=Example%20AI&base_url=https%3A%2F%2Fapi.example.com%2Fanthropic&protocol=anthropic_messages&models=opus%3Aex-big%2Csonnet%3Aex-mid%2Chaiku%3Aex-small';
+const LINK_OPENROUTER = 'omc://provider?name=OpenRouter&base_url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&protocol=openai_chat_completions&models=z-ai%2Fglm-5.2%2Cz-ai%2Fglm-4.7%2Cgoogle%2Fgemini-3.5-flash%2Cdeepseek%2Fdeepseek-v4%2Cqwen%2Fqwen-3';
+const OPENROUTER_FLAGS = ['--opus', 'z-ai/glm-5.2', '--sonnet', 'z-ai/glm-5.2', '--haiku', 'google/gemini-3.5-flash'];
+const EXISTING = [
+  '// mine',
+  '{',
+  '  "profiles": {',
+  '    // the profile that was here before',
+  '    "a": {',
+  '      "baseUrl": "https://a.example.test/anthropic",',
+  '      "apiKey": { "env": "A_KEY" },',
+  '      "models": { "opus": { "id": "a-big" }, "sonnet": { "id": "a-mid" } }',
+  '    }',
+  '  }',
+  '}',
+  '',
+].join('\n');
+
+// Public address for every name except the one the tests point at a private address.
+async function publicLookup(host) {
+  return host === 'internal.test' || host === '127.0.0.1'
+    ? [{ address: '10.0.0.5', family: 4 }]
+    : [{ address: '93.184.216.34', family: 4 }];
+}
+
+const refuseFetch = async () => {
+  throw new Error('the test did not expect a network request');
+};
+
+describe.skipIf(process.platform === 'win32')('provider import', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('provider-import-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  // A fresh directory with its own providers.jsonc and endpoints.jsonc paths; the home directory is the temporary one.
+  function setup(name, existing) {
+    const dir = join(tmp.dir, name);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, 'providers.jsonc');
+    const endpoints = join(dir, 'endpoints.jsonc');
+    if (existing !== undefined) writeFileSync(file, existing, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: tmp.home, OMC_PROVIDER_PROFILES_FILE: file, OMC_ENDPOINT_PROFILES_FILE: endpoints };
+    return { dir, file, endpoints, env };
+  }
+
+  async function run(argv, { env, fetchImpl = refuseFetch, lookupImpl = publicLookup, isTTY = false, prompt } = {}) {
+    const out = [];
+    const err = [];
+    const code = await main(argv, {
+      env: { ...env, OMC_PROVIDER_IMPORT: '1' },
+      fetchImpl,
+      lookupImpl,
+      isTTY,
+      prompt,
+      stdout: { write: (text) => out.push(text) },
+      stderr: { write: (text) => err.push(text) },
+    });
+    return { code, out: out.join(''), all: `${out.join('')}${err.join('')}` };
+  }
+
+  const parsed = (file) => JSON.parse(stripJsoncComments(readFileSync(file, 'utf8')));
+
+  it('is off without OMC_PROVIDER_IMPORT=1: it says how to turn it on and exits 3 without touching anything', async () => {
+    const s = setup('gate', EXISTING);
+    const result = await main(['--yes', LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY'], {
+      env: s.env, fetchImpl: refuseFetch, lookupImpl: publicLookup, isTTY: false,
+      stdout: { write: () => {} }, stderr: { write: () => {} },
+    }).then(async (code) => code);
+    expect(result).toBe(3);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('writes the profile with --yes: keeps the comments and the other profiles, leaves a .bak, mode 0600, and the profile loads', async () => {
+    const s = setup('example', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    const text = readFileSync(s.file, 'utf8');
+    expect(text).toContain('// mine');
+    expect(text).toContain('// the profile that was here before');
+    const doc = parsed(s.file);
+    expect(doc.profiles.a.baseUrl).toBe('https://a.example.test/anthropic');
+    expect(doc.profiles['example-ai'].models.sonnet.id).toBe('ex-mid');
+    expect(doc.profiles['example-ai'].models.haiku.id).toBe('ex-small');
+    expect(doc.profiles['example-ai'].models.opus.wireApi).toBeUndefined();
+    expect(statSync(s.file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(`${s.file}.bak`, 'utf8')).toBe(EXISTING);
+    expect(() => loadProfile(s.env, { name: 'example-ai' })).not.toThrow();
+  });
+
+  it('creates providers.jsonc when it does not exist', async () => {
+    const s = setup('fresh');
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(Object.keys(parsed(s.file).profiles)).toEqual(['example-ai']);
+    expect(existsSync(`${s.file}.bak`)).toBe(false);
+  });
+
+  it('refuses a key in the link: exit 2, file unchanged, and the message does not show the key', async () => {
+    const s = setup('linkkey', EXISTING);
+    const link = 'omc://provider?name=X&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1&api_key=sk-x';
+    const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).not.toContain('sk-x');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('refuses a base_url on a private, loopback or link-local address, also when DNS resolves the name to one', async () => {
+    const s = setup('private', EXISTING);
+    const cases = [
+      'omc://provider?name=P&base_url=http%3A%2F%2F10.0.0.5%2Fv1&protocol=openai_chat_completions&models=m1',
+      'omc://provider?name=P&base_url=https%3A%2F%2Finternal.test&protocol=openai_chat_completions&models=m1',
+      'omc://provider?name=P&base_url=https%3A%2F%2F127.0.0.1%2Fv1&protocol=openai_chat_completions&models=m1',
+    ];
+    for (const link of cases) {
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, link).toBe(2);
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('refuses an https base_url in every private, loopback, link-local, shared and reserved range, and the IPv6 forms that carry a private IPv4', async () => {
+    const s = setup('ranges', EXISTING);
+    const bases = [
+      'https://0.0.0.0/v1', 'https://10.0.0.5/v1', 'https://127.0.0.1/v1', 'https://172.16.0.1/v1', 'https://192.168.1.1/v1',
+      'https://169.254.169.254/v1', 'https://100.64.0.1/v1', 'https://192.0.0.8/v1', 'https://198.18.0.1/v1', 'https://198.19.255.1/v1',
+      'https://224.0.0.1/v1', 'https://[::]/v1', 'https://[::1]/v1', 'https://[fd00::1]/v1', 'https://[fe80::1]/v1', 'https://[ff02::1]/v1',
+      'https://[::ffff:10.0.0.5]/v1', 'https://[64:ff9b::a00:5]/v1', 'https://[2002:a00:5::1]/v1',
+    ];
+    for (const base of bases) {
+      const link = `omc://provider?name=P&base_url=${encodeURIComponent(base)}&protocol=openai_chat_completions&models=m1`;
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, base).toBe(2);
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('stores the key file as an absolute path, so the profile loads from any directory', async () => {
+    const s = setup('keyfile');
+    const keyPath = join(s.dir, 'key.txt');
+    writeFileSync(keyPath, 'k', { mode: 0o600 });
+    const result = await run([LINK_EXAMPLE, '--key-file', relative(process.cwd(), keyPath), '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(result.out).toContain(`file ${keyPath}`);
+    expect(parsed(s.file).profiles['example-ai'].apiKey).toEqual({ file: keyPath });
+  });
+
+  it('refuses a --key-file that does not exist: exit 2 and nothing written', async () => {
+    const s = setup('missingkeyfile', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-file', join(s.dir, 'missing.txt'), '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a manifest body that fails while it is read is refused as "could not be fetched" with exit 2, not a raw error', async () => {
+    const s = setup('stalled', EXISTING);
+    const stalled = new ReadableStream({ start(controller) { controller.error(new Error('the body stalled')); } });
+    const result = await run(['--manifest', 'https://example.com/stalled.json', '--key-env', 'M_KEY', '--yes'], {
+      env: s.env,
+      fetchImpl: async () => new Response(stalled, { status: 200 }),
+    });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('the manifest could not be fetched');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('refuses the gemini protocols and names the three supported ones', async () => {
+    const s = setup('gemini', EXISTING);
+    const link = 'omc://provider?name=G&base_url=https%3A%2F%2Fgenerativelanguage.googleapis.com%2Fv1beta&protocol=gemini_generate_content&models=g1';
+    const result = await run([link, '--key-env', 'G_KEY', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    for (const protocol of ['anthropic_messages', 'openai_chat_completions', 'openai_responses']) expect(result.all).toContain(protocol);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('reads an https manifest with no redirects and a 128 KB limit; a manifest of 128 KB + 1 byte is refused', async () => {
+    const big = await run(['--manifest', 'https://example.com/big.json', '--key-env', 'M_KEY', '--yes'], {
+      env: setup('bigmanifest').env,
+      fetchImpl: async () => new Response('x'.repeat(131073), { status: 200 }),
+    });
+    expect(big.code).toBe(2);
+
+    const s = setup('manifest', EXISTING);
+    const calls = [];
+    const manifest = JSON.stringify({
+      provider: {
+        name: 'Manifest AI',
+        base_url: 'https://api.example.com/anthropic',
+        protocol: 'anthropic_messages',
+        models: ['m-big'],
+        icon: 'https://example.com/icon.png',
+        account: { enabled: true, connectors: [] },
+      },
+    });
+    const result = await run(['--manifest', 'https://example.com/ccr.json', '--key-env', 'M_KEY', '--yes'], {
+      env: s.env,
+      fetchImpl: async (url, options) => {
+        calls.push({ url: String(url), redirect: options.redirect });
+        return new Response(manifest, { status: 200 });
+      },
+    });
+    expect(result.code, result.all).toBe(0);
+    expect(calls).toEqual([{ url: 'https://example.com/ccr.json', redirect: 'error' }]);
+    expect(result.out).toContain('account');
+    expect(result.out).toContain('icon');
+    expect(parsed(s.file).profiles['manifest-ai'].models.haiku.id).toBe('m-big');
+  });
+
+  it('refuses a manifest that carries a key', async () => {
+    const s = setup('manifestkey', EXISTING);
+    const manifest = JSON.stringify({ provider: { name: 'K', base_url: 'https://api.example.com/v1', protocol: 'openai_chat_completions', models: ['m1'], api_key: 'sk-manifest' } });
+    const result = await run(['--manifest', 'https://example.com/k.json', '--key-env', 'K_KEY', '--yes'], {
+      env: s.env,
+      fetchImpl: async () => new Response(manifest, { status: 200 }),
+    });
+    expect(result.code).toBe(2);
+    expect(result.all).not.toContain('sk-manifest');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('without a terminal and without --yes it previews, exits 3 and writes nothing', async () => {
+    const s = setup('noconsent', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY'], { env: s.env, isTTY: false });
+    expect(result.code).toBe(3);
+    expect(result.out).toContain('example-ai');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('on a terminal it asks; an answer other than y writes nothing and exits 1; y writes', async () => {
+    const s = setup('prompt', EXISTING);
+    const no = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY'], { env: s.env, isTTY: true, prompt: async () => 'n' });
+    expect(no.code).toBe(1);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+    const yes = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY'], { env: s.env, isTTY: true, prompt: async () => 'y' });
+    expect(yes.code, yes.all).toBe(0);
+    expect(parsed(s.file).profiles['example-ai']).toBeDefined();
+  });
+
+  it('the OpenRouter button with plain models and the tier flags writes wireApi chat-completions on the three tiers', async () => {
+    const s = setup('openrouter', EXISTING);
+    const result = await run([LINK_OPENROUTER, ...OPENROUTER_FLAGS, '--key-env', 'OR_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    const profile = parsed(s.file).profiles.openrouter;
+    for (const tier of ['opus', 'sonnet', 'haiku']) expect(profile.models[tier].wireApi, tier).toBe('chat-completions');
+    expect(profile.models.haiku.id).toBe('google/gemini-3.5-flash');
+    expect(profile.apiKey).toEqual({ env: 'OR_KEY' });
+    expect(() => loadProfile(s.env, { name: 'openrouter' })).not.toThrow();
+  });
+
+  it('several plain models without the tier flags are refused, and the message lists them', async () => {
+    const s = setup('plainmodels', EXISTING);
+    const result = await run([LINK_OPENROUTER, '--key-env', 'OR_KEY', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('z-ai/glm-4.7');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('with --target endpoints and --key-slot it writes an openai-chat profile to endpoints.jsonc and leaves providers.jsonc alone', async () => {
+    const s = setup('endpoints');
+    const result = await run([LINK_OPENROUTER, ...OPENROUTER_FLAGS, '--target', 'endpoints', '--key-slot', '2', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(existsSync(s.file)).toBe(false);
+    const registry = loadEndpointRegistry(s.env);
+    expect(registry.profiles.openrouter.kind).toBe('openai-chat');
+    expect(registry.profiles.openrouter.keySlots).toEqual([2]);
+    expect(registry.profiles.openrouter.models).toEqual(['z-ai/glm-5.2', 'google/gemini-3.5-flash']);
+  });
+
+  it('a second import of the same name needs --replace; with --replace the profile is replaced, not duplicated', async () => {
+    const s = setup('replace');
+    expect((await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env })).code).toBe(0);
+    const again = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(again.code).toBe(2);
+    const replaced = await run([LINK_EXAMPLE.replace('ex-mid', 'ex-new'), '--key-env', 'EXAMPLE_KEY', '--yes', '--replace'], { env: s.env });
+    expect(replaced.code, replaced.all).toBe(0);
+    const profiles = parsed(s.file).profiles;
+    expect(Object.keys(profiles)).toEqual(['example-ai']);
+    expect(profiles['example-ai'].models.sonnet.id).toBe('ex-new');
+  });
+
+  it('a profile that does not load after the write is rolled back: the file is restored and the exit is 2', async () => {
+    const s = setup('rollback', EXISTING);
+    // A loopback base URL without the test key file is a configuration error when the profile loads.
+    const env = { ...s.env, OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9/v1' };
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env });
+    expect(result.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('without a key flag nothing is written: the key comes only from --key-env, --key-file or --key-slot', async () => {
+    const s = setup('nokey', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+});
