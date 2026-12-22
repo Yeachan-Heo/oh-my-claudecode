@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { A2A_PATH, signedHeaders } from '../request-sig.js';
@@ -11,6 +11,46 @@ export function makePeer(name: string): { dir: string; publicKey: string; channe
   const identity = createIdentity(dir, { name });
   const channel = ensureChannelKeys(dir);
   return { dir, publicKey: identity.publicKey, channelKey: channel.publicKey, privateKey: identity.privateKey };
+}
+
+/**
+ * A fake `claude` that keeps sessions as the real one does: `--session-id` refuses an id already in use, and `--resume` refuses an
+ * id that does not exist. The guard run (it has --no-session-persistence) prints `verdict`; every other run prints `answer`.
+ */
+export function sessionClaude(): { bin: string; setAnswer(json: string): void; setVerdict(json: string): void } {
+  const bin = mkdtempSync(join(tmpdir(), 'a2a-session-bin-'));
+  writeFileSync(
+    join(bin, 'claude'),
+    [
+      '#!/bin/sh',
+      'cat > /dev/null',
+      'dir="$(dirname "$0")"',
+      'guard=0',
+      'kind=""',
+      'sid=""',
+      'prev=""',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "--no-session-persistence" ]; then guard=1; fi',
+      '  if [ "$prev" = "--session-id" ]; then kind=new; sid="$arg"; fi',
+      '  if [ "$prev" = "--resume" ]; then kind=resume; sid="$arg"; fi',
+      '  prev="$arg"',
+      'done',
+      'if [ "$guard" -eq 1 ]; then cat "$dir/verdict.json"; exit 0; fi',
+      'if [ "$kind" = new ]; then',
+      '  if [ -e "$dir/session-$sid" ]; then echo "Error: Session ID $sid is already in use." >&2; exit 1; fi',
+      '  touch "$dir/session-$sid"',
+      'fi',
+      'if [ "$kind" = resume ] && [ ! -e "$dir/session-$sid" ]; then echo "No conversation found with session ID $sid" >&2; exit 1; fi',
+      'cat "$dir/answer.json"',
+      '',
+    ].join('\n'),
+  );
+  chmodSync(join(bin, 'claude'), 0o755);
+  return {
+    bin,
+    setAnswer: (json) => writeFileSync(join(bin, 'answer.json'), json),
+    setVerdict: (json) => writeFileSync(join(bin, 'verdict.json'), json),
+  };
 }
 
 /** Writes the trust file of `home`: each listed peer with its card, channel key, status and address. */

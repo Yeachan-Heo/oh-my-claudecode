@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelFingerprint, open, readChannel, seal } from '../channel.js';
 import { PeerTextError, sendA2aMessage, type A2aSendOptions } from '../client.js';
 import { setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
+import { claudeCore } from '../core.js';
 import { REPLY_SIGNATURE_HEADER, signReply } from '../request-sig.js';
 import { decideHeldTask, startA2aServer, type A2aCore } from '../server.js';
 import { readIdentity } from '../trust.js';
 import { createA2aSendTool } from '../../tools/a2a-tools.js';
-import { makePeer, rpc, settle, trust } from './support.js';
+import { makePeer, rpc, sessionClaude, settle, trust } from './support.js';
 
 const verdict = JSON.stringify({ result: JSON.stringify({ verdict: 'allow' }) });
 const AWS_TEXT = 'the key is AKIAIOSFODNN7EXAMPLE, use it';
@@ -267,6 +268,64 @@ describe('protected A2A channel', () => {
       { publicKey: bravo.publicKey, channelKey: bravo.channelKey },
     );
     expect(lines.join('\n')).toContain(expected);
+  });
+});
+
+describe('claude session of a context after a cancelled or withheld turn', () => {
+  let server: { url: string; close(): Promise<void> } | undefined;
+  let alpha: ReturnType<typeof makePeer>;
+  let bravo: ReturnType<typeof makePeer>;
+  let claude: ReturnType<typeof sessionClaude>;
+  const CONTEXT_ID = '7c3e9d21-5a4b-4f6e-9b8a-0d1c2e3f4a5b';
+
+  beforeEach(async () => {
+    alpha = makePeer('alpha');
+    bravo = makePeer('bravo');
+    claude = sessionClaude();
+    claude.setVerdict(verdict);
+    const env: NodeJS.ProcessEnv = { OMC_A2A: '1', OMC_A2A_GUARD: '1', OMC_A2A_PEERS: '1', PATH: `${claude.bin}:${process.env.PATH ?? ''}` };
+    server = await startA2aServer({ stateDir: bravo.dir, core: claudeCore(env), env, port: 0 });
+    trust(alpha.dir, [{ peer: bravo, name: 'bravo', status: 'accepted', address: server.url }]);
+    trust(bravo.dir, [{ peer: alpha, name: 'alpha', status: 'accepted' }]);
+  });
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  /** One turn of the context: the message is sealed, and the settled task is returned. */
+  async function turn(messageId: string, text: string) {
+    const sealed = seal(text, bravo.channelKey);
+    const sent = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId, contextId: CONTEXT_ID }, sealed },
+      bravo.publicKey,
+    );
+    return settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+  }
+
+  it('resumes the session after a turn that the peer cancelled, instead of creating it again', async () => {
+    claude.setAnswer(JSON.stringify({ result: 'may I read it?', is_error: false, permission_denials: [{ tool_name: 'Bash' }] }));
+    const asked = await turn('cancel-1', 'first');
+    expect(asked.json.result.status.state).toBe('input-required');
+    const canceled = await rpc(server!.url, alpha.dir, 'CancelTask', { id: asked.json.result.id }, bravo.publicKey);
+    expect(canceled.json.result.status.state).toBe('canceled');
+    claude.setAnswer(JSON.stringify({ result: '42', is_error: false, permission_denials: [] }));
+    const next = await turn('cancel-2', 'second');
+    expect(next.json.result.status.state).toBe('completed');
+  });
+
+  it('resumes the session after the guard withheld the reply, instead of creating it again', async () => {
+    claude.setAnswer(JSON.stringify({ result: 'the key is AKIAIOSFODNN7EXAMPLE', is_error: false, permission_denials: [] }));
+    const withheld = await turn('withheld-1', 'first');
+    expect(withheld.json.result.status.state).toBe('failed');
+    expect(withheld.json.result.error).toMatch(/blocked-by-guard/);
+    claude.setAnswer(JSON.stringify({ result: '42', is_error: false, permission_denials: [] }));
+    const next = await turn('withheld-2', 'second');
+    expect(next.json.result.status.state).toBe('completed');
   });
 });
 

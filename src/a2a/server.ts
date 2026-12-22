@@ -27,7 +27,7 @@ export interface A2aCoreInput {
   text: string;
   contextId: string;
   peer: string;
-  /** True when an earlier turn of this context already ran, so the core resumes the claude session of the context. */
+  /** True when a run already started for this context, so the core resumes its claude session instead of creating it. */
   resume: boolean;
 }
 
@@ -153,14 +153,16 @@ async function answerTask(input: {
   const { tasks, taskId } = input;
   const task = tasks.get(taskId);
   if (!task) throw new Error(`no task ${taskId}`);
-  tasks.update(taskId, { state: 'running' });
+  const resume = tasks.sessionStartedFor(task.contextId);
+  // The session is recorded before the run starts, so a run that is cancelled or withheld later still leaves it on disk.
+  tasks.update(taskId, { state: 'running', sessionStarted: true });
   let answer: { text: string; inputRequired?: boolean };
   try {
     answer = await input.core({
       text: input.text,
       contextId: task.contextId,
       peer: input.peer,
-      resume: tasks.answeredBefore(task),
+      resume,
     });
   } catch {
     tasks.update(taskId, { state: 'failed', note: 'the core failed to answer this message' });

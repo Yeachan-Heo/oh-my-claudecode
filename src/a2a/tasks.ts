@@ -63,15 +63,13 @@ export interface TaskRecord {
   message?: string;
   /** Why the task failed or was refused, when it did. */
   note?: string;
+  /** True once a claude run started for this task. From then on the claude session of its context exists. */
+  sessionStarted?: boolean;
   updatedAt: string;
 }
 
-export interface TaskPatch {
-  state: LocalTaskState;
-  reply?: string;
-  message?: string;
-  note?: string;
-}
+/** The fields a change sets. A field left out keeps its value; a field set to undefined is removed. */
+export type TaskPatch = Partial<Pick<TaskRecord, 'state' | 'reply' | 'message' | 'note' | 'sessionStarted'>>;
 
 export class ContextOwnershipError extends Error {}
 export class MessageOwnershipError extends Error {}
@@ -124,14 +122,12 @@ export class TaskStore {
     return this.load().find((task) => task.taskId === taskId);
   }
 
-  /** Whether an earlier turn of this task's context already ran, so its claude session exists. */
-  answeredBefore(task: TaskRecord): boolean {
-    return this.load().some(
-      (other) =>
-        other.taskId !== task.taskId &&
-        other.contextId === task.contextId &&
-        (other.state === 'done' || other.state === 'input-required'),
-    );
+  /**
+   * Whether a claude run already started for this context, by any task of it, including a task that was cancelled or failed:
+   * its claude session exists, so the next run resumes it.
+   */
+  sessionStartedFor(contextId: string): boolean {
+    return this.load().some((task) => task.contextId === contextId && task.sessionStarted === true);
   }
 
   /** Marks the tasks that a stopped server left queued or running as failed: their run ended with the process. */
@@ -152,11 +148,7 @@ export class TaskStore {
     const tasks = this.load();
     const task = tasks.find((entry) => entry.taskId === taskId);
     if (!task) throw new Error(`no task ${taskId}`);
-    task.state = patch.state;
-    task.reply = patch.reply;
-    task.message = patch.message;
-    task.note = patch.note;
-    task.updatedAt = new Date().toISOString();
+    Object.assign(task, patch, { updatedAt: new Date().toISOString() });
     this.save(tasks);
     return task;
   }
