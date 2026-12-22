@@ -41,9 +41,11 @@ OMC_EVENT_WATCH=1 omc event-watch stop
 | `ws-event` | websocket | a subscription frame passes its filter and the adapter returns an event |
 | `deploy-drift` | checkout and plugin cache | the cached plugin and the checkout differ |
 
-The first observation of a repository, pane or pull request only sets the
-baseline; nothing is sent for it. Git state is kept between restarts, so a
-restart without new commits sends nothing.
+The first observation of a repository or tmux pane only sets its baseline;
+nothing is sent for it. The first successful read of a repository's pull
+request list sets the pull request baseline, and a pull request number first
+seen after that is sent as `github-pr`. Git state is kept between restarts, so
+a restart without new commits sends nothing.
 
 Each event has a stable id (for example `gh:owner/repo:pr:7:MERGED`). An id is
 sent once: the polling observer and the webhook listener share the same id
@@ -60,12 +62,20 @@ continues at the next interval.
 Webhooks: when `omc factory listen` runs with `OMC_EVENT_WATCH=1`, a verified
 `pull_request` or `workflow_run` delivery for a whitelisted repository is also
 reported as `github-pr` or `github-run`, with the same id the polling observer
-would use.
+would use. Only the `opened`, `reopened` and `closed` actions of `pull_request`
+are reported, and the answer to GitHub does not wait for the notification.
 
 ## Configuration
 
 Settings live in the `eventWatch` section of `.omc-config.json`
 (`$CLAUDE_CONFIG_DIR`, or `~/.claude`).
+
+Notifications need a platform switch in the environment: `OMC_TELEGRAM=1`,
+`OMC_DISCORD=1`, `OMC_SLACK=1`, `OMC_FEISHU=1` or `OMC_WEBHOOK=1`, plus that
+platform's settings in `.omc-config.json`. `start` and the foreground run check
+before they start: a `--git` path that is not a repository, `--gh` without a
+`gh` login, and a missing platform switch each give one line on stderr and exit
+code 1. Nothing is detached.
 
 ```json
 {
@@ -105,6 +115,7 @@ Description=oh-my-claudecode event watcher
 
 [Service]
 Environment=OMC_EVENT_WATCH=1
+Environment=OMC_TELEGRAM=1
 ExecStart=omc event-watch start --foreground --gh owner/app --gh-status
 Restart=on-failure
 
@@ -113,6 +124,13 @@ WantedBy=default.target
 ```
 
 Then `systemctl --user enable --now omc-event-watch`.
+
+## Daemon log
+
+The detached daemon writes its stdout and stderr to `event-watch.log` in the
+`event-watch/` folder of the global OMC state directory. `start` and `status`
+print that path. A fatal poll error (for example gh logged out) ends the daemon
+with exit code 1, and its reason is written to the same log.
 
 ## Limits
 

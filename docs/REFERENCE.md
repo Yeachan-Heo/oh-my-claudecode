@@ -1955,11 +1955,11 @@ Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an 
 omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
 omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
 omc a2a peers accept beta
-omc a2a peers revoke beta                                # takes effect for the next request
+omc a2a peers revoke beta                                # records the state; no request path enforces it yet
 omc a2a peers list
 ```
 
-Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key.
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key. Without `--name` the identity is named `omc-` plus 12 hex digits of its public key. The trust state is only recorded for now; no request path reads it.
 
 ### HUD Presets
 
