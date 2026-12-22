@@ -28,6 +28,8 @@ cat > "$settings" <<'JSON'
 JSON
 
 unset OMC_PROVIDER_MODEL_CATALOG
+# The owner's config directory is hidden like the real HOME: the session reads the temporary HOME only.
+unset CLAUDE_CONFIG_DIR
 
 for level in m-small m-big; do
   echo "== level $level"
