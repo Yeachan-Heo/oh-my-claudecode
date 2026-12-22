@@ -50,8 +50,7 @@ const writeLedger = (ledger) => writeAtomic(join(storeDir(), 'requests.json'), `
 
 // The owner's sessions of the window that have at least one owner prompt, each with its opening prompt. Oldest first. The prompts are read and
 // checked as the export reads them: a prompt an agent wrote first is not the owner's, and host or command records give no owner text.
-export async function sessionsOf(days) {
-  const lower = Date.now() - days * DAY_MS;
+export async function sessionsOf(lower) {
   const files = await listTranscripts({ since: provenanceStartOf(lower), codexDir: null, includeSubagents: true });
   const { prompts, chunks } = await readOwnerTranscripts(files, { lower, upper: Infinity });
   const written = agentWrittenPrompts(prompts, chunks);
@@ -74,9 +73,10 @@ const sessionView = (item) => ({ session: item.session, firstAt: item.firstAt, o
 
 export async function groupingInput(days) {
   const ledger = readLedger();
-  // apply checks its decisions against the window of the last grouping, so the sessions it accepts are the ones this input showed.
-  ledger.grouping = { days };
-  const undecided = (await sessionsOf(days)).filter((item) => !ledger.decisions[item.session]);
+  // apply checks its decisions against this window, so it accepts the sessions this input showed. The bound is absolute: a later apply does not move it.
+  const lower = Date.now() - days * DAY_MS;
+  ledger.grouping = { lower };
+  const undecided = (await sessionsOf(lower)).filter((item) => !ledger.decisions[item.session]);
   const counts = new Map();
   for (const item of undecided) counts.set(item.projectRoot, (counts.get(item.projectRoot) ?? 0) + 1);
   // The root with the most undecided sessions; a tie keeps the root of the earliest session.
@@ -102,7 +102,9 @@ function defaultTitle(opening) {
 export async function applyDecisions(input) {
   if (!isPlainObject(input) || !Array.isArray(input.decisions)) throw new Error('apply takes {"decisions": [...]}');
   const ledger = readLedger();
-  const known = new Map((await sessionsOf(ledger.grouping?.days ?? DEFAULT_DAYS)).map((item) => [item.session, item]));
+  // The window of the last grouping-input, or the default window before any.
+  const lower = ledger.grouping?.lower ?? Date.now() - DEFAULT_DAYS * DAY_MS;
+  const known = new Map((await sessionsOf(lower)).map((item) => [item.session, item]));
   const decided = new Set();
   const added = [];
   for (const decision of input.decisions) {

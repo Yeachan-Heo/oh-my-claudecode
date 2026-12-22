@@ -324,6 +324,22 @@ describe('owner-goals request ledger: decisions across windows, roots and record
     expect(batch.remaining).toBe(2);
   });
 
+  it('keeps the window of the last grouping-input as a fixed bound, so apply decides only the sessions that batch listed', () => {
+    setup();
+    run(['grouping-input', '--days', '14']);
+    const file = ledgerPath();
+    const ledger = JSON.parse(readFileSync(file, 'utf-8')) as { grouping: { lower: number } };
+    expect(Math.abs(ledger.grouping.lower - (Date.now() - 14 * DAY))).toBeLessThan(60_000);
+    // The window has moved past s1, which is three days old, since the batch: the stored bound no longer holds it.
+    ledger.grouping.lower = Date.now() - 2 * DAY;
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const refused = run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] }, true);
+
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('is not an undecided session of the window');
+  });
+
   it('leaves the decided sessions out of the next batch', () => {
     setup();
     run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1', 's2'], title: 'Live request cards for My Work' }] });
