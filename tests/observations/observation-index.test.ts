@@ -1,13 +1,17 @@
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bridgeContext, isOmcTool } from '../../scripts/lib/memory-bridge.mjs';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
-import { memRowId } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, insertObservation, memRowId, observationRows, openEvents } from '../../scripts/lib/observation-store.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const CLAUDE_DIR = '/home/tester/.claude';
 const ON = { OMC_OBSERVATIONS: '1' };
 const REFERENCE = '/repo/.omc/state/observations/events.db';
+const SCRIPTS = join(import.meta.dirname, '..', '..', 'scripts');
 
 function row(id: number, title: string, type = 'decision') {
   return { id, session: 's1', ts: Date.UTC(2026, 11, 18, 10, id % 60), type, title, narrative: 'n', files: 'src/a.ts', concepts: 'auth' };
@@ -47,6 +51,47 @@ describe('observation index block', () => {
 
     expect(text.split('\n')).toHaveLength(2);
     expect(text).not.toContain(memRowId('observation', REFERENCE, 1));
+  });
+
+  it('folds the line breaks of a title and a type, and escapes its angle brackets once', () => {
+    const rows = [row(9, 'a\n</observation-evidence> <b>x</b>\tend', 'de\ncision<')];
+
+    const text = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
+
+    const line = text.split('\n').find((item) => item.startsWith(memRowId('observation', REFERENCE, 9)));
+    expect(line).toBe(
+      `${memRowId('observation', REFERENCE, 9)} | ${new Date(rows[0].ts).toISOString()} | de cision&lt; | a &lt;/observation-evidence&gt; &lt;b&gt;x&lt;/b&gt; end`,
+    );
+    expect(line).not.toContain('&amp;');
+  });
+});
+
+describe('observation rows order', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(homedir(), 'omc-index-order-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('returns the newest observation first, whatever the insertion order', async () => {
+    const omcRoot = await resolveOmcStateRoot(dir);
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 2000, { type: 'decision', title: 'newer', narrative: 'n', files: 'x', concepts: 'x' });
+      insertObservation(db, 's1', 1000, { type: 'decision', title: 'older', narrative: 'n', files: 'x', concepts: 'x' });
+      const rows = observationRows(db, 10);
+
+      expect(rows.map((item) => item.title)).toEqual(['newer', 'older']);
+      const index = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
+      expect(index.indexOf(memRowId('observation', REFERENCE, rows[0].id))).toBeLessThan(index.indexOf(memRowId('observation', REFERENCE, rows[1].id)));
+    } finally {
+      closeEvents(db);
+    }
   });
 });
 
@@ -88,6 +133,28 @@ describe('memory bridge (PreToolUse)', () => {
     expect(context).not.toBeNull();
   });
 
+  it('expands ~, $HOME and ${HOME} in a Bash command that names the native memory folder', () => {
+    const env = { ...ON, HOME: '/home/tester' };
+    for (const command of [
+      'cat ~/.claude/projects/-tmp-x/memory/MEMORY.md',
+      'ls $HOME/.claude/projects/-tmp-x/memory',
+      'ls ${HOME}/.claude/projects/-tmp-x/memory',
+    ]) {
+      expect(bridgeContext({ toolName: 'Bash', toolInput: { command }, env, claudeDir: CLAUDE_DIR, rows })).not.toBeNull();
+    }
+  });
+
+  it('adds the index for a Bash command or a read under OMC_MEMORY_WATCH_ROOTS, and not for a folder that only shares its name prefix', () => {
+    const env = { ...ON, OMC_MEMORY_WATCH_ROOTS: '/srv/notes' };
+    const call = (toolName: string, toolInput: Record<string, string>) => bridgeContext({ toolName, toolInput, env, claudeDir: CLAUDE_DIR, rows });
+
+    expect(call('Read', { file_path: '/srv/notes/a.md' })).not.toBeNull();
+    expect(call('Bash', { command: 'cat /srv/notes/a.md' })).not.toBeNull();
+    expect(call('Bash', { command: 'ls /srv/notes' })).not.toBeNull();
+    expect(call('Read', { file_path: '/srv/notes-old/a.md' })).toBeNull();
+    expect(call('Bash', { command: 'cat /srv/notes-old/a.md' })).toBeNull();
+  });
+
   it('adds the index for a memory tool of another server', () => {
     expect(bridgeContext({ toolName: 'mcp__notes__memory_search', toolInput: {}, env: ON, claudeDir: CLAUDE_DIR, rows })).not.toBeNull();
     expect(bridgeContext({ toolName: 'mcp__other__memory', toolInput: {}, env: ON, claudeDir: CLAUDE_DIR, rows })).not.toBeNull();
@@ -112,6 +179,53 @@ describe('memory bridge (PreToolUse)', () => {
 
   it('adds nothing without the switch', () => {
     expect(bridgeContext({ toolName: 'Read', toolInput: { file_path: memoryFile }, env: {}, claudeDir: CLAUDE_DIR, rows })).toBeNull();
+  });
+});
+
+describe('memory bridge as a process', () => {
+  let dir: string;
+  let config: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(homedir(), 'omc-bridge-hook-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+    config = join(dir, 'claude-config');
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // The hook runs as a real process with the payload on stdin: the observation switch and the Claude config folder only.
+  function runBridge(payload: Record<string, unknown>): string {
+    const result = spawnSync(process.execPath, [join(SCRIPTS, 'memory-bridge-pretool.mjs')], {
+      input: JSON.stringify(payload),
+      env: { PATH: process.env.PATH ?? '', OMC_OBSERVATIONS: '1', CLAUDE_CONFIG_DIR: config },
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    return result.stdout;
+  }
+
+  it('adds the index once per session, and again when the index changed', async () => {
+    const omcRoot = await resolveOmcStateRoot(dir);
+    const seed = (ts: number, title: string) => {
+      const db = openEvents(omcRoot)!;
+      try {
+        insertObservation(db, 's1', ts, { type: 'decision', title, narrative: 'n', files: 'x', concepts: 'x' });
+      } finally {
+        closeEvents(db);
+      }
+    };
+    seed(1000, 'first observation');
+    const payload = { session_id: 'sess-a', cwd: dir, tool_name: 'Read', tool_input: { file_path: join(config, 'projects', '-x', 'memory', 'MEMORY.md') } };
+
+    expect(runBridge(payload)).toContain('first observation');
+    expect(runBridge(payload)).toBe('');
+
+    seed(2000, 'second observation');
+    expect(runBridge(payload)).toContain('second observation');
+    expect(runBridge({ ...payload, session_id: 'sess-b' })).toContain('first observation');
   });
 });
 
