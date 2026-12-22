@@ -4,10 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { emitWatchEvent, type NotifyLike, type WatchNotifyData } from '../../features/event-watch/emit.js';
 import type { WatchEventName } from '../../features/event-watch/types.js';
 import { type ListenerConfig, startListener, stopListener } from '../listener.js';
+
+// The default sink reaches the real notification path; the mock records what it would send.
+const { notifyMock } = vi.hoisted(() => ({ notifyMock: vi.fn(async () => ({ anySuccess: true })) }));
+vi.mock('../../notifications/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../notifications/index.js')>()),
+  notify: notifyMock,
+}));
 
 const SECRET = 'test-secret';
 const PR_BODY = JSON.stringify({
@@ -120,11 +127,15 @@ describe('factory listener with OMC_EVENT_WATCH=1', () => {
     expect(calls).toEqual([]);
   });
 
-  it('answers 204 through the default notification sink when no emitWatch is injected', async () => {
+  it('sends the github-pr event through the default notification sink when no emitWatch is injected', async () => {
     process.env.OMC_EVENT_WATCH = '1';
+    notifyMock.mockClear();
     const server = await startListener(config(), { audit: () => {} });
     servers.push(server);
     expect(await post((server.address() as AddressInfo).port, PR_BODY, sign(PR_BODY))).toBe(204);
+    await vi.waitFor(() =>
+      expect(notifyMock).toHaveBeenCalledWith('github-pr', expect.objectContaining({ eventId: 'gh:x/y:pr:7:MERGED' })),
+    );
   });
 
   it('forwards nothing when OMC_EVENT_WATCH is not 1', async () => {
