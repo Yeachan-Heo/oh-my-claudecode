@@ -9,3 +9,8 @@ aider (https://github.com/Aider-AI/aider), Apache License 2.0
 hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
+
+claude-octopus (https://github.com/nyldn/claude-octopus), MIT License, Copyright (c) 2026 nyldn
+  The refine skill (skills/refine/SKILL.md) and its rubric profiles
+  (skills/refine/references/rubrics.json) are adapted from claude-octopus's
+  refinement rubrics; the PRD categories come from its prd-score command.

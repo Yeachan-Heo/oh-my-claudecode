@@ -1169,7 +1169,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
 | `reflect`                  | Transcript mining for durable learnings, routed to concrete skill edits        | `/oh-my-claudecode:reflect`                 |
 | `recall`                  | Reconstruct working context from artifacts in trust order                      | `/oh-my-claudecode:recall`                  |
-| `refine`                  | Point-and-fix rounds scored against a rubric profile snapshotted at the first scoring call (plan, code, prose, visual, PRD) | `/oh-my-claudecode:refine` |
+| `refine`                  | Point-and-fix rounds scored against a rubric profile snapshotted at the first scoring call (plan, code, prose, visual, general artifact, PRD) | `/oh-my-claudecode:refine` |
 | `reframe`                 | Teach the expert words for what the user is building, then rewrite the description with them | `/oh-my-claudecode:reframe`                 |
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `release-watch`           | Manual 24-hour watch of a published release: CI, npm, new issues, probes; reports each surface with evidence | `/oh-my-claudecode:release-watch`           |

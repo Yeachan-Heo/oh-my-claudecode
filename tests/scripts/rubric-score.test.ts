@@ -272,4 +272,28 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
     expect(map).not.toMatch(/frozen rubric/);
     expect(map).toContain('point-and-fix rounds scored per criterion against a rubric profile');
   });
+
+  it('runs the guards on every copy and sends guards.md to every critic', () => {
+    const step1 = skill.slice(stepStart(1), stepStart(2));
+    expect(step1).toMatch(/`guards\.md`/);
+    expect(step1).toMatch(/For `code-change`, run them in a separate git worktree/);
+    expect(step2).toMatch(/`anchors\.md` and `guards\.md`/);
+    expect(step4).toMatch(/Run the step 1 guards on the copy/);
+    expect(step4).toMatch(/`## round-N`/);
+    expect(step4).toMatch(/the updated `guards\.md` path/);
+  });
+
+  it('never gives pass to a copy with a failed or unverified guard and reports every guard', () => {
+    const stopRules = skill.slice(skill.indexOf('## Stop rules'), skill.indexOf('## Report'));
+    const report = skill.slice(skill.indexOf('## Report'));
+    expect(stopRules).toMatch(/verdict `pass` and every guard `pass`/);
+    expect(step4).toMatch(/A copy with a `fail` or `unverified` guard never gets `pass`/);
+    expect(report).toMatch(/every guard with its result/);
+    expect(report).toMatch(/`fail` guard/);
+  });
+
+  it('copies round 1 from the original, round N from round-(N-1), and picks the best copy without a failed guard', () => {
+    expect(step3).toMatch(/Round 1 copies the original; round N copies round-\(N-1\)/);
+    expect(step3).toMatch(/highest aggregate without a `fail` guard/);
+  });
 });
