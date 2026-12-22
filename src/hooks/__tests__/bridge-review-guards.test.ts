@@ -57,6 +57,22 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     `sh -c '"tmux" kill-server'`,
     `echo "$(t''mux new)"`,
     `eval "'omc' team 3:executor"`,
+    'env -u X "tmux" kill-server',
+    'sudo -u root "tmux" kill-server',
+    'timeout 5 "tmux" kill-server',
+    'timeout -s KILL 5 "tmux" kill-server',
+    'nice -n 5 "tmux" kill-server',
+    'stdbuf -oL "tmux" kill-server',
+    'env -u X omc "team" 3:executor "do work"',
+    "$'tmux' kill-server",
+    '$"tmux" kill-server',
+    "t$'mux' kill-server",
+    't\\\nmux kill-server',
+    't""mux kill-server',
+    '$(echo) "tmux" kill-server',
+    'echo `"tmux" kill-server`',
+    'X=1 "tmux" kill-server',
+    "env -S 'tmux kill-server'",
   ])('blocks %s', async (command) => {
     const result = await processHook('pre-tool-use', {
       toolName: 'Bash',
@@ -66,6 +82,23 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
 
     expect(result.continue).toBe(false);
     expect(result.reason).toBe('team-worker-bash-blocked');
+  });
+
+  it.each([
+    'echo tmux',
+    'grep team plan.md',
+    'env -u X echo tmux',
+    'timeout 5 grep team plan.md',
+    "omc team api claim-task --input '{}' --json",
+    'sudo -u root cat README.md',
+  ])('still allows %s', async (command) => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Bash',
+      toolInput: { command },
+      directory: tempDir,
+    });
+
+    expect(result.reason).not.toBe('team-worker-bash-blocked');
   });
 });
 
@@ -268,6 +301,31 @@ describe('mission cleanup removes only the session own missions', () => {
 
     const missions = (JSON.parse(readFileSync(missionPath, 'utf-8')) as { missions: Array<{ id: string }> }).missions;
     expect(missions.map((mission) => mission.id)).toEqual(['session:team-1', 'session:other']);
+  });
+
+  it('keeps a legacy bare mission id that ends with the abandoned session id, as session-end does', async () => {
+    const stateRoot = join(tempDir, '.omc', 'state');
+    const abandonedDir = getSessionStateDir('1', tempDir);
+    mkdirSync(abandonedDir, { recursive: true });
+    writeFileSync(
+      join(abandonedDir, 'session-started.json'),
+      JSON.stringify({ session_id: '1', boot_id: 'old-boot' }),
+    );
+    const missionPath = join(stateRoot, 'mission-state.json');
+    writeFileSync(
+      missionPath,
+      JSON.stringify({
+        missions: [
+          { id: 'ralph-1', source: 'session' },
+          { id: 'session:1', source: 'session' },
+        ],
+      }),
+    );
+
+    await processHook('session-start', { sessionId: 'current-session', directory: tempDir });
+
+    const missions = (JSON.parse(readFileSync(missionPath, 'utf-8')) as { missions: Array<{ id: string }> }).missions;
+    expect(missions.map((mission) => mission.id)).toEqual(['ralph-1']);
   });
 });
 

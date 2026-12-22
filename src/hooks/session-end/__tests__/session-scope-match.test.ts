@@ -114,6 +114,11 @@ describe('cleanupMissionState: session id matching', () => {
     ]);
     expect(left).toEqual(['session:other-7']);
   });
+
+  it('keeps a legacy bare mission id that ends with the ending session id', () => {
+    const left = missionIdsAfterCleanup('run-1', ['ralph-run-1', 'session:run-1']);
+    expect(left).toEqual(['ralph-run-1']);
+  });
 });
 
 describe('cleanupSessionPython: transcript path of an existing session-end job', () => {
