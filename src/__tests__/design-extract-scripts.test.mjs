@@ -96,6 +96,20 @@ describe('extract-tokens script', () => {
     expect(tokens.space['1'].$value).toBe('4px');
   });
 
+  it('skips .claude, .worktrees and nested repositories, so their copies never win', () => {
+    const project = fixture('skip-copies', {
+      'tailwind.config.js': "module.exports = { colors: { primary: '#222222' } };\n",
+      '.claude/worktrees/x/tailwind.config.js': "module.exports = { colors: { primary: '#111111' } };\n",
+      '.worktrees/y/tailwind.config.js': "module.exports = { colors: { primary: '#333333' } };\n",
+      'apps/nested/.git': 'gitdir: ../../.git/worktrees/nested\n',
+      'apps/nested/tailwind.config.js': "module.exports = { colors: { primary: '#444444' } };\n",
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#222222');
+    expect(tokens.color.primary.omc.file).toBe('tailwind.config.js');
+    expect(conflicts).not.toContain('color.primary');
+  });
+
   it('reads colors and spacing only from code, never from a comment or a string', () => {
     const project = fixture('comments-strings', {
       'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",

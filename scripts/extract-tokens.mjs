@@ -14,7 +14,7 @@
 // .claude/skills/extract-skill/SKILL.md.
 
 import console from 'node:console';
-import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 hardenWindowsExeSearch();
 
 const CONFIDENCE = { code: 0.95, css: 0.9 };
-const SKIP_DIRS = new Set(['.git', '.next', '.omc', 'build', 'coverage', 'dist', 'node_modules', 'out']);
+const SKIP_DIRS = new Set(['.claude', '.git', '.next', '.omc', '.worktrees', 'build', 'coverage', 'dist', 'node_modules', 'out']);
 const MAX_DEPTH = 8;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const TAILWIND_GROUPS = { colors: 'color', spacing: 'space' };
@@ -47,7 +47,10 @@ function listFiles(project, outRoot) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (depth < MAX_DEPTH && !SKIP_DIRS.has(entry.name) && full !== outRoot) visit(full, depth + 1);
+        // A nested directory with its own .git is another checkout, not source of this project.
+        if (depth < MAX_DEPTH && !SKIP_DIRS.has(entry.name) && full !== outRoot && !existsSync(join(full, '.git'))) {
+          visit(full, depth + 1);
+        }
       } else if (entry.isFile() && sourceKindOf(entry.name) !== null) {
         files.push(full);
       }
