@@ -227,7 +227,7 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
       const usage = (message as Record<string, unknown>).usage;
       if (usage !== null && typeof usage === 'object' && usage !== undefined) {
         // With an advisor call the top-level fields are the sum of several model iterations, so the window is that of the last
-        // `message` iteration (as tools/diagnostics/compaction_window_drops.py reads it); otherwise the top-level fields.
+        // `message` iteration; otherwise the top-level fields.
         const iterations = (usage as Record<string, unknown>).iterations;
         const lastMessage = Array.isArray(iterations)
           ? iterations.filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && (item as Record<string, unknown>).type === 'message').at(-1)
@@ -236,7 +236,7 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
         const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
           .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
         // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
-        // A window of 0 is no measurement either (compaction_window_drops.py skips such a call): it must not replace the last estimate.
+        // A window of 0 is no measurement either: it must not replace the last estimate.
         const window = parts.reduce((sum, value) => sum + value, 0);
         if (window > 0) inputValue = window;
       }
