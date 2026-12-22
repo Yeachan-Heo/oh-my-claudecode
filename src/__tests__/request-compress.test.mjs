@@ -215,6 +215,17 @@ describe('the rules of the request compression', () => {
     expect(await resultSent(fake)).toBe(LOG);
     expect(storedOriginals(fake)).toEqual([]);
   });
+  it('a passthrough rule with a command pattern keeps a Bash result only when its command matches', async () => {
+    const bash = (id, command) => ({ role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] });
+    const fake = fakeDollar({ env: ON });
+    fake.files.set(USER, JSON.stringify({ rules: [{ match: { tool: 'Bash', command: '^make ' }, passthrough: true }] }));
+    const handlers = hooksWith();
+    const make = await request(handlers, fake, [TASK, bash('t1', 'make all'), toolResult('t1', LOG)]);
+    const npm = await request(handlers, fake, [TASK, bash('t2', 'npm test'), toolResult('t2', LOG)]);
+    expect(JSON.parse(make.sent.init.body).messages[2].content[0].content).toBe(LOG);
+    expect(JSON.parse(npm.sent.init.body).messages[2].content[0].content).toContain('[omc-compressed: ');
+    expect(storedOriginals(fake)).toEqual([`${STORE}/t2.txt`]);
+  });
 });
 
 describe('the helpers of the request compression', () => {
