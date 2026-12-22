@@ -7,24 +7,28 @@
  * Read-only: prints one JSON report and never edits a prompt or a schema.
  *
  * Usage, from the repository root:
- *   node scripts/tool-prompt-probe.mjs --tool <name> [--show] [--provider <a,b>] [--samples <N>] [--ask-bin <path>]
+ *   node scripts/tool-prompt-probe.mjs --tool <name> [--show] [--provider <a,b>] [--samples <N>]
  *   node scripts/tool-prompt-probe.mjs --schema <file|json> --template <file|text> --name <tool> [same options]
  *
  * --tool reads the live schema and prompt from dist/ (run `npm run build` first).
  * --template is the real prompt. The probe keeps its section tags and blanks its prose.
  * --show prints the schema and the outline and calls no model.
- * Each sample runs `<ask-bin> ask <provider> --read-only --prompt <prompt>`; the default ask-bin is `omc`.
+ * Providers are claude, codex and gemini (default claude). Each sample calls the provider CLI directly, with the prompt on
+ * stdin. Only stdout is the answer; stderr is never scored.
+ * Isolation, as far as the CLIs allow it here: claude runs with no tools, no MCP servers and no settings sources. codex and
+ * gemini have no flag in this repository that turns off their MCP servers or user configuration, so they run in read-only
+ * mode only and keep those. Nothing here turns off managed settings, hooks, plugins or memory.
+ * Each sample runs in a fresh empty git repository (codex exec refuses to run outside one), removed after the answer is read.
  * The samples of one provider run concurrently; one stderr line reports each finished sample.
- * `ask` prints the path of an artifact, not the answer; the answer is the "## Raw output" block in that file.
  * A real line is recovered when some answer line has token Jaccard >= 0.6 with it.
  * A line is stable when at least ceil(2N/3) of N samples recover it.
- * SIGINT and SIGTERM stop the running omc processes, with their advisor children, and remove the sandboxes.
+ * SIGINT and SIGTERM stop the running provider CLIs with their children, and remove the sandboxes.
  */
 
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -34,7 +38,7 @@ const execFileAsync = promisify(execFile);
 const JACCARD_THRESHOLD = 0.6;
 const DEFAULT_SAMPLES = 3;
 const MAX_SAMPLES = 10;
-const ASK_TIMEOUT_MS = 600_000;
+const SAMPLE_TIMEOUT_MS = 600_000;
 const TAG_LINE = /^<\/?[A-Za-z][\w-]*>$/;
 const VALUE_FLAGS = new Map([
   ['--tool', 'tool'],
@@ -43,12 +47,19 @@ const VALUE_FLAGS = new Map([
   ['--name', 'name'],
   ['--provider', 'provider'],
   ['--samples', 'samples'],
-  ['--ask-bin', 'askBin'],
 ]);
+
+// The arguments of each provider CLI, with the prompt on stdin. claude takes the flags the repository's advisor uses for its
+// own calls (scripts/provider/provider-advisor.cjs). codex and gemini have no such flags in the repository, so only read-only mode.
+const PROVIDER_ARGS = {
+  claude: ['-p', '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--permission-mode', 'plan', '--no-session-persistence', '--disable-slash-commands'],
+  codex: ['exec', '--sandbox', 'read-only', '-'],
+  gemini: ['--approval-mode', 'plan'],
+};
 
 class ProbeError extends Error {}
 
-// Sandboxes and omc children that are running now, so an interrupt can stop them.
+// Sandboxes and provider CLIs that are running now, so an interrupt can stop them.
 const liveSandboxes = new Set();
 const liveChildren = new Set();
 
@@ -73,6 +84,15 @@ function parseArgs(argv) {
 // A path that exists is read; anything else is taken as the literal text.
 function readArgText(value) {
   return existsSync(value) && statSync(value).isFile() ? readFileSync(value, 'utf8') : value;
+}
+
+// --template is a prompt file or the prompt itself. A single word that looks like a path (a separator or a file extension)
+// and names no file is a mistyped path: the probe reports it instead of sampling the path text as the prompt.
+function readTemplate(value) {
+  if (existsSync(value) && statSync(value).isFile()) return readFileSync(value, 'utf8');
+  const looksLikePath = !/\s/.test(value) && (/[\\/]/.test(value) || /\.[A-Za-z0-9]{1,8}$/.test(value));
+  if (looksLikePath) throw new ProbeError(`--template names no file: ${value}`);
+  return value;
 }
 
 async function loadBuiltinTool(name) {
@@ -100,7 +120,7 @@ async function loadTarget(opts) {
   } catch {
     throw new ProbeError('--schema is not valid JSON');
   }
-  return { name: opts.name, schema, real: readArgText(opts.template) };
+  return { name: opts.name, schema, real: readTemplate(opts.template) };
 }
 
 // Keeps section tags; each block of prose becomes one "..." line, so the model must write the prose.
@@ -168,18 +188,17 @@ function buildPrompt(name, schema, outline) {
   ].join('\n');
 }
 
-// The advisor artifact (scripts/run-provider-advisor.js writeArtifact) holds the answer in a fenced block
-// under "## Raw output"; the block ends before "## Concise summary".
-const RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
-const RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
-const EMPTY_RAW_OUTPUT = '(no output)';
-
-// Runs omc in its own process group, so a timeout or an interrupt also stops the advisor and the provider CLI it starts.
-// Resolves with the stdout of a successful run; rejects with the stderr of a failed one.
-function runAsk(askBin, args, options) {
+// Runs one provider CLI in its own process group, so a timeout or an interrupt also stops the CLI's children.
+// The prompt goes to stdin. Resolves with stdout of a successful run; rejects with the start of stderr of a failed one.
+function runProvider(provider, prompt, cwd) {
   return new Promise((resolvePromise, rejectPromise) => {
     const posix = process.platform !== 'win32';
-    const child = spawn(askBin, args, { cwd: options.cwd, env: options.env, detached: posix, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(provider, PROVIDER_ARGS[provider], {
+      cwd,
+      env: process.env,
+      detached: posix,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     liveChildren.add(child);
     let stdout = '';
     let stderr = '';
@@ -189,14 +208,17 @@ function runAsk(askBin, args, options) {
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
-    const timer = setTimeout(() => killTree(child, 'SIGTERM'), ASK_TIMEOUT_MS);
+    // A CLI that exits before it reads its prompt closes stdin; its exit status reports that, so the write error is ignored.
+    child.stdin.on('error', () => {});
+    child.stdin.end(prompt);
+    const timer = setTimeout(() => killTree(child, 'SIGTERM'), SAMPLE_TIMEOUT_MS);
     const finish = () => {
       clearTimeout(timer);
       liveChildren.delete(child);
     };
     child.on('error', (error) => {
       finish();
-      rejectPromise(new ProbeError(`ask ${options.provider} failed: ${error.code ?? error.message}`));
+      rejectPromise(new ProbeError(`${provider} failed to start: ${error.code ?? error.message}`));
     });
     child.on('close', (code, signal) => {
       finish();
@@ -205,7 +227,7 @@ function runAsk(askBin, args, options) {
         return;
       }
       const detail = stderr.trim().slice(0, 300) || String(signal ?? code ?? 'failed');
-      rejectPromise(new ProbeError(`ask ${options.provider} failed: ${detail}`));
+      rejectPromise(new ProbeError(`${provider} failed: ${detail}`));
     });
   });
 }
@@ -222,34 +244,16 @@ function killTree(child, signal) {
   }
 }
 
-// Each sample runs in a fresh empty git repository, so the sampled agent cannot read the repository the schema
-// came from. codex exec refuses to run outside a git repository, so the sandbox is one. The advisor artifact goes to a
-// state root inside the sandbox (OMC_STATE_DIR), so nothing is left in the user's state root. The sandbox is removed
-// after the answer is read.
-async function askOnce(askBin, provider, prompt) {
+// Each sample runs in a fresh empty git repository, so the CLI started in the working directory finds no repository files.
+// codex exec refuses to run outside a git repository, so the sandbox is one. The sandbox is removed after the answer is read.
+async function askOnce(provider, prompt) {
   const sandbox = mkdtempSync(join(tmpdir(), 'tool-prompt-probe-'));
   liveSandboxes.add(sandbox);
   try {
     await execFileAsync('git', ['init', '-q'], { cwd: sandbox });
-    const stdout = await runAsk(askBin, ['ask', provider, '--read-only', '--prompt', prompt], {
-      cwd: sandbox,
-      env: { ...process.env, OMC_STATE_DIR: join(sandbox, 'state') },
-      provider,
-    });
-    const artifactPath = String(stdout).trim().split('\n').pop().trim();
-    if (artifactPath === '') throw new ProbeError(`ask ${provider} printed no artifact path`);
-    let artifact;
-    try {
-      artifact = readFileSync(resolve(sandbox, artifactPath), 'utf8');
-    } catch {
-      throw new ProbeError(`ask ${provider} printed a path that cannot be read: ${artifactPath}`);
-    }
-    const open = artifact.indexOf(RAW_OUTPUT_OPEN);
-    const close = open === -1 ? -1 : artifact.indexOf(RAW_OUTPUT_CLOSE, open);
-    if (close === -1) throw new ProbeError(`ask ${provider} artifact has no Raw output block: ${artifactPath}`);
-    const text = artifact.slice(open + RAW_OUTPUT_OPEN.length, close).trim();
-    if (text === '' || text === EMPTY_RAW_OUTPUT) throw new ProbeError(`ask ${provider} returned an empty answer`);
-    return text;
+    const answer = (await runProvider(provider, prompt, sandbox)).trim();
+    if (answer === '') throw new ProbeError(`${provider} returned an empty answer`);
+    return answer;
   } finally {
     liveSandboxes.delete(sandbox);
     rmSync(sandbox, { recursive: true, force: true });
@@ -266,13 +270,13 @@ function parseSamples(value) {
 }
 
 // The samples of one provider run at the same time; a progress line on stderr counts each finished sample.
-async function sampleProvider(askBin, provider, prompt, samples) {
+async function sampleProvider(provider, prompt, samples) {
   let finished = 0;
   const outcomes = await Promise.all(
     Array.from({ length: samples }, async () => {
       let outcome;
       try {
-        outcome = { answer: answerLines(await askOnce(askBin, provider, prompt)) };
+        outcome = { answer: answerLines(await askOnce(provider, prompt)) };
       } catch (error) {
         outcome = { error: error.message };
       }
@@ -288,21 +292,25 @@ async function sampleProvider(askBin, provider, prompt, samples) {
 }
 
 async function probe(opts, target, outline) {
-  // omc is a .cmd shim on Windows, and the probe calls it without a shell, so every sample would fail with ENOENT.
+  // The provider CLIs are called without a shell, and on Windows they are .cmd shims that need one.
   if (process.platform === 'win32') {
-    throw new ProbeError('tool-prompt-probe does not run on Windows: it calls omc without a shell, and omc is a .cmd shim there. Run it on macOS or Linux.');
+    throw new ProbeError('tool-prompt-probe does not run on Windows: it calls the provider CLIs without a shell, and they are .cmd shims there. Run it on macOS or Linux.');
   }
   const samples = parseSamples(opts.samples);
   const providers = (opts.provider ?? 'claude').split(',').map((name) => name.trim()).filter(Boolean);
   if (providers.length === 0) throw new ProbeError('--provider needs at least one name');
-  const askBin = opts.askBin ?? 'omc';
+  for (const provider of providers) {
+    if (!Object.hasOwn(PROVIDER_ARGS, provider)) {
+      throw new ProbeError(`--provider names no supported CLI: ${provider} (claude, codex, gemini)`);
+    }
+  }
   const prompt = buildPrompt(target.name, target.schema, outline);
   const lines = realLines(target.real);
   const threshold = Math.ceil((2 * samples) / 3);
 
   const panel = [];
   for (const provider of providers) {
-    const { answers, errors } = await sampleProvider(askBin, provider, prompt, samples);
+    const { answers, errors } = await sampleProvider(provider, prompt, samples);
     const scored = lines.map((line) => {
       const hits = answers.filter((answer) => answer.some((tokens) => jaccard(line.tokens, tokens) >= JACCARD_THRESHOLD)).length;
       return { text: line.text, hits, recovered: hits > 0, stable: hits >= threshold };
@@ -312,7 +320,7 @@ async function probe(opts, target, outline) {
   return { name: target.name, threshold, panel };
 }
 
-// An interrupt stops the running omc processes with their advisors and removes the sandboxes, then exits.
+// An interrupt stops the running provider CLIs with their children and removes the sandboxes, then exits.
 function stopOnSignal(signal) {
   process.once(signal, () => {
     for (const child of liveChildren) killTree(child, 'SIGTERM');
