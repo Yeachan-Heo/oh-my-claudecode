@@ -99,4 +99,35 @@ describe('readIdentity', () => {
     writeConfig(APP);
     expect((await readIdentity('acme/widgets').env()).GH_HOST).toBeFalsy();
   });
+
+  it('refuses a repository on another host than an app profile, before it mints a token', () => {
+    writeConfig(APP);
+    expect(() => readIdentity('ghe.corp/acme/widgets')).toThrow(/is on ghe.corp/);
+    expect(vi.mocked(mintInstallationToken)).not.toHaveBeenCalled();
+  });
+
+  it('refuses github.com for an enterprise app profile, before it mints a token', () => {
+    writeConfig({ ...APP, apiBaseUrl: 'https://ghe.corp/api/v3' });
+    expect(() => readIdentity('github.com/acme/widgets')).toThrow(/is on github.com/);
+    expect(vi.mocked(mintInstallationToken)).not.toHaveBeenCalled();
+  });
+
+  it('reads a repository on the enterprise host of an app profile, with the token for that host', async () => {
+    writeConfig({ ...APP, apiBaseUrl: 'https://ghe.corp/api/v3' });
+    const env = await readIdentity('ghe.corp/acme/widgets').env();
+    expect(env.GH_HOST).toBe('ghe.corp');
+    expect(vi.mocked(mintInstallationToken).mock.calls[0][0]).toMatchObject({
+      repo: 'acme/widgets',
+      apiBaseUrl: 'https://ghe.corp/api/v3',
+    });
+  });
+
+  it('refuses a repository on another host for a pat or oauth profile, before any token is read', () => {
+    vi.stubEnv('OMC_GITHUB_BOT_TOKEN', 'bot-token');
+    writeConfig({ profileId: 'bot', kind: 'pat' });
+    expect(() => readIdentity('evil.example/acme/widgets')).toThrow(/is on evil.example/);
+    writeConfig({ profileId: 'bot', kind: 'oauth' });
+    expect(() => readIdentity('evil.example/acme/widgets')).toThrow(/is on evil.example/);
+    expect(() => readIdentity('github.com/acme/widgets')).not.toThrow();
+  });
 });

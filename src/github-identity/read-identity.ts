@@ -4,10 +4,10 @@
  * view is fetched, so a stored view costs no token.
  */
 
-import { resolveAuth, tokenVariableForHost, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
+import { normalizeGhHost, resolveAuth, tokenVariableForHost, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
-import { identityEnv, identityProcessEnv, loadGithubProfile } from './profile.js';
+import { identityEnv, identityProcessEnv, loadGithubProfile, type GithubProfile } from './profile.js';
 
 export interface ReadIdentity {
   /** Whose credentials fetch the view (the cache key and the bound gh credential); undefined turns the view cache off. */
@@ -23,16 +23,37 @@ function ghHostFor(apiBaseUrl: string | undefined): { GH_HOST?: string } {
   return host === 'api.github.com' ? {} : { GH_HOST: host };
 }
 
+/** The host the gh reads of a profile reach: the API base URL's host, or github.com when the profile names none. */
+function profileHost(profile: GithubProfile): string {
+  const apiBaseUrl = profile.kind === 'app-installation' ? profile.apiBaseUrl : undefined;
+  return normalizeGhHost(new URL(apiBaseUrl ?? 'https://api.github.com').host);
+}
+
+/** The host of a `host/owner/name` repository. `owner/name` has none: gh reads it on the profile's host. */
+function repoHost(repo: string): string | undefined {
+  const parts = repo.split('/');
+  return parts.length === 3 ? normalizeGhHost(parts[0]) : undefined;
+}
+
 /** A private key may arrive with its line breaks written as the two characters backslash and n. */
 function pemFrom(value: string): string {
   return value.includes('\n') ? value : value.replace(/\\n/g, '\n');
 }
 
-/** The read identity for `repo`. Throws when a configured profile is invalid or its token is not set. */
+/**
+ * The read identity for `repo`. Throws when a configured profile is invalid, its token is not set, or `repo` names a host
+ * other than the profile's: the profile's token is never sent to another host.
+ */
 export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIdentity {
   const profile = loadGithubProfile();
   if (!profile) {
     return { auth: (): Promise<ResolvedAuth | undefined> => resolveAuth(repo, cwd), env: async () => process.env };
+  }
+  const host = repoHost(repo);
+  if (host !== undefined && host !== profileHost(profile)) {
+    throw new Error(
+      `githubIdentity: ${repo} is on ${host}, but the profile "${profile.profileId}" reads only ${profileHost(profile)}; nothing was sent`,
+    );
   }
   if (profile.kind !== 'app-installation') {
     const env = identityProcessEnv(identityEnv(profile));
