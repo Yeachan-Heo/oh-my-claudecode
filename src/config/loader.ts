@@ -965,9 +965,10 @@ function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
   const profiles = record.modelProfiles as Record<string, Record<string, unknown> | undefined> | undefined;
   if (profiles && typeof profiles === "object") {
     for (const profile of Object.values(profiles)) {
-      if (profile && typeof profile === "object" && profile.roleRouting !== undefined) {
-        console.warn(`[OMC] project modelProfiles roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
-        delete profile.roleRouting;
+      const profileTeam = profile?.team as Record<string, unknown> | undefined;
+      if (profileTeam && typeof profileTeam === "object" && profileTeam.roleRouting !== undefined) {
+        console.warn(`[OMC] project modelProfiles team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+        delete profileTeam.roleRouting;
       }
     }
   }
