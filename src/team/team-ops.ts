@@ -82,6 +82,7 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { workerWorktreeHead } from './git-worktree.js';
 
 // Re-export types for consumers
 export type {
@@ -377,6 +378,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     team_state_root: manifest.team_state_root,
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
+    ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -756,6 +758,12 @@ export async function teamClaimTask(
     writeAtomic,
     launchAttemptId,
     isClaimFenced: () => isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId),
+    taskBaseline: async (ownerName) => {
+      const worker = config?.workers.find((entry) => entry.name === ownerName);
+      if (!worker?.worktree_path) return undefined;
+      const head = workerWorktreeHead(worker.worktree_path);
+      return head ? { worktree_baseline_commit: head } : undefined;
+    },
   });
 }
 
