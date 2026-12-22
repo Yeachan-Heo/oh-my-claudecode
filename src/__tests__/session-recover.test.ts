@@ -70,6 +70,15 @@ const QUESTION = {
 };
 
 describe('session recovery records', () => {
+  it('a session started outside a workspace gets its recover record under the home root', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-recover-home-nowork-'));
+    const outside = mkdtempSync(join(tmpdir(), 'omc-recover-outside-'));
+    roots.push(home, outside);
+    runScript('session-start.mjs', { session_id: 's2', cwd: outside, source: 'startup' }, home);
+    const record = JSON.parse(readFileSync(join(home, '.omc', 'state', 'sessions', 's2', 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ cwd: outside });
+  });
+
   it('writes one project index row and the session record, and nothing without OMC_RECOVER', () => {
     const { home, project, sessionDir } = sandbox();
     const payload = {
