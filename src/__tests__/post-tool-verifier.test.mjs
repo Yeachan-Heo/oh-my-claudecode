@@ -1757,13 +1757,10 @@ describe('research gate marker (OMC_RESEARCH_GATE)', () => {
       writeRun(dir, 'active');
       callResearchTool(dir, 'session-a', 'mcp__plugin_oh-my-claudecode_t__research_start');
       const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
-      expect(marker).toMatchObject({
-        researchSessionID: RUN_ID,
-        _meta: { sessionId: 'session-a' },
-        blocks: 0,
-        progressAtLastBlock: 0,
-      });
-      expect(typeof marker.updatedAt).toBe('string');
+      expect(marker).toMatchObject({ _meta: { sessionId: 'session-a' } });
+      expect(marker.runs).toHaveLength(1);
+      expect(marker.runs[0]).toMatchObject({ researchSessionID: RUN_ID, blocks: 0, progressAtLastBlock: 0 });
+      expect(typeof marker.runs[0].updatedAt).toBe('string');
     });
   });
 
@@ -1792,11 +1789,11 @@ describe('research gate marker (OMC_RESEARCH_GATE)', () => {
       mkdirSync(join(dir, '.omc', 'state', 'sessions', 'session-a'), { recursive: true });
       writeFileSync(
         markerFile(dir, 'session-a'),
-        JSON.stringify({ researchSessionID: RUN_ID, _meta: { sessionId: 'session-a' }, updatedAt: '2026-12-01T00:00:00.000Z', blocks: 2, progressAtLastBlock: 3 }),
+        JSON.stringify({ _meta: { sessionId: 'session-a' }, runs: [{ researchSessionID: RUN_ID, updatedAt: '2026-12-01T00:00:00.000Z', blocks: 2, progressAtLastBlock: 3 }] }),
       );
       callResearchTool(dir, 'session-a', 'mcp__t__research_exec', GATE_ENV, { researchSessionID: RUN_ID, code: 'print(1)' });
       const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
-      expect(marker).toMatchObject({ blocks: 2, progressAtLastBlock: 3 });
+      expect(marker.runs[0]).toMatchObject({ blocks: 2, progressAtLastBlock: 3 });
     });
   });
 

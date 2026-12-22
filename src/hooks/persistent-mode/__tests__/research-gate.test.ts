@@ -11,6 +11,7 @@ import { provisionStandaloneStateLockBridge } from '../../../installer/index.js'
 import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
 const RUN_ID = 'run-gate';
+const RUN_B = 'run-gate-b';
 const CELL = { cell_type: 'code', id: 'cell', execution_count: null, metadata: {}, source: 'print(1)', outputs: [] };
 
 async function initRepo(): Promise<string> {
@@ -61,16 +62,21 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     await rm(repo, { recursive: true, force: true });
   });
 
-  const runDir = () => join(repo, '.omc', 'research', 'runs', RUN_ID);
+  const runDir = (id = RUN_ID) => join(repo, '.omc', 'research', 'runs', id);
   const markerPath = (id: string) => join(repo, '.omc', 'state', 'sessions', id, 'research-gate-state.json');
 
-  async function writeRun(status: string) {
-    await mkdir(runDir(), { recursive: true });
+  async function writeRun(status: string, id = RUN_ID) {
+    await mkdir(runDir(id), { recursive: true });
     const now = new Date().toISOString();
-    await writeFile(join(runDir(), 'run.json'), JSON.stringify({
-      researchSessionID: RUN_ID, title: 'Gate', goal: 'Gate', dataPath: null, status, createdAt: now, updatedAt: now,
+    await writeFile(join(runDir(id), 'run.json'), JSON.stringify({
+      researchSessionID: id, title: 'Gate', goal: 'Gate', dataPath: null, status, createdAt: now, updatedAt: now,
     }));
-    await writeFile(join(runDir(), 'notebook.ipynb'), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+    await writeFile(join(runDir(id), 'notebook.ipynb'), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+  }
+
+  async function readRunIds(): Promise<string[]> {
+    const marker = JSON.parse(await readFile(markerPath(sessionId), 'utf8'));
+    return marker.runs.map((entry: { researchSessionID: string }) => entry.researchSessionID);
   }
 
   async function addCell() {
@@ -97,11 +103,12 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     await writeFile(join(runDir(), 'ledger.json'), JSON.stringify(state));
   }
 
-  async function writeMarker(id: string, overrides: Record<string, unknown> = {}) {
+  /** Writes a marker of the current shape with one entry for RUN_ID; `entry` overrides its fields and `owner` is its _meta.sessionId. */
+  async function writeMarker(id: string, entry: Record<string, unknown> = {}, owner = id) {
     await mkdir(dirname(markerPath(id)), { recursive: true });
     await writeFile(markerPath(id), JSON.stringify({
-      researchSessionID: RUN_ID, _meta: { sessionId: id }, updatedAt: new Date().toISOString(),
-      blocks: 0, progressAtLastBlock: 0, ...overrides,
+      _meta: { sessionId: owner },
+      runs: [{ researchSessionID: RUN_ID, updatedAt: new Date().toISOString(), blocks: 0, progressAtLastBlock: 0, ...entry }],
     }));
   }
 
@@ -170,11 +177,11 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     const released = await stop();
     expect(released.shouldBlock).toBe(false);
     if (entry !== 'TypeScript') expect(released.systemMessage).toContain(RUN_ID);
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).blocks).toBe(3);
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).runs[0].blocks).toBe(3);
 
     await addCell();
     expect((await stop()).shouldBlock).toBe(true);
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).blocks).toBe(1);
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).runs[0].blocks).toBe(1);
   });
 
   it('releases when the run is incomplete', async () => {
@@ -193,7 +200,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
   it('a research_complete that closes the run removes the marker that research_start wrote, so the Stop passes (PostToolUse, then Stop)', async () => {
     await writeRun('active');
     callResearchTool('mcp__t__research_start');
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+    expect(await readRunIds()).toEqual([RUN_ID]);
     await writeRun('closed');
     callResearchTool('mcp__t__research_complete', { researchSessionID: RUN_ID, final: true });
     await expect(readFile(markerPath(sessionId), 'utf8')).rejects.toThrow();
@@ -202,7 +209,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     expect(result.systemMessage).toBeUndefined();
   });
 
-  it('a second run (started, completed, or with only a ledger) does not replace or remove the marker of the open run', async () => {
+  it('a second run is listed next to the open run; closing it or leaving it with only a ledger keeps the open run listed', async () => {
     const otherRun = 'run-gate-other';
     const otherDir = join(repo, '.omc', 'research', 'runs', otherRun);
     await writeRun('active');
@@ -210,18 +217,65 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     await mkdir(otherDir, { recursive: true });
     await writeFile(join(otherDir, 'run.json'), JSON.stringify({ researchSessionID: otherRun, status: 'active' }));
     callResearchTool('mcp__t__research_start', { researchSessionID: otherRun });
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+    expect(await readRunIds()).toEqual([RUN_ID, otherRun]);
 
     await writeFile(join(otherDir, 'run.json'), JSON.stringify({ researchSessionID: otherRun, status: 'closed' }));
     callResearchTool('mcp__t__research_complete', { researchSessionID: otherRun, final: true });
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+    expect(await readRunIds()).toEqual([RUN_ID]);
 
     await rm(join(otherDir, 'run.json'));
     await writeFile(join(otherDir, 'ledger.json'), JSON.stringify({ claims: [], evidence: [] }));
     callResearchTool('mcp__t__research_ledger', { researchSessionID: otherRun });
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+    expect(await readRunIds()).toEqual([RUN_ID]);
 
     expect((await stop()).shouldBlock).toBe(true);
+  });
+
+  it('a run that has used its blocks does not hold the Stop: a second open run is blocked and named', async () => {
+    await writeRun('active');
+    callResearchTool('mcp__t__research_start');
+    for (let i = 0; i < 3; i += 1) {
+      expect((await stop()).shouldBlock).toBe(true);
+    }
+    await writeRun('active', RUN_B);
+    callResearchTool('mcp__t__research_start', { researchSessionID: RUN_B });
+    const result = await stop();
+    expect(result.shouldBlock).toBe(true);
+    expect(result.message).toContain(RUN_B);
+    const runs = JSON.parse(await readFile(markerPath(sessionId), 'utf8')).runs;
+    expect(runs.map((run: { researchSessionID: string; blocks: number }) => [run.researchSessionID, run.blocks]))
+      .toEqual([[RUN_ID, 3], [RUN_B, 1]]);
+  });
+
+  it('a closed run does not hold the Stop: the open run blocks without another research_* call', async () => {
+    await writeRun('active');
+    callResearchTool('mcp__t__research_start');
+    await writeRun('active', RUN_B);
+    callResearchTool('mcp__t__research_start', { researchSessionID: RUN_B });
+    await writeRun('closed');
+    const result = await stop();
+    expect(result.shouldBlock).toBe(true);
+    expect(result.message).toContain(RUN_B);
+  });
+
+  it('an entry of another run older than 24 hours is dropped when a new run starts: the marker lists only the new run', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId, { updatedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+    await writeRun('active', RUN_B);
+    callResearchTool('mcp__t__research_start', { researchSessionID: RUN_B });
+    expect(await readRunIds()).toEqual([RUN_B]);
+    const result = await stop();
+    expect(result.shouldBlock).toBe(true);
+    expect(result.message).toContain(RUN_B);
+  });
+
+  it('a marker of the former single-run shape is no marker', async () => {
+    await writeRun('active');
+    await mkdir(dirname(markerPath(sessionId)), { recursive: true });
+    await writeFile(markerPath(sessionId), JSON.stringify({
+      researchSessionID: RUN_ID, _meta: { sessionId }, updatedAt: new Date().toISOString(), blocks: 0, progressAtLastBlock: 0,
+    }));
+    expect((await stop()).shouldBlock).toBe(false);
   });
 
   it('a Stop that the gate blocked is released when the re-entry of the same turn arrives (stop_hook_active)', async () => {
@@ -239,7 +293,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     }
     expect((await stop()).shouldBlock).toBe(false);
     expect((await stop()).shouldBlock).toBe(false);
-    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).blocks).toBe(3);
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).runs[0].blocks).toBe(3);
   });
 
   it('a verdict is void when evidence was added after its evaluation', async () => {
@@ -259,7 +313,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
 
   it('does not block on a marker whose _meta.sessionId is another session', async () => {
     await writeRun('active');
-    await writeMarker(sessionId, { _meta: { sessionId: otherSession } });
+    await writeMarker(sessionId, {}, otherSession);
     expect((await stop()).shouldBlock).toBe(false);
   });
 
@@ -373,7 +427,7 @@ describe('research gate re-entry through processHook', () => {
     const markerDir = join(repo, '.omc', 'state', 'sessions', sessionId);
     await mkdir(markerDir, { recursive: true });
     await writeFile(join(markerDir, 'research-gate-state.json'), JSON.stringify({
-      researchSessionID: runId, _meta: { sessionId }, updatedAt: now, blocks: 0, progressAtLastBlock: 0,
+      _meta: { sessionId }, runs: [{ researchSessionID: runId, updatedAt: now, blocks: 0, progressAtLastBlock: 0 }],
     }));
   });
   afterAll(async () => {
@@ -426,7 +480,7 @@ describe('research gate marker written by the installed PostToolUse template', (
       encoding: 'utf8',
     });
     const marker = JSON.parse(await readFile(join(repo, '.omc', 'state', 'sessions', sessionId, 'research-gate-state.json'), 'utf8'));
-    expect(marker.researchSessionID).toBe(runId);
+    expect(marker.runs[0].researchSessionID).toBe(runId);
 
     const output = JSON.parse(execFileSync(process.execPath, [join(hooks, 'persistent-mode.mjs')], {
       cwd: repo,
