@@ -613,7 +613,8 @@ function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } 
 
 /**
  * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
- * the switch is off or no route covers the message: the reply path then handles the message as before.
+ * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
+ * whose session has no pane drops the message with a warning (without its text) and returns true.
  */
 export function routeInbound(
   message: InboundMessage,
@@ -626,6 +627,10 @@ export function routeInbound(
   if (message.text === "") return false;
   const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
+  if (match.paneId === null) {
+    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
+    return true;
+  }
   chatRouting().batcher.push(message, match);
   return true;
 }
@@ -709,6 +714,8 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
+    // routeInbound batches only matches that have a pane; the check narrows the type.
+    if (paneId === null) continue;
     const label = ROUTE_PLATFORM_LABEL[route.platform];
     const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.

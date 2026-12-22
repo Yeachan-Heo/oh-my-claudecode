@@ -30,10 +30,10 @@ export interface InboundMessage {
 /** A message matched to the route that covers it. */
 export interface RouteMatch {
   route: ReplyRoute;
-  /** Conversation key: the unit of activation, history and debounce */
+  /** Conversation key: the unit of activation, history and debounce; it names the route, so two routes of one chat never share one */
   key: string;
-  /** Pane that receives the injection */
-  paneId: string;
+  /** Pane that receives the injection; null when the route's session has no pane yet */
+  paneId: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -147,8 +147,18 @@ export function conversationKey(message: InboundMessage, scope: ReplyRoute["scop
 }
 
 /**
+ * Name of a route in the conversation keys: its position in the configured list and what it covers. Two routes of one
+ * chat then keep apart their history, debounce and activation mode, and an edited route does not inherit another's state.
+ */
+function routeName(index: number, route: ReplyRoute): string {
+  const target = route.target.pane !== undefined ? `pane=${route.target.pane}` : `session=${route.target.session}`;
+  return `route:${index}:${route.platform}:${route.chat}:thread=${route.thread ?? ""}:${target}`;
+}
+
+/**
  * The first route that covers the message: same platform and chat, same thread when the route names one, and the
  * sender is in its allowFrom. `paneOfSession` resolves a session target to the pane of its latest registry entry.
+ * The covering route decides even when it has no pane (paneId null): a later route never takes the message.
  * Returns null when no route covers the message, which leaves the message to the reply path.
  */
 export function resolveRoute(
@@ -156,14 +166,14 @@ export function resolveRoute(
   routes: readonly ReplyRoute[],
   paneOfSession: (sessionId: string) => string | undefined,
 ): RouteMatch | null {
-  for (const route of routes) {
+  for (const [index, route] of routes.entries()) {
     if (route.platform !== message.platform || route.chat !== message.chat) continue;
     if (route.thread !== undefined && route.thread !== message.thread) continue;
     if (!route.allowFrom.includes(message.senderId)) continue;
 
-    const paneId = route.target.pane ?? paneOfSession(route.target.session ?? "");
-    if (!paneId) continue;
-    return { route, key: conversationKey(message, route.scope), paneId };
+    const paneId = route.target.pane ?? paneOfSession(route.target.session ?? "") ?? null;
+    const key = `${routeName(index, route)}|${conversationKey(message, route.scope)}`;
+    return { route, key, paneId };
   }
   return null;
 }
@@ -270,11 +280,21 @@ function isMention(message: InboundMessage, route: ReplyRoute): boolean {
   return message.replyToBot === true || message.mentionsBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
 }
 
-/** The longest prefix of text whose encoded form fits maxChars. */
+/**
+ * The longest prefix of text whose encoded form fits maxChars. The encoded length grows with the prefix, so a binary
+ * search needs about log2(text.length) calls of encode. A prefix never ends inside a surrogate pair.
+ */
 function fitToBudget(text: string, maxChars: number, encode: (text: string) => string): string {
-  let end = text.length;
-  while (end > 0 && encode(text.slice(0, end)).length > maxChars) end--;
-  return text.slice(0, end);
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (encode(text.slice(0, mid)).length <= maxChars) low = mid;
+    else high = mid - 1;
+  }
+  const last = text.charCodeAt(low - 1);
+  const cutsPair = low > 0 && last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, cutsPair ? low - 1 : low);
 }
 
 /**
