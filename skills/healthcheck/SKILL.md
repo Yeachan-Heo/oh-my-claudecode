@@ -1,6 +1,6 @@
 ---
 name: healthcheck
-description: Read-only host risk audit (SSH, firewall, updates, exposure, disk encryption; backups are reported as a gap) with staged hardening that needs approval.
+description: Read-only host risk audit (SSH, firewall, updates, exposure, disk encryption; non-Time Machine backups are reported as a gap) with staged hardening that needs approval.
 argument-hint: "[audit | harden]"
 disable-model-invocation: true
 ---
@@ -48,7 +48,7 @@ Backup checks exist only for Time Machine (`tmutil`, in `macos.md`). For other t
 
 Read-only checks exclude configuration, service and firewall changes. Run `/oh-my-claudecode:omc-doctor` for the OMC installation; it does not check the host.
 
-OMC provider gateway: confirm it listens on 127.0.0.1 only. It has no option to change the interface (docs/PROVIDER-WORKERS.md, Local proxy section). Check the bind address with `ss -ltnp` (Linux) or `lsof -nP -iTCP -sTCP:LISTEN` (macOS).
+OMC provider gateway: confirm it listens on 127.0.0.1 only. It has no option to change the interface (docs/PROVIDER-WORKERS.md, Local proxy section). Check the bind address with `ss -ltnp` (Linux) or `netstat -an -p tcp` (macOS).
 
 ## Risk profile
 

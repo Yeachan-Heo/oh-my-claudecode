@@ -6,8 +6,8 @@ import { compactPluginSkillPayload } from '../../src/installer/index.js';
 
 // The healthcheck skill is a read-only host audit. Its SKILL.md stays small, its read-on-request fragments stay small,
 // the Check commands sections of the system fragments run only commands from an allowlist, every hardening item names
-// a verification, a rollback (or says there is none) and its access-path condition, and every fragment pointer
-// resolves both in the source layout and in the plugin layout that compaction produces.
+// a verification, a rollback (or says there is none) and its access-path condition, every fragment pointer
+// resolves both in the source layout and in the plugin layout that compaction produces, and SKILL.md points to every fragment.
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const SKILL_NAME = 'healthcheck';
@@ -93,6 +93,12 @@ function commandLines(section: string): string[] {
   );
 }
 
+// A Check commands section is one fenced block and nothing else, so no command can sit in prose, in a second block or in
+// an indented or ~~~ fence that commandLines does not read.
+function isSingleCommandBlock(section: string): boolean {
+  return /^\n*```[^\n]*\n[\s\S]*\n```\s*$/.test(section) && section.split('```').length === 3;
+}
+
 // Hardening items: each starts with a numbered bold title and runs to the next one.
 function hardeningItems(text: string): string[] {
   return text.split(/^(?=\d+\. \*\*)/m).filter((item) => /^\d+\. \*\*/.test(item));
@@ -120,6 +126,7 @@ describe('healthcheck skill', () => {
     for (const file of SYSTEM_FRAGMENTS) {
       const section = checkSection(readText(join(SKILL_DIR, file)));
       expect(section, `${file} has a Check commands section`).toBeDefined();
+      expect(isSingleCommandBlock(section!), `${file} Check commands is one fenced block`).toBe(true);
       const lines = commandLines(section!);
       const allowed = ALLOWED_CHECK_COMMANDS[file];
       expect(lines.filter((line) => !allowed.includes(line)), `${file} commands not on the allowlist`).toEqual([]);
@@ -188,6 +195,11 @@ describe('healthcheck skill', () => {
     expect(skill).toContain('OMC does not manage your firewall, SSH or OS updates');
     expect(skill).toContain('read-only');
     expect(skill).toContain('approval');
+  });
+
+  it('points to every fragment from SKILL.md', () => {
+    const pointed = [...readText(join(SKILL_DIR, 'SKILL.md')).matchAll(POINTER)].map(([, file]) => file);
+    expect([...new Set(pointed)].sort()).toEqual([...FRAGMENTS].sort());
   });
 
   it('resolves every fragment pointer in the source layout', () => {
