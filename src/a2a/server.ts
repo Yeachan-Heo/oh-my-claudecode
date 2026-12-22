@@ -221,7 +221,6 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
   if (guard && !ownChannel) {
     throw new Error('the protected channel has no keys: run omc a2a id with OMC_A2A_GUARD=1 first');
   }
-  tasks.failInterrupted();
 
   /** The A2A task object of a stored task for one peer; with the guard on, the reply is sealed to that peer's channel key. */
   function taskView(task: TaskRecord, peer: TrustedPeer): Record<string, unknown> {
@@ -402,7 +401,12 @@ export async function startA2aServer(options: A2aServerOptions): Promise<{ url: 
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(options.port ?? 0, host, () => resolve());
+    server.listen(options.port ?? 0, host, () => {
+      // Only the instance that holds the port may mark the tasks of the last run as failed: a second instance that cannot bind must
+      // leave the file to the running one.
+      new TaskStore(tasksFileOf(options.stateDir)).failInterrupted();
+      resolve();
+    });
   });
   const address = server.address();
   const port = typeof address === 'object' && address ? address.port : 0;

@@ -6,6 +6,7 @@ import { sendKnock } from '../client.js';
 import { claudeCore, sessionIdFor } from '../core.js';
 import { A2A_PATH, signedHeaders, verifyReply } from '../request-sig.js';
 import { startA2aServer, type A2aCore } from '../server.js';
+import { tasksFileOf } from '../tasks.js';
 import { readIdentity, readTrust, writeTrust } from '../trust.js';
 import { makePeer, rpc, settle, trust } from './support.js';
 
@@ -214,6 +215,19 @@ describe('A2A server contract', () => {
     const after = await rpc(server!.url, alpha.dir, 'GetTask', { id: sent.json.result.id }, bravo.publicKey);
     expect(after.json.result.status.state).toBe('failed');
     expect(after.json.result.error).toMatch(/stopped/);
+  });
+
+  it('leaves the tasks of the running server alone when a second server cannot bind the port', async () => {
+    core.mockImplementationOnce(() => new Promise<never>(() => undefined));
+    const params = { message: { messageId: 'busy', parts: [text('long run')] } };
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    expect(sent.json.result.status.state).toBe('working');
+    const file = tasksFileOf(bravo.dir);
+    const before = readFileSync(file, 'utf8');
+    expect(JSON.parse(before).tasks[0].state).toBe('running');
+    const port = Number(new URL(server!.url).port);
+    await expect(startA2aServer({ stateDir: bravo.dir, core: core as A2aCore, env: ON, port })).rejects.toThrow(/EADDRINUSE/);
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   it('keeps a knock from an unknown instance as one pending peer until it is accepted', async () => {
