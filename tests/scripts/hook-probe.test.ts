@@ -2,10 +2,10 @@
 // JSON answer, the timeout and warnings. Each hook is a small node script in a temp directory, run as a child process.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const PROBE = join(REPO, 'scripts', 'hook-probe.mjs');
@@ -14,6 +14,7 @@ interface ProbeReport {
   exitCode: number | null;
   class: 'allow' | 'block' | 'non_blocking_error';
   timedOut: boolean;
+  signal: string | null;
   durationMs: number;
   stdout: string;
   stderr: string;
@@ -41,6 +42,30 @@ function hook(name: string, body: string): string[] {
 
 function runProbe(args: string[]): SpawnSyncReturns<string> {
   return spawnSync(process.execPath, [PROBE, ...args], { encoding: 'utf8', timeout: 30000 });
+}
+
+/**
+ * Runs the probe as if on Windows: a preload sets process.platform before the probe starts, so the probe takes its Windows
+ * kill path. SystemRoot points at a fake System32 whose taskkill.exe is a shell stub.
+ */
+function runProbeAsWindows(args: string[], systemRoot: string): ProbeReport {
+  const preload = join(dir, 'fake-win32.mjs');
+  writeFileSync(preload, "Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });\n");
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, PROBE, ...args], {
+    encoding: 'utf8',
+    timeout: 30000,
+    env: { ...process.env, SystemRoot: systemRoot },
+  });
+  return JSON.parse(result.stdout) as ProbeReport;
+}
+
+/** A fake taskkill.exe under SystemRoot/System32: it logs its arguments to `log` and ends the pid it is given, unless exitCode is set. */
+function fakeTaskkill(systemRoot: string, log: string, exitCode?: number): void {
+  mkdirSync(join(systemRoot, 'System32'), { recursive: true });
+  const body = exitCode === undefined
+    ? `#!/bin/sh\necho "$@" > "${log}"\nkill -KILL "$2"\n`
+    : `#!/bin/sh\necho "$@" > "${log}"\nexit ${exitCode}\n`;
+  writeFileSync(join(systemRoot, 'System32', 'taskkill.exe'), body, { mode: 0o755 });
 }
 
 /** The probe's JSON report for a run; throws when stdout is not JSON, which fails the test with the stdout in the error. */
@@ -180,5 +205,31 @@ describe('hook-probe: the event, the timeout and usage errors', () => {
     const cmd = hook('ok.mjs', 'process.exitCode = 0;\n');
     expect(runProbe(['--', ...cmd]).status).toBe(2);
     expect(runProbe(['--event', 'PreToolUse', '--tool', 'Bash', '--input', '{not json', '--', ...cmd]).status).toBe(2);
+  });
+});
+
+describe('hook-probe: the timeout on Windows', () => {
+  // The stub taskkill is a POSIX shell script, so these run only where /bin/sh exists.
+  it.skipIf(process.platform === 'win32')('ends the hook through taskkill /T /F for its pid', () => {
+    const systemRoot = join(dir, 'SystemRoot');
+    const log = join(dir, 'taskkill.log');
+    const pidFile = join(dir, 'hook.pid');
+    fakeTaskkill(systemRoot, log);
+    const cmd = hook(
+      'win-sleep.mjs',
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 5000);\n`,
+    );
+    const report = runProbeAsWindows([...PRE_TOOL_BASH, '--timeout', '1', '--', ...cmd], systemRoot);
+    expect(report.timedOut).toBe(true);
+    expect(readFileSync(log, 'utf8').trim()).toBe(`/PID ${readFileSync(pidFile, 'utf8')} /T /F`);
+  });
+
+  it.skipIf(process.platform === 'win32')('still kills the hook directly when taskkill fails', () => {
+    const systemRoot = join(dir, 'SystemRoot');
+    fakeTaskkill(systemRoot, join(dir, 'taskkill.log'), 1);
+    const cmd = hook('win-fail-sleep.mjs', 'setTimeout(() => {}, 5000);\n');
+    const report = runProbeAsWindows([...PRE_TOOL_BASH, '--timeout', '1', '--', ...cmd], systemRoot);
+    expect(report.timedOut).toBe(true);
+    expect(report.signal).toBe('SIGKILL');
   });
 });

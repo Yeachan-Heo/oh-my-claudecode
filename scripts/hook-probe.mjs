@@ -13,8 +13,9 @@
  * the children it spawned and reported with timedOut true.
  * Exit status: 0 after a run, whatever the hook answered; 2 for a usage error, with the message on stderr.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -87,7 +88,18 @@ function sampleEvent({ event, tool, toolInput }) {
   return data;
 }
 
-/** Kills the hook and the children it spawned: on POSIX the hook leads its own process group (see runHook). */
+// Ends the process tree of a Windows pid with taskkill /T. Windows has no process groups, and a direct kill would leave the
+// children the hook spawned running. taskkill is run by its absolute path under SystemRoot and without a console window.
+function taskkillTree(pid) {
+  const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+  const result = spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+  return !result.error && result.status === 0;
+}
+
+/**
+ * Kills the hook and the children it spawned: on POSIX the hook leads its own process group (see runHook), on Windows taskkill
+ * ends its tree. When taskkill fails, the direct child is still killed.
+ */
 function killHook(child) {
   if (IS_POSIX && child.pid) {
     try {
@@ -96,6 +108,8 @@ function killHook(child) {
     } catch {
       // the group is already gone; the direct child is checked below
     }
+  } else if (!IS_POSIX && child.pid && taskkillTree(child.pid)) {
+    return;
   }
   child.kill('SIGKILL');
 }
@@ -103,7 +117,7 @@ function killHook(child) {
 /**
  * Runs the command with `stdinText` on stdin. Settles OUTPUT_GRACE_MS after the hook exits or is killed, or when its output
  * closes, whichever comes first. A run that settles with output still open stops reading it and kills what the hook left
- * running in its process group.
+ * running: its process group on POSIX, its process tree on Windows.
  */
 function runHook(command, stdinText, timeoutMs) {
   return new Promise((resolve) => {
