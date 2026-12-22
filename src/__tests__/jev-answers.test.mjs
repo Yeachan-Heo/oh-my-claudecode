@@ -1,10 +1,10 @@
 /**
  * The shared readers of Jev answers (scripts/lib/jev-answers.mjs) against their
- * callers on the script side (jev-eval, keyword-detector). A probability below,
+ * callers on the script side (jev-eval). A probability below,
  * at and above the threshold, a boolean, a missing value and a non-finite value
  * read as the script side reads them. A value outside the 0-1 range is
- * unreadable: null in the eval shape, and no probability on the script side,
- * where the caller keeps its heuristic. The test pins those.
+ * unreadable: null in the eval shape, which compares nothing, and no probability
+ * on the script side. The test pins those.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,9 +18,6 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 const noulAnswer = (noul) => ({ type: 'noul', noul });
 
-// Values with the yes or no the script side gives them.
-const AGREEING = [[0.49, false], [0.5, true], [0.51, true], [true, true], [false, false], [undefined, false], [Number.NaN, false], [Number.POSITIVE_INFINITY, false], [Number.NEGATIVE_INFINITY, false]];
-
 describe('Noul threshold', () => {
   it('is the same value in the module and the judgment-point registry', () => {
     expect(REGISTRY_NOUL_YES_THRESHOLD).toBe(NOUL_YES_THRESHOLD);
@@ -32,9 +29,9 @@ describe('Noul threshold', () => {
 });
 
 describe('script call sites of the yes decisions', () => {
-  it('keyword-detector keeps no copy of the threshold and no retired intent point (#5039)', () => {
+  it('keyword-detector sends no judgment point and keeps no copy of the threshold (#5039)', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'keyword-detector.mjs'), 'utf8');
-    expect(source).not.toMatch(/point: 'model-routing'/);
+    expect(source).not.toMatch(/point:\s*['"]/);
     expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 });
@@ -86,12 +83,12 @@ describe('Noul value missing, not finite or outside 0-1', () => {
     expect(comparePair(true, { type: 'noul' })).toBeNull();
   });
 
-  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.01, 1.01, 1.5, 2, -0.2])('reads %s as no on the script side and as null in the eval shape, with no probability on the script side', (noul) => {
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.01, 1.01, 1.5, 2, -0.2, '0.9'])('reads %s as no on the script side and as null in the eval shape, with no probability on the script side', (noul) => {
     const answer = noulAnswer(noul);
     expect(noulIsYes(answer)).toBe(false);
     expect(noulAsBoolean(answer)).toBeNull();
     expect(noulProbability(answer)).toBeUndefined();
-    // noulIsYes maps an unreadable value to no; the real script caller keeps its heuristic.
+    // noulIsYes maps an unreadable value to no; jev-eval, the one script caller, reads it as null and compares nothing.
     expect(comparePair(true, answer)).toBeNull();
     expect(comparePair(false, answer)).toBeNull();
   });
@@ -99,12 +96,6 @@ describe('Noul value missing, not finite or outside 0-1', () => {
   it('reads a missing answer as no', () => {
     expect(noulAsBoolean(undefined)).toBeNull();
     expect(noulProbability(undefined)).toBeUndefined();
-  });
-});
-
-describe('Noul yes or no on the script side', () => {
-  it.each(AGREEING)('reads %s as %s', (noul, yes) => {
-    expect(noulIsYes(noulAnswer(noul))).toBe(yes);
   });
 });
 
