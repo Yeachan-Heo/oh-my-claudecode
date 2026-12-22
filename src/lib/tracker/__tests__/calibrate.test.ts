@@ -135,16 +135,18 @@ describe('tracker calibration', () => {
   });
 
   it('takes the original only from "duplicate of", in the body or in a comment', async () => {
-    // #21 names #5 as "related to" and "step", which is not an original. #22 names #3 only in a comment.
+    // #21 names #5 only as "related to" and "step", which is not an original; a reading of any #N would count it.
+    // #22 and #23 name their originals (#3, #4) only in a comment. Ten body pairs plus two comment pairs make twelve.
     const issues = [
       ...duplicateRepo(10),
       { number: 21, title: 'Crash in module 5 on load', body: 'Related to #5 and step #1.', labels: [{ name: 'duplicate' }] },
       { number: 22, title: 'Crash again', body: 'Crash again on load.', labels: [{ name: 'duplicate' }] },
+      { number: 23, title: 'Crash once more', body: 'Crash once more on load.', labels: [{ name: 'duplicate' }] },
     ];
 
-    const data = await collectSamples(repoWith(issues, { 22: ['Duplicate of #3'] }));
+    const data = await collectSamples(repoWith(issues, { 22: ['Duplicate of #3'], 23: ['Duplicate of #4'] }));
 
-    expect(data.duplicatePairs).toBe(11);
+    expect(data.duplicatePairs).toBe(12);
   });
 
   it('pairs each duplicate with the highest-scored issue that is not its original', async () => {
