@@ -171,6 +171,19 @@ describe('omc session timeline', () => {
     expect(toolLines[0]).toContain('line two');
   });
 
+  it('orders a subagent event by its time among the session events, not after them', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-early.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:02.500Z', 'e1', [toolUse('et1', 'Grep', { pattern: 'x' })], { isSidechain: true }),
+    ]);
+    const logger = newLogger();
+
+    await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    const events = JSON.parse(String(logger.log.mock.calls[0][0])) as TimelineJson[];
+    expect(events.map((event) => event.kind)).toEqual(['prompt', 'tool', 'tool', 'tool', 'compaction', 'prompt', 'tool', 'subagent']);
+  });
+
   it('exits 1 with session not found for an unknown id', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
     const logger = newLogger();
@@ -489,6 +502,36 @@ describe('omc session compare', () => {
     expect(parsed.rows.find((row) => row.metric === 'duration_seconds')?.a).toBe(60);
   });
 
+  it('tokens include subagent usage only when subagents are read, and the text output shows the tokens row', async () => {
+    writeJsonl(join(projectDir, 'session-a.jsonl'), [
+      prompt('session-a', '2026-03-09T10:00:00.000Z', 'a one'),
+      assistant('session-a', '2026-03-09T10:00:01.000Z', 'a1', [text('ok')], {
+        usage: { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      }),
+    ]);
+    writeJsonl(join(projectDir, 'session-a', 'subagents', 'agent-scan1.jsonl'), [
+      assistant('session-a', '2026-03-09T10:00:02.000Z', 's1', [text('sub')], {
+        isSidechain: true,
+        usage: { input_tokens: 3, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      }),
+    ]);
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [prompt('session-b', '2026-03-09T10:00:00.000Z', 'b one')]);
+
+    const withSubagents = newLogger();
+    expect(await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot, json: true }, withSubagents)).toBe(0);
+    const withRows = (JSON.parse(String(withSubagents.log.mock.calls[0][0])) as { rows: Array<{ metric: string; a: number }> }).rows;
+    expect(withRows.find((row) => row.metric === 'tokens')?.a).toBe(19);
+
+    const withoutSubagents = newLogger();
+    expect(await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot, json: true, subagents: false }, withoutSubagents)).toBe(0);
+    const plainRows = (JSON.parse(String(withoutSubagents.log.mock.calls[0][0])) as { rows: Array<{ metric: string; a: number }> }).rows;
+    expect(plainRows.find((row) => row.metric === 'tokens')?.a).toBe(15);
+
+    const textLogger = newLogger();
+    expect(await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot }, textLogger)).toBe(0);
+    expect(String(textLogger.log.mock.calls[0][0])).toMatch(/^tokens\s+19\s+0\s+-19$/m);
+  });
+
   it('exits 1 with session not found when either id is unknown', async () => {
     writeJsonl(join(projectDir, 'session-a.jsonl'), timelineRows('session-a'));
     const logger = newLogger();
@@ -576,6 +619,20 @@ describe('omc session export', () => {
 
     expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out, force: true }, logger)).toBe(0);
     expect(readFileSync(out, 'utf-8')).toContain('## Turn 1');
+  });
+
+  it('keeps each tool call on one line: a multi-line command does not start a markdown heading', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'write it'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'e1', [toolUse('e-t1', 'Bash', { command: "cat <<'EOF' > a.txt\n## Turn 9\nEOF" })]),
+    ]);
+    const logger = newLogger();
+
+    await sessionExportCommand(SESSION, { workingDirectory: repoRoot }, logger);
+
+    const markdown = String(logger.log.mock.calls[0][0]);
+    expect(markdown.match(/^## Turn /gm)).toHaveLength(1);
+    expect(markdown).toContain("- Tool: Bash cat <<'EOF' > a.txt ## Turn 9 EOF");
   });
 
   it('rejects an unknown format and an unknown id with exit 1', async () => {

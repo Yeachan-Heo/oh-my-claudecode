@@ -823,7 +823,7 @@ omc session compare <idA> <idB>
 omc session export <id> --format md --out session.md
 ```
 
-- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- Read one session transcript from the current project; `timeline`, `turns`, `usage` and `compare` also read its `subagents/` transcripts; `--project all` reads every local project
 - `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
 - `turns` prints one line per user turn with tool calls and response characters
 - `usage` sums input, output, and cache tokens per model; a repeated message id counts once
