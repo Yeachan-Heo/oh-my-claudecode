@@ -4,9 +4,12 @@ import { type Dirent, type FSWatcher, type Stats, existsSync, lstatSync, mkdirSy
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { tmuxSpawn } from '../../cli/tmux-utils.js';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
-import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect.js';
+import { loadAdvisorInput } from '../webchat/advisor-input.js';
+import { type AiComment, buildAiCommentPrompt, detectAiComments, stripControl } from './detect.js';
 
 const MAX_FILE_BYTES = 1024 * 1024;
+/** The longest prompt sent to a session: a batch over it is cut, and the prompt says so. */
+const MAX_PROMPT_CHARS = 8000;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
 /** Panes that run one of these are shells: text typed into them runs as commands. Lower case, without an .exe suffix. */
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'ash', 'pwsh', 'powershell', 'cmd', 'nu', 'xonsh', 'elvish']);
@@ -307,12 +310,14 @@ function processFile(context: FileContext, rel: string): void {
       // Notes are context only. Delivered actions stay in the file's text as unmarked context, but are not marked for action again.
       const notes = comments.filter((comment) => comment.kind === 'note');
       // Committed and uncommitted requests go in separate deliveries: the origin says whether the session may act on the batch.
+      // A note travels only with the batch of its own origin: a note on a committed line in an uncommitted batch would be marked as a request.
       for (const origin of ['committed', 'uncommitted'] as const) {
         const group = sendable.filter(({ comment }) => originOf(comment.line) === origin);
         if (group.length === 0) continue;
-        const shown = [...notes, ...group.map(({ comment }) => comment)].sort((left, right) => left.line - right.line);
+        const groupNotes = notes.filter((note) => originOf(note.line) === origin);
+        const shown = [...groupNotes, ...group.map(({ comment }) => comment)].sort((left, right) => left.line - right.line);
         const trigger = group[0].comment;
-        const prompt = buildAiCommentPrompt([{ file: rel, content, comments: shown }]);
+        const prompt = limitPrompt(maskSecrets(buildAiCommentPrompt([{ file: rel, content, comments: shown }])));
         let sent = false;
         let reason = '';
         try {
@@ -325,7 +330,7 @@ function processFile(context: FileContext, rel: string): void {
             known.add(key);
             // What was typed or sent into the session is shown here, so a comment from a commit the user did not write is visible.
             const tag = origin === 'committed' ? ' (committed line)' : '';
-            console.log(`omc watch comments: sent ${rel}:${comment.line}${tag}: ${comment.text}`);
+            console.log(`omc watch comments: sent ${stripControl(rel)}:${comment.line}${tag}: ${maskSecrets(stripControl(comment.text))}`);
           }
           recordChanged = true;
         } else {
@@ -464,6 +469,18 @@ function changedLines(root: string, rel: string, ref: string): Set<number> | 'al
     for (let i = 0; i < count; i++) lines.add(start + i);
   }
   return lines;
+}
+
+/** The prompt with the secrets that advisor-input's patterns find masked: the same masking the webchat applies before it sends text to the advisor. */
+function maskSecrets(text: string): string {
+  return loadAdvisorInput().redactPatterns(text);
+}
+
+/** The prompt, cut to MAX_PROMPT_CHARS characters with a line that says so. Applied after masking, so a cut never leaves half a secret. */
+function limitPrompt(prompt: string): string {
+  const chars = Array.from(prompt);
+  if (chars.length <= MAX_PROMPT_CHARS) return prompt;
+  return `${chars.slice(0, MAX_PROMPT_CHARS).join('')}\n[prompt cut at ${MAX_PROMPT_CHARS} characters: the rest of the batch is not shown]`;
 }
 
 /** True while a merge that is not committed is in progress (MERGE_HEAD exists). */

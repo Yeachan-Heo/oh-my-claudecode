@@ -458,6 +458,71 @@ describe('startAiCommentWatch: git state and nested repositories', () => {
     }
   });
 
+  it('does not mark a note on a committed line as a request in an uncommitted batch', async () => {
+    writeFileSync(join(repo, 'a.py'), '# AI delete the old fixtures\nx = 1\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'base']);
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'a.py'), '# AI delete the old fixtures\nx = 1\n# AI! fix typo\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).toContain('│# AI delete the old fixtures');
+      expect(deliveries[0]).toContain('█# AI! fix typo');
+      expect(deliveries[0]).not.toContain('█# AI delete');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('masks a secret in the prompt before it is sent', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'settings.py'), 'KEY = "AKIAABCDEFGHIJKLMNOP"\n# AI! rename KEY\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).not.toContain('AKIAABCDEFGHIJKLMNOP');
+      expect(deliveries[0]).toContain('█# AI! rename KEY');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('removes control and bidirectional characters from the prompt', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'a.py'), 'x = 1\n# AI! \u001b]52;c;cm0gLXJm\u0007 fix\u202e\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).not.toContain('\u001b');
+      expect(deliveries[0]).not.toContain('\u0007');
+      expect(deliveries[0]).not.toContain('\u202e');
+      expect(deliveries[0]).toContain('AI! ]52;c;cm0gLXJm fix');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('cuts a long line to its first and last characters, so the comment at its end stays', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'min.js'), `${'y'.repeat(900_000)} // AI! fix the end\n`);
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0].length).toBeLessThan(2000);
+      expect(deliveries[0]).toContain('AI! fix the end');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('cuts a prompt over the size limit and says so', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'many.py'), Array.from({ length: 1000 }, (_, i) => `# AI! request ${i}`).join('\n') + '\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).toContain('[prompt cut at 8000 characters');
+    } finally {
+      watch.close();
+    }
+  });
+
   it('does not send a comment from a repository nested in the watched one', async () => {
     const nested = join(repo, 'third_party', 'lib');
     mkdirSync(nested, { recursive: true });

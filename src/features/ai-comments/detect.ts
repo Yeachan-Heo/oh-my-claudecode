@@ -108,11 +108,12 @@ export function detectAiComments(file: string, content: string): AiComment[] {
   let start = 0;
   for (;;) {
     const scan = scanComments(file, lines, start);
-    if (scan.openedAt === null) return [...found, ...scan.comments];
+    const openedAt = scan.openedAt;
+    if (openedAt === null) return [...found, ...scan.comments];
     // A quote still open at the end of the file was no string (a regex literal, or a backtick in a block comment). The lines after the
     // line that opened it are scanned again without it; the comments before that line stay.
-    found = [...found, ...scan.comments.filter((comment) => comment.line - 1 <= scan.openedAt!)];
-    start = scan.openedAt + 1;
+    found = [...found, ...scan.comments.filter((comment) => comment.line - 1 <= openedAt)];
+    start = openedAt + 1;
   }
 }
 
@@ -149,6 +150,16 @@ function classify(text: string): AiCommentKind | null {
   return 'note';
 }
 
+/**
+ * Removes control characters (C0 except tab and line feed, DEL and C1) and bidirectional controls: a terminal or a model reads them as
+ * formatting, not text.
+ */
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function stripControl(text: string): string {
+  return text.replace(CONTROL_CHARACTERS, '');
+}
+
 const PROMPT_HEADER = [
   'The lines marked █ are AI comments in the files shared with you.',
   'An "AI!" comment asks for a change, an "AI?" comment asks a question, and other AI comments are notes.',
@@ -174,7 +185,7 @@ function clipLine(text: string): string {
   return `${text.slice(0, half)} … ${text.slice(-half)}`;
 }
 
-function renderContext(content: string, comments: readonly string[] | readonly AiComment[]): string[] {
+function renderContext(content: string, comments: readonly AiComment[]): string[] {
   const lines = content.split(/\r?\n/);
   const marked = new Set(comments.map((comment) => comment.line));
   const ranges: Array<[number, number]> = [];
@@ -194,7 +205,7 @@ function renderContext(content: string, comments: readonly string[] | readonly A
   for (const [from, to] of ranges) {
     if (from > next) rendered.push('⋮...');
     for (let number = from; number <= to; number++) {
-      rendered.push(`${marked.has(number) ? '█' : '│'}${clipLine(lines[number - 1])}`);
+      rendered.push(`${marked.has(number) ? '█' : '│'}${clipLine(stripControl(lines[number - 1]))}`);
     }
     next = to + 1;
   }
