@@ -13,13 +13,22 @@ import { atomicWriteJsonSync } from "../lib/atomic-write.js";
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
 
 /**
- * Provider credentials and endpoints a `claude` run needs when it is not logged in with OAuth. They are kept out of the
+ * Provider credentials, endpoints and model names a `claude` run needs when it is not logged in with OAuth. They are kept out of the
  * daemon environment (see takeProviderAuthEnv) and given to the runs only.
  */
 export const PROVIDER_AUTH_ENV: readonly string[] = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_VERTEX_BASE_URL",
   "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_FOUNDRY",

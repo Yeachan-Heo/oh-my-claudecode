@@ -157,6 +157,8 @@ describe("headless runner", () => {
       CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
       CLAUDE_CODE_USE_FOUNDRY: "1",
       AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+      ANTHROPIC_MODEL: "model-test",
+      ANTHROPIC_VERTEX_BASE_URL: "https://vertex.test",
     };
 
     expect(takeProviderAuthEnv(env)).toEqual({
@@ -165,8 +167,23 @@ describe("headless runner", () => {
       CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
       CLAUDE_CODE_USE_FOUNDRY: "1",
       AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+      ANTHROPIC_MODEL: "model-test",
+      ANTHROPIC_VERTEX_BASE_URL: "https://vertex.test",
     });
     expect(env).toEqual({ PATH: "/bin" });
+  });
+
+  it("gives a run the provider variables it is passed, and writes no credential to the sessions file", async () => {
+    const envStub = join(dir, "claude-provider");
+    const envFile = join(dir, "provider.txt");
+    writeFileSync(envStub, `#!/bin/sh\nprintf '%s\\n' "\${ANTHROPIC_FOUNDRY_API_KEY:-unset}" "\${ANTHROPIC_CUSTOM_HEADERS:-unset}" > '${envFile}'\necho ok\n`);
+    chmodSync(envStub, 0o755);
+    const env = takeProviderAuthEnv({ ANTHROPIC_FOUNDRY_API_KEY: "foundry-test", ANTHROPIC_CUSTOM_HEADERS: "x-key: headers-test" });
+
+    await runHeadlessTurn({ ...options, claudeCommand: envStub, env });
+
+    expect(readFileSync(envFile, "utf-8")).toBe("foundry-test\nx-key: headers-test\n");
+    expect(readFileSync(options.sessionsFile, "utf-8")).not.toMatch(/foundry-test|headers-test/);
   });
 
   it("refuses a sessions file that cannot be read, so a broken file cannot start a second session", () => {
