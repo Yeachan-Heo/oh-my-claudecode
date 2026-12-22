@@ -2,7 +2,7 @@
 // parameter; no test performs a real lookup. The command-line cases read URLs from stdin and use
 // IP literals, the usage check or non-https URLs, so they never reach DNS.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,6 +170,33 @@ describe('content-anatomy URL validation', () => {
       ['https://93.184.216.34/', true],
       ['http://example.com/', false],
     ]);
+  });
+});
+
+describe('content-anatomy run directory', () => {
+  it('gives a second run in the same second a failing mkdir and keeps the files of the first run', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'anatomy-run-'));
+    const stub = mkdtempSync(join(tmpdir(), 'anatomy-date-'));
+    try {
+      // A fixed clock makes two runs share one timestamp.
+      writeFileSync(join(stub, 'date'), '#!/bin/sh\necho 2026-12-22-120000\n');
+      chmodSync(join(stub, 'date'), 0o755);
+      const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8');
+      const command = skillText.split('\n').find((line) => line.startsWith('mkdir -p .omc/content-anatomy'));
+      expect(command).toContain('$(date +%F-%H%M%S)');
+      const env = { PATH: `${stub}:${process.env.PATH ?? ''}` };
+      const first = spawnSync('bash', ['-c', command as string], { cwd, encoding: 'utf8', env });
+      expect(first.status).toBe(0);
+      const runDir = join(cwd, first.stdout.trim());
+      writeFileSync(join(runDir, 'content-anatomy.md'), 'first run');
+      const second = spawnSync('bash', ['-c', command as string], { cwd, encoding: 'utf8', env });
+      expect(second.status).not.toBe(0);
+      expect(readFileSync(join(runDir, 'content-anatomy.md'), 'utf-8')).toBe('first run');
+      expect(skillText).not.toContain('<YYYY-MM-DD>');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(stub, { recursive: true, force: true });
+    }
   });
 });
 

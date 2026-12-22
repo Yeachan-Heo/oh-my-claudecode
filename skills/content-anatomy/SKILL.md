@@ -85,7 +85,7 @@ Produce 8 to 12 questions the owner must answer before a new piece can be writte
 
 ### 6. Write the artifacts
 
-Write three files under `.omc/content-anatomy/<YYYY-MM-DD>/` in the project:
+Write three files in the run directory from stage 1 (`<run>`, under `.omc/content-anatomy/`):
 
 - `content-anatomy.md`: the guide from stage 4.
 - `content-interview.md`: the questions from stage 5.
