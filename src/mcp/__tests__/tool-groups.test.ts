@@ -49,9 +49,9 @@ describe('group names', () => {
   it('has twenty opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus github-write, path, geoip, acp, binary, memory-directives, artifact, review and secrets.
     expect(OPT_IN_GROUPS).toHaveLength(20);
+    expect(OPT_IN_GROUPS).toContain('github-write');
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
-    expect(OPT_IN_GROUPS).toContain('github-write');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
