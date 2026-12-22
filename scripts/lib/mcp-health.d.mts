@@ -1,4 +1,12 @@
-export type McpStatus = 'connected' | 'needs-auth' | 'failed' | 'pending-approval' | 'disabled' | 'blocked';
+export type McpStatus =
+  | 'connected'
+  | 'needs-auth'
+  | 'failed'
+  | 'pending-approval'
+  | 'disabled'
+  | 'blocked'
+  | 'not-configured'
+  | 'not-checked';
 
 export interface McpServerStatus {
   name: string;

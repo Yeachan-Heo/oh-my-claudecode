@@ -25,15 +25,28 @@ export const MCP_HEALTH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const MCP_HEALTH_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 export const MCP_HEALTH_NOTICE_MAX_BYTES = 600;
 
-const KNOWN_STATUSES = new Set(['connected', 'needs-auth', 'failed', 'pending-approval', 'disabled', 'blocked']);
+const KNOWN_STATUSES = new Set([
+  'connected',
+  'needs-auth',
+  'failed',
+  'pending-approval',
+  'disabled',
+  'blocked',
+  'not-configured',
+  'not-checked',
+]);
 // The status phrases that `claude mcp list` prints (symbols are not matched, only the words).
 const STATUS_PHRASES = [
+  // A server marked Connected whose tools failed to load is not usable: it is failed, so this phrase comes first.
+  ['failed', /tools fetch failed/],
   ['connected', /\bConnected\b/],
   ['needs-auth', /Needs authentication/],
   ['failed', /Failed to connect/],
   ['pending-approval', /Pending approval/],
   ['disabled', /Disabled for this project/],
   ['blocked', /Blocked by enterprise managed policy/],
+  ['not-configured', /Not configured/],
+  ['not-checked', /Not checked/],
 ];
 // A row starts with the server name, which ends at the first colon followed by whitespace. Names hold colons (plugin names)
 // and spaces (claude.ai connectors such as "claude.ai Google Drive").

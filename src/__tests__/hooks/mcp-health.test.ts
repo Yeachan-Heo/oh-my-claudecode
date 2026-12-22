@@ -57,6 +57,18 @@ describe('parseMcpList', () => {
     ]);
   });
 
+  it('reads a connected server without tools as failed, and the not-configured and not-checked rows', () => {
+    expect(parseMcpList([
+      'gh: npx -y gh-server - ! Connected · tools fetch failed',
+      'docs: npx -y docs-server - Not configured',
+      'notes: npx -y notes-server - Not checked (folder not trusted; run `claude` here)',
+    ].join('\n'))).toEqual([
+      { name: 'gh', status: 'failed' },
+      { name: 'docs', status: 'not-configured' },
+      { name: 'notes', status: 'not-checked' },
+    ]);
+  });
+
   it('skips the header line and blank lines', () => {
     expect(parseMcpList('Checking MCP server health...\n\n')).toEqual([]);
   });
