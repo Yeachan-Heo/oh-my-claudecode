@@ -114,7 +114,7 @@ describe('parseJevEnv tri-state parity', () => {
 
   it('shadow for a listed point, off for an unlisted one', () => {
     expect(parseJevEnv('model-routing', baseEnv())).toBe('shadow');
-    expect(parseJevEnv('model-routing', baseEnv())).toBe('off');
+    expect(parseJevEnv('delegation', baseEnv())).toBe('off');
   });
 
   it('active for point:active, all, and all:active', () => {
@@ -146,14 +146,15 @@ describe('parseJevEnv tri-state parity', () => {
       const env = baseEnv({ OMC_JEV: value, ...extra });
       expect(parseJevEnv('model-routing', env), value).toBe(expected);
       expect(pointState('model-routing', parseJevConfig(env)), value).toBe(expected);
-      // Other points keep the `all` semantics.
-      expect(parseJevEnv('model-routing', env), value).toBe(pointState('model-routing', parseJevConfig(env)));
+      // delegation is named-only: its state matches the TS config as well.
+      expect(parseJevEnv('delegation', env), value).toBe(pointState('delegation', parseJevConfig(env)));
     }
-    expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV: 'all:active,model-routing:off', ...extra }))).toBe('active');
+    expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV: 'all:active,delegation:off', ...extra }))).toBe('active');
     // Plan mode never turns an off point back on.
     const planEnv = baseEnv({ OMC_JEV: 'all:active,model-routing:off', OMC_JEV_PLAN_MODE: 'shadow', ...extra });
     expect(parseJevEnv('model-routing', planEnv, 'plan')).toBe('off');
-    expect(parseJevEnv('model-routing', planEnv, 'plan')).toBe('shadow');
+    const planActive = baseEnv({ OMC_JEV: 'all:active,delegation:off', OMC_JEV_PLAN_MODE: 'shadow', ...extra });
+    expect(parseJevEnv('model-routing', planActive, 'plan')).toBe('shadow');
   });
 
   it('a bare entry after point:active keeps the activation as released and clears it with OMC_JEV_SESSION_STRICT=1', () => {
@@ -260,7 +261,7 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 
   it.each([
     ['all:active,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'off' }],
-    ['all:active,session-routing:active,model-routing:off,delegation:off,model-routing:off,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'active' }],
+    ['all:active,session-routing:active,delegation:off,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'active' }],
     ['all:active,delegation:off', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
     ['all:active', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
     ['all:active,model-routing:off', { 'model-routing': 'off', delegation: 'off', 'session-routing': 'off' }],
@@ -268,7 +269,7 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     ['all:active,model-routing,session-routing', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'shadow' }],
     ['all:active,model-routing:abc', { 'model-routing': 'active', delegation: 'off' }],
     ['all:active,model-routing:shadow,model-routing:active', { 'model-routing': 'active' }],
-    ['all:active,model-routing:shadow,model-routing:active,model-routing:active,model-routing:shadow', { 'model-routing': 'shadow' }],
+    ['all:active,model-routing:shadow,model-routing:active,delegation:active,delegation:shadow', { 'model-routing': 'active', delegation: 'shadow', 'session-routing': 'off' }],
     ['all,delegation:active', { 'model-routing': 'shadow', delegation: 'active', 'session-routing': 'off' }],
     ['delegation,session-routing', { 'model-routing': 'off', delegation: 'shadow', 'session-routing': 'shadow' }],
     ['delegation:off,delegation:active', { delegation: 'active' }],
@@ -331,27 +332,20 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 describe('excerpt limit per point', () => {
   it.each([
     [{}, 'model-routing', 12000],
-    [{}, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{}, 'model-routing', 12000],
-    [{}, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'delegation', 512],
-    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'delegation', 300],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: ' 80 ' }, 'model-routing', 12000],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '80' }, 'model-routing', 80],
-    [{}, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
-    [{ OMC_JEV_EXCERPT_CHARS_SESSION_ROUTING: '200' }, 'session-routing', 200],
+    [{}, 'delegation', 200],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'delegation', 512],
+    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'delegation', 300],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '80' }, 'delegation', 200],
+    [{}, 'session-routing', 200],
+    [{ OMC_JEV_EXCERPT_CHARS_SESSION_ROUTING: '300' }, 'session-routing', 300],
   ])('reads %j for point %s as %s characters', (env, point, expected) => {
     expect(resolveExcerptChars(point, env)).toBe(expected);
   });
@@ -373,7 +367,7 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
   it('shadow: active and shadow points run in shadow, unlisted points stay off', () => {
     expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('shadow');
     expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV_PLAN_MODE: 'shadow' }), 'plan')).toBe('shadow');
-    expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('off');
+    expect(parseJevEnv('delegation', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('off');
   });
 
   it('off: every point is off in plan mode', () => {
@@ -381,6 +375,115 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
     expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV: 'all', OMC_JEV_PLAN_MODE: 'off' }), 'plan')).toBe('off');
   });
 
+  it.each([undefined, 'default', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'])(
+    'does not apply outside plan mode (%s)',
+    (permissionMode) => {
+      expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: 'off' }, permissionMode)).toBe('active');
+    },
+  );
+
+  it.each(['active', 'bogus', ''])('ignores an unrecognized value (%j)', (value) => {
+    expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: value }, 'plan')).toBe('active');
+  });
+});
+
+describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
+  // Every registered point: a point a later change adds joins the matrix without an edit here.
+  const POINTS = JEV_POINT_NAMES;
+  const ALL_SHADOW = ['model-routing'];
+  const PROFILES = [undefined, '', 'all-shadow', 'minimal', 'off'];
+  const OMC_JEV_VALUES = [
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'model-routing:active', 'delegation:off',
+    'delegation:active', 'session-routing:shadow', 'all:active,delegation:off', 'all:off,session-routing:active', 'model-routing:shadow,all:active',
+  ];
+
+  /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
+  const profileEnv = (profile, omcJev) => ({
+    TYPESAFE_API_KEY: 'test-key',
+    OMC_JEV_LOG_DIR: tmp,
+    OMC_JEV_QUIET: '1',
+    ...(profile === undefined ? {} : { OMC_JEV_PROFILE: profile }),
+    ...(omcJev === undefined ? {} : { OMC_JEV: omcJev }),
+  });
+
+  it.each(PROFILES.flatMap((profile) => OMC_JEV_VALUES.map((omcJev) => [profile, omcJev])))(
+    'profile %j with OMC_JEV %j: the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = profileEnv(profile, omcJev);
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('each profile opts in exactly its points, in shadow, on the script channel', () => {
+    const statesOf = (profile) => Object.fromEntries(POINTS.map((point) => [point, parseJevEnv(point, profileEnv(profile, undefined))]));
+    expect(statesOf('all-shadow')).toEqual(Object.fromEntries(POINTS.map((point) => [point, ALL_SHADOW.includes(point) ? 'shadow' : 'off'])));
+    expect(statesOf('minimal')).toEqual(Object.fromEntries(POINTS.map((point) => [point, 'off'])));
+  });
+
+  it('no profile alone gives active, named-only or retired points any state but off', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', undefined)))).not.toContain('active');
+    for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
+      expect(parseJevEnv(point, profileEnv('all-shadow', undefined)), point).toBe('off');
+    }
+  });
+
+  it('OMC_JEV=off and a missing key turn a profile off', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+    expect(POINTS.map((point) => parseJevEnv(point, { ...profileEnv('all-shadow', undefined), TYPESAFE_API_KEY: undefined }))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it('a literal loopback endpoint needs no key: the profile opts its points in, in shadow, on the script channel', () => {
+    const loopbackEnv = (profile, omcJev) => ({ ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', undefined)))).toEqual(POINTS.map((point) => (ALL_SHADOW.includes(point) ? 'shadow' : 'off')));
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'delegation:off'].map((omcJev) => [profile, omcJev])))(
+    'a literal loopback endpoint with no key: profile %j with OMC_JEV %j gives the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = { ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('an unknown profile changes nothing: the same states as with the variable unset', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', 'all:active')))).toEqual(POINTS.map((point) => parseJevEnv(point, profileEnv(undefined, 'all:active'))));
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  // Prints the state of the three registered points: the profile is read on the first of them.
+  const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
+    "  for (const point of ['model-routing', 'delegation', 'session-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+    '});';
+
+  it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
+    const run = (quiet) => spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: 'minimal', OMC_JEV_QUIET: quiet },
+      encoding: 'utf8',
+    });
+    const loud = run('');
+    expect(loud.stdout.trim().split('\n')).toEqual(['off', 'off', 'off']);
+    expect(loud.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toHaveLength(1);
+    expect(run('1').stderr).not.toContain('OMC_JEV_PROFILE');
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value on stderr when the profile is %s', (_case, profile) => {
+    const run = spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
+      encoding: 'utf8',
+    });
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']);
+    expect(run.stdout + run.stderr).not.toContain('test-key');
+  });
 });
 
 describe('wire shape parity with the TS client (#4091)', () => {
@@ -459,20 +562,6 @@ describe('validateJevResponse', () => {
 });
 
 describe('resolveRequest', () => {
-  it.each(['unregistered-point', 'unregistered-point:active', 'unregistered-point:active,delegation:off'])('a name outside the registry in OMC_JEV sends no request and writes no log under %s', async (value) => {
-    expect(JEV_POINT_NAMES).not.toContain('unregistered-point');
-    let fetched = false;
-    const logDir = mkdtempSync(join(tmp, 'unregistered-'));
-    const result = await resolveRequest(
-      { point: 'model-routing', state: {}, questions: QUESTIONS },
-      baseEnv({ OMC_JEV: value, OMC_JEV_LOG_DIR: logDir }),
-      async () => { fetched = true; },
-    );
-    expect(result.mode).toBe('off');
-    expect(fetched).toBe(false);
-    expect(existsSync(join(logDir, 'shadow.jsonl'))).toBe(false);
-  });
-
   it('off: zero fetch, no log', async () => {
     let fetched = false;
     const fetchFn = async () => { fetched = true; };
