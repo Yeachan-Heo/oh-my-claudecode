@@ -61,7 +61,7 @@ export async function startFakeService(handler: FakeHandler): Promise<FakeServic
   };
 }
 
-export const TOKEN_ENV = 'EXTERNAL_MEMORY_TEST_TOKEN';
+export const TOKEN_ENV = 'OMC_EXTERNAL_MEMORY_TEST_TOKEN';
 export const TOKEN = 'test-token-value';
 export const SCOPE_USER = 'repo-memory';
 
