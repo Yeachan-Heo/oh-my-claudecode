@@ -34,7 +34,7 @@ interface IrcStub {
 
 /** A loopback IRC server: answers NICK and USER with 001, echoes JOIN unless told not to. */
 async function startIrcStub(
-  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean } = {},
+  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
   const sockets: Socket[] = [];
@@ -66,6 +66,7 @@ async function startIrcStub(
         if (command === "USER" && nick !== options.takenNick) socket.write(`:irc.test 001 ${nick} :Welcome\r\n`);
         if (command === "JOIN" && options.refuseJoin) socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
         else if (command === "JOIN" && (options.echoJoin ?? true)) socket.write(`:${nick}!u@irc.test JOIN ${rest[0]}\r\n`);
+        if (command === "PING" && options.answerPing !== false) socket.write(`:irc.test PONG irc.test ${rest[0]}\r\n`);
         if (command === "QUIT") socket.end();
       }
     });
@@ -216,6 +217,26 @@ describe("irc inbound", () => {
     });
     await stub.close();
     expect(pauses).toEqual([2000, 5000, 10000]);
+  });
+
+  it("drops a connection that goes silent without closing, and reconnects", async () => {
+    const stub = await startIrcStub({ answerPing: false });
+    const controller = new AbortController();
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    await runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: vi.fn(),
+      signal: controller.signal,
+      log,
+      sleep: async () => controller.abort(),
+      idle: { pingMs: 50, deadMs: 50 },
+    });
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(stub.lines).toContain("PING :omc-idle");
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/no data from the server/));
   });
 
   it("reconnects after a failed connection with the first backoff pause", async () => {

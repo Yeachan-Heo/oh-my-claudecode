@@ -32,6 +32,13 @@ const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 const SEND_NICK_SUFFIX = "-tx";
 /** A connection that stayed up this long was healthy: when it ends, the reconnect pauses start again. */
 const HEALTHY_SESSION_MS = 60_000;
+/** Silence on a connection before the client asks the server with its own PING, and the further silence that drops it. */
+export interface IrcIdleTimings {
+  pingMs: number;
+  deadMs: number;
+}
+const IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
+const IDLE_PING_TOKEN = "omc-idle";
 const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
 const SETTINGS_ERROR =
   "OMC_IRC_SERVER, OMC_IRC_CHANNEL and OMC_IRC_NICK must be set; OMC_IRC_PORT must be a port number from 1 to 65535";
@@ -158,11 +165,14 @@ function runIrcSession(
   nick: string,
   onLine: (message: IrcMessage, session: IrcSession) => void,
   signal: AbortSignal,
+  idle: IrcIdleTimings,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = openSocket(settings);
     let buffered = "";
     let settled = false;
+    let pingSent = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     const write = (line: string) => {
       if (!socket.destroyed) socket.write(`${line}\r\n`);
     };
@@ -174,12 +184,31 @@ function runIrcSession(
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(idleTimer);
       signal.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve();
     };
     if (signal.aborted) socket.destroy();
     else signal.addEventListener("abort", onAbort, { once: true });
+
+    // Silence on an open socket raises no event: a peer that vanished (laptop asleep, network changed) is seen only by
+    // this timer. After pingMs without data the client asks the server; deadMs more without data drops the connection.
+    const onIdle = () => {
+      if (!pingSent) {
+        pingSent = true;
+        write(`PING :${IDLE_PING_TOKEN}`);
+        armIdle(idle.deadMs);
+        return;
+      }
+      finish(new Error("no data from the server"));
+      socket.destroy();
+    };
+    const armIdle = (ms: number) => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(onIdle, ms);
+    };
+    armIdle(idle.pingMs);
 
     socket.setEncoding("utf8");
     socket.on("connect", () => {
@@ -188,6 +217,8 @@ function runIrcSession(
       write(`USER ${nick} 0 * :${nick}`);
     });
     socket.on("data", (chunk: string) => {
+      pingSent = false;
+      armIdle(idle.pingMs);
       buffered += chunk;
       let end = buffered.indexOf("\n");
       while (end >= 0) {
@@ -238,6 +269,8 @@ export interface IrcInboundOptions {
   log: (message: string) => void;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Silence limits of the connection; injected by tests. */
+  idle?: IrcIdleTimings;
 }
 
 /** A digest of the fields a PRIVMSG carries; a redelivered line gets the same id. */
@@ -263,6 +296,7 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMess
 export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
   const sleep = options.sleep ?? delay;
+  const idle = options.idle ?? IDLE_TIMINGS;
   let failures = 0;
   while (!signal.aborted) {
     const started = Date.now();
@@ -275,6 +309,7 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
           if (inbound) onMessage(inbound);
         },
         signal,
+        idle,
       );
       if (signal.aborted) return;
       log("WARN: irc connection closed by the server; reconnecting");
@@ -327,6 +362,7 @@ export async function sendIrc(
           session.quit("sent");
         },
         timeout,
+        IDLE_TIMINGS,
       );
     } catch (error) {
       // The send nick is taken, most likely by a send still in progress: one retry under the next send nick.
