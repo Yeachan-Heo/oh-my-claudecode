@@ -172,7 +172,7 @@ function headerValue(req: IncomingMessage, name: string): string | undefined {
  * timeout after timeoutMs, and as aborted when the sender goes away before the end.
  */
 function readBody(req: IncomingMessage, limit: number, timeoutMs: number): Promise<BodyRead> {
-  return new Promise((resolve) => {
+  return new Promise<BodyRead>((resolve) => {
     const chunks: Buffer[] = [];
     let size = 0;
     // A promise settles once, so the first of end, timeout and abort decides the result.
