@@ -20,10 +20,12 @@ afterEach(() => {
   vi.resetModules();
 });
 
-const call = (args: Record<string, unknown>) => taskListTool.handler(args) as Promise<{
+type Reply = {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
-}>;
+};
+
+const call = (args: Record<string, unknown>) => taskListTool.handler(args) as Promise<Reply>;
 
 describe('task_list registration', () => {
   it('is not registered without OMC_TASK_LIST=1', async () => {
@@ -70,7 +72,8 @@ describe('task_list gate field follows the switch of gate nodes', () => {
     if (waits === undefined) delete process.env.OMC_GRAPH_WAITS;
     else process.env.OMC_GRAPH_WAITS = waits;
     vi.resetModules();
-    return (await import('../tools/task-list-tools.js')).taskListTool;
+    const tool = (await import('../tools/task-list-tools.js')).taskListTool;
+    return { ...tool, handler: (args: Record<string, unknown>) => tool.handler(args) as Promise<Reply> };
   }
   afterEach(() => {
     if (SAVED_WAITS === undefined) delete process.env.OMC_GRAPH_WAITS;
