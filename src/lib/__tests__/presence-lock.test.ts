@@ -16,16 +16,21 @@ function ok(stdout: string) {
   return { stdout, status: 0, error: undefined };
 }
 
+/** Answers loginctl: `display` to the user's display-session query, `lock` to the LockedHint query of the session. */
+function loginctl(lock: string, display = "7\n") {
+  spawnSync.mockImplementation((_file: string, args: string[]) => ok(args[0] === "show-user" ? display : lock));
+}
+
 describe("screen lock probe", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     clock += 100_000;
     vi.setSystemTime(new Date(clock));
-    process.env.XDG_SESSION_ID = "7";
+    delete process.env.XDG_SESSION_ID;
     // The user id is fixed: process.getuid is absent on Windows, where this suite also runs.
     process.getuid = () => 1000;
     spawnSync.mockReset();
-    spawnSync.mockReturnValue(ok("LockedHint=yes\nIdleSinceHint=1699999000123456\n"));
+    loginctl("LockedHint=yes\n");
   });
 
   afterEach(() => {
@@ -35,56 +40,58 @@ describe("screen lock probe", () => {
     process.getuid = savedGetuid;
   });
 
-  it("asks loginctl about the session named by XDG_SESSION_ID, with a one second timeout", () => {
+  it("asks loginctl for the display session, then LockedHint of that session, with a one second timeout", () => {
     expect(readScreenLock("linux").state).toBe("locked");
-    expect(spawnSync).toHaveBeenCalledTimes(1);
+    expect(spawnSync).toHaveBeenCalledTimes(2);
     expect(spawnSync.mock.calls[0][0]).toBe("loginctl");
-    expect(spawnSync.mock.calls[0][1]).toEqual(["show-session", "7", "-p", "LockedHint", "-p", "IdleSinceHint"]);
-    expect(spawnSync.mock.calls[0][2]).toMatchObject({ timeout: 1000 });
+    expect(spawnSync.mock.calls[0][1]).toEqual(["show-user", "1000", "-p", "Display", "--value"]);
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint"]);
+    expect(spawnSync.mock.calls[1][2]).toMatchObject({ timeout: 1000 });
   });
 
-  it("reports the lock time from IdleSinceHint, converted from microseconds to milliseconds", () => {
-    expect(readScreenLock("linux")).toEqual({ state: "locked", lockedSinceMs: 1699999000123 });
+  it("prefers the display session to XDG_SESSION_ID, so an SSH login is not asked about", () => {
+    process.env.XDG_SESSION_ID = "c3";
+    expect(readScreenLock("linux").state).toBe("locked");
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint"]);
   });
 
-  it("reports no lock time when IdleSinceHint is 0", () => {
-    spawnSync.mockReturnValue(ok("LockedHint=yes\nIdleSinceHint=0\n"));
-    expect(readScreenLock("linux")).toEqual({ state: "locked", lockedSinceMs: undefined });
+  it("falls back to XDG_SESSION_ID when the user has no display session", () => {
+    process.env.XDG_SESSION_ID = "c3";
+    loginctl("LockedHint=no\n", "\n");
+    expect(readScreenLock("linux").state).toBe("unlocked");
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "c3", "-p", "LockedHint"]);
+  });
+
+  it("reports unknown without asking about a session when there is no display session and no XDG_SESSION_ID", () => {
+    loginctl("LockedHint=yes\n", "\n");
+    expect(readScreenLock("linux").state).toBe("unknown");
+    expect(spawnSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports locked with no lock time: IdleSinceHint is the last idle change, not the lock", () => {
+    loginctl("LockedHint=yes\nIdleSinceHint=1699999000123456\n");
+    expect(readScreenLock("linux")).toStrictEqual({ state: "locked" });
   });
 
   it("reports unlocked when LockedHint is no", () => {
-    spawnSync.mockReturnValue(ok("LockedHint=no\nIdleSinceHint=0\n"));
+    loginctl("LockedHint=no\n");
     expect(readScreenLock("linux").state).toBe("unlocked");
   });
 
   it("reports unknown when the LockedHint line is missing", () => {
-    spawnSync.mockReturnValue(ok("IdleSinceHint=0\n"));
+    loginctl("Type=tty\n");
     expect(readScreenLock("linux").state).toBe("unknown");
   });
 
   it("reports unknown when loginctl cannot run or exits with an error", () => {
+    process.env.XDG_SESSION_ID = "7";
     spawnSync.mockReturnValue({ stdout: "", status: null, error: new Error("spawnSync loginctl ENOENT") });
     expect(readScreenLock("linux").state).toBe("unknown");
     // The first answer is cached for LOCK_CACHE_MS; move past the window so the second probe really runs.
     vi.setSystemTime(new Date(clock + 6_000));
     spawnSync.mockReturnValue({ stdout: "LockedHint=yes\n", status: 1, error: undefined });
     expect(readScreenLock("linux").state).toBe("unknown");
-  });
-
-  it("without XDG_SESSION_ID, asks for the user's display session first", () => {
-    delete process.env.XDG_SESSION_ID;
-    spawnSync.mockReturnValueOnce(ok("7\n")).mockReturnValueOnce(ok("LockedHint=yes\n"));
-    expect(readScreenLock("linux").state).toBe("locked");
-    expect(spawnSync).toHaveBeenCalledTimes(2);
-    expect(spawnSync.mock.calls[0][1]).toEqual(expect.arrayContaining(["show-user", "-p", "Display", "--value"]));
-    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint", "-p", "IdleSinceHint"]);
-  });
-
-  it("reports unknown, without asking loginctl about a session, when the user has no display session", () => {
-    delete process.env.XDG_SESSION_ID;
-    spawnSync.mockReturnValueOnce(ok("\n"));
-    expect(readScreenLock("linux").state).toBe("unknown");
-    expect(spawnSync).toHaveBeenCalledTimes(1);
+    expect(spawnSync).toHaveBeenCalledTimes(4);
   });
 
   it("reads the macOS lock flag from ioreg, without a lock time", () => {
@@ -107,20 +114,17 @@ describe("screen lock probe", () => {
     expect(readScreenLock("linux").state).toBe("locked");
     vi.setSystemTime(new Date(clock + 4_000));
     expect(readScreenLock("linux").state).toBe("locked");
-    expect(spawnSync).toHaveBeenCalledTimes(1);
-    vi.setSystemTime(new Date(clock + 6_000));
-    spawnSync.mockReturnValue(ok("LockedHint=no\nIdleSinceHint=0\n"));
-    expect(readScreenLock("linux").state).toBe("unlocked");
     expect(spawnSync).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(new Date(clock + 6_000));
+    loginctl("LockedHint=no\n");
+    expect(readScreenLock("linux").state).toBe("unlocked");
+    expect(spawnSync).toHaveBeenCalledTimes(4);
   });
 
   // The default sensor reads the platform's own probe, so this runs only where the linux probe is the one in use.
-  it.runIf(process.platform === "linux")("handoff gate reads the lock time from loginctl", () => {
-    const lockedAt = clock - 30_000;
-    spawnSync.mockReturnValue(ok(`LockedHint=yes\nIdleSinceHint=${lockedAt * 1000}\n`));
+  it.runIf(process.platform === "linux")("handoff gate sends at once while locked, since loginctl gives no lock time", () => {
+    loginctl(`LockedHint=yes\nIdleSinceHint=${(clock - 30_000) * 1000}\n`);
     const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
-    expect(handoffAllows("fake-chat", undefined, env, clock)).toBe(false);
-    vi.setSystemTime(new Date(clock + 31_000));
-    expect(handoffAllows("fake-chat", undefined, env, clock + 31_000)).toBe(true);
+    expect(handoffAllows("fake-chat", undefined, env, clock)).toBe(true);
   });
 });

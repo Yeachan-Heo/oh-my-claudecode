@@ -318,35 +318,33 @@ function commandOutput(file: string, args: string[], timeout: number): string | 
   return result.error || result.status !== 0 ? undefined : result.stdout;
 }
 
-/** The session loginctl is asked about: XDG_SESSION_ID, or the user's display session when the variable is unset. */
+/**
+ * The session loginctl is asked about: the user's display session, so an SSH login is never taken for the desktop.
+ * XDG_SESSION_ID is used when the user has no display session.
+ */
 function linuxSessionId(): string | undefined {
-  const fromEnv = process.env.XDG_SESSION_ID?.trim();
-  if (fromEnv) return fromEnv;
   const uid = process.getuid?.();
-  if (uid === undefined) return undefined;
-  const display = commandOutput(
-    "loginctl",
-    ["show-user", String(uid), "-p", "Display", "--value"],
-    LOCK_PROBE_TIMEOUT_MS,
-  );
-  return display?.trim() || undefined;
+  if (uid !== undefined) {
+    const display = commandOutput(
+      "loginctl",
+      ["show-user", String(uid), "-p", "Display", "--value"],
+      LOCK_PROBE_TIMEOUT_MS,
+    )?.trim();
+    if (display) return display;
+  }
+  return process.env.XDG_SESSION_ID?.trim() || undefined;
 }
 
 function probeLinux(): ScreenLockReading {
   const session = linuxSessionId();
   if (session === undefined) return { state: "unknown" };
-  const output = commandOutput(
-    "loginctl",
-    ["show-session", session, "-p", "LockedHint", "-p", "IdleSinceHint"],
-    LOCK_PROBE_TIMEOUT_MS,
-  );
+  const output = commandOutput("loginctl", ["show-session", session, "-p", "LockedHint"], LOCK_PROBE_TIMEOUT_MS);
   if (output === undefined) return { state: "unknown" };
   if (/^LockedHint=no$/m.test(output)) return { state: "unlocked" };
   if (!/^LockedHint=yes$/m.test(output)) return { state: "unknown" };
-  // IdleSinceHint is the microsecond time the desktop marked the session idle, which it does at lock; 0 when unset.
-  const since = /^IdleSinceHint=(\d+)$/m.exec(output);
-  const sinceUs = since ? Number(since[1]) : 0;
-  return { state: "locked", lockedSinceMs: sinceUs > 0 ? Math.floor(sinceUs / 1000) : undefined };
+  // loginctl gives no lock start here: IdleSinceHint is the last change of idleness, not the lock. A locked screen
+  // therefore has no lockedSinceMs, and the handoff gate sends at once.
+  return { state: "locked" };
 }
 
 function probeDarwin(): ScreenLockReading {
@@ -357,7 +355,7 @@ function probeDarwin(): ScreenLockReading {
 }
 
 /**
- * Screen state for the handoff gate. Linux: loginctl LockedHint of the session, with IdleSinceHint as the lock time.
+ * Screen state for the handoff gate. Linux: loginctl LockedHint of the session, which gives no lock time.
  * macOS: ioreg lists CGSSessionScreenIsLocked while the screen is locked; it gives no lock time. Other platforms and
  * probes that fail report `unknown`. The answer is reused for LOCK_CACHE_MS.
  */
