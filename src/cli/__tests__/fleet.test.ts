@@ -95,8 +95,12 @@ describe('omc fleet', () => {
 
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['recorded round 1 for o/r#5: 1 rounds, 0 failed in a row']);
-    const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
+    const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => {
+      const at = args.indexOf('--hostname');
+      return (at === -1 ? args : [...args.slice(0, at), ...args.slice(at + 2)]).slice(0, 2).join(' ');
+    });
     expect(calls).toEqual(['api --paginate', 'label create', 'label create', 'pr edit']);
+    expect(vi.mocked(defaultGhRunner).mock.calls[0][0].slice(0, 3)).toEqual(['api', '--hostname', 'github.com']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
     expect(registry.prs['github.com/o/r#5']).toMatchObject({ repo: 'github.com/o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
   });

@@ -304,7 +304,6 @@ function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () =
   }
 }
 
-/** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
 /** The gh call as a short name for diagnostics (`api graphql`, `pr edit`); a --hostname pair is not part of the call. */
 function ghCallName(args: string[]): string {
   const at = args.indexOf('--hostname');
@@ -312,6 +311,7 @@ function ghCallName(args: string[]): string {
   return call.slice(0, 2).join(' ');
 }
 
+/** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
 function run(ctx: FleetContext, args: string[]): string {
   const result = ctx.gh(args);
   if (result.status !== 0) {

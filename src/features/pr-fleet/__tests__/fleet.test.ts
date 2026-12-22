@@ -881,7 +881,7 @@ describe('PR fleet list', () => {
   it('reads the current repository when --repo is not given', () => {
     const seen: string[][] = [];
     expect(resolveFleetRepo(ctxWith(listRunner([], seen)))).toBe('github.com/o/r');
-    expect(resolveFleetRepo(ctxWith(listRunner([], seen)), 'x/y')).toBe('x/y');
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)), 'x/y')).toBe('github.com/x/y');
     expect(seen).toHaveLength(1);
   });
 });
@@ -946,6 +946,8 @@ describe('PR fleet sweep', () => {
           const page = Math.floor(node.page / pageSize);
           (pages[page] ??= []).push(node);
         }
+        // gh --slurp always prints at least one page, even when the connection is empty.
+        if (pages.length === 0) pages.push([]);
         return ok(JSON.stringify(pages.map((pageNodes) => ({ data: { repository: { pullRequests: { nodes: pageNodes } } } }))));
       }
       if (cmd === 'api' && sub === '--paginate') {
@@ -1119,13 +1121,14 @@ describe('PR fleet sweep', () => {
     const live = new Map([[91, new Set(BOTH)]]);
     const base = sweepRunner(new Map([[91, BOTH]]), live, []);
     let failed = false;
-    const runner: GhRunner = (args) => {
-      // The takeover is already removed when this verification read fails.
-      if (!failed && args[0] === 'api' && args[1] === '--paginate' && !args[args.length - 1].includes('/timeline') && live.get(91)?.has(FLEET_TAKEOVER_LABEL) === false) {
+    const runner: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
+      // The takeover is already removed when this verification read (the PR's label read) fails.
+      if (!failed && args[0] === 'api' && args[1] === '--paginate' && args[args.length - 1].includes('/issues/91/labels') && live.get(91)?.has(FLEET_TAKEOVER_LABEL) === false) {
         failed = true;
         return { status: 1, stdout: '', stderr: 'transient' };
       }
-      return base(args);
+      return base(rawArgs);
     };
 
     const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
@@ -1165,7 +1168,7 @@ describe('PR fleet sweep', () => {
     writeStopped({ 81: 4, 83: 4 });
     const state = readFleetState(stateDir);
     for (const pr of [81, 83]) {
-      state.prs[`o/r#${pr}`] = { ...state.prs[`o/r#${pr}`], labelApplied: true, restoreTakeover: true };
+      state.prs[`github.com/o/r#${pr}`] = { ...state.prs[`github.com/o/r#${pr}`], labelApplied: true, restoreTakeover: true };
     }
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
     const live = new Map([
@@ -1235,8 +1238,8 @@ describe('PR fleet sweep', () => {
       takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(), needsHumanAt: old, releasedAt: null, ...extra,
     });
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
-      'o/a#81': entry('o/a', 81),
-      'o/b#81': entry('o/b', 81, { restoreTakeover: true, labelApplied: true }),
+      'github.com/o/a#81': entry('github.com/o/a', 81),
+      'github.com/o/b#81': entry('github.com/o/b', 81, { restoreTakeover: true, labelApplied: true }),
     } }));
     const live = new Map<string, Set<string>>([
       ['o/a#81', new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL])],
@@ -1261,7 +1264,7 @@ describe('PR fleet sweep', () => {
         return ok(JSON.stringify([[...(live.get(key) ?? [])].map((name) => ({ name }))]));
       }
       if (args[0] === 'pr' && args[1] === 'edit') {
-        const key = `${repoArg}#${args[2]}`;
+        const key = `${repoArg.split('/').slice(-2).join('/')}#${args[2]}`;
         const set = live.get(key) ?? new Set<string>();
         if (args.includes('--add-label')) set.add(args[args.indexOf('--add-label') + 1]);
         if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
@@ -1275,9 +1278,9 @@ describe('PR fleet sweep', () => {
     const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/a');
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 81, action: 'released' })]);
-    expect(log.some((args) => args.includes('o/b'))).toBe(false);
+    expect(log.some((args) => args.some((arg) => arg.includes('o/b')))).toBe(false);
     expect(live.get('o/b#81')?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
-    expect(readFleetState(stateDir).prs['o/b#81'].restoreTakeover).toBe(true);
+    expect(readFleetState(stateDir).prs['github.com/o/b#81'].restoreTakeover).toBe(true);
     expect(live.get('o/a#81')?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
   });
 
@@ -1300,9 +1303,12 @@ describe('PR fleet sweep', () => {
     const listed = new Map([[61, BOTH], [62, BOTH]]);
     const live = new Map([[61, new Set(BOTH)], [62, new Set(BOTH)]]);
     const base = sweepRunner(listed, live, []);
-    const runner: GhRunner = (args) => (args[0] === 'api' && args[1] === '--paginate' && args[args.length - 1].includes('/issues/61/labels')
-      ? { status: 1, stdout: '', stderr: 'Could not resolve to a PullRequest' }
-      : base(args));
+    const runner: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
+      return args[0] === 'api' && args[1] === '--paginate' && args[args.length - 1].includes('/issues/61/labels')
+        ? { status: 1, stdout: '', stderr: 'Could not resolve to a PullRequest' }
+        : base(rawArgs);
+    };
     const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
 
     expect(outcomes).toEqual([

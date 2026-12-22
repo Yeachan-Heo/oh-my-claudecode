@@ -330,7 +330,7 @@ describe('defaultGhRunner tracking', () => {
       if (args[0] === 'pr' && args[1] === 'view') {
         return { status: 0, stdout: JSON.stringify({ comments: [] }), stderr: '' };
       }
-      return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' };
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
@@ -442,7 +442,7 @@ describe('defaultGhRunner tracking', () => {
       if (args[0] === 'pr' && args[1] === 'view') {
         return { status: 0, stdout: JSON.stringify({ comments: [] }), stderr: '' };
       }
-      return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' };
     };
     const initialCalls: string[][] = [];
     const baseCtx: FleetContext = {
@@ -532,7 +532,7 @@ describe('defaultGhRunner tracking', () => {
       if (args[0] === 'pr' && args[1] === 'view') {
         return { status: 0, stdout: JSON.stringify({ comments: [] }), stderr: '' };
       }
-      return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' };
     };
     const baseCtx: FleetContext = {
       stateDir, gh: runner, settings: { maxRounds: 8, autoReleaseDays: 3 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
@@ -561,7 +561,7 @@ describe('defaultGhRunner tracking', () => {
       const rearmCalls: string[][] = [];
       const rearmRunner: GhRunner = (args) => {
         rearmCalls.push(args);
-        return { status: 0, stdout: '', stderr: '' };
+        return { status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' };
       };
       const rearmed = rearmFleetPr({ ...baseCtx, gh: rearmRunner }, 'o/r', 12);
       expect(rearmCalls.length).toBeGreaterThan(0);
