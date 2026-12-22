@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
@@ -18,7 +18,7 @@ let restorePath: () => void;
 let savedSwitch: string | undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'verify-e2e-'));
+  root = mkdtempSync(join(homedir(), 'verify-e2e-'));
   binDir = join(root, 'bin');
   installFakeTools(binDir, join(root, 'home'));
   origin = makeOrigin(root);
