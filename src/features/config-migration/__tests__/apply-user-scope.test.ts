@@ -5,11 +5,11 @@ import { dirname, join } from 'path';
 
 import { applyMigrationPlan, rollbackMigration } from '../apply.js';
 import { getUnifiedMcpRegistryPath, getUnifiedMcpRegistryStatePath } from '../../../installer/mcp-registry.js';
-import { getGlobalOmcConfigCandidates } from '../../../utils/paths.js';
+import { getGlobalOmcConfigCandidates, getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { buildMigrationPlan } from '../plan.js';
 
 // The sync can be made to throw before or after it has written the targets, as a sync that fails part-way does. Off unless a test sets it.
-const syncFault = vi.hoisted(() => ({ failBeforeSync: false, failAfterSync: false, calls: 0 }));
+const syncFault = vi.hoisted(() => ({ failBeforeSync: false, failAfterSync: false, crashAfterSync: false, calls: 0 }));
 vi.mock('../../../installer/mcp-registry.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../installer/mcp-registry.js')>();
   return {
@@ -18,19 +18,29 @@ vi.mock('../../../installer/mcp-registry.js', async importOriginal => {
       syncFault.calls += 1;
       if (syncFault.failBeforeSync) throw new Error('sync failed before writing the targets');
       const outcome = actual.syncUnifiedMcpRegistryTargets(settings);
+      if (syncFault.crashAfterSync) {
+        writeFault.dead = true;
+        throw new Error('process killed after the sync wrote the targets');
+      }
       if (syncFault.failAfterSync) throw new Error('sync failed after writing the targets');
       return outcome;
     },
   };
 });
 
-// While `path` is set, a write of that path fails: the atomic writers, and the removal of a file or directory.
-const writeFault = vi.hoisted(() => ({ path: null as string | null }));
+// While `path` is set, a write of that path fails: the atomic writers, and the removal of a file or directory. With `crash`, that
+// failure is a process death: from then on no manifest can be written (`dead`).
+const writeFault = vi.hoisted(() => ({ path: null as string | null, crash: false, dead: false }));
 vi.mock('../../../lib/atomic-write.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
   const check = (path: unknown): void => {
-    if (writeFault.path !== null && String(path) === writeFault.path) {
-      throw new Error(`injected write failure: ${String(path)}`);
+    const name = String(path);
+    if (writeFault.dead && name.endsWith('manifest.json')) {
+      throw new Error(`injected write failure after the process died: ${name}`);
+    }
+    if (writeFault.path !== null && name === writeFault.path) {
+      if (writeFault.crash) writeFault.dead = true;
+      throw new Error(`injected write failure: ${name}`);
     }
   };
   return {
@@ -65,6 +75,18 @@ vi.mock('fs', async importOriginal => {
 const readJson = (path: string): any => JSON.parse(readFileSync(path, 'utf-8'));
 const readBytes = (path: string): Buffer | null => (existsSync(path) ? readFileSync(path) : null);
 
+/** Runs an apply that must fail part-way, and returns the id the error names for the rollback. */
+const idOfFailedApply = (run: () => unknown): string => {
+  try {
+    run();
+  } catch (error) {
+    const id = /migration ([A-Za-z0-9-]+) is partly applied/.exec((error as Error).message)?.[1];
+    if (id) return id;
+    throw error;
+  }
+  throw new Error('the apply was expected to fail');
+};
+
 // User-scope migrations: the manifest lives in the global state root, so rollback works from any directory, and a
 // user registry that cannot be parsed is refused rather than replaced by the imported servers.
 describe('config migration user scope', () => {
@@ -83,6 +105,15 @@ describe('config migration user scope', () => {
     state: readBytes(statePath),
     registry: readBytes(registryPath),
   });
+
+  /** Puts the four targets back to a snapshot from `targets()`, as a user does from the copy made before apply. */
+  const restoreTargets = (snapshot: ReturnType<typeof targets>) => {
+    writeFileSync(claudePath, JSON.stringify(snapshot.claude));
+    for (const [path, bytes] of [[codexPath, snapshot.codex], [statePath, snapshot.state], [registryPath, snapshot.registry]] as const) {
+      if (bytes === null) rmSync(path, { force: true });
+      else writeFileSync(path, bytes);
+    }
+  };
 
   const applyUser = (overwrite = false) => applyMigrationPlan(
     buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot }),
@@ -113,7 +144,10 @@ describe('config migration user scope', () => {
   afterEach(() => {
     syncFault.failBeforeSync = false;
     syncFault.failAfterSync = false;
+    syncFault.crashAfterSync = false;
     writeFault.path = null;
+    writeFault.crash = false;
+    writeFault.dead = false;
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
     }
@@ -658,5 +692,62 @@ describe('config migration user scope', () => {
     expect(result.refused).toEqual([]);
     expect(existsSync(main)).toBe(false);
     expect(readFileSync(legacy)).toEqual(legacyBytes);
+  });
+
+  // A process killed while the registry is written: the manifest already holds the user records, and the targets are as before apply.
+  it('rolls back a process killed before the first target write, from the manifest written ahead of it', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const before = targets();
+
+    writeFault.path = registryPath;
+    writeFault.crash = true;
+    const id = idOfFailedApply(() => applyUser());
+    writeFault.path = null;
+    writeFault.crash = false;
+    writeFault.dead = false;
+    const manifestPath = join(getGlobalOmcStatePath('migrations', id), 'manifest.json');
+
+    expect(readJson(manifestPath).servers.map((server: { name: string }) => server.name)).toEqual(['alpha']);
+    expect(readJson(manifestPath)).not.toHaveProperty('userAfter');
+    expect(targets()).toEqual(before);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  // A process killed after the sync wrote the targets: the manifest has no userAfter, so rollback refuses every target that changed.
+  it('refuses the changed targets when the process dies after the sync, and finishes once the copy from before apply is back', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const before = targets();
+
+    syncFault.crashAfterSync = true;
+    const id = idOfFailedApply(() => applyUser());
+    syncFault.crashAfterSync = false;
+    writeFault.dead = false;
+    const manifestPath = join(getGlobalOmcStatePath('migrations', id), 'manifest.json');
+    const applied = targets();
+    expect(applied).not.toEqual(before);
+    expect(readJson(manifestPath)).not.toHaveProperty('userAfter');
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused.length).toBeGreaterThan(0);
+    expect(result.userBeforeFile).toBe(join(dirname(manifestPath), 'user-before.json'));
+    expect(result.removed).toEqual([]);
+    expect(result.reverted).toEqual([]);
+    expect(targets()).toEqual(applied);
+    expect(readJson(manifestPath).servers.map((server: { name: string }) => server.name)).toEqual(['alpha']);
+
+    restoreTargets(before);
+    const retry = rollbackMigration(id, testRoot);
+
+    expect(retry.refused).toEqual([]);
+    expect(retry.removed).toEqual(['alpha']);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
   });
 });

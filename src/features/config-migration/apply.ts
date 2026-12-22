@@ -416,11 +416,22 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
           setOwnEntry(next, name, item.entry);
           servers.push({ name, scope: 'user' });
         }
+        // Written before the first target write: a process that dies from here on still has the records for rollback.
+        atomicWriteJsonSync(manifestPath, manifestOf());
         writeUnifiedMcpRegistry(next);
         syncUnifiedMcpRegistryTargets({});
       } finally {
         // Taken also when the sync threw: rollback compares against what the targets hold now, whatever the sync left.
         userAfter = captureUserAfter();
+        // Written as soon as the targets are read, so a process that dies now still holds userAfter. A failed write is left to the
+        // next write of the manifest, which reports it.
+        if (userAfter) {
+          try {
+            atomicWriteJsonSync(manifestPath, manifestOf());
+          } catch {
+            // reported by the next write of the manifest
+          }
+        }
       }
       for (const item of userItems) written.push(toApplied(item));
     }
