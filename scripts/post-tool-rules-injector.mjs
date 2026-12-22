@@ -256,7 +256,7 @@ async function main() {
     const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
     const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = formatterBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = hintBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
     const texts = [hintText, formatterText, rulesText, directoryText, formatterText].filter(Boolean);
 
