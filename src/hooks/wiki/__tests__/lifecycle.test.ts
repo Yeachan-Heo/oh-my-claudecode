@@ -553,6 +553,31 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'seu.md')?.frontmatter.relations).toBeUndefined();
   });
 
+  it('records the version of a page without an updated line from its creation, not from the time it was read', () => {
+    const created = '2026-02-01T09:00:00.000Z';
+    fs.mkdirSync(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    fs.writeFileSync(wikiPath('note.md'), [
+      '---',
+      'title: "Note"',
+      'tags: []',
+      `created: ${created}`,
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      `schemaVersion: ${WIKI_SCHEMA_VERSION}`,
+      '---',
+      '',
+      '# Note',
+      '',
+      'first text',
+      '',
+    ].join('\n'));
+    writePage(tempDir, { ...readPage(tempDir, 'note.md')!, content: '\n# Note\n\nsecond text\n' });
+
+    expect(listPageVersions(tempDir, 'note.md')[0].recordedAt).toBe(created);
+  });
+
   it('records the first stored version of an existing page no earlier than its last update', () => {
     const updated = '2026-02-01T09:00:00.000Z';
     seed('auth.md', 'Auth', 'old text', { updated });

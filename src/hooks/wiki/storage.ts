@@ -176,7 +176,8 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
       created: String(fm.created || new Date().toISOString()),
-      updated: String(fm.updated || new Date().toISOString()),
+      // A page without an updated line was last changed when it was created; no later time is made up for it.
+      updated: String(fm.updated || fm.created || new Date().toISOString()),
       sources: parseYamlArray(fm.sources),
       links: parseYamlArray(fm.links),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
