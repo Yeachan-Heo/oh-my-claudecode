@@ -5,8 +5,8 @@
  */
 
 import { createHash } from 'crypto';
-import { gzipSync } from 'zlib';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'fs';
+import { gunzipSync, gzipSync } from 'zlib';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -351,8 +351,9 @@ function tarSparse(dir, format) {
   const archive = join(tmp, `sparse-${format}.tar.gz`);
   const made = spawnSync('tar', [`--format=${format}`, '--sparse', '-czf', archive, '-C', dir, '.']);
   expect(made.status, String(made.stderr)).toBe(0);
-  // The stream holds the stored extent, not the 200 MiB the file reports, so the refusal below comes from the size check after unpacking.
-  expect(statSync(archive).size).toBeLessThan(1024 * 1024);
+  // The gunzipped tar stream holds the stored extent, not the 200 MiB the file reports. Its length is checked against 1 MiB, well under
+  // the 100 MiB gunzip cap, so the refusal below comes from the size check after unpacking and not from the gunzip cap.
+  expect(gunzipSync(readFileSync(archive)).length).toBeLessThan(1024 * 1024);
   return archive;
 }
 
@@ -395,6 +396,8 @@ describe('tool policy packs: sparse members', () => {
     const archive = join(tmp, 'sparse-small.tar.gz');
     const made = spawnSync('tar', ['--sparse', '-czf', archive, '-C', dir, '.']);
     expect(made.status, String(made.stderr)).toBe(0);
+    // The gunzipped stream is shorter than the file content: tar stored the data blocks and left the hole out of the archive.
+    expect(gunzipSync(readFileSync(archive)).length).toBeLessThan(body.length);
     const result = await addPack({ source: archive, home, cwd: project, env: {} });
     expect(result.name).toBe('demo-pack');
     expect(readFileSync(join(installedDir(), 'big.bin'))).toEqual(body);
