@@ -207,37 +207,41 @@ describe('LspClient semantic request revalidation', () => {
       expect(stdin.listenerCount('drain')).toBe(1);
       expect(client.getOpenDocumentText(other)).toBeUndefined();
 
-      let requestMethod: unknown;
-      let writesAtRequest: Array<Record<string, unknown>> = [];
-      vi.spyOn(
+      // The real request runs, so its position on the shared stdin queue is what the test observes.
+      const requestSpy = vi.spyOn(
         client as unknown as { request: (...args: unknown[]) => Promise<unknown> },
         'request'
-      ).mockImplementation(async (method: unknown) => {
-        requestMethod = method;
-        writesAtRequest = writes.slice();
-        return null;
-      });
-
-      await expect(client.hover(importer, 1, 20)).resolves.toBeNull();
-
-      expect(writesAtRequest.map((message) => message.method)).toEqual([
-        'textDocument/didOpen',
-        'textDocument/didOpen',
-        'textDocument/didChange',
-      ]);
-      expect(writesAtRequest[1]).toMatchObject({ params: { textDocument: { uri: otherUri } } });
-      expect(writesAtRequest[2]).toMatchObject({
-        params: {
-          textDocument: { uri: importerUri, version: 2 },
-          contentChanges: [{ text: importerText }],
-        },
-      });
-      expect(requestMethod).toBe('textDocument/hover');
+      );
+      const hovering = client.hover(importer, 1, 20);
+      const hoverRejection = expect(hovering).rejects.toThrow('force-killed');
+      for (let turn = 0; turn < 50 && requestSpy.mock.calls.length === 0; turn++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(requestSpy.mock.calls[0]?.[0]).toBe('textDocument/hover');
+      // Nothing leaves stdin while the didOpen of the other document waits for drain.
+      expect(writes).toHaveLength(2);
 
       stdin.emit('drain');
       await vi.advanceTimersByTimeAsync(100);
       await openingOther;
       expect(client.getOpenDocumentText(other)).toBe('export const other = 1;\n');
+
+      expect(writes.map((message) => message.method)).toEqual([
+        'textDocument/didOpen',
+        'textDocument/didOpen',
+        'textDocument/didChange',
+        'textDocument/hover',
+      ]);
+      expect(writes[1]).toMatchObject({ params: { textDocument: { uri: otherUri } } });
+      expect(writes[2]).toMatchObject({
+        params: {
+          textDocument: { uri: importerUri, version: 2 },
+          contentChanges: [{ text: importerText }],
+        },
+      });
+
+      client.forceKill();
+      await hoverRejection;
     } finally {
       vi.useRealTimers();
     }
