@@ -7,6 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 
+// The notification config is read from .omc-config.json at import time; the tests choose it here.
+let notificationConfig: { enabled: boolean } | null = null;
+vi.mock('../../notifications/config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../notifications/config.js')>()),
+  getNotificationConfig: () => notificationConfig,
+}));
+
 let root: string;
 let repo: string;
 let previous: Record<string, string | undefined>;
@@ -34,6 +41,7 @@ beforeEach(() => {
   };
   process.env.OMC_HOME = join(root, 'omc-home');
   process.env.OMC_TELEGRAM = '1';
+  notificationConfig = { enabled: true };
   delete process.env.OMC_EVENT_WATCH;
 });
 
@@ -96,6 +104,20 @@ describe('omc event-watch command', () => {
     expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
     expect(spawnFn).not.toHaveBeenCalled();
     expect(existsSync(eventWatchDaemonFile())).toBe(false);
+  });
+
+  it('refuses to start, before detaching, when notifications are not enabled in the config', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    notificationConfig = null;
+    const spawnFn = vi.fn(() => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('"enabled": true'));
+      expect(spawnFn).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it('refuses to start, before detaching, when a --git path is not a repository', async () => {

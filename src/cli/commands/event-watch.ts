@@ -13,7 +13,7 @@ import {
 import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
 import type { WatchOptions } from '../../features/event-watch/loop.js';
-import { anyPlatformActivated } from '../../notifications/config.js';
+import { anyPlatformActivated, getNotificationConfig } from '../../notifications/config.js';
 
 export interface EventWatchOptions {
   git: string[];
@@ -118,6 +118,9 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
   }
   if (!anyPlatformActivated()) {
     return 'no notification platform is enabled: set OMC_TELEGRAM=1, OMC_DISCORD=1, OMC_SLACK=1, OMC_FEISHU=1 or OMC_WEBHOOK=1';
+  }
+  if (getNotificationConfig()?.enabled !== true) {
+    return 'notifications are not enabled: set "enabled": true under "notifications" in .omc-config.json';
   }
   return undefined;
 }

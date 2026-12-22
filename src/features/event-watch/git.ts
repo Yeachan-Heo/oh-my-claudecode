@@ -88,29 +88,40 @@ export async function observeGitRepos(repos: readonly string[], stateFile: strin
     const snapshot = await readGitSnapshot(repo);
     if (snapshot === null) continue;
     const previous = state[repo];
-    const headChanged = previous !== undefined && snapshot.head !== previous.head;
-    const branchChanged = previous !== undefined && snapshot.branch !== previous.branch && snapshot.branch !== 'HEAD';
+    if (previous === undefined) {
+      state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles, changes: 0 };
+      continue;
+    }
+    const headChanged = snapshot.head !== previous.head;
+    const branchChanged = snapshot.branch !== previous.branch && snapshot.branch !== 'HEAD';
     // Each observed change takes the next count, so returning to a known commit or branch is a new event.
-    const changes = (previous?.changes ?? 0) + (headChanged || branchChanged ? 1 : 0);
-    state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles, changes };
-    if (previous === undefined) continue;
+    const changes = (previous.changes ?? 0) + (headChanged || branchChanged ? 1 : 0);
 
     const projectName = basename(repo);
+    // emit answers false both when the event was not sent (its id is released) and when its id was sent
+    // before. The stored state moves only when no event of this pass answered false, as in statuspage: an
+    // event that was not sent is observed again on the next pass.
+    let delivered = true;
     if (headChanged) {
-      await emit({
+      const sent = await emit({
         event: 'git-commit',
         eventId: `git:${repo}:${snapshot.head}:${changes}`,
         projectName,
         detail: `${snapshot.shortHead} ${snapshot.subject}`,
       });
+      if (sent === false) delivered = false;
     }
     if (branchChanged) {
-      await emit({
+      const sent = await emit({
         event: 'git-branch',
         eventId: `git:${repo}:branch:${snapshot.branch}:${snapshot.head}:${changes}`,
         projectName,
         detail: `switched to ${snapshot.branch}`,
       });
+      if (sent === false) delivered = false;
+    }
+    if (delivered) {
+      state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles, changes };
     }
   }
   saveState(stateFile, state);

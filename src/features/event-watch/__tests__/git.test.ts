@@ -106,6 +106,30 @@ describe('event-watch git observer', () => {
     await watcher.close();
   });
 
+  it('reports a commit again on the next read when the first send was not delivered', async () => {
+    let delivered = false;
+    const notifyOnce: NotifyLike = async (event, data) => {
+      calls.push({ event, data });
+      return delivered ? { anySuccess: true } : null;
+    };
+    const watcher = createWatcher(options(), { notify: notifyOnce, panes: () => [] });
+    await watcher.tick(0);
+
+    commit('feature one');
+    await watcher.tick(15_000);
+    expect(calls).toHaveLength(1);
+
+    delivered = true;
+    await watcher.tick(30_000);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].event).toBe('git-commit');
+    expect(calls[1].data.eventId).toBe(calls[0].data.eventId);
+
+    await watcher.tick(45_000);
+    expect(calls).toHaveLength(2);
+    await watcher.close();
+  });
+
   it('logs the reason when a watched path is not a readable repository', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {

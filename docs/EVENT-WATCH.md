@@ -24,7 +24,7 @@ OMC_EVENT_WATCH=1 omc event-watch stop
 | `--gh <owner/repo>` | off | poll pull requests and workflow runs with the `gh` CLI |
 | `--gh-status` | off | poll the public GitHub status page every five minutes |
 | `--stale-min <minutes>` | `10` | minutes a tmux pane may stay unchanged before `tmux-stale` |
-| `--deploy-drift <checkout>` | off | compare a checkout with the cached plugin every five minutes |
+| `--deploy-drift <checkout>` | off | compare a checkout with the plugin registered in `installed_plugins.json` every five minutes |
 | `--foreground` | off | with `start`, run in the foreground instead of detaching |
 
 ## Events
@@ -34,22 +34,34 @@ OMC_EVENT_WATCH=1 omc event-watch stop
 | `git-commit` | git | HEAD moves; the detail is the short sha and the subject (first 120 characters) |
 | `git-branch` | git | the checked-out branch changes |
 | `tmux-stale` | tmux | a pane's tail is unchanged for `--stale-min` minutes (once per stable period) |
-| `tmux-keyword` | tmux | a new last line contains a word from `eventWatch.tmux.keywords` |
+| `tmux-keyword` | tmux | a line that was not in the previous sample of the pane contains a word from `eventWatch.tmux.keywords` |
 | `github-pr` | gh or webhook | a pull request changes state (`OPEN`, `CLOSED`, `MERGED`) |
 | `github-run` | gh or webhook | a workflow run changes state or completes |
 | `github-status` | status page | the status of the `GitHub Actions` component changes |
 | `ws-event` | websocket | a subscription frame passes its filter and the adapter returns an event |
-| `deploy-drift` | checkout and plugin cache | the cached plugin and the checkout differ |
+| `deploy-drift` | checkout and `installed_plugins.json` | the registered plugin and the checkout differ in version, or in commit when the versions are equal |
 
 The first observation of a repository or tmux pane only sets its baseline;
 nothing is sent for it. The first successful read of a repository's pull
 request list sets the pull request baseline, and a pull request number first
 seen after that is sent as `github-pr`. Git state is kept between restarts, so
-a restart without new commits sends nothing.
+a restart without new commits sends nothing. A repository's stored state moves
+only after its events were sent: an event that no platform sent is observed
+again on the next pass.
 
 Each event has a stable id (for example `gh:owner/repo:pr:7:MERGED`). An id is
 sent once: the polling observer and the webhook listener share the same id
-register, so a change seen by both is notified once. Token-shaped values in
+register, so a change seen by both is notified once. The id carries what makes
+the event new: a pull request that is closed or merged carries its closing time,
+an open pull request that was closed before carries the time it was opened
+again, and a workflow run carries the start of its attempt
+(`gh:owner/repo:run:<id>:started:<startedAt>:<state>`). `startedAt` comes from
+`gh run list` and `gh run view`, and from `run_started_at` in the webhook, so a
+re-run of a finished run is a new event. A websocket frame takes the id its
+adapter prints (`ws:<subscription>:<id>`); a frame without an id is sent once
+per identical frame within 60 seconds, and its id carries the time. Tmux keyword
+lines are every new line of the pane sample, so a line that leaves the sample
+and comes back is sent again. Token-shaped values in
 tmux lines and commit subjects are masked before they leave the process.
 
 ## GitHub
@@ -63,18 +75,22 @@ Webhooks: when `omc factory listen` runs with `OMC_EVENT_WATCH=1`, a verified
 `pull_request` or `workflow_run` delivery for a whitelisted repository is also
 reported as `github-pr` or `github-run`, with the same id the polling observer
 would use. Only the `opened`, `reopened` and `closed` actions of `pull_request`
-are reported, and the answer to GitHub does not wait for the notification.
+are reported, and the answer to GitHub does not wait for the notification. A
+`reopened` delivery takes the pull request's `updated_at` as its reopening time.
+The polling observer takes `updatedAt` at its poll, so the two ids can differ
+when a comment lands between them; that gives two notifications, not none.
 
 ## Configuration
 
 Settings live in the `eventWatch` section of `.omc-config.json`
 (`$CLAUDE_CONFIG_DIR`, or `~/.claude`).
 
-Notifications need a platform switch in the environment: `OMC_TELEGRAM=1`,
+Notifications need `notifications.enabled` set to `true` in `.omc-config.json`
+and a platform switch in the environment: `OMC_TELEGRAM=1`,
 `OMC_DISCORD=1`, `OMC_SLACK=1`, `OMC_FEISHU=1` or `OMC_WEBHOOK=1`, plus that
 platform's settings in `.omc-config.json`. `start` and the foreground run check
 before they start: a `--git` path that is not a repository, `--gh` without a
-`gh` login, and a missing platform switch each give one line on stderr and exit
+`gh` login, a missing platform switch and `notifications.enabled` not `true` each give one line on stderr and exit
 code 1. Nothing is detached.
 
 ```json
@@ -138,6 +154,8 @@ with exit code 1, and its reason is written to the same log.
   fetch them.
 - tmux sampling covers every pane of the tmux server that the `tmux` binary can
   reach.
-- Deploy drift compares versions. It compares commits only when the cached
-  plugin directory is a git repository; otherwise the result is `unknown` and
-  nothing is sent.
+- Deploy drift compares the plugin registered under `oh-my-claudecode@omc` in
+  `installed_plugins.json` (in `$CLAUDE_CONFIG_DIR/plugins`) with the checkout:
+  versions first, then the registry's `gitCommitSha` against the checkout HEAD.
+  An entry without `gitCommitSha`, or a checkout that is not a git repository,
+  gives `unknown` when the versions are equal, and nothing is sent.
