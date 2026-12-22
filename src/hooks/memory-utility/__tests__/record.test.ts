@@ -41,7 +41,7 @@ function bashEvent(command: string, failed: boolean): PostToolEvent {
     toolName: 'Bash',
     toolInput: { command },
     responseText: failed ? 'Error: Exit code 1' : 'ok',
-    bashFailed: failed,
+    bashOutcome: failed ? 'failed' : 'passed',
   };
 }
 
@@ -51,7 +51,7 @@ function queryEvent(file: string): PostToolEvent {
     toolName: WIKI_QUERY,
     toolInput: { query: 'deploy' },
     responseText: `### 1. Deploy (decision, high)\n**File:** ${file} | **Tags:** deploy | **Score:** 1\n`,
-    bashFailed: false,
+    bashOutcome: 'inconclusive',
   };
 }
 
@@ -126,7 +126,7 @@ describe('owner corrections', () => {
   });
 
   it('records a harmful owner correction against an injected item that the prompt names', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy notes są nieaktualne, zob. deploy' });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),

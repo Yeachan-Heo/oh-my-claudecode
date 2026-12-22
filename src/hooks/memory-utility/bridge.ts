@@ -5,11 +5,11 @@
  */
 
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
-import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { recordOwnerCorrection, recordPostTool, type PostToolEvent } from './record.js';
 
 export interface PostToolInput extends PostToolEvent {
-  /** The payload's cwd; the observations go to its worktree root, where the wiki and the projection are. */
+  /** The payload's cwd: the observations and the recall state go to the project memory root of it, as the CLI reads them. */
   cwd: string;
 }
 
@@ -17,7 +17,7 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
   if (!utilityEnabled()) return;
   try {
     const { cwd, ...event } = input;
-    await recordPostTool(resolveToWorktreeRoot(cwd), event);
+    await recordPostTool(resolveProjectMemoryRoot(cwd), event);
   } catch {
     // Fail-open: a failed observation never changes the tool result.
   }
@@ -26,7 +26,7 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
 export function recordOwnerCorrectionEvent(input: { cwd: string; sessionId: string; prompt: string }): void {
   if (!utilityEnabled()) return;
   try {
-    recordOwnerCorrection(resolveToWorktreeRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
+    recordOwnerCorrection(resolveProjectMemoryRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
   } catch {
     // Fail-open: a failed observation never changes the prompt.
   }

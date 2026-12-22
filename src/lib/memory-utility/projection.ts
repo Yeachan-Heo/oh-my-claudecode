@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../atomic-write.js';
 import { withFileLockSync } from '../file-lock.js';
-import { observationsPath, readObservations, utilityDir } from './observations.js';
+import { readObservations, utilityDir } from './observations.js';
 import { PROJECTION_SCHEMA } from './types.js';
 import { rankFactor, reduceObservations, reducerIdentity, type UtilityProjection } from './reducer.js';
 
@@ -48,20 +48,14 @@ export interface UtilityEffect {
 }
 
 /**
- * The effect of each item subject, by memory id. Set subjects are reported, never applied to an item. A projection that
- * another reducer wrote is rebuilt from the stored observations, so the effects do not stay empty until the next row.
+ * The effect of each item subject, by memory id, reduced from the stored rows: the file copy is never read, so a copy
+ * that is stale or written by another reducer cannot change the ranking. Set subjects are reported, never applied to an item.
  */
 export function utilityEffects(root: string): Map<string, UtilityEffect> {
   const effects = new Map<string, UtilityEffect>();
-  let projection = loadProjection(root);
-  if (projection === null && existsSync(observationsPath(root))) {
-    try {
-      projection = rebuildProjection(root);
-    } catch {
-      projection = null; // A lock that is not free in time leaves the effects empty for this call, as before.
-    }
-  }
-  for (const subject of projection?.subjects ?? []) {
+  const rows = readObservations(root);
+  const subjects = rows.length === 0 ? [] : reduceObservations(rows).subjects;
+  for (const subject of subjects) {
     if (subject.kind !== 'item') continue;
     effects.set(subject.memory_ids[0], {
       factor: rankFactor(subject.utility, subject.confidence),

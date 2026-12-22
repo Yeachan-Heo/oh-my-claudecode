@@ -95,13 +95,18 @@ function summarize(key: string, kind: 'item' | 'set', rows: UtilityObservation[]
   const tier = UTILITY_EVIDENCE.find(evidence => rows.some(row => row.evidence === evidence)) ?? 'insufficient';
   const top = rows.filter(row => row.evidence === tier);
   const weaker = rows.filter(row => row.evidence !== tier);
-  const directions = new Set(top.filter(row => isDirectional(row.label)).map(row => row.label));
+  const directional = top.filter(row => isDirectional(row.label));
+  const directions = new Set(directional.map(row => row.label));
   const topUnknown = top.some(row => row.label === 'unknown');
   const weakerDirectional = weaker.some(row => isDirectional(row.label));
+  // Owner verdicts: the latest one in file order decides, so a later `outdated` replaces an earlier `helpful`.
+  const latest = tier === 'owner_correction' ? directional[directional.length - 1]?.label : undefined;
 
   let label: UtilityLabel;
   let review = false;
-  if (directions.size > 1 || (topUnknown && directions.size === 1)) {
+  if (latest !== undefined) {
+    label = latest;
+  } else if (directions.size > 1 || (topUnknown && directions.size === 1)) {
     label = 'unknown';
     review = true;
   } else if (topUnknown) {

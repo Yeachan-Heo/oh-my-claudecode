@@ -152,7 +152,7 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   if (claimsEnabled()) detectClaimIssues(root, issues, now);
 
   // 9. Utility checks — only with OMC_MEMORY_UTILITY=1: an attenuated page is reported, never removed
-  if (utilityEnabled()) detectUtilityIssues(root, issues);
+  if (utilityEnabled()) detectUtilityIssues(root, pages, issues);
 
   // Build stats
   const stats = {
@@ -177,15 +177,16 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   return { issues, stats };
 }
 
-/** low-utility: a page the owner's feedback or the recall outcomes attenuated. It is kept out of automatic recall. */
-function detectUtilityIssues(root: string, issues: WikiLintIssue[]): void {
+/** low-utility: a page the owner's verdict attenuated. It is kept out of automatic recall; a page that no longer exists is not reported. */
+function detectUtilityIssues(root: string, pages: WikiPage[], issues: WikiLintIssue[]): void {
+  const filenames = new Set(pages.map(page => page.filename));
   for (const [id, effect] of utilityEffects(root)) {
-    if (!effect.attenuated || !id.startsWith('wiki:')) continue;
+    if (!effect.attenuated || !id.startsWith('wiki:') || !filenames.has(`${id.slice('wiki:'.length)}.md`)) continue;
     issues.push({
       page: `${id.slice('wiki:'.length)}.md`,
       severity: 'warning',
       type: 'low-utility',
-      message: 'Recalled less: the owner or the recall outcomes count it as harmful, so it is not recalled automatically (not deleted)',
+      message: "The owner's verdict counts it as harmful, so it is not recalled automatically (not deleted)",
     });
   }
 }
