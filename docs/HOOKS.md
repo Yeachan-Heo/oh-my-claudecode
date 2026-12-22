@@ -1182,7 +1182,7 @@ The observer needs `better-sqlite3`; without it the capture does nothing, and `o
 
 ### Observation timeline in the read gate (`read-gate-history.mjs`)
 
-Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file's realpath. The timeline lists up to 15 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
+Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file as the tool call gave it, its realpath, or a path relative to the project. The timeline lists up to 10 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
 
 - A full `Read` of an oversized file (no `offset` or `limit`) gets the timeline in its warning and in its denial, at most 2000 bytes. With `OMC_READ_SKELETON=1` the skeleton redirect carries it instead.
 - A full `Read` of a file of 8 KB or more, below the budget, gets the timeline once per file and session as context, at most 1400 bytes. Reads with `offset` or `limit` and subagent reads get nothing.

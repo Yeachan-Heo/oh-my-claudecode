@@ -3621,11 +3621,21 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
     expect(String(hook.permissionDecisionReason)).not.toContain('mem_get');
   });
 
-  it('stays silent for targeted reads and without the switch', () => {
+  it('stays silent without the switch', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeLines('src/big.ts', 400);
     seed([{ title: 'Split the parser', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
 
+    const off = hookOutputOf(readWith(filePath, 'session-hist-off', HISTORY_OFF));
+    expect(off.permissionDecision).toBe('deny');
+    expect(String(off.permissionDecisionReason)).not.toContain('Split the parser');
+  });
+
+  it('keeps the timeline out of a targeted read of a file that would get it as context', () => {
+    const filePath = writeLines('src/medium.ts', 200, 99);
+    seed([{ title: 'Cached the index', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    // The file is above HISTORY_CONTEXT_MIN_BYTES and below the budget, so only the targeted-range rule keeps the timeline out.
     const targeted = hookOutputOf(
       runPreToolEnforcerWithEnv(
         { tool_name: 'Read', toolInput: { file_path: filePath, offset: 1, limit: 20 }, cwd: tempDir, session_id: 'session-hist-targeted' },
@@ -3633,11 +3643,7 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
       ),
     );
     expect(targeted.permissionDecision).toBeUndefined();
-    expect(String(targeted.additionalContext ?? '')).not.toContain('Split the parser');
-
-    const off = hookOutputOf(readWith(filePath, 'session-hist-off', HISTORY_OFF));
-    expect(off.permissionDecision).toBe('deny');
-    expect(String(off.permissionDecisionReason)).not.toContain('Split the parser');
+    expect(String(targeted.additionalContext ?? '')).not.toContain('Cached the index');
   });
 
   it('reads as before when the observation store is missing', () => {
