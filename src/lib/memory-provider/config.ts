@@ -11,7 +11,7 @@
  */
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, parse as parsePath, sep } from 'node:path';
+import { dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 
@@ -109,19 +109,43 @@ function repositoryRootOf(raw: string): string {
 }
 
 /**
+ * Whether a .git file links a submodule: its `gitdir:` names a directory under a `.git/modules` of the superproject.
+ * A linked worktree's .git file names a `.git/worktrees` directory and is not a submodule link.
+ */
+function isSubmoduleLink(gitFile: string): boolean {
+  let text: string;
+  try {
+    text = readBounded(gitFile);
+  } catch {
+    return false;
+  }
+  const match = /^gitdir:\s*(\S.*?)\s*$/m.exec(text);
+  if (!match) return false;
+  const parts = resolve(dirname(gitFile), match[1]).split(sep);
+  return parts.some((part, index) => part === '.git' && parts[index + 1] === 'modules');
+}
+
+/**
  * The project of a working directory: the nearest directory above it, from its real path, that holds a .git entry, or
- * the directory itself when there is none. The filesystem is read, not git: GIT_* variables from project settings
- * (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass as outside it.
+ * the directory itself when there is none. A submodule's .git file does not end the project: the superproject above it
+ * does, so the superproject's configuration lies inside the project. The filesystem is read, not git: GIT_* variables
+ * from project settings (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass
+ * as outside it.
  */
 function projectRootOf(cwd: string): string {
   const start = realpathSync(cwd);
   let dir = start;
-  while (!existsSync(join(dir, '.git'))) {
+  let submodule: string | null = null;
+  for (;;) {
+    const gitEntry = join(dir, '.git');
+    if (existsSync(gitEntry)) {
+      if (!isSubmoduleLink(gitEntry)) return dir;
+      if (submodule === null) submodule = dir;
+    }
     const parent = dirname(dir);
-    if (parent === dir) return start;
+    if (parent === dir) return submodule ?? start;
     dir = parent;
   }
-  return dir;
 }
 
 /**
