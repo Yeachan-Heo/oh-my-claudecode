@@ -11,7 +11,7 @@ const ENTRY = join(PROJECT_ROOT, 'src/mcp/channel-server-main.ts');
 const TSX_LOADER = pathToFileURL(join(PROJECT_ROOT, 'node_modules/tsx/dist/loader.mjs')).href;
 
 let root: string;
-let children: ChildProcess[] = [];
+const children: ChildProcess[] = [];
 
 beforeEach(() => {
   // Under the home directory, like the other OMC tests: the entry point resolves its state from the working directory.
