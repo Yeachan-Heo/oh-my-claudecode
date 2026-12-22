@@ -47,7 +47,7 @@ export function sandboxCommand(): Command {
 
   command
     .command('snapshot')
-    .description('Snapshot the working tree (tracked, modified, and untracked files)')
+    .description('Snapshot the working tree (tracked and modified files, and untracked files git does not ignore)')
     .action(() => {
       run(() => {
         const snapshot = createLocalWorktreeProvider(process.cwd()).snapshot(LOCAL_WORKTREE_HANDLE, {
