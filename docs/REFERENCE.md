@@ -534,7 +534,7 @@ Tag behavior:
 
 ### GitHub channel (`omc channels github`)
 
-`omc channels github --bot <login>` answers GitHub mentions, review requests and assignments, with one headless Claude run per route. It needs `OMC_CHANNEL_GITHUB=1`, and `gh` must be logged in as the `--bot` account (the command checks it with `gh api user` before it starts). A run starts in the directory the command is started from, and `Read`, `Grep` and `Glob` read everything under that directory. Start the command in the repository directory: started from `$HOME`, a run can read `~/.config/gh/hosts.yml` before the text of an outside author. The run has only the tools that `--allowed-tools` names (default `Read`, `Grep`, `Glob`).
+`omc channels github --bot <login>` answers GitHub mentions, review requests and assignments, with one headless Claude run per route. It needs `OMC_CHANNEL_GITHUB=1`, and `gh` must be logged in as the `--bot` account (the command checks it with `gh api user` before it starts). A run starts in the directory the command is started from, and `Read`, `Grep` and `Glob` read everything under that directory. Start the command in the repository directory: started from `$HOME`, a run can read `~/.config/gh/hosts.yml` before the text of an outside author. The run has only the tools that `--allowed-tools` names (default `Read`, `Grep`, `Glob`). File attachments are off, and every `@` in a request gets a space after it, so an `@path` in a comment is plain text and loads no file.
 
 ### Channel sources (`omc channel`)
 

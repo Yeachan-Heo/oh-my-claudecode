@@ -362,9 +362,17 @@ function laneRequests(options: GithubChannelOptions, target: Target, thread: Thr
   ];
 }
 
+/**
+ * A file mention is an `@` directly followed by a path. Every `@` in a request (its text, its title, the sender's login)
+ * gets a space after it, so the run reads it as plain text.
+ */
+function neutralizeMentions(text: string): string {
+  return text.replace(/@/g, "@ ");
+}
+
 /** The prompt is an argument of the claude command, so it is bounded to one reply segment. */
 function promptFor(request: Request): string {
-  return splitReply(`${request.routeKey} from @${request.sender}:\n${request.text}`)[0] ?? "";
+  return splitReply(neutralizeMentions(`${request.routeKey} from @${request.sender}:\n${request.text}`))[0] ?? "";
 }
 
 type Attempted = { ok: true; stdout: string; attempts: number } | { ok: false; attempts: number; error: string };
