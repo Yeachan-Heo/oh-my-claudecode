@@ -251,7 +251,9 @@ describe('protected A2A channel', () => {
     expect(decided.state).toBe('failed');
     expect(decided.reply).toBeUndefined();
     expect(decided.note).toContain('blocked-by-guard');
-    expect(JSON.stringify(decided)).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    // The held text stays in `message` on purpose, so the owner can approve it again. Everything else must be free of it.
+    expect(decided.message).toBe(AWS_TEXT);
+    expect(JSON.stringify({ ...decided, message: undefined })).not.toContain('AKIAIOSFODNN7EXAMPLE');
   });
 
   it('keeps the held text of an approved run that failed, so the owner can approve it again, and drops it once a run succeeds', async () => {
