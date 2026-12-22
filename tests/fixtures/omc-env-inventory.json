@@ -430,10 +430,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_BREAKER",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_CHECKPOINT",
       "class": "public"
     },
@@ -442,23 +438,7 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_EXCERPT_CHARS",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_LOG_CONTEXT",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_LOG_DIR",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_LOG_MAX_MB",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_MAX_RPM",
       "class": "public"
     },
     {
@@ -483,10 +463,6 @@
     },
     {
       "name": "OMC_JEV_PROFILE",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_QUIET",
       "class": "public"
     },
     {
