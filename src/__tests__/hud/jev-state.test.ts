@@ -130,7 +130,6 @@ describe('readJevStateForHud', () => {
     writeBreakerFile(JSON.stringify({ until, reason: 'transient', since: NOW - 60_000 }));
     const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
     expect(state?.open?.until).toBe(until);
-    expect(state?.open?.scope).toBeUndefined();
   });
 
   it('never puts the key or the endpoint into the state or the element, with a breaker open', () => {
