@@ -2,7 +2,9 @@
  * One-way projection of team tasks into a Lark Base table. Only the public fields leave the machine: the title (the task
  * subject), the status and the owner. A new task creates a record, a changed task updates its record, and an unchanged
  * task is not written. The record id of each task is kept in `<state>/lark/kanban/<table>.json` (0600), keyed by the app
- * token, the team and the task id, so two teams that share a table never write over each other's rows.
+ * token, the team, the task id and the task's creation time. Two teams that share a table never write over each other's rows,
+ * and a team created again under the same name never writes over the rows of the team it replaced: its task ids start at 1
+ * again, but its tasks are created later.
  */
 
 import { createHash } from "crypto";
@@ -16,6 +18,8 @@ export interface KanbanTask {
   subject: string;
   status: string;
   owner?: string;
+  /** Creation time of the task (ISO 8601); it tells the tasks of a team created again apart from the replaced ones */
+  createdAt: string;
 }
 
 export interface KanbanSyncResult {
@@ -43,8 +47,8 @@ export function kanbanFields(task: KanbanTask): Record<string, string> {
 }
 
 /** The state key of one task: the table is shared, so the app token and the team identity come first. */
-function recordKey(appToken: string, teamKey: string, taskId: string): string {
-  return JSON.stringify([appToken, teamKey, taskId]);
+function recordKey(appToken: string, teamKey: string, taskId: string, createdAt: string): string {
+  return JSON.stringify([appToken, teamKey, taskId, createdAt]);
 }
 
 function statePath(stateDir: string, tableId: string): string {
@@ -86,7 +90,7 @@ export async function syncKanban(options: {
   const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0, errors: [] };
 
   for (const task of tasks) {
-    const key = recordKey(appToken, teamKey, task.id);
+    const key = recordKey(appToken, teamKey, task.id, task.createdAt);
     try {
       const fields = kanbanFields(task);
       const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");

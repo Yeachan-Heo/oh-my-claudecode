@@ -41,10 +41,11 @@ function installBase(): Write[] {
   return writes;
 }
 
+const CREATED = "2026-12-20T09:00:00.000Z";
 const TASKS: KanbanTask[] = [
-  { id: "1", subject: "Write parser", status: "pending", owner: "worker-1" },
-  { id: "2", subject: "Review parser", status: "in_progress" },
-  { id: "3", subject: "Ship parser", status: "completed", owner: "worker-2" },
+  { id: "1", subject: "Write parser", status: "pending", owner: "worker-1", createdAt: CREATED },
+  { id: "2", subject: "Review parser", status: "in_progress", createdAt: CREATED },
+  { id: "3", subject: "Ship parser", status: "completed", owner: "worker-2", createdAt: CREATED },
 ];
 
 describe("Lark Base kanban sync", () => {
@@ -93,8 +94,8 @@ describe("Lark Base kanban sync", () => {
 
   it("keeps the rows of two teams apart when both write to one table with the same task ids", async () => {
     const writes = installBase();
-    const teamA: KanbanTask[] = [{ id: "1", subject: "Team A task", status: "pending" }];
-    const teamB: KanbanTask[] = [{ id: "1", subject: "Team B task", status: "in_progress" }];
+    const teamA: KanbanTask[] = [{ id: "1", subject: "Team A task", status: "pending", createdAt: CREATED }];
+    const teamB: KanbanTask[] = [{ id: "1", subject: "Team B task", status: "in_progress", createdAt: CREATED }];
 
     expect(await sync(teamA, "/work/team-a")).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
     expect(await sync(teamB, "/work/team-b")).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
@@ -105,9 +106,27 @@ describe("Lark Base kanban sync", () => {
     expect(writes).toHaveLength(0);
   });
 
+  it("writes a team created again under the same name as new rows and leaves the replaced team's rows alone", async () => {
+    const writes = installBase();
+    const replaced: KanbanTask[] = [{ id: "1", subject: "Old task", status: "completed", createdAt: "2026-12-01T09:00:00.000Z" }];
+    const recreated: KanbanTask[] = [{ id: "1", subject: "New task", status: "pending", createdAt: "2026-12-20T09:00:00.000Z" }];
+
+    expect(await sync(replaced)).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
+    writes.length = 0;
+    expect(await sync(recreated)).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
+    expect(writes.filter((write) => write.method === "PUT")).toHaveLength(0);
+
+    writes.length = 0;
+    expect(await sync(replaced)).toEqual({ created: 0, updated: 0, unchanged: 1, failed: 0, errors: [] });
+    expect(writes).toHaveLength(0);
+
+    expect(await sync([{ ...recreated[0], status: "completed" }])).toEqual({ created: 0, updated: 1, unchanged: 0, failed: 0, errors: [] });
+    expect(writes.map((write) => write.url.split("/").pop())).toEqual(["rec-2"]);
+  });
+
   it("sends only the public fields: no description and no result", async () => {
     const writes = installBase();
-    const withPrivateText = { id: "9", subject: "Public", status: "pending", description: "private notes", result: "private result" } as KanbanTask;
+    const withPrivateText = { id: "9", subject: "Public", status: "pending", createdAt: CREATED, description: "private notes", result: "private result" } as KanbanTask;
     await sync([withPrivateText]);
 
     expect(Object.keys(writes[0].fields).sort()).toEqual(["owner", "status", "title"]);
