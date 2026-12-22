@@ -3,10 +3,11 @@
 /**
  * PostToolUse Hook: Rules and directory context (issue #2577 bug 2, issue #4006 finding 1)
  *
- * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects two kinds of context:
+ * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects three kinds of context:
  * - rule files (.claude/rules, .github/instructions, .cursor/rules, ~/.claude/rules) that apply to the accessed file;
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
- *   (post-tool-directory-context-injector.mjs, loaded as a module).
+ *   (post-tool-directory-context-injector.mjs, loaded as a module);
+ * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
@@ -25,6 +26,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { formatterContextFor } from './post-tool-formatter.mjs';
+import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -138,13 +141,31 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
-    // context gets the budget that the rules left.
-    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
+    if (readDedupEnabled()) {
+      try {
+        await recordReadDedup({
+          directory: cwd,
+          sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+          agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+          toolName,
+          toolInput,
+          filePath,
+        });
+      } catch {
+        // Fail open: the record is best effort.
+      }
+    }
+
+    // Each part fails on its own: an error in one leaves the other part in place. The formatter note comes first and
+    // takes its room from the budget; rules come next, and the directory context gets what the other two left.
+    const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
+    const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
+    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = CONTEXT_LIMIT_CHARS - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [rulesText, directoryText].filter(Boolean);
+    const texts = [rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
