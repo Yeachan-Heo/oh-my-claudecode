@@ -153,7 +153,11 @@ describe('omc jq', () => {
   }, 30_000);
 
   it('runs through the CLI program: argv after jq reaches the command, with its stdout and exit code', async () => {
+    // Importing the CLI entry parses process.argv (vitest's) unless OMC_CLI_SKIP_PARSE is set.
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
     const { buildProgram } = await import('../../index.js');
+    vi.unstubAllEnvs();
     const written: string[] = [];
     const write = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array): boolean => {
       written.push(String(chunk));
