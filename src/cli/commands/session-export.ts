@@ -35,7 +35,8 @@ export async function sessionExportCommand(
     }
     const path = resolve(options.out);
     try {
-      writeFileSync(path, text, { flag: options.force === true ? 'w' : 'wx' });
+      // The export holds the conversation: a new file is readable by its owner only.
+      writeFileSync(path, text, { flag: options.force === true ? 'w' : 'wx', mode: 0o600 });
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
         throw new Error(`Output file already exists: ${path} (use --force to overwrite)`);

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -555,6 +555,13 @@ describe('omc session export', () => {
     const output = String(logger.log.mock.calls[0][0]);
     expect(output).not.toContain('SECRET-THINK');
     expect((JSON.parse(output) as { turns: unknown[] }).turns).toHaveLength(2);
+  });
+
+  it.skipIf(process.platform === 'win32')('writes a new --out file with mode 0600', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'private.md');
+    expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out }, newLogger())).toBe(0);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
   });
 
   it('refuses to overwrite --out without --force and overwrites with it', async () => {
