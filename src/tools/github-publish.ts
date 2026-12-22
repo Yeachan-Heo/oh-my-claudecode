@@ -17,13 +17,18 @@ import {
   loadGithubProfile,
   type GithubProfile,
 } from '../github-identity/profile.js';
-import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
+}
+
+/** The session's working directory, bound to the tool server; the repository is read from it, not from the server's cwd. */
+interface GithubToolContext {
+  workingDirectory?: string;
 }
 
 const execFileAsync = promisify(execFile);
@@ -120,9 +125,9 @@ async function checkHead(prNumber: number, expected: string, env: NodeJS.Process
   }
 }
 
-/** owner/name of the origin remote of the working directory. */
-function repositoryOfWorkingDirectory(): string {
-  const remote = parseRemoteFromCwd();
+/** owner/name of the origin remote of the directory. */
+function repositoryOfWorkingDirectory(cwd: string): string {
+  const remote = parseRemoteFromCwd(cwd);
   if (!remote || remote.provider !== 'github') {
     throw new Error('the origin remote of the working directory is not a GitHub repository');
   }
@@ -162,7 +167,7 @@ async function runAction(input: PublishInput, env: NodeJS.ProcessEnv): Promise<s
   }
 }
 
-async function githubPublish(args: unknown): Promise<ToolResult> {
+async function githubPublish(args: unknown, context?: GithubToolContext): Promise<ToolResult> {
   const parsed = publishInput.safeParse(args ?? {});
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
@@ -185,7 +190,7 @@ async function githubPublish(args: unknown): Promise<ToolResult> {
     return fail('github_publish: app-read-only: a GitHub App installation profile only reads; use a pat or oauth profile to write.');
   }
   try {
-    const repo = repositoryOfWorkingDirectory();
+    const repo = repositoryOfWorkingDirectory(context?.workingDirectory ?? process.cwd());
     const env = identityProcessEnv({ ...identityEnv(profile), GH_REPO: repo });
     const output = await runAction(input, env);
     return { content: [{ type: 'text', text: frameUntrusted(capToolText(output, RESULT_MAX_BYTES), FRAME_META) }] };
@@ -194,7 +199,7 @@ async function githubPublish(args: unknown): Promise<ToolResult> {
   }
 }
 
-async function githubIdentityStatus(): Promise<ToolResult> {
+async function githubIdentityStatus(_args: unknown, context?: GithubToolContext): Promise<ToolResult> {
   let profile: GithubProfile | undefined;
   try {
     profile = loadGithubProfile();
@@ -209,7 +214,7 @@ async function githubIdentityStatus(): Promise<ToolResult> {
     if (profile.gitAuthor) lines.push(`git author: ${profile.gitAuthor.name} <${profile.gitAuthor.email}>`);
     lines.push(`gh config directory: ${ghConfigDirFor(profile)}`);
     if (profile.kind === 'pat') {
-      lines.push(`bot token: ${secretsEnvironment().OMC_GITHUB_BOT_TOKEN ? 'set' : 'not set'}`);
+      lines.push(`bot token: ${secretsEnvironment(NO_HOOK_BUDGET_MS).OMC_GITHUB_BOT_TOKEN ? 'set' : 'not set'}`);
     }
     if (profile.kind === 'app-installation') {
       lines.push(
@@ -219,7 +224,7 @@ async function githubIdentityStatus(): Promise<ToolResult> {
       );
     }
   }
-  const remote = parseRemoteFromCwd();
+  const remote = parseRemoteFromCwd(context?.workingDirectory ?? process.cwd());
   lines.push(
     `repository: ${remote?.provider === 'github' ? `${remote.owner}/${remote.repo}` : 'none (origin is not a GitHub remote)'}`,
   );

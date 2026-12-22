@@ -15,7 +15,6 @@ import {
 } from '../lib/github-view-cache.js';
 import { runGhProcess } from '../lib/gh-process.js';
 import { readIdentity } from '../github-identity/read-identity.js';
-import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -114,13 +113,8 @@ function normalizeRepo(repo: string): string {
 }
 
 async function resolveRepo(cwd = process.cwd()): Promise<string> {
-  // The origin remote names the repository, as github_publish reads it; gh is asked only when there is no GitHub origin.
-  const remote = parseRemoteFromCwd(cwd);
-  if (remote?.provider === 'github') {
-    const fromOrigin = `github.com/${remote.owner}/${remote.repo}`;
-    if (!REPO_PATTERN.test(fromOrigin)) throw new Error(`the origin remote names "${fromOrigin}"`);
-    return fromOrigin;
-  }
+  // gh names the repository of the directory, as it always has. The origin remote is not read first: in a fork that
+  // would name the fork, not the repository gh resolves (gh repo set-default).
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
   const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url'], undefined, true, cwd);

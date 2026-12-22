@@ -2,10 +2,11 @@
  * Notification and factory secrets from a user-configured helper, read from the `secrets` key of the user's
  * .omc-config.json. Two sources, each behind its own switch:
  *
- * - `command` (OMC_SECRETS_HELPER=1): an argv array that prints KEY=VALUE lines. It runs at most once per process.
+ * - `command` (OMC_SECRETS_HELPER=1): an argv array that prints KEY=VALUE lines. A successful run is kept for the
+ *   process; a failed or timed-out run is tried again after 5 s.
  * - `op` (OMC_SECRETS_OP=1): a map from variable name to a 1Password reference (op://vault/item/field), read with
- *   `op read` under a service account (see ../secrets/onepassword.ts). Values are kept for 300 s, then read again;
- *   a result with a failed or skipped read is kept for 5 s only.
+ *   `op read` under a service account (see ../secrets/onepassword.ts). Each value is kept for 300 s, then read again;
+ *   a failed or skipped read is tried again after 5 s. A name that a run did not reach is read first in the next run.
  *
  * Only the names below are taken from either source. A value that comes from `op` replaces one from `command` for the
  * same name. A value fills a variable only when that variable is unset or empty (unless overrideExisting is true).
@@ -22,13 +23,15 @@ import { isOpReference, opRead, type OpReadResult, type OpReadStatus } from "../
 export const SECRETS_HELPER_SWITCH = "OMC_SECRETS_HELPER";
 export const SECRETS_OP_SWITCH = "OMC_SECRETS_OP";
 
-/** Default limit for a helper run from a hook: the session-end notification budget is 2 s, the hook 1.5 s. */
+/** Budget for a helper run from a hook: the session-end notification budget is 2 s, the hook 1.5 s. */
 const HOOK_BUDGET_MS = 1000;
+/** No budget beyond the configured helperTimeoutSeconds: for tool calls (MCP), which have no hook deadline. */
+export const NO_HOOK_BUDGET_MS = Number.POSITIVE_INFINITY;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
 /** How long values read through `op` stay in the process before they are read again. */
 const OP_CACHE_MS = 300_000;
-/** How long a result with a failed or skipped `op` read stays in the process: short, so a slow read is tried again soon. */
-const OP_FAILURE_CACHE_MS = 5_000;
+/** How long a failed, timed-out or skipped run stays in the process before it is tried again. */
+const FAILURE_CACHE_MS = 5_000;
 
 /**
  * The only variables the helper may provide: notification tokens and URLs, the Feishu app secret, the factory HMAC
@@ -76,12 +79,25 @@ interface HelperSettings {
   overrideExisting: boolean;
 }
 
-interface Memo {
-  result: SecretsHelperResult;
+/** The last `command` run: kept for the process after a success, for FAILURE_CACHE_MS after a failure. */
+interface CommandMemo {
+  values: Record<string, string>;
+  status: SecretsHelperStatus;
   expiresAt: number;
 }
 
-let memo: Memo | undefined;
+/** The last `op` read of one name. `at` orders the next run: the least recently tried name goes first. */
+interface OpMemo {
+  ref: string;
+  value?: string;
+  status: SecretsHelperStatus;
+  at: number;
+  expiresAt: number;
+}
+
+let commandMemo: CommandMemo | undefined;
+const opMemo = new Map<string, OpMemo>();
+let configErrorWarned = false;
 
 function readSettings(): HelperSettings | "not-configured" | "config-error" {
   const file = join(getClaudeConfigDir(), ".omc-config.json");
@@ -136,90 +152,108 @@ function failure(status: SecretsHelperStatus): SecretsHelperResult {
   return { status, values: {}, overrideExisting: false, opAttempts: [] };
 }
 
+function runCommand(argv: string[], timeoutMs: number): CommandMemo {
+  const run = runSecretCommand(argv, timeoutMs);
+  if (run.ok) {
+    const values: Record<string, string> = {};
+    for (const [name, value] of Object.entries(readEnvLines(run.stdout))) {
+      if ((HELPER_NAMES as readonly string[]).includes(name)) values[name] = value;
+    }
+    return { values, status: "ok", expiresAt: Number.POSITIVE_INFINITY };
+  }
+  const status: SecretsHelperStatus = run.timedOut ? "timeout" : "failed";
+  console.warn(`[notifications] secrets helper ${status} (exit ${run.status ?? "none"}, signal ${run.signal ?? "none"})`);
+  return { values: {}, status, expiresAt: Date.now() + FAILURE_CACHE_MS };
+}
+
 /**
- * Runs the enabled sources and remembers the result. `budgetMs` caps each run: the effective limit is the smaller of the
- * configured timeout and the budget. The first call decides the budget for the process. With `secrets.op` configured the
- * result is kept for OP_CACHE_MS only, so the values are read again after that.
+ * Runs the enabled sources and keeps each result for its window (see the header). `budgetMs` caps one call: the
+ * effective limit is the smaller of the configured helperTimeoutSeconds and the budget. The command and every `op` read
+ * of a call share that limit, so their sum stays within it.
  */
 export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHelperResult {
   const helperOn = process.env[SECRETS_HELPER_SWITCH] === "1";
   const opOn = process.env[SECRETS_OP_SWITCH] === "1";
   if (!helperOn && !opOn) return failure("disabled");
-  const now = Date.now();
-  if (memo && memo.expiresAt > now) return memo.result;
-
   const settings = readSettings();
   if (settings === "not-configured" || settings === "config-error") {
-    memo = { result: failure(settings), expiresAt: Number.POSITIVE_INFINITY };
-    if (settings === "config-error") {
+    if (settings === "config-error" && !configErrorWarned) {
+      configErrorWarned = true;
       console.warn("[notifications] secrets helper: the secrets setting in the config file is invalid");
     }
-    return memo.result;
+    return failure(settings);
   }
-
   const useCommand = helperOn && settings.argv !== undefined;
   const useOp = opOn && settings.op !== undefined;
-  if (!useCommand && !useOp) {
-    memo = { result: failure("disabled"), expiresAt: Number.POSITIVE_INFINITY };
-    return memo.result;
-  }
+  if (!useCommand && !useOp) return failure("disabled");
 
+  const now = Date.now();
   const timeoutMs = Math.min(settings.timeoutMs, budgetMs);
-  // One deadline for the whole call: the command and every `op read` share timeoutMs, so their sum stays within it.
+  // The deadline is fixed before the first run, so a run that is cut at its limit leaves no time for the names after it.
   const deadline = now + timeoutMs;
   const values: Record<string, string> = {};
   let status: SecretsHelperStatus = "ok";
 
   if (useCommand && settings.argv) {
-    const run = runSecretCommand(settings.argv, timeoutMs);
-    if (!run.ok) {
-      status = run.timedOut ? "timeout" : "failed";
-      console.warn(
-        `[notifications] secrets helper ${status} (exit ${run.status ?? "none"}, signal ${run.signal ?? "none"})`,
-      );
-    } else {
-      for (const [name, value] of Object.entries(readEnvLines(run.stdout))) {
-        if ((HELPER_NAMES as readonly string[]).includes(name)) values[name] = value;
-      }
-    }
+    const command =
+      commandMemo && commandMemo.expiresAt > now ? commandMemo : (commandMemo = runCommand(settings.argv, timeoutMs));
+    Object.assign(values, command.values);
+    status = command.status;
   }
 
   const opAttempts: SecretsHelperResult["opAttempts"] = [];
   if (useOp && settings.op) {
-    for (const [name, ref] of Object.entries(settings.op)) {
+    const refs = settings.op;
+    const outcome = new Map<string, SecretsHelperStatus>();
+    const pending: string[] = [];
+    for (const name of Object.keys(refs)) {
+      const entry = opMemo.get(name);
+      if (entry && entry.ref === refs[name] && entry.expiresAt > now) {
+        if (entry.value !== undefined) values[name] = entry.value;
+        outcome.set(name, entry.status);
+      } else {
+        pending.push(name);
+      }
+    }
+    // A name with no fresh entry goes first, the least recently tried first among those. So a slow read cannot keep
+    // the names after it out of every run.
+    pending.sort((a, b) => (opMemo.get(a)?.at ?? 0) - (opMemo.get(b)?.at ?? 0));
+    for (const name of pending) {
       const left = deadline - Date.now();
-      // A name that starts after the deadline is not read: its status is skipped, and the call reports a timeout.
       if (left <= 0) {
-        opAttempts.push({ name, status: "skipped" });
-        if (status === "ok") status = "timeout";
+        outcome.set(name, "skipped");
         console.warn(`[notifications] secrets op read skipped for ${name}: the helper budget is spent`);
         continue;
       }
-      const read: OpReadResult = opRead(ref, { deadlineMs: left });
+      const read: OpReadResult = opRead(refs[name], { deadlineMs: left });
+      const at = Date.now();
       if (read.ok) {
         values[name] = read.value;
-        opAttempts.push({ name, status: "ok" });
-        continue;
+        opMemo.set(name, { ref: refs[name], value: read.value, status: "ok", at, expiresAt: at + OP_CACHE_MS });
+        outcome.set(name, "ok");
+      } else {
+        opMemo.set(name, { ref: refs[name], status: read.status, at, expiresAt: at + FAILURE_CACHE_MS });
+        outcome.set(name, read.status);
+        console.warn(`[notifications] secrets op read ${read.status} for ${name}`);
       }
-      opAttempts.push({ name, status: read.status });
-      if (status === "ok") status = read.status;
-      console.warn(`[notifications] secrets op read ${read.status} for ${name}`);
+    }
+    for (const name of Object.keys(refs)) {
+      const attempt = outcome.get(name) ?? "skipped";
+      opAttempts.push({ name, status: attempt });
+      if (status === "ok" && attempt !== "ok") status = attempt === "skipped" ? "timeout" : attempt;
     }
   }
 
-  const result: SecretsHelperResult = { status, values, overrideExisting: settings.overrideExisting, opAttempts };
-  const allRead = opAttempts.every((attempt) => attempt.status === "ok");
-  memo = { result, expiresAt: useOp ? now + (allRead ? OP_CACHE_MS : OP_FAILURE_CACHE_MS) : Number.POSITIVE_INFINITY };
-  return result;
+  return { status, values, overrideExisting: settings.overrideExisting, opAttempts };
 }
 
 /**
  * The process environment with the helper's values merged in. Returns process.env itself when both switches are off,
- * so the common path does not copy it. process.env is never changed.
+ * so the common path does not copy it. process.env is never changed. `budgetMs` is the hook budget by default.
  */
-export function secretsEnvironment(): NodeJS.ProcessEnv {
+export function secretsEnvironment(budgetMs: number = HOOK_BUDGET_MS): NodeJS.ProcessEnv {
   if (process.env[SECRETS_HELPER_SWITCH] !== "1" && process.env[SECRETS_OP_SWITCH] !== "1") return process.env;
-  const helper = loadSecretsHelper();
+  const helper = loadSecretsHelper(budgetMs);
   const merged: NodeJS.ProcessEnv = { ...process.env };
   let changed = false;
   for (const name of HELPER_NAMES) {

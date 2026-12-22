@@ -180,6 +180,47 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     expect(runs(sb.counter)).toBe(0);
   });
 
+  it("does not run secrets.command again when the 300 s op window expires, and keeps its values", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const sb = opSandbox();
+    const commandCounter = join(sb.configDir, "command-runs.txt");
+    writeConfig(sb, {
+      command: [
+        process.execPath,
+        "-e",
+        `require("node:fs").appendFileSync(${JSON.stringify(commandCounter)}, "run\\n"); process.stdout.write("OMC_FACTORY_HMAC_SECRET=hmac\\n");`,
+      ],
+      op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" },
+    });
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper().values).toMatchObject({ OMC_FACTORY_HMAC_SECRET: "hmac", OMC_TELEGRAM_BOT_TOKEN: "123:ABC" });
+    vi.setSystemTime(new Date("2026-12-19T10:05:01Z"));
+    expect(loadSecretsHelper().values).toMatchObject({ OMC_FACTORY_HMAC_SECRET: "hmac", OMC_TELEGRAM_BOT_TOKEN: "123:ABC" });
+    expect(runs(commandCounter)).toBe(1);
+    expect(runs(sb.counter)).toBe(2);
+  });
+
+  it("reads first, in the next run, a name the last run did not reach, so a slow name does not keep the others out", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const sb = opSandbox(0o600, 1500);
+    writeConfig(sb, {
+      op: {
+        OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f",
+        OMC_DISCORD_WEBHOOK_URL: "op://V/I/f",
+        OMC_SLACK_BOT_TOKEN: "op://V/I/f",
+      },
+    });
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["timeout", "skipped", "skipped"]);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["skipped", "timeout", "skipped"]);
+    expect(runs(sb.counter)).toBe(2);
+  });
+
   it("keeps an env value unless overrideExisting is true", async () => {
     vi.stubEnv("OMC_TELEGRAM_BOT_TOKEN", "env-token");
     const sb = opSandbox();
