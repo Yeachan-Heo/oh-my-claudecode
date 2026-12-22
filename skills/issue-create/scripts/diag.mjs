@@ -43,7 +43,7 @@ const ALLOWED_FRAGMENTS = [
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
   [/<\/[a-z][a-z0-9-]*>/gi, 'tag'],
   [/(?<![\w.@~-])[\w-]+\.local\.(?:json|md)(?!\.?[\w-])/gi, 'file'],
-  [/~\/\.(?:claude|omc)(?:\/[\w.-]+)?(?![\w/.-])/g, 'config-dir'],
+  [/~\/\.(?:claude|omc)(?:\/[\w.-]+)?(?![\w\\/.%-])/g, 'config-dir'],
   [new RegExp(`${TOKEN_START}\\d+(?:\\.\\d+){3}-microsoft(?:-[\\w.]+)*(?![\\w.-])`, 'gi'), 'kernel'],
 ];
 

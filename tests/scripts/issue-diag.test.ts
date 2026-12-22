@@ -292,6 +292,8 @@ describe('issue-create diagnostics: --lint-draft', () => {
       'Host build.corp.local failed.',
       'Run /home/anna/app now.',
       'Config ~/.claude/projects/-home-anna-app/session.jsonl.',
+      'Config ~/.claude\\projects\\-home-anna-acme\\s.jsonl',
+      'Config ~/.claude%APPDATA%\\app.log',
       'Source https://git.corp.internal/blob/main/app.md',
     ];
     for (const line of lines) {
