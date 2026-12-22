@@ -53,31 +53,72 @@ const QUOTED_SECRET_VALUE = String.raw`["'][^"'\s]+["']`;
 // After an assignment a backtick literal is a value, unless it interpolates (`tok_${id}` is code).
 const BACKTICK_SECRET_VALUE = String.raw`\x60(?![^\x60\s]*\$\{)[^\x60\s]+\x60`;
 const ASSIGNED_QUOTED_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SECRET_VALUE})`;
-// A number of at most five digits is a count or a code, not a credential value (`token = 0`).
-const SHORT_NUMBER_VALUE = String.raw`(?![0-9]{1,5}(?![A-Za-z0-9._~+/=-]))`;
-// The value an assignment label carries. A quoted literal without a space is a value. So is an unquoted run that is not a
-// short number (at most five digits), not an identifier chain (`res.v2.next`) and not a call (`md5(input)`), when the run
-// has a digit, a base64-only character or one of `!@#%^&*`. A bare word after the label (`token: string;`, `const token =
-// getToken();`) is code, not a credential, so it is not matched here. A value is the whole run: a run character or a `(`
-// after it means the run is something else.
+// An unquoted value after an assignment label is the whole run of value characters. The run never starts with '='
+// (`token == x`). A run ends at a space, a quote, a bracket or a separator. `isCodeValue` decides whether the run is code:
+// the named group `run` hands it to the rule's `accept` hook.
 const VALUE_RUN = String.raw`[^\s\x60'"<>(){}\[\];,]`;
+const UNQUOTED_RUN = String.raw`(?<run>[^\s\x60'"<>(){}\[\];,=]${VALUE_RUN}*)`;
 const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
-// A chain of identifiers starts with a letter run (`res.v2.next`); a provider token starts with digits (`ya29.a0AfH6...`).
-// A chain that ends in two digits (`john.Smith99`) is a value; one digit is a code suffix (`req.body.password2`, `AUTH_SECRET_1`).
-const IDENTIFIER_CHAIN = String.raw`(?![A-Za-z]+(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?<![0-9]{2})${VALUE_END})`;
-// A value that starts with an operator or a placeholder is code (`&str`, `&&str`, `&cfg.Password`, `*default`, `!!process.env.X`,
-// `$1`, `%s`). A `!` before a run with a digit is a value (`!Passw0rd`). A `?.` member access is code (`config?.s3Secret`) when
-// letters and dots come before it. A value that ends with `!` or `?` is a non-null or optional marker: a letter run or a dotted
-// chain that ends in one is code (`String!`, `pwd!!`, `process.env.JWT_SECRET!`). A password with a digit may end in one
-// (`Summer2024!`).
-const CODE_IDENT = String.raw`[A-Za-z_$][A-Za-z0-9_$]*`;
-const CODE_OPERATOR = String.raw`(?:[&*]+|!{1,2}(?=(?:(?!${VALUE_RUN}*[0-9])|${VALUE_RUN}*\.)))\$?(?:${CODE_IDENT}(?:(?:!?\??\.|::)${CODE_IDENT})*)?-?${VALUE_END}`;
-const CODE_MEMBER = String.raw`[A-Za-z_$][A-Za-z_$]*(?:(?:!?\.|::)${CODE_IDENT})*\?\.${CODE_IDENT}(?:(?:!?\??\.|::)${CODE_IDENT})*${VALUE_END}`;
-const CODE_MARK = String.raw`(?:[A-Za-z_$-]+|${CODE_IDENT}(?:(?:!?\??\.|::)${CODE_IDENT})+)[!?]+${VALUE_END}`;
-const CODE_VALUE_START = String.raw`(?!${CODE_OPERATOR}|\$[0-9]+${VALUE_END}|%[a-zA-Z]${VALUE_END}|${CODE_MEMBER}|${CODE_MARK})`;
-const SPECIAL_VALUE = String.raw`${CODE_VALUE_START}(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+${VALUE_END}`;
-const UNQUOTED_SECRET_VALUE = String.raw`${SHORT_NUMBER_VALUE}${IDENTIFIER_CHAIN}(?:${SHAPE_VALUE_TOKEN}${VALUE_END}|${SPECIAL_VALUE})`;
-const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SECRET_VALUE}|${UNQUOTED_SECRET_VALUE})`;
+
+// An identifier (`res`, `s3Client`, `$el`) and a chain of at least two members (`res.v2.next`, `req?.body`, `user!.name`,
+// `a::b`). A member after the first is an identifier or a number (`&self.0`).
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const MEMBER_CHAIN = /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|!\.|::|\.)(?:[A-Za-z_$][A-Za-z0-9_$]*|[0-9]+))+$/;
+const MEMBER_SEPARATOR = /\?\.|!\.|::|\./;
+const LEADING_OPERATOR = /^(?:!!|[&*!$])/;
+
+/**
+ * Whether an unquoted run after an assignment label is code rather than a value. `next` is the character after the run.
+ *
+ * Code, in order: a call (`md5(input)`, `next` is `(`); a short number (at most five digits), `$1` or `%s`; a run that
+ * is only operators (`********`) or nothing after the operators and suffixes are stripped; an identifier chain, unless
+ * its last identifier ends in two digits (`john.Smith99` is a value, `req.body.password2` and `oauth2?.clientSecret`
+ * are code); a single identifier without a digit, or with one after `!!`, `&` or `*` (`!!s3Secret`, `*Admin123`).
+ * Stripped first: leading `&`, `*`, `!!`, `!`, `$` (and the `.` of `*.key`), trailing `!`, `?`, `*`, `*.`, and `-` before `>`
+ * (`*cfg->secret`). Anything else is a value when it has a digit or one of `!@#%^&*+/=` (`Summer2024!`, `!Passw0rd`,
+ * `*Qz7#kLm9`, `Summer!2024`), and code otherwise. By design, `Ab1?.xyz9`, `Pa.ss1!`, `!Secret`, `Summer!` and `&Pass1`
+ * are code.
+ */
+function isCodeValue(run, next) {
+  if (next === '(') return true;
+  if (/^(?:[0-9]{1,5}|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
+  let rest = run;
+  const prefix = [];
+  for (let found = LEADING_OPERATOR.exec(rest); found !== null; found = LEADING_OPERATOR.exec(rest)) {
+    prefix.push(found[0]);
+    rest = rest.slice(found[0].length);
+  }
+  if (prefix[prefix.length - 1] === '*' && rest.startsWith('.')) rest = rest.slice(1);
+  for (;;) {
+    if (rest.endsWith('*.')) rest = rest.slice(0, -2);
+    else if (/[!?*]$/.test(rest) || (next === '>' && rest.endsWith('-'))) rest = rest.slice(0, -1);
+    else break;
+  }
+  if (rest === '') return true;
+  if (MEMBER_CHAIN.test(rest)) {
+    const last = rest.split(MEMBER_SEPARATOR).pop();
+    return !/^[A-Za-z_$].*[0-9]{2}$/.test(last);
+  }
+  if (IDENT.test(rest)) {
+    if (!/[0-9]/.test(rest)) return true;
+    return prefix.some((operator) => operator === '!!' || operator === '&' || operator === '*');
+  }
+  return !/[0-9!@#%^&*+/=]/.test(rest);
+}
+
+// The accept hook of an unquoted assignment rule: the match is a credential value unless its run is code.
+function isUnquotedValue(match) {
+  return !isCodeValue(match.groups.run, match.input.charAt(match.index + match[0].length));
+}
+
+/**
+ * The accept hook of a backtick value after `is`, `set to` or `is set to`: a value when it is at least seven characters with
+ * a digit, and neither a constant name (`S3_SECRET`) nor an identifier chain (`process.env.S3_TOKEN`). A short number
+ * (`3600`) is under the length floor, so it is prose.
+ */
+function isBacktickValue(tick) {
+  return tick.length >= 7 && /[0-9]/.test(tick) && !/^[A-Z0-9]*_[A-Z0-9_]*$/.test(tick) && !MEMBER_CHAIN.test(tick);
+}
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
 const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
@@ -88,16 +129,21 @@ const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0
 
 const SECRET_LIKE = new RegExp(
   String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` +
-    String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
-    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
+    String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
+    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
     String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` +
     `(?:${PROVIDER_TOKEN})|` +
-    String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
+    String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
     // A quoted header name is code (`'x-api-key': resolvedProviderKey`): no quote may stand between the name and the colon.
     String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)\s*:\s*[a-z]{16,}${VALUE_END}|` +
     // A camel-case label (`botToken`, `maxToken`) carries a value only when quoted: unquoted it is code (`maxToken: 200000`).
-    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}))`,
+    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}))`,
+  'gi',
+);
+// The unquoted value of the same key, token and password labels as SECRET_LIKE. `isUnquotedValue` drops the code runs.
+const SECRET_LIKE_UNQUOTED = new RegExp(
+  String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key|\b(?:ak|sk)|(?:password|secret)|(?<![A-Za-z0-9])token)["']?\s*[=:]\s*${UNQUOTED_RUN}`,
   'gi',
 );
 
@@ -121,16 +167,18 @@ const HTTP_URL = new RegExp(String.raw`\bhttps?://${TOKEN_RUN}+`, 'gi');
 const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
 
 // The ordered rules. Each reads the masked text (local paths) or the raw text. A rule without a `subject` reads the raw text.
+// A rule with an `accept` hook keeps a match only when the hook returns true.
 const CATEGORIZED_RULES = [
   { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'absolute home-directory path', subject: 'masked' },
   { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a shaped value' },
   { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}${QUOTED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value' },
-  // A copula before a backtick value names the value when the value has a digit (`the password is `Summer2024!``). Without the
+  // A copula before a backtick value names the value when the value is a credential (`isBacktickValue`). Without the
   // copula a backtick is prose (a Markdown cell), which the rule above does not read.
-  { pattern: new RegExp(String.raw`\b${LABEL}\s+(?:is|set\s+to)\s*(?=\x60[^\x60\s]*[0-9])${BACKTICK_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value' },
+  { pattern: new RegExp(String.raw`\b${LABEL}\s+(?:is\s+set\s+to|is|set\s+to)\s*(?=\x60[^\x60\s]*[0-9])\x60(?![^\x60\s]*\$\{)(?<tick>[^\x60\s]+)\x60`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value', accept: (match) => isBacktickValue(match.groups.tick) },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
-  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_QUOTED_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${UNQUOTED_RUN}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape', accept: isUnquotedValue },
   { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'bearer auth scheme word' },
   { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'password word' },
   { pattern: /\bsecret\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'secret word' },
@@ -138,6 +186,7 @@ const CATEGORIZED_RULES = [
 
 const SHAPE_RULES = [
   { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
+  { pattern: SECRET_LIKE_UNQUOTED, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape', accept: isUnquotedValue },
   // An env line (`NAME=value`, optionally after `export`) whose value is a letter run of 16 characters or more.
   // The uppercase name at the start of a line is what makes it env syntax; `const NAME=...` is code. The name must carry a
   // credential word (KEY, TOKEN, SECRET, PASS, PWD, CREDENTIAL): `NODE_ENV=productionenvironment` is configuration.
@@ -212,6 +261,7 @@ export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMark
     const subject = rule.subject === 'masked' ? masked : value;
     const pattern = rule.pattern.global ? rule.pattern : new RegExp(rule.pattern.source, `${rule.pattern.flags}g`);
     for (const match of subject.matchAll(pattern)) {
+      if (rule.accept && !rule.accept(match)) continue;
       record(rule.category, rule.reason, match.index, match[0].length);
     }
   };
