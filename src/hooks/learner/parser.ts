@@ -4,6 +4,7 @@
  * Parses YAML frontmatter from skill files.
  */
 
+import { createHash } from 'node:crypto';
 import type { SkillMetadata } from './types.js';
 import { escapeYamlSingleQuoted, splitFlowSequenceItems, stripLeadingUtf8Bom, unquoteYamlScalar } from '../../utils/frontmatter.js';
 
@@ -44,6 +45,10 @@ export function parseSkillFile(rawContent: string): SkillParseResult {
         .toLowerCase()
         .replace(/\s+/g, '-')
         .replace(/[^a-z0-9-]/g, '');
+      // A name without ASCII letters or digits (e.g. Korean) would derive '' and collide with other such skills.
+      if (!/[a-z0-9]/.test(metadata.id)) {
+        metadata.id = `skill-${createHash('sha256').update(metadata.name).digest('hex').slice(0, 12)}`;
+      }
     }
 
     // Default source to 'manual' if missing
@@ -183,7 +188,7 @@ export function parseArrayValue(
 
     for (let j = currentIndex + 1; j < lines.length; j++) {
       const nextLine = lines[j];
-      const arrayMatch = nextLine.match(/^\s+-\s*(.*)$/);
+      const arrayMatch = nextLine.match(/^\s*-\s*(.*)$/);
 
       if (arrayMatch) {
         const itemValue = parseStringValue(arrayMatch[1].trim());
@@ -206,20 +211,27 @@ export function parseArrayValue(
 }
 
 /**
+ * Single-quote a scalar on one line: a raw line break would end the frontmatter or start a new key.
+ */
+function singleQuotedLine(value: string): string {
+  return escapeYamlSingleQuoted(value.replace(/[\r\n]+/g, ' '));
+}
+
+/**
  * Generate YAML frontmatter for a skill.
  */
 export function generateSkillFrontmatter(metadata: SkillMetadata): string {
   const lines = [
     '---',
-    `id: '${escapeYamlSingleQuoted(metadata.id)}'`,
-    `name: '${escapeYamlSingleQuoted(metadata.name)}'`,
-    `description: '${escapeYamlSingleQuoted(metadata.description)}'`,
+    `id: '${singleQuotedLine(metadata.id)}'`,
+    `name: '${singleQuotedLine(metadata.name)}'`,
+    `description: '${singleQuotedLine(metadata.description)}'`,
     `source: ${metadata.source}`,
-    `createdAt: '${escapeYamlSingleQuoted(metadata.createdAt)}'`,
+    `createdAt: '${singleQuotedLine(metadata.createdAt)}'`,
   ];
 
   if (metadata.sessionId) {
-    lines.push(`sessionId: '${escapeYamlSingleQuoted(metadata.sessionId)}'`);
+    lines.push(`sessionId: '${singleQuotedLine(metadata.sessionId)}'`);
   }
 
   if (metadata.quality !== undefined) {
@@ -232,13 +244,13 @@ export function generateSkillFrontmatter(metadata: SkillMetadata): string {
 
   lines.push('triggers:');
   for (const trigger of metadata.triggers) {
-    lines.push(`  - '${escapeYamlSingleQuoted(trigger)}'`);
+    lines.push(`  - '${singleQuotedLine(trigger)}'`);
   }
 
   if (metadata.tags && metadata.tags.length > 0) {
     lines.push('tags:');
     for (const tag of metadata.tags) {
-      lines.push(`  - '${escapeYamlSingleQuoted(tag)}'`);
+      lines.push(`  - '${singleQuotedLine(tag)}'`);
     }
   }
 

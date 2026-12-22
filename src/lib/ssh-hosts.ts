@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -31,6 +31,7 @@ const ADDRESS_MESSAGE =
 const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
+const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
@@ -278,14 +279,29 @@ export function notifySshHostsChanged(): void {
   }
 }
 
-/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
-export function watchSshHostFiles(): void {
+/**
+ * Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process
+ * alive. Returns the function that stops watching.
+ */
+export function watchSshHostFiles(): () => void {
   const paths = [userSshHostsPath()];
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) paths.push(projectPath);
-  for (const path of paths) {
-    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
-    });
-  }
+  const watches = paths.map((path) => {
+    const listener = (curr: Stats, prev: Stats): void => {
+      if (
+        curr.mtimeMs !== prev.mtimeMs ||
+        curr.ctimeMs !== prev.ctimeMs ||
+        curr.ino !== prev.ino ||
+        curr.size !== prev.size
+      ) {
+        notifySshHostsChanged();
+      }
+    };
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, listener);
+    return { path, listener };
+  });
+  return () => {
+    for (const { path, listener } of watches) unwatchFile(path, listener);
+  };
 }
