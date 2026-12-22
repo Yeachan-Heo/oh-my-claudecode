@@ -1,6 +1,6 @@
 import { type SpawnSyncOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type Dirent, type FSWatcher, type Stats, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
+import { type Dirent, type FSWatcher, type Stats, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { tmuxSpawn } from '../../cli/tmux-utils.js';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
@@ -136,6 +136,8 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const skipDirectory = (rel: string, fresh: boolean): boolean => {
     if (IGNORED_DIRS.has(basename(rel))) return true;
     if (ignored.has(rel)) return true;
+    // A directory with a .git entry is a repository or a worktree of its own: git in the root does not see the files in it.
+    if (existsSync(join(root, rel, '.git'))) return true;
     // A directory made while the watch runs was not in the listing: git decides for it.
     return fresh && isGitIgnored(root, `${rel}/`);
   };
@@ -264,6 +266,8 @@ function processFile(context: FileContext, rel: string): void {
   if (rel.split(/[\\/]/).some((segment) => IGNORED_DIRS.has(segment))) return;
   if (isUnder(rel, context.omcRel)) return;
   const { root, statePath, delivered } = context;
+  // A file of a repository nested in this one is not this repository's: git here does not see its lines.
+  if (insideNestedRepository(root, rel)) return;
 
   const content = readWatchedFile(root, rel, context.rootReal);
   if (content === null) {
@@ -430,7 +434,18 @@ function uncommittedLines(root: string, rel: string): Set<number> | 'all' | null
   if (tracked.error || tracked.status === null) return null;
   if (tracked.status === 1) return 'all'; // confirmed not in the index: untracked
   if (tracked.status !== 0) return null;
-  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], {
+  const head = changedLines(root, rel, 'HEAD');
+  if (head === null || head === 'all' || !mergeInProgress(root)) return head;
+  // A merge that is not committed has brought lines into the file: they differ from HEAD but equal MERGE_HEAD, so they are committed.
+  const merge = changedLines(root, rel, 'MERGE_HEAD');
+  if (merge === null) return null;
+  if (merge === 'all') return head;
+  return new Set([...head].filter((line) => merge.has(line)));
+}
+
+/** The lines of rel that differ from ref in the working tree; `all` when ref has no commit yet; null when git fails. */
+function changedLines(root: string, rel: string, ref: string): Set<number> | 'all' | null {
+  const diff = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--unified=0', '--no-color', ref, '--', rel], {
     cwd: root,
     encoding: 'utf8',
     windowsHide: true,
@@ -440,7 +455,7 @@ function uncommittedLines(root: string, rel: string): Set<number> | 'all' | null
   if (diff.status !== 0) {
     // An unborn branch has no HEAD: the lines of a tracked file are still uncommitted. Any other failure is unknown.
     const head = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, stdio: 'ignore', windowsHide: true });
-    return !head.error && head.status === 1 ? 'all' : null;
+    return ref === 'HEAD' && !head.error && head.status === 1 ? 'all' : null;
   }
   const lines = new Set<number>();
   for (const match of String(diff.stdout).matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
@@ -449,6 +464,20 @@ function uncommittedLines(root: string, rel: string): Set<number> | 'all' | null
     for (let i = 0; i < count; i++) lines.add(start + i);
   }
   return lines;
+}
+
+/** True while a merge that is not committed is in progress (MERGE_HEAD exists). */
+function mergeInProgress(root: string): boolean {
+  return spawnSync('git', ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { cwd: root, stdio: 'ignore', windowsHide: true }).status === 0;
+}
+
+/** True when a directory between the root and rel holds a repository of its own (a .git entry). */
+function insideNestedRepository(root: string, rel: string): boolean {
+  const parts = rel.split(sep);
+  for (let depth = 1; depth < parts.length; depth++) {
+    if (existsSync(join(root, ...parts.slice(0, depth), '.git'))) return true;
+  }
+  return false;
 }
 
 /**

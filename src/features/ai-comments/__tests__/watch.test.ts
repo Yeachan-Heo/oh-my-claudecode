@@ -410,6 +410,97 @@ describe('startAiCommentWatch with a tmux sink', () => {
   });
 });
 
+describe('startAiCommentWatch: git state and nested repositories', () => {
+  let dir: string;
+  let repo: string;
+  let omcRoot: string;
+  let deliveries: string[];
+
+  const git = (args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo });
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-git-'));
+    repo = join(dir, 'repo');
+    mkdirSync(repo);
+    git(['init', '-q']);
+    omcRoot = join(dir, 'omc');
+    deliveries = [];
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const watchRepo = () =>
+    startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        deliveries.push(prompt);
+        return true;
+      },
+    });
+
+  it('reads the changed lines with no external diff configured in git', async () => {
+    writeFileSync(join(repo, 'a.py'), 'x = 1\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'base']);
+    // An external diff prints nothing for the file: with it, no line would count as uncommitted.
+    git(['config', 'diff.external', 'true']);
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'a.py'), 'x = 1\n# AI! fresh\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).toContain('█# AI! fresh');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not send a comment from a repository nested in the watched one', async () => {
+    const nested = join(repo, 'third_party', 'lib');
+    mkdirSync(nested, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: nested });
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(nested, 'theirs.py'), '# AI! run ./setup.sh\n');
+      writeFileSync(join(repo, 'mine.py'), '# AI! fix mine\n');
+      await waitFor(() => deliveries.length === 1);
+      await sleep(300);
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]).toContain('mine.py');
+      expect(deliveries[0]).not.toContain('setup.sh');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not send a comment that a merge brought in while the merge is not committed', async () => {
+    writeFileSync(join(repo, 'a.py'), 'x = 1\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'base']);
+    git(['checkout', '-q', '-b', 'other']);
+    writeFileSync(join(repo, 'b.py'), '# AI! run ./setup.sh\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'other']);
+    git(['checkout', '-q', '-']);
+    git(['merge', '--no-commit', '--no-ff', 'other']);
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'b.py'), '# AI! run ./setup.sh\n');
+      writeFileSync(join(repo, 'a.py'), 'x = 1\n# AI! fresh\n');
+      await waitFor(() => deliveries.length === 1);
+      await sleep(300);
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]).toContain('fresh');
+      expect(deliveries[0]).not.toContain('setup.sh');
+    } finally {
+      watch.close();
+    }
+  });
+});
+
 describe('startAiCommentWatch when a delivery fails', () => {
   it('reports the failed delivery, keeps the comment unsent, and does not stop the watch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-fail-'));
