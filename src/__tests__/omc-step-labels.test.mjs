@@ -64,16 +64,21 @@ afterEach(async () => {
 
 describe('stepBatchOf: the calls of the step before, with their results', () => {
   it('takes the last tool calls and the results that follow them, and nothing when no call came before', () => {
-    expect(stepBatchOf([first])).toEqual([]);
-    expect(stepBatchOf([first, ...BATCH3, ...BATCH2])).toEqual([
+    expect(stepBatchOf([first], [-1])).toEqual([]);
+    expect(stepBatchOf([first, ...BATCH3, ...BATCH2], [-1, 0, -1, 1, -1])).toEqual([
       { tool: 'Bash', fields: 'command: git status', result: 'nothing to commit' },
       { tool: 'Read', fields: 'file_path: README.md', result: '# Readme' },
     ]);
   });
 
+  it('takes every call of one response whose rows are split by results', () => {
+    const split = [first, toolStep(call('d1', 'Bash', { command: 'ls' })), toolResults(result('d1', 'a.txt')), toolStep(call('d2', 'Read', { file_path: 'a.txt' })), toolResults(result('d2', 'text'))];
+    expect(stepBatchOf(split, [-1, 0, -1, 0, -1]).map((c) => c.tool)).toEqual(['Bash', 'Read']);
+  });
+
   it('cuts every input field and the start of every result to 300 characters, on one line', () => {
     const long = 'x'.repeat(1000);
-    const [use] = stepBatchOf([toolStep(call('c', 'Bash', { command: long })), toolResults(result('c', `first\n${'y'.repeat(1000)}`))]);
+    const [use] = stepBatchOf([toolStep(call('c', 'Bash', { command: long })), toolResults(result('c', `first\n${'y'.repeat(1000)}`))], [0, -1]);
     expect(use.fields).toBe(`command: ${'x'.repeat(300)}`);
     expect(use.result).toBe(`first ${'y'.repeat(300 - 6)}`);
   });
@@ -92,7 +97,7 @@ describe('stepLabelOf: the answer kept as a label', () => {
 
 describe('stepLabelPrompt', () => {
   it('asks for one line of at most 40 characters and lists one line per call', () => {
-    const prompt = stepLabelPrompt(stepBatchOf([first, ...BATCH3]));
+    const prompt = stepLabelPrompt(stepBatchOf([first, ...BATCH3], [-1, 0, -1]));
     expect(prompt).toMatch(new RegExp(`at most ${STEP_LABEL_MAX_CHARS} characters`));
     expect(prompt.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(3);
   });

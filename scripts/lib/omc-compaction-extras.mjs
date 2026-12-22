@@ -67,16 +67,21 @@ export const STEP_LABEL_ROW_PREFIX = 'omc-step-';
 const fieldOf = (value) => [...String(value ?? '').replace(/\s+/g, ' ').trim()].slice(0, STEP_LABEL_FIELD_CHARS).join('');
 
 /**
- * The calls of the step before, last in the transcript: the last assistant row with tool calls, and the results that follow it. Each call is
+ * The calls of the step before, last in the transcript: the rows of the last response with tool calls (groupOf: the group of each row, as groupsOf in the hooks module gives it), and their results. Each call is
  * its name, its input fields and the start of its result, each cut to STEP_LABEL_FIELD_CHARS. Empty when no call came before.
  */
-export function stepBatchOf(messages) {
+export function stepBatchOf(messages, groupOf) {
   let last = -1;
   for (let i = messages.length - 1; i >= 0 && last < 0; i--) if (messages[i].role === 'assistant' && (messages[i].toolUses || []).length) last = i;
   if (last < 0) return [];
+  // Every row of the last response (its group) contributes its calls, in transcript order; results between its rows count too.
+  const uses = [];
   const results = new Map();
-  for (let i = last + 1; i < messages.length && messages[i].role !== 'assistant'; i++) for (const r of messages[i].toolResults || []) results.set(r.tool_use_id, r);
-  return messages[last].toolUses.map((u) => {
+  messages.forEach((m, i) => {
+    if (m.role === 'assistant' && groupOf[i] === groupOf[last]) uses.push(...(m.toolUses || []));
+    if (m.role !== 'assistant') for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
+  });
+  return uses.map((u) => {
     const input = u.input && typeof u.input === 'object' ? u.input : {};
     const fields = Object.entries(input).map(([key, value]) => `${key}: ${fieldOf(typeof value === 'string' ? value : JSON.stringify(value))}`).join('; ');
     return { tool: String(u.tool ?? ''), fields, result: fieldOf(results.get(u.tool_use_id)?.text) };
@@ -174,4 +179,9 @@ const safeNamePart = (value) => String(value ?? '').replace(/[^A-Za-z0-9_-]/g, '
 /** The file of the original of a request's tool result, under the compression directory: the session, then the tool use id; characters outside A-Za-z0-9_- are replaced. */
 export function requestCompressFile(sessionId, toolUseId) {
   return `${safeNamePart(sessionId)}/${safeNamePart(toolUseId)}.txt`;
+}
+
+/** The tools whose results the request path cuts: Bash, and the names of OMC_COMPRESS_TOOLS (a comma list), the set PostToolUse cuts too. */
+export function requestCompressToolsOf(raw) {
+  return new Set(['Bash', ...String(raw ?? '').split(',').map((name) => name.trim()).filter(Boolean)]);
 }

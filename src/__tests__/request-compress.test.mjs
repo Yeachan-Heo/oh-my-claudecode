@@ -36,6 +36,20 @@ async function request(handlers, fake, messages, { origin = ENGINE, body = undef
 }
 
 describe('request compression', () => {
+  it('cuts only the tools PostToolUse cuts: an Agent result and an MCP result the list does not name are sent as they were', async () => {
+    const fake = fakeDollar({ env: ON });
+    const agent = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Agent'), toolResult('t1', LOG)]);
+    const mcp = await request(hooksWith(), fake, [TASK, toolUse('t2', 'mcp__x__y'), toolResult('t2', LOG)]);
+    expect(JSON.parse(agent.sent.init.body).messages[2].content[0].content).toBe(LOG);
+    expect(JSON.parse(mcp.sent.init.body).messages[2].content[0].content).toBe(LOG);
+  });
+
+  it('cuts an MCP result that OMC_COMPRESS_TOOLS names', async () => {
+    const fake = fakeDollar({ env: { ...ON, OMC_COMPRESS_TOOLS: 'mcp__x__y' } });
+    const { sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'mcp__x__y'), toolResult('t1', LOG)]);
+    expect(JSON.parse(sent.init.body).messages[2].content[0].content).toContain('[omc-compressed: ');
+  });
+
   it('replaces a cut tool result in the body, stores its original and names the file in the marker', async () => {
     const fake = fakeDollar({ env: ON });
     const { sent, answer } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);

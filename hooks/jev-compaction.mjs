@@ -289,10 +289,10 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, requestCompressToolsOf, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
-import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
+import { compressedMarker, cutToolOutput, inCutBounds } from '../scripts/lib/tool-output-cut.mjs';
 import { compressJson, parseJsonDocument } from '../scripts/lib/tool-output-compress-json.mjs';
 
 const POINT = 'compaction';
@@ -923,7 +923,7 @@ function freshState() {
     // The labels of the tool steps (OMC_STEP_LABELS): the requests running, the time of the last one, the labels asked for, and the text of each row.
     stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
     // The keep-warm of the prompt cache (cacheWarm): the usage of the last request of the main loop, and the pause in progress ({ count, turnEnd, timer }).
-    lastMainUsage: undefined, warm: undefined,
+    lastMainUsage: undefined, warm: undefined, cacheWarmNoUsageLogged: false,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -959,6 +959,7 @@ export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
     OMC_JEV_SESSION_STRICT: await $.env.get('OMC_JEV_SESSION_STRICT'),
+    OMC_COMPRESS_TOOLS: await $.env.get('OMC_COMPRESS_TOOLS'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
@@ -1125,6 +1126,8 @@ export async function readConfig($) {
     // OMC_REQUEST_COMPRESS=1 (off otherwise, and off while the point is off or OMC_HEADROOM=1, which compresses the requests itself): the tool results of the engine's requests are cut (requestCompress), the originals go to compressDir.
     requestCompress: mode !== 'off' && Boolean(homeForState) && ['1'].includes(String(env.OMC_REQUEST_COMPRESS ?? '').trim()) && String(env.OMC_HEADROOM ?? '').trim() !== '1',
     compressDir: homeForState ? `${slash(homeForState)}/.omc/state/compress` : undefined,
+    // The tools whose results the request path cuts: the same set as PostToolUse (Bash, and the names of OMC_COMPRESS_TOOLS).
+    compressTools: requestCompressToolsOf(env.OMC_COMPRESS_TOOLS),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4647,7 +4650,10 @@ async function stepLabelStart($) {
     const now = Date.now();
     if (session.stepLabelRuns.size >= STEP_LABEL_MAX_WAITING || now - session.stepLabelAt < STEP_LABEL_MIN_GAP_MS || session.stepLabelCount >= STEP_LABEL_MAX_PER_SESSION) return;
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages()), HOST_MS);
-    const batch = 'value' in read ? stepBatchOf(read.value) : [];
+    // The rows of one response (one row per block, results between them) share a group (groupsOf); the API form joins them when the host gives it.
+    let apiRead;
+    try { apiRead = 'value' in read ? await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS) : undefined; } catch { apiRead = undefined; }
+    const batch = 'value' in read ? stepBatchOf(read.value, groupsOf(read.value, apiFormOf(apiRead?.value))) : [];
     if (!batch.length) return;
     session.stepLabelAt = now;
     const seq = ++session.stepLabelCount;
@@ -9204,7 +9210,15 @@ function stopCacheWarm() {
 
 function armCacheWarm($, cfg) {
   stopCacheWarm();
-  if (!cfg.cacheWarm || !cacheWriteFiveMinutes(session.lastMainUsage)) return;
+  if (!cfg.cacheWarm) return;
+  // Without the five-minute split in usage the clock stays off, and one record says so; the shape of the host's usage is not guessed.
+  if (session.lastMainUsage?.cache_creation?.ephemeral_5m_input_tokens === undefined && !session.cacheWarmNoUsageLogged) {
+    session.cacheWarmNoUsageLogged = true;
+    void (async () => {
+      try { await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'cache_warm', session_id: null, agent_id: null, result: 'no_usage', detail: 'usage.cache_creation.ephemeral_5m_input_tokens is missing: keep-warm stays off' }); } catch { /* advisory */ }
+    })();
+  }
+  if (!cacheWriteFiveMinutes(session.lastMainUsage)) return;
   const warm = { count: 0, turnEnd: Date.now(), timer: undefined };
   session.warm = warm;
   warm.timer = $.clock.every(cacheWarmIntervalMs(cfg.cacheWarmTtl), () => { void cacheWarmAsk($, cfg, warm); });
@@ -9438,6 +9452,8 @@ async function requestReplacement($, cfg, sessionId, result) {
 
 // The text that replaces one tool result: its cut with the marker, or null when it is not cut or its original cannot be stored.
 async function compressRequestResult($, cfg, sessionId, result) {
+  // The tool and the size are checked before the secrets are masked: a result the cut does not take is never masked (masking a long run is quadratic).
+  if (!cfg.compressTools.has(result.name) || !inCutBounds(result.text)) return null;
   const masked = maskSecrets(result.text);
   const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
   let stored = false;

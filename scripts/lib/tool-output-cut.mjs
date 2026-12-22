@@ -56,6 +56,12 @@ export function isCompressedOutput(text) {
   return text.includes(MARKER_PREFIX);
 }
 
+/** Whether a text is in the size range the cut takes (4 KiB to 2 MiB in UTF-8). The caller checks it before it masks the text. */
+export function inCutBounds(text) {
+  const bytes = utf8Bytes(text);
+  return bytes >= COMPRESS_MIN_INPUT_BYTES && bytes <= COMPRESS_MAX_INPUT_BYTES;
+}
+
 /**
  * Cuts one tool result. Returns `{ text, savedBytes, kind }`, or null when the result is not cut: a Read, Edit, Write or
  * NotebookEdit result, a text shorter than 4 KiB or longer than 2 MiB, a text that already carries the marker, a text that
