@@ -156,6 +156,10 @@ function startProcessResume(profile) {
   }
   if (foreignBaseUrlIn(userSettings)) fail(2, 'the user settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
   if (foreignBaseUrlIn(settings)) fail(2, 'the --settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
+  // The project settings of the working directory apply their env block to the child too: it starts there and Claude Code reads them.
+  for (const name of ['settings.json', 'settings.local.json']) {
+    if (foreignBaseUrlIn(readSettingsObject(join(process.cwd(), '.claude', name), `the project ${name} file`))) fail(2, `the project .claude/${name} file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted`);
+  }
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));
