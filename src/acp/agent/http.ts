@@ -94,6 +94,8 @@ interface Chain {
   /** The named session the conversation runs in, if the request named one. */
   name: string | undefined;
   latest: string;
+  /** True while a response that continues this chain is running. */
+  busy: boolean;
 }
 
 interface Run {
@@ -427,28 +429,34 @@ class ServeApp {
       const chain = previous === undefined ? undefined : this.continuable(previous);
       const name = chain !== undefined ? chain.name : conversation;
       const continuing = chain !== undefined || (conversation !== undefined && this.isLive(conversation));
+      const target: Chain = chain ?? (name !== undefined ? this.conversationChain(name) : { sessionId: undefined, name: undefined, latest: '', busy: false });
+      // One turn at a time per chain: a second response on the same previous_response_id would fork the conversation.
+      if (target.busy) throw new HttpError(409, 'session_busy', 'the conversation is already running a response');
       const session = name !== undefined ? this.namedSession(name) : this.open(chain?.sessionId);
       if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
+      const prompt = responsesPrompt(body.input, continuing);
+      target.busy = true;
       this.cancelOnDisconnect(res, session, keyed);
-      const target: Chain = chain ?? (name !== undefined ? this.conversationChain(name) : { sessionId: undefined, name: undefined, latest: '' });
       let text = '';
-      try {
-        await this.runPrompt(session, responsesPrompt(body.input, continuing), (event) => {
-          if (event.type === 'text') text += event.text;
-        });
-      } finally {
+      const stop = await this.runPrompt(session, prompt, (event) => {
+        if (event.type === 'text') text += event.text;
+      }).finally(() => {
+        target.busy = false;
         // A session named by the request stays open for its conversation; an unnamed one lives for this turn.
         if (name === undefined) session.close();
-      }
+      });
       const id = `resp_${randomUUID()}`;
-      target.sessionId = session.sessionId ?? target.sessionId;
-      target.latest = id;
-      if (target.name !== undefined || target.sessionId !== undefined) this.responses.set(id, target);
+      // A turn the client cut short is not registered: the client never saw its id, so the chain stays where it was.
+      if (stop !== 'cancelled') {
+        target.sessionId = session.sessionId ?? target.sessionId;
+        target.latest = id;
+        if (target.name !== undefined || target.sessionId !== undefined) this.responses.set(id, target);
+      }
       return {
         id,
         object: 'response',
         created_at: created,
-        status: 'completed',
+        status: stop === 'cancelled' ? 'cancelled' : 'completed',
         model,
         output: [
           { id: `msg_${randomUUID()}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] },
@@ -472,7 +480,7 @@ class ServeApp {
   private conversationChain(name: string): Chain {
     let chain = this.conversations.get(name);
     if (chain === undefined) {
-      chain = { sessionId: undefined, name, latest: '' };
+      chain = { sessionId: undefined, name, latest: '', busy: false };
       this.conversations.set(name, chain);
     }
     return chain;
@@ -572,9 +580,9 @@ class ServeApp {
     res.end();
   }
 
-  /** A chat or responses turn. The session allows only READ_ONLY_TOOLS; a tool that needs a decision is denied. */
-  private async runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<void> {
-    await session.prompt(prompt, {
+  /** A chat, responses or streamed turn. A tool that needs a decision is denied. Resolves with why the turn stopped. */
+  private runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<StopReason> {
+    return session.prompt(prompt, {
       onEvent,
       onPermission: () => Promise.resolve(false),
     });

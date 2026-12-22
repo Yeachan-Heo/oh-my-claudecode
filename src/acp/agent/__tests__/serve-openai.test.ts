@@ -405,6 +405,36 @@ describe('omc serve: responses', () => {
     await waitFor(() => (queryControls[0].interruptCalls > 0 ? true : undefined), 'the interrupt');
   });
 
+  it('a turn the client abandons does not move the chain: the last answer it saw still continues', async () => {
+    const first = await postJson('/v1/responses', { input: 'hi' });
+    const controller = new AbortController();
+    const request = fetch(`${base}/v1/responses`, {
+      method: 'POST',
+      headers: AUTH,
+      body: JSON.stringify({ input: 'slow', previous_response_id: first.id }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await waitFor(() => (prompts.includes('slow') ? true : undefined), 'the slow prompt');
+    controller.abort();
+    await request;
+    await waitFor(() => (queryControls[1].interruptCalls > 0 ? true : undefined), 'the interrupt');
+
+    const retry = await post('/v1/responses', { input: 'again', previous_response_id: first.id });
+    expect(retry.status).toBe(200);
+  });
+
+  it('a second response on a chain that is still running answers 409', async () => {
+    const first = await postJson('/v1/responses', { input: 'hi' });
+    const running = post('/v1/responses', { input: 'hold', previous_response_id: first.id });
+    await waitFor(() => (prompts.includes('hold') ? true : undefined), 'the hold prompt');
+
+    const parallel = await post('/v1/responses', { input: 'again', previous_response_id: first.id });
+    expect(parallel.status).toBe(409);
+    expect(queryControls).toHaveLength(2);
+    release();
+    expect((await running).status).toBe(200);
+  });
+
   it('an unknown previous_response_id answers 404', async () => {
     const response = await post('/v1/responses', { input: 'hi', previous_response_id: 'resp_missing' });
     expect(response.status).toBe(404);
