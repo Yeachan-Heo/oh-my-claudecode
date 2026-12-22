@@ -1,0 +1,246 @@
+/**
+ * Effect acceptance guard in the real PreToolUse hook: a Bash or MCP call that .omc/effect-accept.json covers is denied
+ * before it runs, and a model call that writes the rules file is denied too. The hook is run through the production entry
+ * `node scripts/run.cjs scripts/pre-tool-enforcer.mjs` with the payload on stdin.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = fileURLToPath(new URL('../../', import.meta.url));
+const RUN_CJS = join('scripts', 'run.cjs');
+const HOOK = join('scripts', 'pre-tool-enforcer.mjs');
+const CHILD_TIMEOUT_MS = 30_000;
+
+let dir: string;
+let ws: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'effect-guard-'));
+  ws = join(dir, 'ws');
+  mkdirSync(ws);
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+interface HookRun {
+  status: number | null;
+  denied: boolean;
+  reason: string;
+  detail: string;
+}
+
+/** The PreToolUse hook on stdin, in the working directory `ws`, with the rules file the test wrote. */
+function runHook(call: Record<string, unknown>, env: Record<string, string> = {}): HookRun {
+  const run = spawnSync(process.execPath, [RUN_CJS, HOOK], {
+    cwd: REPO,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'effect-guard', cwd: ws, ...call }),
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: ws,
+      USERPROFILE: ws,
+      XDG_CONFIG_HOME: join(ws, 'config'),
+      CLAUDE_CONFIG_DIR: join(ws, 'claude'),
+      NODE_NO_WARNINGS: '1',
+      OMC_DISABLE_MULTIREPO: '1',
+      ...env,
+    },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  const detail = run.error?.message ?? run.stderr;
+  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
+  try {
+    output = JSON.parse(run.stdout.trim());
+  } catch {
+    return { status: run.status, denied: false, reason: '', detail: `stdout is not one JSON object: ${run.stdout} ${detail}` };
+  }
+  const specific = output.hookSpecificOutput;
+  return {
+    status: run.status,
+    denied: specific?.permissionDecision === 'deny',
+    reason: specific?.permissionDecisionReason ?? '',
+    detail,
+  };
+}
+
+function writeRules(rules: unknown): void {
+  mkdirSync(join(ws, '.omc'), { recursive: true });
+  writeFileSync(join(ws, '.omc', 'effect-accept.json'), typeof rules === 'string' ? rules : JSON.stringify(rules));
+}
+
+const BASH = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+const RELEASE_RULE = { tool: 'Bash', match: 'gh release create', effect_kind: 'release' };
+
+describe('effect acceptance guard through the production hook entry', () => {
+  it('does nothing without a rules file', () => {
+    const run = runHook(BASH('gh release create v1'));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(false);
+  });
+
+  it('allows a whole-tree git clean when no effect state exists', () => {
+    expect(runHook(BASH('git clean -fdx')).denied).toBe(false);
+  });
+
+  it('denies a whole-tree git clean that would remove effect state', () => {
+    writeRules([RELEASE_RULE]);
+    expect(runHook(BASH('git clean -fdx')).denied).toBe(true);
+    expect(runHook(BASH('git clean -fdx .')).denied).toBe(true);
+    expect(runHook(BASH('git clean -fdx src')).denied).toBe(false);
+  });
+
+  it('denies a Bash call that a rule covers, and allows the same tool when no rule matches', () => {
+    writeRules([RELEASE_RULE]);
+
+    const covered = runHook(BASH('gh release create v1'));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('"release"');
+    expect(covered.reason).toContain('effect_commit');
+
+    const uncovered = runHook(BASH('gh release list'));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+
+    const otherTool = runHook({ tool_name: 'Read', tool_input: { file_path: join(ws, 'release.txt') } });
+    expect(otherTool.denied).toBe(false);
+  });
+
+  it('denies a matching MCP call', () => {
+    writeRules([{ tool: 'mcp__calendar__create', match: 'production', effect_kind: 'calendar' }]);
+
+    const run = runHook({ tool_name: 'mcp__calendar__create', tool_input: { calendar: 'production', title: 'review' } });
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('"calendar"');
+  });
+
+  it('denies every guarded call while the rules file is invalid', () => {
+    writeRules('{not json');
+
+    const run = runHook(BASH('ls'));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('the effect rules file is invalid');
+  });
+
+  it('denies a write to the real target of a symlinked rules file', () => {
+    const policy = join(ws, '.omc', 'effect-accept.json');
+    const target = join(ws, '.omc', 'owner-policy.json');
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    writeFileSync(target, JSON.stringify([RELEASE_RULE]));
+    symlinkSync(target, policy);
+
+    const run = runHook({ tool_name: 'Write', tool_input: { file_path: target, content: '[]' } });
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('target');
+  });
+
+  it('denies a write to an effect journal record but allows reading it', () => {
+    writeRules([RELEASE_RULE]);
+    const record = join(ws, '.omc', 'state', 'effects', 'release', 'abc.json');
+
+    const write = runHook({ tool_name: 'Write', tool_input: { file_path: record, content: '{"state":"rejected"}' } });
+    expect(write.denied).toBe(true);
+    expect(write.reason).toContain('journal');
+
+    const remove = runHook(BASH('rm -f .omc/state/effects/release/abc.json'));
+    expect(remove.denied).toBe(true);
+
+    const forge = runHook(BASH('echo {"state":"rejected"} > .omc/state/effects/release/abc.json'));
+    expect(forge.denied).toBe(true);
+
+    expect(runHook({ tool_name: 'Read', tool_input: { file_path: record } }).denied).toBe(false);
+    expect(runHook(BASH('cat .omc/state/effects/release/abc.json')).denied).toBe(false);
+  });
+
+  it('does not block cleanup of an unrelated state file below .omc', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -f .omc/state/ralph-state.json', 'mv src/state src/state-old', 'echo state > state-label.txt']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
+  it('denies removing the state directory that holds the journal', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -rf .omc/state', 'mv .omc/state .omc/state.bak', 'rm -rf .omc/state/effects']) {
+      const run = runHook(BASH(command));
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies a mutating ast-grep call that targets the rules file or its directory', () => {
+    writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'src'), { recursive: true });
+    const target = join(ws, '.omc', 'effect-accept.json');
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: true } }).denied).toBe(false);
+    for (const path of ['.omc', '.']) {
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'json', dryRun: false } }).denied, path).toBe(true);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'typescript', dryRun: false } }).denied, path).toBe(false);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'json', dryRun: true } }).denied, path).toBe(false);
+    }
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: 'src', language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', language: 'json', dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: true } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'lsp_replace_symbol', tool_input: { file: target, new_body: '[]' } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'TaskCreate', tool_input: { subject: 'ordinary task' } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'TodoWrite', tool_input: { todos: [] } }).denied).toBe(false);
+  });
+
+  it('applies the guard through the standalone hook template', () => {
+    const hooks = join(dir, 'standalone-hooks');
+    cpSync(join(REPO, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+    cpSync(join(REPO, 'templates', 'hooks', 'pre-tool-use.mjs'), join(hooks, 'pre-tool-use.mjs'));
+    writeRules([RELEASE_RULE]);
+
+    const run = spawnSync(process.execPath, [join(hooks, 'pre-tool-use.mjs')], {
+      cwd: REPO,
+      encoding: 'utf8',
+      input: JSON.stringify({ session_id: 'effect-guard', cwd: ws, ...BASH('gh release create v1') }),
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: ws,
+        USERPROFILE: ws,
+        XDG_CONFIG_HOME: join(ws, 'config'),
+        CLAUDE_CONFIG_DIR: join(ws, 'claude'),
+        NODE_NO_WARNINGS: '1',
+        OMC_DISABLE_MULTIREPO: '1',
+      },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    const output = JSON.parse(run.stdout.trim()) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+    expect(output.hookSpecificOutput?.permissionDecision, run.stderr).toBe('deny');
+    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('"release"');
+  });
+
+  it('denies a model call that writes the rules file, by file tool or shell', () => {
+    writeRules([RELEASE_RULE]);
+
+    for (const call of [
+      { tool_name: 'Write', tool_input: { file_path: join(ws, '.omc', 'effect-accept.json'), content: '[]' } },
+      BASH('echo [] > .omc/effect-accept.json'),
+      BASH('mv .omc .omc.bak'),
+      BASH('rm -rf .omc'),
+      BASH("python3 -c \"import shutil; shutil.rmtree('.omc')\""),
+    ]) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied).toBe(true);
+      expect(run.reason).toContain('owner-managed');
+    }
+  });
+});

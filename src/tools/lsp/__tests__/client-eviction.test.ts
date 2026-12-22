@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 vi.mock('../servers.js', () => ({
   getServerForFile: vi.fn(),
   commandExists: vi.fn(() => true),
+  commandExistsAsync: vi.fn(async () => true),
 }));
 
 // We need to mock LspClient.connect and LspClient.disconnect
@@ -111,6 +112,7 @@ describe('LspClientManager eviction and disconnectAll', () => {
     vi.doMock('../servers.js', () => ({
       getServerForFile: mockGetServerForFile,
       commandExists: vi.fn(() => true),
+      commandExistsAsync: vi.fn(async () => true),
     }));
 
     vi.doMock('child_process', () => ({
