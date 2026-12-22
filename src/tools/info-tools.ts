@@ -101,7 +101,7 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
         if (SECRET_NAME.test(name)) return `${name}=<set>`;
         // The password of a URL (scheme://user:password@host) and its query string (often a key) are masked; the rest is shown.
         const safe = value
-          .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, '$1<masked>@')
+          .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\s]+@/i, '$1<masked>@')
           .replace(/^([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)\?[^\s#]*/i, '$1?<masked>');
         const shown = safe.length > MAX_VALUE_CHARS ? `${safe.slice(0, MAX_VALUE_CHARS)}...` : safe;
         return `${name}=${shown}`;

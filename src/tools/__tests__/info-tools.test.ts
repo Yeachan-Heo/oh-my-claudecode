@@ -165,6 +165,14 @@ describe('omc_info report', () => {
     expect(text).not.toContain('pw987');
   });
 
+  it('masks a URL password that contains @, up to the last @ of the host', async () => {
+    process.env.ANTHROPIC_BASE_URL = 'https://user:p@ss@gateway.example';
+    const text = await report({ section: 'env' });
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(text).not.toContain('p@ss');
+    expect(text).not.toContain('ss@');
+  });
+
   it('reads the permission mode of the session named by CLAUDE_CODE_SESSION_ID, not OMC_SESSION_ID', async () => {
     recordMode('info-sid-server', 'plan');
     recordMode('info-sid-cli', 'default');
