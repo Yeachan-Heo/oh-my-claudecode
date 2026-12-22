@@ -116,6 +116,27 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
   });
 
+  it('(U2) process transport with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory, so its hooks resolve it under the scrub', () => {
+    const f = fixture({ transport: 'process' });
+    const dir = join(f.dir, 'cfg');
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: dir });
+    expect(r.status).toBe(0);
+    expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(dir);
+  });
+
+  it('(U2b) gateway start with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const dir = join(f.dir, 'cfg');
+      const r = f.run(['--bg', '--settings', f.original, 'prompt'], { CLAUDE_CONFIG_DIR: dir });
+      expect(r.status).toBe(0);
+      expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(dir);
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
+  });
+
   it('(1) a profile with the pool switched off: exit 2, claude not called, no settings copy', () => {
     const f = fixture({ pool: false });
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
