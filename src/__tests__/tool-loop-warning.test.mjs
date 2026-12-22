@@ -327,13 +327,41 @@ describe('tool-loop warning hook', () => {
     utimesSync(own, now - 5, now - 5);
     const foreign = join(state, 'stale-inactive.json');
     writeFileSync(foreign, JSON.stringify({}));
-    utimesSync(foreign, now - 5, now - 5);
-    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state, { OMC_JEV_LOOP_WARNING_STATE_DAYS: '0' });
+    utimesSync(foreign, now - 3 * 86_400, now - 3 * 86_400);
+    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state);
     expect(r.status).toBe(0);
     expect(r.stdout.trim()).toBe('');
     expect(existsSync(foreign)).toBe(false);
     expect(existsSync(own)).toBe(true);
     expect(JSON.parse(readFileSync(own, 'utf8')).calls).toBe(100);
+  });
+
+  it.each(['0', '-1'])('a non-positive state days (%s) turns the sweep off: a live sibling state file stays at the 100th call', (days) => {
+    const laneDir = laneOf(`sweep-off-${days}`);
+    const state = join(laneDir, 'state');
+    mkdirSync(state, { recursive: true });
+    const own = stateFileOf(laneDir, 's-cleanup', '');
+    writeFileSync(own, JSON.stringify({ calls: 99 }));
+    const sibling = join(state, 'live-sibling.json');
+    writeFileSync(sibling, JSON.stringify({}));
+    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state, { OMC_JEV_LOOP_WARNING_STATE_DAYS: days });
+    expect(r.status).toBe(0);
+    expect(existsSync(sibling)).toBe(true);
+    expect(JSON.parse(readFileSync(own, 'utf8')).calls).toBe(100);
+  });
+
+  it.each(['0', '-5'])('a non-positive window (%s) turns cycle detection off and keeps no sequence', (window) => {
+    const laneDir = laneOf(`window-off-${window}`);
+    const state = join(laneDir, 'state');
+    const A = { tool_name: 'Read', tool_input: { file_path: '/tmp/w.md' }, tool_response: 'window-a' };
+    const B = { tool_name: 'Grep', tool_input: { pattern: 'window-p', path: '/tmp/w' }, tool_response: 'window-b' };
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      const r = run({ session_id: 's-window', tool_use_id: `w${n}`, ...(n % 2 === 1 ? A : B) }, state, { OMC_JEV_LOOP_WARNING_WINDOW: window });
+      expect(r.status).toBe(0);
+      expect(r.stdout.trim()).toBe('');
+    }
+    expect(journal(laneDir)).toHaveLength(0);
+    expect(JSON.parse(readFileSync(stateFileOf(laneDir, 's-window', ''), 'utf8')).sequence).toEqual([]);
   });
 
   it('with the switch off the behavior is unchanged: no output, no state, no journal', () => {

@@ -15,7 +15,8 @@
 // split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
 // (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists), null_projection
 // (accept and query answer a receipt with nested null projection values), weak_only (describe advertises only the
-// explicit_no_blind_retry guarantee), gated_unqualified (describe answers no guarantees once the describe-gate exists).
+// explicit_no_blind_retry guarantee), gated_unqualified (describe answers no guarantees once the describe-gate exists),
+// slow_accept (accept stores and answers accepted after 400 ms).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -150,6 +151,16 @@ if (request.op === 'describe') {
     process.stdout.write('not json\n');
   } else if (mode === 'bad_shape') {
     respond({ decision: 'accepted', projection: {} });
+  } else if (mode === 'slow_accept') {
+    const decision = {
+      decision: decisionFor(mode),
+      receipt_id: `r-${request.effect_id}`,
+      projection: { tag: request.binding.args.tag },
+    };
+    setTimeout(() => {
+      writeFileSync(storedPath, JSON.stringify(decision));
+      respond(decision);
+    }, 400);
   } else {
     const decision = {
       decision: decisionFor(mode),
