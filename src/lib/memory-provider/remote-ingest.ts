@@ -37,10 +37,11 @@ const LOCK_STALE_MS = 5000;
 /** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
 const MAX_SPOOL_ENVELOPES = 500;
 /**
- * dropped.jsonl keeps this many rows. When it is full, the rows without a body (pauses, the cap of the spool) go first, so a
- * refused envelope with its body stays until no row without one is left.
+ * dropped.jsonl keeps this many rows with a body (a refused envelope) and this many rows without one (pauses, the cap of the
+ * spool). Each group keeps its newest rows, so neither kind pushes out the other.
  */
-const DROPPED_ROWS = 500;
+const DROPPED_ROWS_WITH_BODY = 500;
+const DROPPED_ROWS_WITHOUT_BODY = 100;
 /** Refusals in a row with no envelope accepted between them stop the send. The refusals then stay in the spool. */
 const REFUSALS_BEFORE_PAUSE = 3;
 /** The pause after such a stop: 60 s, doubled at each further stop with no envelope accepted in between, at most 15 min. */
@@ -163,18 +164,24 @@ function hasBody(line: string): boolean {
 }
 
 /**
- * Keeps DROPPED_ROWS lines. Over the cap, the rows without a body go first, oldest first (the new ones among them); only when
- * none is left, the oldest rows with a body go. So a row without a body never pushes out a refused envelope.
+ * Keeps the newest DROPPED_ROWS_WITH_BODY rows with a body and the newest DROPPED_ROWS_WITHOUT_BODY rows without one, in the
+ * order of the file. The two groups are capped apart, so a trimmed spool never removes a refused envelope, and a refused
+ * envelope never removes the row of a trim.
  */
 function capRows(lines: string[]): string[] {
-  const excess = lines.length - DROPPED_ROWS;
-  if (excess <= 0) return lines;
-  const removed = new Set<number>();
-  lines.forEach((line, i) => {
-    if (removed.size < excess && !hasBody(line)) removed.add(i);
+  const withBody = lines.filter(hasBody).length;
+  let dropWithBody = Math.max(0, withBody - DROPPED_ROWS_WITH_BODY);
+  let dropWithoutBody = Math.max(0, lines.length - withBody - DROPPED_ROWS_WITHOUT_BODY);
+  return lines.filter((line) => {
+    if (hasBody(line)) {
+      if (dropWithBody === 0) return true;
+      dropWithBody -= 1;
+      return false;
+    }
+    if (dropWithoutBody === 0) return true;
+    dropWithoutBody -= 1;
+    return false;
   });
-  for (let i = 0; removed.size < excess; i++) removed.add(i);
-  return lines.filter((_, i) => !removed.has(i));
 }
 
 /**

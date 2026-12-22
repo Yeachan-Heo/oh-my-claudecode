@@ -560,7 +560,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const held = [0, 1, 2].map(i => preEnvelope(cwd, `trim-${i}`));
     // The state still names trim-0, which the cap removed from the head of the spool before the state was written.
     writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: held.map(line => ({ sha: lineSha(line), status: 400 })) }));
-    writeFileSync(spool, `${[...held.slice(1), ...Array.from({ length: 497 }, (_, i) => preEnvelope(cwd, `ok-${i}`))].join('\n')}\n`);
+    writeFileSync(spool, `${[...held.slice(1), ...Array.from({ length: 3 }, (_, i) => preEnvelope(cwd, `ok-${i}`))].join('\n')}\n`);
     const sent = [];
     await bridge.captureRemoteEvent({
       payload: bashPayload(cwd, 'ingest-trimmed', 'ok-new', 'echo new'),
@@ -571,12 +571,35 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
         return new Response('{"accepted":1}', { status: 202 });
       },
     });
-    expect(sent).toEqual([...Array.from({ length: 497 }, (_, i) => `ok-${i}`), 'ok-new']);
+    expect(sent).toEqual(['ok-0', 'ok-1', 'ok-2', 'ok-new']);
     // The two lines still held are settled by the first 202, with their body and reason; trim-0 has no row.
     const rows = readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8').trim().split('\n').map(line => JSON.parse(line));
     expect(rows.map(row => row.envelope.payload.tool_use_id)).toEqual(['trim-1', 'trim-2']);
     expect(rows.every(row => row.reason === 'rejected' && row.http_status === 400)).toBe(true);
     expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('holds only the head of the spool: a held line behind a new one is sent with it, and no row is written', async () => {
+    const cwd = tempDir('remote-behind-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    const held = preEnvelope(cwd, 'held-x');
+    // The state holds the second line of the spool. The first line is not held, so nothing is held at all: both are sent.
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: [{ sha: lineSha(held), status: 400 }] }));
+    writeFileSync(spool, `${[preEnvelope(cwd, 'new-first'), held].join('\n')}\n`);
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-behind', 'new-last', 'echo behind'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch.map(envelope => envelope.payload.tool_use_id));
+        return new Response('{"accepted":3}', { status: 202 });
+      },
+    });
+    expect(sent).toEqual(['new-first', 'held-x', 'new-last']);
+    expect(spoolLines(cwd)).toEqual([]);
+    expect(existsSync(join(dirname(spool), 'dropped.jsonl'))).toBe(false);
   });
 
   it('writes the row of an oversize envelope only under the spool lock, and releases the lock', async () => {
@@ -600,7 +623,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(spoolLines(cwd)).toEqual([]);
   });
 
-  it('over the cap, rows without a body go first, so the row that records a refused envelope stays', async () => {
+  it('over the cap, the rows without a body are kept to the newest 100, and the refused envelope with its body stays', async () => {
     const cwd = tempDir('remote-cap-body-');
     const spool = bridge.remoteSpoolPath(cwd);
     const dropped = join(dirname(spool), 'dropped.jsonl');
@@ -622,7 +645,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     });
     expect(sent).toEqual([]);
     const rows = readFileSync(dropped, 'utf-8').trim().split('\n').map(line => JSON.parse(line));
-    expect(rows).toHaveLength(500);
+    expect(rows).toHaveLength(101);
     expect(rows.filter(row => row.envelope).map(row => row.envelope.payload.tool_use_id)).toEqual(['kept-refusal']);
     expect(rows[rows.length - 1].reason).toBe('spool_full');
   });
@@ -646,12 +669,12 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(JSON.parse(readFileSync(join(dirname(spool), 'state.json'), 'utf-8'))).toEqual({ retryAfter: 0, pauseS: 0, refusals: 0, held: [] });
   });
 
-  it('keeps the newest 500 rows of dropped.jsonl, readable by its owner only', async () => {
+  it('keeps the newest 500 rows with a body in dropped.jsonl, readable by its owner only', async () => {
     const cwd = tempDir('remote-cap-rows-');
     const spool = bridge.remoteSpoolPath(cwd);
     const dropped = join(dirname(spool), 'dropped.jsonl');
     mkdirSync(dirname(spool), { recursive: true });
-    writeFileSync(dropped, `${Array.from({ length: 500 }, (_, i) => JSON.stringify({ event: 'remote_dropped', n: i })).join('\n')}\n`);
+    writeFileSync(dropped, `${Array.from({ length: 500 }, (_, i) => JSON.stringify({ event: 'remote_dropped', n: i, envelope: { payload: { tool_use_id: `old-${i}` } } })).join('\n')}\n`);
     writeFileSync(spool, `${preEnvelope(cwd, 'pre-bad')}\n`);
     await bridge.captureRemoteEvent({
       payload: bashPayload(cwd, 'ingest-cap-rows', 'tu-ok', 'echo ok'),
@@ -665,6 +688,32 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(rows[499].envelope.payload.tool_use_id).toBe('pre-bad');
     expect(spoolLines(cwd)).toEqual([]);
     if (process.platform !== 'win32') expect(statSync(dropped).mode & 0o777).toBe(0o600);
+  });
+
+  it('a trim of the spool writes its row, and the row stays when 500 rows with a body fill dropped.jsonl', async () => {
+    const cwd = tempDir('remote-trim-full-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    const dropped = join(dirname(spool), 'dropped.jsonl');
+    mkdirSync(dirname(spool), { recursive: true });
+    const refusals = Array.from({ length: 500 }, (_, i) => JSON.stringify({ ts: '2026-12-22T10:00:00.000Z', event: 'remote_dropped', reason: 'rejected', http_status: 400, envelope: { payload: { tool_use_id: `kept-${i}` } } }));
+    writeFileSync(dropped, `${refusals.join('\n')}\n`);
+    // A full spool: this call adds one envelope and trims one. The state holds a pause, so nothing is sent.
+    const now = Date.parse('2026-12-22T10:00:00Z');
+    writeFileSync(spool, `${Array.from({ length: 500 }, (_, i) => preEnvelope(cwd, `full-${i}`)).join('\n')}\n`);
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: now + 3_600_000, pauseS: 900, refusals: 3, held: [] }));
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-trim-full', 'tu-trim-full', 'echo trim'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      now,
+      fetchImpl: async () => { sent.push(1); return new Response('{}', { status: 202 }); },
+    });
+    expect(sent).toEqual([]);
+    const rows = readFileSync(dropped, 'utf-8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toHaveLength(501);
+    expect(rows.filter(row => row.envelope).map(row => row.envelope.payload.tool_use_id)).toEqual(Array.from({ length: 500 }, (_, i) => `kept-${i}`));
+    expect(rows[500]).toMatchObject({ event: 'remote_dropped', reason: 'spool_full', count: 1 });
   });
 
   it('writes nothing and sends nothing for an off-record session', async () => {
