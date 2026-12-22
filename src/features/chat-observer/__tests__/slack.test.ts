@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -75,6 +75,19 @@ async function until(condition: () => boolean, ms = 2000): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 5));
   }
 }
+
+describe('saving the progress of a Slack source', () => {
+  it('replaces the progress file by a rename, so the file is never cut in place', () => {
+    const file = join(dir, 'progress.json');
+    writeSlackProgress(file, 'team', '2026-12-01T00:00:00.000Z', {});
+    const before = statSync(file).ino;
+
+    writeSlackProgress(file, 'other', '2026-12-02T00:00:00.000Z', {});
+    expect(statSync(file).ino).not.toBe(before);
+    expect(readFileSync(file, 'utf8')).toContain('"other"');
+    expect(readdirSync(dir)).toEqual(['progress.json']);
+  });
+});
 
 describe('a live Slack source after its history read', () => {
   it('hands a quiet window over on the wall clock while the source stays silent', async () => {
