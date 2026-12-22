@@ -44,6 +44,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
+  'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -67,6 +69,8 @@ const OPT_IN_GROUPS = [
   'encoding',
   'acp',
   'binary',
+  'sandbox',
+  'effect',
   'artifact',
 ];
 

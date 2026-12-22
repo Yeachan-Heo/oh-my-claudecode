@@ -783,6 +783,22 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     check(!r.stdin.includes('AKIAIOSFODNN7') && r.stdin.includes('suspected secret'), js({ inDiff: r.stdin.includes('AKIAIOSFODNN7'), secret: r.stdin.includes('suspected secret') }));
     check(!('g.go' in w.shown), js(Object.keys(w.shown)));
   });
+  it('(K16b) the secret scan covers a deleted file: the removed lines of a deleted file with an API_KEY line, a PEM block or an sk- key are omitted (suspected secret in the diff) and their values stay out of the input; a deleted file without a secret is still embedded', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const wt = worktree();
+    writeFileSync(join(wt, 'keys.txt'), 'API_KEY=supersecretvalue12\n-----BEGIN RSA PRIVATE KEY-----\nMIIFAKEKEYMATERIAL\n-----END RSA PRIVATE KEY-----\n');
+    writeFileSync(join(wt, 'token.txt'), 'sk-abcdefghijklmnopqrstuvwxyz\n');
+    writeFileSync(join(wt, 'plain.txt'), 'plain-deleted-line-7\n');
+    gitIn(wt, ['add', 'keys.txt', 'token.txt', 'plain.txt']);
+    gitIn(wt, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'secrets']);
+    rmSync(join(wt, 'keys.txt'));
+    rmSync(join(wt, 'token.txt'));
+    rmSync(join(wt, 'plain.txt'));
+    const { prompt } = inputLib.buildInput({ env: { OMC_TEAM_WORKTREE_PATH: wt }, question: 'DECISION: review the deletion' });
+    check(!prompt.includes('supersecretvalue12') && !prompt.includes('MIIFAKEKEYMATERIAL') && !prompt.includes('sk-abcdefghijklmnopqrstuvwxyz'), js(prompt.slice(-900)));
+    check(prompt.includes('(suspected secret in the diff)'), js(prompt.slice(-900)));
+    check(/=== diff file .*\(deleted\) ===\n/.test(prompt) && prompt.includes('-plain-deleted-line-7'), js(prompt.slice(-900)));
+  });
   it('(K17) canonical statuses: every status literal in the finish() calls of the script belongs to STATUSES of the journal module', () => {
     const code = readFileSync(ADVISOR, 'utf8');
     const vocabKeys = Object.keys(require('../../../scripts/provider/lib/vocab.cjs').ADVISOR_STATUSES);
