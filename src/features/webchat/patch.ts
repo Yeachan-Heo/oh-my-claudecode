@@ -85,17 +85,34 @@ function isPathCandidate(candidate: string, root: string | undefined): boolean {
 }
 
 /**
+ * The name a line carries once the decoration around a path is removed: a markdown prefix, emphasis marks, a trailing colon, comma or
+ * semicolon and a note in parentheses (`### src/b.ts (new file)`, `**src/b.ts** (updated)`, `src/b.ts (new):`).
+ */
+function pathName(line: string): string {
+  let name = line.trim().replace(MARKDOWN_LEAD, '');
+  for (;;) {
+    const next = name
+      .replace(/[`*:,;\s]+$/, '')
+      .replace(/^[`*]+/, '')
+      .replace(/\s*\([^()]*\)$/, '');
+    if (next === name) return name;
+    name = next;
+  }
+}
+
+/**
  * The path on the line directly above index, or null when that line is not a path. A line that reads as a path but cannot be taken (a heading,
- * a list item or a quote in front of it, or a name with a space that the repository does not hold) refuses the answer: it is not prose.
+ * a list item, a quote, a note or a colon around it, or a name with a space that the repository does not hold) refuses the answer: it is not prose.
  */
 function pathAbove(lines: string[], index: number, root: string | undefined): string | null {
   if (index === 0) return null;
-  const line = lines[index - 1].trim().replace(/^[`*]+|[`*]+$/g, '');
+  const raw = lines[index - 1].trim();
+  const line = raw.replace(/^[`*]+|[`*]+$/g, '');
   if (isPathCandidate(line, root)) return line;
-  const named = line.replace(MARKDOWN_LEAD, '').replace(/[:,;]+$/, '');
+  const named = pathName(raw);
   if (!UNSAFE_PATH_CHARS.test(named) && !named.includes('://') && (isPathCandidate(named, root) || SPACED_PATH.test(named))) {
     throw new WebchatError(
-      `line ${index}: "${named}" reads as a file path but is not taken as one (a heading, a list item or a quote in front of it, or a name with a space that is not in the repository); the answer is refused`,
+      `line ${index} ("${raw}") reads as a file path but is not a bare path line, so the answer is refused: put only the path on the line above the fence (no heading, list marker, note, colon or sentence) and ask again`,
     );
   }
   return null;
@@ -174,7 +191,7 @@ function unbalancedFence(body: string[]): boolean {
 /**
  * A whole-file block closed at a bare fence line that holds a fence of its own: the lines after the close, up to the next fence, belong to
  * the file's text rather than to the answer. The next fence starts a block only when it is bare and at least as long as the opener (a shorter
- * one or one with a language is prose), and its path line follows the close with nothing but blank lines in between. Otherwise the block is
+ * one or one with a language is prose), and its path line sits directly under a blank line that comes after the close. Otherwise the block is
  * ambiguous and is refused.
  */
 function refuseAmbiguousClose(lines: string[], close: number, ticks: number, path: string, root: string | undefined): void {
@@ -183,10 +200,12 @@ function refuseAmbiguousClose(lines: string[], close: number, ticks: number, pat
     const trimmed = lines[j].trim();
     if (!FENCE.test(trimmed)) continue;
     if (!/^`+$/.test(trimmed) || trimmed.length < ticks) return;
-    const textBefore = lines.slice(close + 1, j - 1).some((line) => line.trim() !== '');
-    if (textBefore || pathAbove(lines, j, root) === null) {
+    // The path line of the next block must sit directly under a blank line that comes after the close: text that runs straight into the
+    // path line belongs to the file.
+    const blankAbove = j - 2 > close && lines[j - 2].trim() === '';
+    if (!blankAbove || pathAbove(lines, j, root) === null) {
       throw new WebchatError(
-        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} follows it after text that is not a path line of its own (use a longer outer fence for a file that holds fences)`,
+        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} would start another block, but the line above it is not a path line set off by a blank line after the close (use a longer outer fence for a file that holds fences, or leave a blank line above the next path line)`,
       );
     }
     return;

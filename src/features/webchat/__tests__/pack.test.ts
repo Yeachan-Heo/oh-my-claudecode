@@ -85,4 +85,31 @@ describe('buildWebchatPack', () => {
       expect(pack).not.toContain(secret);
     }
   });
+
+  it('masks a JWT and a dotted key after an API key or authorization name, and a password with an apostrophe, and keeps a dotted code reference', () => {
+    // The secret values are assembled from pieces, so the test file holds no whole credential.
+    const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjMifQ', 'c2ln'].join('.');
+    const sendgridKey = ['SG', 'abc123def456', 'ghi789jkl012'].join('.');
+    const quotedSecret = ['Pa55', "'", 'w0rd!'].join('');
+    writeFileSync(
+      join(root, 'config.ts'),
+      [
+        `const headers = { Authorization: ${jwt} };`,
+        `api_key: ${sendgridKey}`,
+        `password = "${quotedSecret}";`,
+        'const key = { apiKey: config.v2.key };',
+        '',
+      ].join('\n'),
+    );
+
+    const pack = buildWebchatPack({ root, addFiles: ['config.ts'], readFiles: [], includeMap: false, instructions: '' });
+
+    expect(pack).toContain('{ Authorization: [REDACTED] }');
+    expect(pack).toContain('api_key: [REDACTED]');
+    expect(pack).toContain('password = "[REDACTED]";');
+    expect(pack).toContain('{ apiKey: config.v2.key }');
+    for (const secret of [jwt, sendgridKey, quotedSecret]) {
+      expect(pack).not.toContain(secret);
+    }
+  });
 });

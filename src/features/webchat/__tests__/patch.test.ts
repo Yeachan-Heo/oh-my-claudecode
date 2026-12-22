@@ -108,10 +108,12 @@ describe('parseWebchatBlocks', () => {
       FENCE,
       'one',
       FENCE,
+      '',
       'app/(auth)/page.tsx',
       FENCE,
       'two',
       FENCE,
+      '',
       'docs/my notes.md',
       FENCE,
       'three',
@@ -125,10 +127,37 @@ describe('parseWebchatBlocks', () => {
     ]);
   });
 
-  it('keeps two whole-file blocks with consecutive path lines', () => {
+  it('refuses two whole-file blocks with consecutive path lines: the second path runs straight from the first close', () => {
     const text = `a.ts\n${FENCE}\nx\n${FENCE}\nb.ts\n${FENCE}\ny\n${FENCE}\n`;
 
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('keeps two whole-file blocks when a blank line sits directly above the second path line', () => {
+    const text = `a.ts\n${FENCE}\nx\n${FENCE}\n\nb.ts\n${FENCE}\ny\n${FENCE}\n`;
+
     expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual(['a.ts', 'b.ts']);
+  });
+
+  it('refuses the README case of the review: a bare inner fence, then a path line that runs straight from the close', () => {
+    const text = `README.md\n${FENCE}\n# T\n${FENCE}\n./install.sh\n${FENCE}\n## Next\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('keeps two whole-file blocks with a sentence between them when blank lines set it off', () => {
+    const text = `src/a.ts\n${FENCE}\nx\n${FENCE}\n\nNow the second file:\n\nsrc/b.ts\n${FENCE}\ny\n${FENCE}\n`;
+
+    expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual(['src/a.ts', 'src/b.ts']);
+  });
+
+  it('keeps four-backtick blocks with a sentence between them when blank lines set it off, and refuses the same without the blank line', () => {
+    const outer = '````';
+    const apart = `src/a.ts\n${outer}\nx\n${outer}\n\nNow the second file:\n\nsrc/b.ts\n${outer}\ny\n${outer}\n`;
+    const together = `src/a.ts\n${outer}\nx\n${outer}\n\nNow the second file:\nsrc/b.ts\n${outer}\ny\n${outer}\n`;
+
+    expect(parseWebchatBlocks(apart).map((block) => block.path)).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(() => parseWebchatBlocks(together)).toThrow(/ambiguous/);
   });
 
   it('refuses the whole answer when a bare inner fence follows text after the close (the README case that cut two files)', () => {
@@ -150,7 +179,7 @@ describe('parseWebchatBlocks', () => {
     expect(parseWebchatBlocks(text)).toEqual([{ kind: 'file', path: 'README.md', content: `# T\n${FENCE}\nnpm i\n${FENCE}\n` }]);
   });
 
-  it.each(['### src/b.ts', '1. src/b.ts', '- src/b.ts', 'docs/My Notes.md'])(
+  it.each(['### src/b.ts', '1. src/b.ts', '- src/b.ts', 'docs/My Notes.md', 'src/b.ts (new file)', '**src/b.ts** (updated)', 'src/b.ts (new):'])(
     'refuses the whole answer when the line above a later block is %s, and does not skip that block as prose',
     (line) => {
       const text = `src/a.ts\n${FENCE}ts\nx\n${FENCE}\n\n${line}\n${FENCE}ts\ny\n${FENCE}\n`;
@@ -173,10 +202,12 @@ describe('applyWebchatBlocks', () => {
       FENCE,
       'new slug',
       FENCE,
+      '',
       'app/(auth)/page.tsx',
       FENCE,
       'new auth',
       FENCE,
+      '',
       'docs/my notes.md',
       FENCE,
       'new notes',
@@ -376,6 +407,12 @@ describe('applyWebchatBlocks', () => {
   it('does not take a sentence above a fence for a file name, and refuses a heading that names one', () => {
     expect(parseWebchatBlocks(`Usage (macOS/Linux)\n${FENCE}bash\nnpm i\n${FENCE}\n`)).toEqual([]);
     expect(() => parseWebchatBlocks(`### src/a.ts\n${FENCE}\nx\n${FENCE}\n`)).toThrow(/reads as a file path/);
+  });
+
+  it('refuses a sentence that names a file above a fence, and the message points to that line and how to fix it', () => {
+    expect(() => parseWebchatBlocks(`Add this to src/config.ts:\n${FENCE}ts\nx\n${FENCE}\n`)).toThrow(
+      /line 1 \("Add this to src\/config\.ts:"\) reads as a file path.*put only the path/,
+    );
   });
 
   it('refuses a SEARCH section with more than one ======= line between SEARCH and REPLACE', () => {

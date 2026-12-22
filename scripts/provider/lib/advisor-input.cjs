@@ -606,10 +606,12 @@ function redactPatterns(text) {
 }
 // Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
 // name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
-// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. `_authToken=` and `npm_` are npm registry tokens.
+// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. A JWT or a dotted key (`eyJ...`, `SG.abc...`)
+// is masked whole; a dotted code reference such as `config.v2.key` has no segment of eight characters and stays. `_authToken=` and `npm_`
+// are npm registry tokens.
 const PACKAGE_INLINE_PATTERNS = [
-  [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])[^"'\r\n]+\2/gi, '$1$2[REDACTED]$2'],
-  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)(?=[\w~+/-]*\d)[\w~+/-]{12,}/gi, '$1[REDACTED]'],
+  [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])(?:(?!\2)[^\r\n])+\2/gi, '$1$2[REDACTED]$2'],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)(?=[\w~+/.=-]*\d)(?=(?:[\w~+/=-]*\.)*[\w~+/=-]{8})[\w~+/.-][\w~+/=.-]{11,}/gi, '$1[REDACTED]'],
   [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
   [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
 ];
