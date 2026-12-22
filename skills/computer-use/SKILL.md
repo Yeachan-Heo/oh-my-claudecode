@@ -32,7 +32,7 @@ Check the exact tool names in the MCP tool list before you call them.
 
 ## What observations look like (PostToolUse)
 
-A text block that holds an element tree is cut to 12000 bytes (`TREE_BUDGET_BYTES` in `scripts/computer-observe.mjs`). The header and the `[N]` rows from the top are kept. Rows with the `focused` field are kept even when they fall after the cut. A line `[tree trimmed: N lines omitted]` marks the cut. Screenshot blocks are not changed.
+A text block that holds an element tree is cut to 12000 bytes (`TREE_BUDGET_BYTES` in `scripts/computer-observe.mjs`). The header and the `[N]` rows from the top are kept. Rows with the `focused` field are kept even when they fall after the cut, whole. When the focused rows alone exceed the budget, each one is cut on its own and ends with `[focused row trimmed]`. A line `[tree trimmed: N lines omitted]` marks the cut. Screenshot blocks are not changed.
 
 A trimmed tree is incomplete. An element missing from it is not proof that the element is absent.
 

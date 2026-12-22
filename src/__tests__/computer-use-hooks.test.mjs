@@ -170,6 +170,24 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     const cut = trimTree(lines.join('\n'), TREE_BUDGET_BYTES);
     expect(cut).not.toContain(decoy);
   });
+
+  it('cuts a focused row that alone exceeds the budget to the budget, and marks the cut', () => {
+    const row = `  [7] <text> "${'x'.repeat(20000)}" focused`;
+    const cut = trimTree(['window header', row].join('\n'), TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.startsWith('[tree trimmed: 1 lines omitted]\n  [7] <text> "xxx')).toBe(true);
+    expect(cut.endsWith(' [focused row trimmed]')).toBe(true);
+  });
+
+  it('keeps a focused row that fits whole when another focused row must be cut, each with its own mark', () => {
+    const small = '  [1] <push button> "OK" focused';
+    const big = `  [2] <text> "${'y'.repeat(11990)}" focused`;
+    const cut = trimTree(['window header', small, big].join('\n'), TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.split('\n')).toContain(small);
+    expect(cut).toContain('  [2] <text> "yyy');
+    expect(cut.split('\n').filter((line) => line.endsWith(' [focused row trimmed]'))).toHaveLength(1);
+  });
 });
 
 describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', () => {
