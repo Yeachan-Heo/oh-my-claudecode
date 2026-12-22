@@ -3,10 +3,9 @@ import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority } from './cleanup-manifest.js';
-import { runSessionEndAction } from './action-runner.js';
+import { chatAdapterEnvironment, runSessionEndAction } from './action-runner.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
-import { platformAdapters, platformSwitchName } from '../../notifications/platforms/registry.js';
 
 const WORKER_ARG = '--omc-session-end-worker';
 const MAX_WORKER_MS = 10_000;
@@ -26,11 +25,7 @@ export function workerEnvironment(): NodeJS.ProcessEnv {
   // without it worker-spawned sessions exit "Not logged in" immediately.
   const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
   // Chat adapters: each one's OMC_<ID> switch and its OMC_<ID>_* settings, so a session-end notification reaches them.
-  const adapterPrefixes = platformAdapters().map((adapter) => platformSwitchName(adapter.id));
-  const adapterSettings = Object.keys(process.env)
-    .filter((key) => adapterPrefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}_`)))
-    .map((key) => [key, process.env[key]] as const);
-  return Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough, ...adapterSettings]);
+  return { ...Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough]), ...chatAdapterEnvironment() };
 }
 export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean {
   try {

@@ -354,5 +354,18 @@ describe('SessionEnd action runner', () => {
 
       expect(env.UNRELATED_VAR).toBeUndefined();
     });
+
+    it('gives the notification action the chat adapter switch and its settings, and no other action', () => {
+      vi.stubEnv('OMC_NTFY', '1');
+      vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      expect(runnerEnvironment(context(directory, 'notification'))).toMatchObject({ OMC_NTFY: '1', OMC_NTFY_TOPIC: 'alerts' });
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup')).OMC_NTFY).toBeUndefined();
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup')).OMC_NTFY_TOPIC).toBeUndefined();
+    });
   });
 });

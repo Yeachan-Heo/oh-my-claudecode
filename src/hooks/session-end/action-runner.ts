@@ -8,6 +8,7 @@ import type { OpenClawRoutingSnapshot, SessionEndActionName, SessionEndActionSta
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
 import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { platformAdapters, platformSwitchName } from '../../notifications/platforms/registry.js';
 
 const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
@@ -26,6 +27,16 @@ function openClawRoutingEnvironment(payload: Record<string, unknown>): NodeJS.Pr
     ['tmuxPane', 'TMUX_PANE'],
   ];
   return Object.fromEntries(values.flatMap(([property, environment]) => typeof snapshot[property] === 'string' ? [[environment, snapshot[property]]] : []));
+}
+
+/** Each chat adapter's OMC_<ID> switch and its OMC_<ID>_* settings. The worker and the notification action both pass them on, so a session-end notification reaches the adapter. */
+export function chatAdapterEnvironment(): NodeJS.ProcessEnv {
+  const prefixes = platformAdapters().map((adapter) => platformSwitchName(adapter.id));
+  return Object.fromEntries(
+    Object.keys(process.env)
+      .filter((key) => prefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}_`)))
+      .map((key) => [key, process.env[key]] as const),
+  );
 }
 
 export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv {
@@ -47,7 +58,9 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
     ? Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'))
     : [];
   const exact = Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]), ...authPassthrough]);
-  if (context.actionName !== 'openclaw') return exact;
+  // Only the notification action delivers to chat adapters, so only it gets their switches and settings, as the worker passes them.
+  const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : {};
+  if (context.actionName !== 'openclaw') return { ...exact, ...adapters };
   const enabled = context.action.payload.openClawEnabled === true ? { OMC_OPENCLAW: '1' } : {};
   return { ...exact, ...enabled, ...openClawRoutingEnvironment(context.action.payload) };
 }
