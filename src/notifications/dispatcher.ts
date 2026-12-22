@@ -941,6 +941,7 @@ export async function sendWebhook(
     }
   }
   const requestId = randomUUID();
+  const createdAt = new Date().toISOString();
   const body = {
     event: payload.event,
     session_id: payload.sessionId,
@@ -969,6 +970,7 @@ export async function sendWebhook(
           method,
           headers: { ...config.headers },
           body,
+          createdAt,
           secret,
         })
       : await fetch(config.url, {
@@ -980,7 +982,7 @@ export async function sendWebhook(
 
     if (!response.ok) {
       if (outbox && shouldQueueWebhookStatus(response.status)) {
-        queueWebhook(requestId, config, body);
+        queueWebhook(requestId, config, body, createdAt);
       }
       return {
         platform: "webhook",
@@ -992,7 +994,7 @@ export async function sendWebhook(
     if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
-    if (outbox) queueWebhook(requestId, config, body);
+    if (outbox) queueWebhook(requestId, config, body, createdAt);
     return {
       platform: "webhook",
       success: false,
@@ -1010,6 +1012,7 @@ function queueWebhook(
   requestId: string,
   config: WebhookNotificationConfig,
   body: Record<string, unknown>,
+  createdAt: string,
 ): void {
   if (config.retry === false) return;
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
@@ -1020,6 +1023,7 @@ function queueWebhook(
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
+    createdAt,
     body,
   });
 }

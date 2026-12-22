@@ -40,6 +40,8 @@ export interface OutboxInput {
   url: string;
   method: "POST" | "PUT";
   secretEnv: string | null;
+  /** When the delivery was created. Every attempt sends it as created_at, so the relay files a repeat under the same day. */
+  createdAt: string;
   body: Record<string, unknown>;
 }
 
@@ -172,6 +174,7 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
     url,
     method: "POST",
     secretEnv,
+    createdAt: new Date().toISOString(),
     body: { kind: "observation", session_id: typeof event.session === "string" ? event.session : "", event },
   });
 }
@@ -214,6 +217,8 @@ function isEntry(value: unknown): value is OutboxEntry {
     entry.id !== "" &&
     typeof entry.queuedAt === "string" &&
     !Number.isNaN(Date.parse(entry.queuedAt)) &&
+    typeof entry.createdAt === "string" &&
+    !Number.isNaN(Date.parse(entry.createdAt)) &&
     (entry.kind === "notify" || entry.kind === "observation") &&
     typeof entry.url === "string" &&
     (entry.method === "POST" || entry.method === "PUT") &&
@@ -310,10 +315,11 @@ export async function postDelivery(input: {
   method: "POST" | "PUT";
   headers: Record<string, string>;
   body: Record<string, unknown>;
+  createdAt: string;
   secret?: string;
   fetchImpl?: typeof fetch;
 }): Promise<Response> {
-  const raw = JSON.stringify({ ...input.body, sent_at: new Date().toISOString() });
+  const raw = JSON.stringify({ ...input.body, created_at: input.createdAt, sent_at: new Date().toISOString() });
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...input.headers,
@@ -343,6 +349,7 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
       method: entry.method,
       headers: {},
       body: entry.body,
+      createdAt: entry.createdAt,
       secret,
       fetchImpl,
     });

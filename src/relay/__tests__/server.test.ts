@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHmac } from "node:crypto";
-import { request, type Server } from "node:http";
+import { request, type ClientRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,6 +50,30 @@ function post(
   });
 }
 
+/** A delivery body: created_at is set once by the sender, sent_at on every attempt. */
+function delivery(sentAt: number, createdAt: number = sentAt, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    session_id: "s1",
+    created_at: new Date(createdAt).toISOString(),
+    sent_at: new Date(sentAt).toISOString(),
+    ...extra,
+  });
+}
+
+/** A delivery whose body stops short: the request stays open until the test destroys it. */
+function startPartialDelivery(port: number, partial: string, length: number): ClientRequest {
+  const req = request({
+    host: "127.0.0.1",
+    port,
+    path: "/ingest",
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Content-Length": length },
+  });
+  req.on("error", () => undefined);
+  req.write(partial);
+  return req;
+}
+
 function receivedRows(): number {
   return queryLedger({ event: "received", limit: 200 }).length;
 }
@@ -66,7 +90,7 @@ describe("relay receiver", () => {
     previousHome = process.env.OMC_HOME;
     process.env.OMC_HOME = home;
     now = Date.now();
-    server = createRelayServer({ secret: SECRET, now: () => now, storeObservation: () => {} });
+    server = createRelayServer({ secret: SECRET, now: () => now });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     port = (server.address() as AddressInfo).port;
   });
@@ -92,7 +116,7 @@ describe("relay receiver", () => {
   });
 
   it("acks a valid signature after one row is written, and a repeat with the same X-Request-ID is a duplicate", async () => {
-    const raw = JSON.stringify({ session_id: "s1", sent_at: new Date(now).toISOString() });
+    const raw = delivery(now);
     const headers = { "X-Hub-Signature-256": sign(raw), "X-Request-ID": "req-good" };
 
     const first = await post(port, raw, headers);
@@ -123,7 +147,7 @@ describe("relay receiver", () => {
     const seedOld = (eventId: string) =>
       appendLedgerEvent("session-idle", { sessionId: "old", eventId, timestamp: new Date(now - 10 * DAY_MS).toISOString() });
     const deliver = (requestId: string) => {
-      const raw = JSON.stringify({ session_id: "s1", sent_at: new Date(now).toISOString() });
+      const raw = delivery(now);
       return post(port, raw, { "X-Hub-Signature-256": sign(raw), "X-Request-ID": requestId });
     };
 
@@ -139,6 +163,88 @@ describe("relay receiver", () => {
     now += 61 * MINUTE_MS;
     expect((await deliver("req-compact-3")).status).toBe(200);
     expect(existsSync(oldRaw)).toBe(false);
+  });
+
+  it("answers 400 and writes nothing for a delivery without created_at", async () => {
+    const raw = JSON.stringify({ session_id: "s1", sent_at: new Date(now).toISOString() });
+
+    const response = await post(port, raw, { "X-Hub-Signature-256": sign(raw), "X-Request-ID": "req-no-created" });
+
+    expect(response.status).toBe(400);
+    expect(receivedRows()).toBe(0);
+  });
+
+  it("files a repeat under the day of its created_at, so a retry on another day is a duplicate", async () => {
+    const first = delivery(now);
+    const headersFor = (raw: string) => ({ "X-Hub-Signature-256": sign(raw), "X-Request-ID": "req-day" });
+    expect((await post(port, first, headersFor(first))).json).toEqual({ ack: "req-day" });
+
+    now += 2 * DAY_MS;
+    const retry = delivery(now, now - 2 * DAY_MS);
+    const repeat = await post(port, retry, headersFor(retry));
+
+    expect(repeat.status).toBe(200);
+    expect(repeat.json).toEqual({ ack: "req-day", duplicate: true });
+    expect(receivedRows()).toBe(1);
+  });
+
+  it("refuses an observation delivery with a reason and stores nothing", async () => {
+    const raw = delivery(now, now, {
+      kind: "observation",
+      event: { session: "s1", ts: now, tool: "Bash", paths: null, command: null, exit_code: null, result_tail: "" },
+    });
+
+    const response = await post(port, raw, { "X-Hub-Signature-256": sign(raw), "X-Request-ID": "req-obs" });
+
+    expect(response.status).toBe(422);
+    expect(String(response.json.error)).toContain("observation");
+    expect(receivedRows()).toBe(0);
+  });
+
+  it("does not hold up another delivery while a body is still arriving", async () => {
+    const raw = delivery(now);
+    const started = new Promise<void>((resolve) => server.once("request", () => resolve()));
+    const slow = startPartialDelivery(port, raw.slice(0, 10), Buffer.byteLength(raw));
+    await started;
+
+    const other = delivery(now);
+    const response = await post(port, other, { "X-Hub-Signature-256": sign(other), "X-Request-ID": "req-other" });
+    slow.destroy();
+
+    expect(response.status).toBe(200);
+    expect(response.json).toEqual({ ack: "req-other" });
+  });
+
+  it("answers the next delivery after a sender abandons a body it half sent", async () => {
+    const raw = delivery(now);
+    const started = new Promise<void>((resolve) => server.once("request", () => resolve()));
+    const abandoned = startPartialDelivery(port, raw.slice(0, 10), Buffer.byteLength(raw));
+    await started;
+    abandoned.destroy();
+
+    const next = delivery(now);
+    const response = await post(port, next, { "X-Hub-Signature-256": sign(next), "X-Request-ID": "req-next" });
+
+    expect(response.status).toBe(200);
+    expect(response.json).toEqual({ ack: "req-next" });
+  });
+
+  it("answers 408 when a body does not finish within the body timeout", async () => {
+    const slowServer = createRelayServer({ secret: SECRET, now: () => now, bodyTimeoutMs: 50 });
+    await new Promise<void>((resolve) => slowServer.listen(0, "127.0.0.1", () => resolve()));
+    const raw = delivery(now);
+    const req = startPartialDelivery((slowServer.address() as AddressInfo).port, raw.slice(0, 10), Buffer.byteLength(raw));
+    const status = await new Promise<number>((resolve) =>
+      req.on("response", (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      }),
+    );
+
+    slowServer.closeAllConnections();
+    await new Promise<void>((resolve) => slowServer.close(() => resolve()));
+    expect(status).toBe(408);
+    expect(receivedRows()).toBe(0);
   });
 
   it("refuses to start without a secret, and with a host that needs one", async () => {
