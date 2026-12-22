@@ -818,6 +818,24 @@ omc checkpoint rollback <id> --force
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
 
+### `omc sandbox`
+
+Snapshot the working tree and fork it into isolated branches. Off unless `OMC_SANDBOX=1` is set.
+
+```bash
+OMC_SANDBOX=1 omc sandbox snapshot
+OMC_SANDBOX=1 omc sandbox fork <snapshot-id>
+OMC_SANDBOX=1 omc sandbox list
+OMC_SANDBOX=1 omc sandbox destroy <branch-id>
+OMC_SANDBOX=1 omc sandbox release <snapshot-id>
+```
+
+- `snapshot` is an OMC checkpoint of the working tree (tracked files, and untracked files that git does not ignore). Untracked files that git ignores are left out of it. The sandbox's own files under `.omc/` are left out of it. `fork` adds a detached worktree under `.omc/sandboxes/` with those files; it changes no tracked file of the parent
+- A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a branch that is not there prints that nothing was destroyed and exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
+- `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/sandboxes/<registry key>/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/sandboxes/<registry key>/`, which `omc checkpoint list` and rollback do not show
+- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
+- `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
@@ -1292,9 +1310,11 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 ## Web Chat and AI Comment Watch
 
-`omc webchat copy|paste|run` moves code context to a web chat through the clipboard and applies its answer. It is off unless `OMC_WEBCHAT=1`. `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard commands (`OMC_WEBCHAT_PASTE_CMD` is read by `paste` and `run`). `OMC_WEBCHAT_MAP_BYTES` (default 8000) caps the tracked-file list that `--map` adds. A relative `--add` or `--read` path is read from the directory the command runs in.
+`omc webchat copy|paste|run` moves code context to a web chat through the clipboard and applies its answer. It is off unless `OMC_WEBCHAT=1`. `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard commands (`OMC_WEBCHAT_PASTE_CMD` is read by `paste` and `run`). `OMC_WEBCHAT_MAP_BYTES` (default 8000) caps the tracked-file list that `--map` adds. A relative `--add` or `--read` path is read from the directory the command runs in. A fenced block whose line above is not a bare path is not applied: it is listed with its line number and the line above it (on stderr for `paste`, in the log for `run`), and the other blocks of the answer go on.
 
-`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). The tmux sink needs `--pane %<id>`: without it the watcher refuses the pane it runs in (`TMUX_PANE`) and sends nothing. A pane that runs a shell is refused by the tmux sink.
+`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. A comment that was already in a file when the watch started is sent only when that file changes again, or when its directory is moved or renamed. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). The tmux sink needs `--pane %<id>`: without it the watcher refuses the pane it runs in (`TMUX_PANE`) and sends nothing. A pane that runs a shell is refused by the tmux sink: sh-family shells, pwsh, powershell, cmd, nu, xonsh and elvish, with or without `.exe`; so is a pane whose command tmux does not name, and the watcher's own pane even when `--pane` names it. The tmux sink reads the pane's command from the tmux server that the send goes to. Secrets in the prompt are masked with the webchat's redaction patterns before the prompt is sent or written, control characters are removed, and a prompt is at most 8000 characters: the comments of one file that a change sends are split into batches, each comment is in one batch, and the batches go out in order. A batch keeps the file's notes while they fit with its requests, and leaves them out only when they do not fit with one request. A batch that fails stops the rest of its file: the batches already sent are not sent again, and the rest go out on the next change of the file. A file that keeps changing is read at most 2 seconds after its first change. Outside a git repository the command exits with code 1.
+
+`--print-mcp-config` prints the `.mcp.json` entry of the `omc-channel` server (it needs `OMC_CHANNEL=1`). To run a session with the channel: export `OMC_CHANNEL=1` in the shell that starts Claude Code, add the printed entry to the project's `.mcp.json`, and start an interactive Claude Code session from that project with `claude --dangerously-load-development-channels server:omc-channel`. The flag is needed because `omc-channel` is a development channel, not on Claude Code's list of approved channels; the organization's `channelsEnabled` policy must also allow channels. Without the flag, Claude Code drops the channel events without an error: the server still moves each entry to `done/`, and the watch counts the comment as sent. The `omc-channel` server delivers the inbox (`state/channel-inbox`) only when `OMC_CHANNEL=1` is set in its environment; otherwise the entries stay there. An entry that git tracks, or that is older than a day, is moved to `done/` without a notification and logged. The watch does not read the files of a submodule or of another repository inside the root, because git in the root does not see their lines; it logs each such directory once.
 
 ## Slash Commands
 
@@ -1670,6 +1690,14 @@ stopomc
 | `render_mermaid` | ✅ Implemented (off by default) | Renders Mermaid source to plain text with beautiful-mermaid and saves the full text as an artifact. |
 
 > **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
+
+### SSH Tool (opt-in)
+
+| Tool       | Status                          | Description                                                                                          |
+| ---------- | ------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ssh_exec` | ✅ Implemented (off by default) | Runs one command on a named host from the ssh host registry with strict host-key checking. |
+
+> **Note**: `ssh_exec` is registered only when the `ssh` group is enabled with `OMC_ENABLE_TOOLS=ssh` (default off). See [MCP Tools — SSH](./TOOLS.md#ssh) for the host registry format, probes, cwd quoting and output limits; `OMC_DISABLE_TOOLS=ssh` hides the tool again.
 
 ### Telegram Tool (opt-in)
 
