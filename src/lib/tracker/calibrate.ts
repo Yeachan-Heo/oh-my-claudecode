@@ -1,7 +1,7 @@
 /**
  * Calibration of the duplicate verdict: a logistic regression (gradient descent with an L2 penalty) over issues labelled
  * `duplicate`. Each such issue is a draft; the issue it names as `duplicate of #N` is the positive pair, and the
- * highest-scored other issue is the negative. The model is kept in .omc/tracker/fit.json of the worktree root and read
+ * highest-scored other issue that is not a duplicate of the same original is the negative. The model is kept in .omc/tracker/fit.json of the worktree root and read
  * by dupcheck.
  */
 
@@ -142,9 +142,17 @@ async function originalOf(
   return undefined;
 }
 
+/** A negative is neither the original nor another duplicate of it: not labelled `duplicate`, and not naming the original in its body. */
+function isNegative(issue: IssueRecord, original: number): boolean {
+  if (issue.number === original) return false;
+  if (issue.labels.some((label) => label.toLowerCase() === 'duplicate')) return false;
+  return !duplicateOfNumbers(issue.body).includes(original);
+}
+
 /**
  * Pairs from the repository: for each issue labelled `duplicate` whose original is among the first CALIBRATION_LIMIT
- * issues, the original is the positive and the highest-scored other issue the negative. The draft is the duplicate
+ * issues, the original is the positive and the negative is the highest-scored issue that is not labelled `duplicate`
+ * and does not name the same original. The draft is the duplicate
  * itself, scored against all other issues, so the references in its body are not used as a feature.
  */
 export async function collectSamples(run: GhRunner): Promise<CalibrationData> {
@@ -164,8 +172,8 @@ export async function collectSamples(run: GhRunner): Promise<CalibrationData> {
       new Set(),
     );
     const positive = scored.find((item) => item.issue.number === original);
-    // The hardest negative: the highest-scored issue that is not the original.
-    const negative = scored.find((item) => item.issue.number !== original);
+    // The hardest negative that is not a duplicate of the same original.
+    const negative = scored.find((item) => isNegative(item.issue, original));
     if (positive === undefined || negative === undefined) continue;
     samples.push({ x: featureVector(positive), y: 1 }, { x: featureVector(negative), y: 0 });
     pairs += 1;

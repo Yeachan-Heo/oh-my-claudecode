@@ -149,7 +149,7 @@ describe('tracker calibration', () => {
     expect(data.duplicatePairs).toBe(12);
   });
 
-  it('pairs each duplicate with the highest-scored issue that is not its original', async () => {
+  it('pairs each duplicate with the highest-scored issue that is neither its original nor a duplicate of it', async () => {
     // The decoy has the draft's own title and path, so it is the hardest negative for #11 (original #1).
     const issues: FakeIssue[] = [
       ...duplicateRepo(10),
@@ -172,7 +172,38 @@ describe('tracker calibration', () => {
       { title: draft.title, body: draft.body, frames: [] },
       records.filter((issue) => issue.number !== 11),
       new Set(),
-    ).find((item) => item.issue.number !== 1);
+    ).find((item) => item.issue.number !== 1 && !item.issue.labels.includes('duplicate') && !/duplicate of #1\b/i.test(item.issue.body));
+    if (best === undefined) throw new Error('fixture has no negative for #11');
+
+    expect(data.samples[1]).toEqual({ x: featureVector(best), y: 0 });
+  });
+
+  it('never takes another duplicate of the same original as the negative', async () => {
+    // #21 is a second duplicate of #1 with the title of #11, and #22 names #1 without the label. Both score highest for
+    // #11, so the negative of #11 must be neither of them.
+    const issues: FakeIssue[] = [
+      ...duplicateRepo(10),
+      { number: 21, title: 'Crash in module 1 on load again', body: 'Duplicate of #1. Path src/mod1/x.py:1', labels: [{ name: 'duplicate' }] },
+      { number: 22, title: 'Crash in module 1 on load again', body: 'Duplicate of #1. Path src/mod1/x.py:1', labels: [] },
+    ];
+
+    const data = await collectSamples(repoWith(issues));
+
+    const records: IssueRecord[] = issues.map((issue) => ({
+      number: issue.number,
+      title: issue.title,
+      body: issue.body,
+      state: 'OPEN',
+      labels: issue.labels.map((label) => label.name),
+      url: '',
+    }));
+    const draft = records.find((issue) => issue.number === 11);
+    if (draft === undefined) throw new Error('fixture has no issue #11');
+    const best = scoreIssues(
+      { title: draft.title, body: draft.body, frames: [] },
+      records.filter((issue) => issue.number !== 11),
+      new Set(),
+    ).find((item) => item.issue.number !== 1 && !item.issue.labels.includes('duplicate') && !/duplicate of #1\b/i.test(item.issue.body));
     if (best === undefined) throw new Error('fixture has no negative for #11');
 
     expect(data.samples[1]).toEqual({ x: featureVector(best), y: 0 });
