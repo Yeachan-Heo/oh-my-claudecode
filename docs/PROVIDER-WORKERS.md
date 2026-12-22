@@ -283,11 +283,11 @@ The session settings file (`lib/settings.cjs`, `addProvider`) carries:
 
 Shims: each shim checks that its target exists and runs it with `node`; a missing target exits with code 3.
 
-Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*.json` or `*-provider.json`; copies older than two days are removed at the next start.
+Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*.json` or `*-provider.json`; copies older than two days are removed at the next start. The session launcher keeps its copies in `<stateDir>/copies` instead (see below).
 
 ## Session launcher
 
-`provider-launch.cjs` runs `claude` on the provider. It takes the `--settings <file>` of the arguments it is given (so it can be used as the starter of a launcher that passes such a file), writes a copy named `<original name>-provider.json` next to it (0600; a repeated start overwrites the same copy) and starts the real `claude` with the copy. The copy carries the provider environment, `PATH` with the shim directory first, the Bash guard hook and, in the env block, the key as `ANTHROPIC_AUTH_TOKEN` (the apiKeyHelper entry is removed then). While the local proxy of the profile runs, the copy carries the proxy address and the client token instead, and the key stays with the proxy.
+`provider-launch.cjs` runs `claude` on the provider. It takes the `--settings <file>` of the arguments it is given (so it can be used as the starter of a launcher that passes such a file), writes a copy to `<stateDir>/copies/<profile>-<launcher pid>.json` (0600; a repeated start writes its own copy, never next to the `--settings` file) and starts the real `claude` with the copy. The copy carries the provider environment, `PATH` with the shim directory first, the Bash guard hook and, in the env block, the key as `ANTHROPIC_AUTH_TOKEN` (the apiKeyHelper entry is removed then). While the local proxy of the profile runs, the copy carries the proxy address and the client token instead, and the key stays with the proxy. The copy is removed when a session without `--bg` ends and whenever a start is refused or fails; a `--bg` session keeps its copy until a later start removes copies older than two days whose launcher is gone.
 
 - The key is read through the key helper in memory only; without a usable key the start is aborted with exit 3 before `claude` is called. The quota gate runs after that and before the settings file is read (exit 4 on refusal).
 - A session slot is taken before the start and released when the child ends (`limits.maxSessions`, `limits.slotWaitMs`). A background session returns right after its start, so the slot then counts the moment of starting.
