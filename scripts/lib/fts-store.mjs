@@ -2,7 +2,8 @@
  * Shared full-text index for tool results and documents, on SQLite FTS5 through better-sqlite3. One file per index name:
  * `<state root>/state/fts/<name>.db`. A source keeps its whole text (for fetch) and is cut into chunks of about 1.5 KiB with
  * a two-line overlap. Every chunk is indexed twice, by a porter table and by a trigram table; search merges the two rankings
- * with reciprocal rank fusion (k = 60).
+ * with reciprocal rank fusion (k = 60). `upsert` keeps a reference's rows (one row per entry, with a key and a position) in the
+ * same tables, so a row is read back whole by key or by its neighbours.
  *
  * A damaged file (SQLITE_CORRUPT, SQLITE_NOTADB) is renamed to `<file>.corrupt-<ts>`, never deleted, and the index starts empty.
  * Without a loadable better-sqlite3 or without FTS5, openStore returns null and ftsStoreUnavailableReason() says why. Every
@@ -15,11 +16,9 @@ import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
-import { assertNoNestedQuantifier } from './regex-guard.mjs';
-
 const require = createRequire(import.meta.url);
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const CHUNK_BYTES = 1536;
 const CHUNK_OVERLAP_LINES = 2;
 const RRF_K = 60;
@@ -29,11 +28,20 @@ const MAX_SEARCH_LIMIT = 50;
 const MAX_QUERY_TERMS = 16;
 const DEFAULT_FETCH_LIMIT = 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const BUSY_TIMEOUT_MS = 5000;
+const WAL_RETRY_MS = 10;
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}\.db$/;
 const KIND_PATTERN = /^(tool|run|doc):\S/;
 const SHA_PATTERN = /^[0-9a-f]{12}$/;
 const SOURCE_PREFIXES = new Set(['tool:', 'run:', 'doc:']);
+const ROW_KIND_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const ROW_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_NEIGHBORS = 50;
+const RESERVED_META_KEYS = new Set(['retention_days']);
+// The columns of a row (a source of upsert) as the row readers return them.
+const ROW_COLUMNS = 'sources.row_key AS key, sources.kind AS kind, sources.ref AS ref, sources.pos AS pos, sources.sha AS sha, '
+  + 'sources.session AS session, sources.agent AS agent, sources.tool AS tool, sources.created AS created, sources.body AS text';
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
 
 const SCHEMA = `
@@ -48,10 +56,15 @@ CREATE TABLE IF NOT EXISTS sources (
   sha TEXT NOT NULL,
   bytes INTEGER NOT NULL,
   created INTEGER NOT NULL,
-  body TEXT NOT NULL
+  body TEXT NOT NULL,
+  ref TEXT,
+  row_key TEXT,
+  pos INTEGER
 );
 CREATE INDEX IF NOT EXISTS sources_sha ON sources (sha, created);
 CREATE INDEX IF NOT EXISTS sources_created ON sources (created);
+CREATE INDEX IF NOT EXISTS sources_row_key ON sources (row_key);
+CREATE INDEX IF NOT EXISTS sources_ref ON sources (kind, ref, pos);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_porter USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'porter unicode61');
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'trigram');
 `;
@@ -109,12 +122,24 @@ function quarantine(file) {
   }
 }
 
+// The columns that schema 2 adds to sources. A file of schema 1 has none of them, and SCHEMA cannot index them until they exist.
+const ROW_COLUMNS_V2 = [['ref', 'TEXT'], ['row_key', 'TEXT'], ['pos', 'INTEGER']];
+
+function addRowColumns(db) {
+  const existing = db.prepare('PRAGMA table_info(sources)').all().map((column) => column.name);
+  if (existing.length === 0) return;
+  for (const [name, type] of ROW_COLUMNS_V2) {
+    if (!existing.includes(name)) db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${type}`);
+  }
+}
+
 function migrate(db) {
   if (db.pragma('user_version', { simple: true }) === SCHEMA_VERSION) return;
   db.transaction(() => {
     const version = db.pragma('user_version', { simple: true });
     if (version > SCHEMA_VERSION) throw new Error(`FTS index schema ${version} is newer than this OMC (${SCHEMA_VERSION}).`);
     if (version === SCHEMA_VERSION) return;
+    addRowColumns(db);
     db.exec(SCHEMA);
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
   }).immediate();
@@ -132,18 +157,18 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
-const WAL_SWITCH_ATTEMPTS = 20;
-const WAL_SWITCH_RETRY_MS = 10;
-
-// Concurrent first-time setup can make the switch to WAL return SQLITE_BUSY without running the busy handler (state-lock.mjs
-// documents the same case), so the switch is retried while attempts remain.
-function switchToWal(db, attemptsLeft = WAL_SWITCH_ATTEMPTS) {
-  try {
-    db.pragma('journal_mode = WAL');
-  } catch (error) {
-    if (error?.code !== 'SQLITE_BUSY' || attemptsLeft <= 1) throw error;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_SWITCH_RETRY_MS);
-    switchToWal(db, attemptsLeft - 1);
+// SQLite answers SQLITE_BUSY without calling the busy handler when another process switches the same new file to WAL, so the
+// switch is retried until the busy timeout has passed.
+function switchToWal(db) {
+  const deadline = performance.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      if (error?.code !== 'SQLITE_BUSY' || performance.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_RETRY_MS);
+    }
   }
 }
 
@@ -151,7 +176,7 @@ function switchToWal(db, attemptsLeft = WAL_SWITCH_ATTEMPTS) {
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
-    db.pragma('busy_timeout = 5000');
+    db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
     switchToWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
@@ -284,6 +309,141 @@ export function add(store, { sourceKey, kind, session = null, agent = null, tool
   }).immediate());
 }
 
+/**
+ * Replaces the rows of one reference (a transcript file, a document) under `kind`. A row with a new key is stored and indexed;
+ * a row whose text changed is re-indexed; a row whose key is no longer in `rows` is removed. A row is `{ key, pos, text,
+ * created, session?, agent?, tool? }`: `key` is unique within the index (1 to 64 letters, digits, `_` or `-`), `pos` orders the
+ * rows of a reference, `created` is the row time in milliseconds. Returns `{ added, removed }` (`added` counts new and
+ * re-indexed rows), or null when the index is off. Throws a TypeError for a bad argument.
+ */
+export function upsert(store, kind, ref, rows) {
+  if (typeof kind !== 'string' || !ROW_KIND_PATTERN.test(kind)) throw new TypeError(`kind must match ${ROW_KIND_PATTERN}: ${String(kind)}`);
+  if (typeof ref !== 'string' || ref === '') throw new TypeError('upsert needs a ref');
+  if (!Array.isArray(rows)) throw new TypeError('upsert needs an array of rows');
+  const keys = new Set();
+  const prepared = rows.map((row) => {
+    if (!row || typeof row !== 'object') throw new TypeError('each row must be an object');
+    const { key, pos, text, created } = row;
+    if (typeof key !== 'string' || !ROW_KEY_PATTERN.test(key)) throw new TypeError(`row key must match ${ROW_KEY_PATTERN}`);
+    if (keys.has(key)) throw new TypeError(`row key ${key} is given twice`);
+    keys.add(key);
+    if (!Number.isInteger(pos) || pos < 0) throw new TypeError('row pos must be a non-negative integer');
+    if (typeof text !== 'string') throw new TypeError('row text must be a string');
+    if (!Number.isInteger(created)) throw new TypeError('row created must be an integer timestamp in milliseconds');
+    const session = row.session ?? null;
+    const agent = row.agent ?? null;
+    const tool = row.tool ?? null;
+    for (const value of [session, agent, tool]) {
+      if (value !== null && typeof value !== 'string') throw new TypeError('session, agent and tool must be strings or null');
+    }
+    return {
+      key, pos, text, created, session, agent, tool,
+      sourceKey: JSON.stringify([kind, ref, key]),
+      sha: sha256(text).slice(0, 12),
+      bytes: Buffer.byteLength(text, 'utf8'),
+      chunks: chunkText(text),
+    };
+  });
+  if (!store) return null;
+  return run(store, null, (db) => db.transaction(() => {
+    const find = db.prepare('SELECT id, sha, pos, created, session, agent, tool FROM sources WHERE source_key = ?');
+    const insert = db.prepare(
+      'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body, ref, row_key, pos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const replace = db.prepare('UPDATE sources SET session = ?, agent = ?, tool = ?, sha = ?, bytes = ?, created = ?, body = ?, pos = ? WHERE id = ?');
+    const touch = db.prepare('UPDATE sources SET session = ?, agent = ?, tool = ?, created = ?, pos = ? WHERE id = ?');
+    const remove = db.prepare('DELETE FROM sources WHERE id = ?');
+    const porter = db.prepare('INSERT INTO chunks_porter (text, source_id, ord) VALUES (?, ?, ?)');
+    const trigram = db.prepare('INSERT INTO chunks_trigram (text, source_id, ord) VALUES (?, ?, ?)');
+    const indexChunks = (id, chunks) => chunks.forEach((chunk, ord) => {
+      porter.run(chunk, id, ord);
+      trigram.run(chunk, id, ord);
+    });
+    const deletePorter = db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?');
+    const deleteTrigram = db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?');
+    const unindex = (id) => {
+      deletePorter.run(id);
+      deleteTrigram.run(id);
+    };
+    let added = 0;
+    for (const row of prepared) {
+      const existing = find.get(row.sourceKey);
+      if (!existing) {
+        const info = insert.run(row.sourceKey, kind, row.session, row.agent, row.tool, row.sha, row.bytes, row.created, row.text, ref, row.key, row.pos);
+        indexChunks(Number(info.lastInsertRowid), row.chunks);
+        added += 1;
+      } else if (existing.sha !== row.sha) {
+        unindex(existing.id);
+        replace.run(row.session, row.agent, row.tool, row.sha, row.bytes, row.created, row.text, row.pos, existing.id);
+        indexChunks(existing.id, row.chunks);
+        added += 1;
+      } else if (existing.pos !== row.pos || existing.created !== row.created
+        || existing.session !== row.session || existing.agent !== row.agent || existing.tool !== row.tool) {
+        touch.run(row.session, row.agent, row.tool, row.created, row.pos, existing.id);
+      }
+    }
+    let removed = 0;
+    for (const stale of db.prepare('SELECT id, row_key FROM sources WHERE kind = ? AND ref = ?').all(kind, ref)) {
+      if (keys.has(stale.row_key)) continue;
+      unindex(stale.id);
+      remove.run(stale.id);
+      removed += 1;
+    }
+    return { added, removed };
+  }).immediate());
+}
+
+/** The row with this key (the newest one when two references share it), or null for an unknown key, a null store or a damaged index. */
+export function getRow(store, key) {
+  if (typeof key !== 'string' || !ROW_KEY_PATTERN.test(key)) throw new TypeError(`row key must match ${ROW_KEY_PATTERN}`);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare(
+    `SELECT ${ROW_COLUMNS} FROM sources WHERE sources.row_key = ? ORDER BY sources.created DESC LIMIT 1`,
+  ).get(key) ?? null);
+}
+
+/**
+ * The row with this key, with up to `before` rows before it and up to `after` rows after it, all of the same kind and reference,
+ * in position order. Null for an unknown key, a null store or a damaged index. Counts are 0..50.
+ */
+export function neighbors(store, key, { before = 0, after = 0 } = {}) {
+  if (typeof key !== 'string' || !ROW_KEY_PATTERN.test(key)) throw new TypeError(`row key must match ${ROW_KEY_PATTERN}`);
+  for (const count of [before, after]) {
+    if (!Number.isInteger(count) || count < 0 || count > MAX_NEIGHBORS) throw new TypeError(`neighbour counts must be 0..${MAX_NEIGHBORS}`);
+  }
+  if (!store) return null;
+  return run(store, null, (db) => {
+    const anchor = db.prepare('SELECT id, kind, ref, pos FROM sources WHERE row_key = ? ORDER BY created DESC LIMIT 1').get(key);
+    if (!anchor) return null;
+    const earlier = db.prepare(
+      `SELECT ${ROW_COLUMNS} FROM sources WHERE sources.kind = ? AND sources.ref = ? AND sources.pos < ? ORDER BY sources.pos DESC LIMIT ?`,
+    ).all(anchor.kind, anchor.ref, anchor.pos, before).reverse();
+    const self = db.prepare(`SELECT ${ROW_COLUMNS} FROM sources WHERE sources.id = ?`).get(anchor.id);
+    const later = db.prepare(
+      `SELECT ${ROW_COLUMNS} FROM sources WHERE sources.kind = ? AND sources.ref = ? AND sources.pos > ? ORDER BY sources.pos ASC LIMIT ?`,
+    ).all(anchor.kind, anchor.ref, anchor.pos, after);
+    return [...earlier, self, ...later];
+  });
+}
+
+/** The string stored under `key` by setMeta, or null. */
+export function getMeta(store, key) {
+  if (typeof key !== 'string' || key === '') throw new TypeError('getMeta needs a key');
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null);
+}
+
+/** Stores a string under `key`, overwriting the old value. Throws a TypeError for a bad key or value, or for a key the index keeps. */
+export function setMeta(store, key, value) {
+  if (typeof key !== 'string' || key === '') throw new TypeError('setMeta needs a key');
+  if (RESERVED_META_KEYS.has(key)) throw new TypeError(`${key} is kept by the index`);
+  if (typeof value !== 'string') throw new TypeError('setMeta needs a string value');
+  if (!store) return;
+  run(store, undefined, (db) => db.transaction(() => {
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, value);
+  }).immediate());
+}
+
 // Each query term becomes one quoted phrase; the terms are joined with OR and the ranking decides the order.
 function ftsQuery(query) {
   const terms = query.split(/\s+/).filter(Boolean).slice(0, MAX_QUERY_TERMS);
@@ -292,14 +452,17 @@ function ftsQuery(query) {
 }
 
 /**
- * Chunks matching `query`, best first. `source` keeps one kind prefix (`'tool:'`, `'run:'`, `'doc:'`); `sort` is `'rank'`
- * (fused rank) or `'recent'` (newest source first, then rank). Each hit has `sha`, `kind`, `session`, `agent`, `tool`,
+ * Chunks matching `query`, best first. `source` keeps one kind prefix (`'tool:'`, `'run:'`, `'doc:'`); `kind` keeps one exact
+ * kind (the kind of an upsert); `since` keeps the sources created at or after that time (ms); `sort` is `'rank'` (fused rank)
+ * or `'recent'` (newest source first, then rank). Each hit has `sha`, `kind`, `session`, `agent`, `tool`,
  * `created` (ms), `ord` (chunk index in its source) and `text`.
  */
-export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, sort = 'rank' } = {}) {
+export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank' } = {}) {
   if (typeof query !== 'string') throw new TypeError('search needs a query string');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
   if (source !== null && !SOURCE_PREFIXES.has(source)) throw new TypeError('source must be tool:, run: or doc:');
+  if (kind !== null && (typeof kind !== 'string' || kind === '')) throw new TypeError('kind must be a non-empty string or null');
+  if (since !== null && !Number.isFinite(since)) throw new TypeError('since must be a timestamp in milliseconds or null');
   if (sort !== 'rank' && sort !== 'recent') throw new TypeError("sort must be 'rank' or 'recent'");
   const match = ftsQuery(query);
   if (!store || match === null) return [];
@@ -308,11 +471,12 @@ export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = nu
     for (const table of ['chunks_porter', 'chunks_trigram']) {
       const rows = db.prepare(
         `SELECT sources.sha AS sha, sources.kind AS kind, sources.session AS session, sources.agent AS agent,
-           sources.tool AS tool, sources.created AS created, ${table}.source_id AS sourceId, ${table}.ord AS ord, ${table}.text AS text
+           sources.tool AS tool, sources.created AS created, sources.row_key AS key, ${table}.source_id AS sourceId, ${table}.ord AS ord, ${table}.text AS text
          FROM ${table} JOIN sources ON sources.id = CAST(${table}.source_id AS INTEGER)
          WHERE ${table} MATCH ? AND (? IS NULL OR substr(sources.kind, 1, length(?)) = ?)
+           AND (? IS NULL OR sources.kind = ?) AND (? IS NULL OR sources.created >= ?)
          ORDER BY bm25(${table}) LIMIT ?`,
-      ).all(match, source, source, source, CANDIDATES_PER_TABLE);
+      ).all(match, source, source, source, kind, kind, since, since, CANDIDATES_PER_TABLE);
       rows.forEach((row, index) => {
         const key = `${row.sourceId}:${row.ord}`;
         const entry = merged.get(key) ?? { row, score: 0 };
@@ -327,6 +491,7 @@ export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = nu
     return ranked.slice(0, limit).map(({ row }) => ({
       sha: row.sha,
       kind: row.kind,
+      key: row.key,
       session: row.session,
       agent: row.agent,
       tool: row.tool,
@@ -394,18 +559,6 @@ function fetchLines(row, regex, startLine, limit, contextLines) {
 }
 
 /**
- * The newest sources of one session, newest first, at most `limit`. A null `session` matches the sources stored without one. Each
- * has `sha`, `kind`, `tool`, `created` (ms) and `bytes` (UTF-8 size of the original). Returns [] when the index is off.
- */
-export function listSources(store, { session = null, limit = DEFAULT_SEARCH_LIMIT } = {}) {
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
-  if (!store) return [];
-  return run(store, [], (db) => db.prepare(
-    'SELECT sha, kind, tool, created, bytes FROM sources WHERE session IS ? ORDER BY created DESC, id DESC LIMIT ?',
-  ).all(session, limit));
-}
-
-/**
  * Reads a stored source by its sha prefix (the newest one when two share it). Without `pattern`, `offset` and `limit` are a
  * character slice (UTF-16 code units) and `next_offset` is the offset of the rest. With `pattern` (a JavaScript regular
  * expression, invalid ones throw), the matching lines are returned with their 1-based numbers and `context_lines` around
@@ -417,7 +570,6 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   if (!Number.isInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
   if (!Number.isInteger(contextLines) || contextLines < 0) throw new TypeError('context_lines must be a non-negative integer');
   if (pattern !== null && typeof pattern !== 'string') throw new TypeError('pattern must be a string or null');
-  if (pattern !== null) assertNoNestedQuantifier(pattern);
   const regex = pattern === null ? null : new RegExp(pattern);
   if (!store) return null;
   return run(store, null, (db) => {
