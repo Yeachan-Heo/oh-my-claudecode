@@ -81,6 +81,8 @@
     "ONE_LETTER": [
       "a"
     ],
+    "UNC_PATH": ["\\\\","fileserver","\\","share\\notes.txt"],
+    "IDIOM": ["[", "\\\\", "s", "\\\\", "S]*?"],
     "GITLAB_PAT": ["glpat", "-Ab12Cd34Ef56Gh78Ij90"],
     "HF_TOKEN_VALUE": ["hf", "_abcdefghijklmnopqrstuvwxyz012345"],
     "DB_PREFIX": ["DB", "_"],
@@ -134,6 +136,11 @@
       "template": "upstream {TOKEN_LOWER} 503 refresh failed",
       "shape": "non_credential_prose",
       "note": "Bare 3-digit HTTP 1xx-5xx status codes after whitespace-delimited token mentions stay public-safe in both tiers."
+    },
+    {
+      "id": "regex_idiom_in_code",
+      "template": "new RegExp('<a>{IDIOM}</a>')",
+      "shape": "non_credential_prose"
     },
     {
       "id": "ordinary_public_url",
@@ -366,6 +373,11 @@
       "shape": "assignment_punctuation"
     },
     {
+      "id": "unc_share_path",
+      "template": "carry {UNC_PATH} forward",
+      "shape": "non_credential_local_path"
+    },
+    {
       "id": "provider_gitlab_pat_unlabeled",
       "template": "carry {GITLAB_PAT} forward",
       "shape": "unlabeled_secret_shape"
@@ -500,6 +512,29 @@
       "publication_tier_path": true,
       "classify_path": true,
       "note": "The publication tier already recognized /Users/ inside the run; the local-path owner did not."
+    },
+    {
+      "id": "file_url_home_linux",
+      "value": "at run (file:///home/alice/proj/dist/x.js:3:5)",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "Node ESM stack location: the file: locator names a home path after the triple slash, which the bare-path lookbehind does not reach."
+    },
+    {
+      "id": "path_prefixed_tmp",
+      "value": "path:/tmp/goal.md",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "The path: locator names a temporary root; the bare-path lookbehind rejects a colon before the slash."
+    },
+    {
+      "id": "file_url_tmp",
+      "value": "see file:///tmp/build/a.log",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true
     },
     {
       "id": "boundary_assignment_private",

@@ -68,13 +68,15 @@ const SECRET_LIKE = new RegExp(
 );
 
 const LOCAL_PATH_SURFACE = new RegExp(
-  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]+\\${TOKEN_RUN}+)`,
+  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\${TOKEN_RUN}+)`,
   'gi',
 );
 const MULTI_SLASH_LOCAL_PATH = new RegExp(
   String.raw`(?<![:/A-Za-z0-9])(?:/{2,})(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?`,
   'gi',
 );
+// An explicit `file:` or `path:` locator names a local path after one or more slashes or backslashes, whatever its root.
+const EXPLICIT_LOCAL_PATH = new RegExp(String.raw`(?<![A-Za-z0-9_])(?:file|path):[\\/]+(?:${LOCAL_ROOTS})[\\/]`, 'gi');
 const REMOTE_LOCATION = /\b(?:https?|file|s3|gs|tos|hdfs):\/\//gi;
 // A home path starts a path, so `/Users/` inside a repository path (`src/models/Users/x.ts`, `/api/Users/42`) is not one.
 const CATEGORIZED_LOCAL_PATH = /(?<![A-Za-z0-9_.-])\/Users\//g;
@@ -98,6 +100,7 @@ const SHAPE_RULES = [
   { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
   { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
+  { pattern: EXPLICIT_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'file or path: local location', subject: 'masked' },
   { pattern: REMOTE_LOCATION, category: CATEGORY_REMOTE_LOCATION, reason: 'raw remote location URL' },
 ];
 
