@@ -857,20 +857,10 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
   sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
 }
 
-// Redacts the message of each error event of a frame text. The other events (usage, answer text, tool input) go out unchanged.
-function redactFrames(text, secrets) {
-  return text.split('\n\n').map((frame) => {
-    if (!frame.startsWith('event: error\n')) return frame;
-    const json = JSON.parse(frame.slice('event: error\ndata: '.length));
-    json.error.message = redactText(json.error.message, secrets);
-    return `event: error\ndata: ${JSON.stringify(json)}`;
-  }).join('\n\n');
-}
-
 // Streams a translated answer event by event. A ping goes out after a second without output, and a full client
 // socket pauses the provider read until it drains. A provider that sends nothing for silenceMs ends the stream with the translator's
-// error event. The message of an error event is redacted of the secrets; the other frames are not changed.
-function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
+// error event.
+function streamTranslated(res, upstreamRes, translator, silenceMs) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     let last = Date.now();
@@ -879,7 +869,7 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
     const write = (text) => {
       if (!text || closed) return;
       last = Date.now();
-      if (!res.write(redactFrames(text, secrets))) {
+      if (!res.write(text)) {
         upstreamRes.pause();
         res.once('drain', () => upstreamRes.resume());
       }
@@ -901,8 +891,7 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
     // A failed stream ends with the translator's error event, and the provider stream is dropped.
     const fail = (reason) => {
       if (closed) return;
-      translator.fail(reason);
-      write(translator.take());
+      write(translator.fail(reason));
       upstreamRes.destroy();
       close();
     };
@@ -925,8 +914,7 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
       try {
         frame = translator.end(decoder.end());
       } catch {
-        translator.fail('translation failed');
-        frame = translator.take();
+        frame = translator.fail('translation failed');
       }
       write(frame);
       close();
@@ -956,7 +944,8 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }), opts.responseHeaderTimeoutMs, secrets);
+    const redact = (text) => redactText(text, secrets);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }), opts.responseHeaderTimeoutMs);
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
@@ -966,8 +955,9 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
+    const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    sendJson(res, status, wireErrorBody(status, redactText(message, secrets)));
   }
 }
 
@@ -1543,7 +1533,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // retry resumes after a sleep while other requests run through the same handler.
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
@@ -1584,7 +1574,7 @@ function startServer(opts, auth, clientToken, onReady) {
       }
       // A mixture-of-agents request is rewritten first (the aggregator model plus the advice), then the router goes: the model it names
       // decides the account route and the wire translation below.
-      let clientBody = upstreamBody;
+      let source = upstreamBody;
       let virtualModel = null;
       if (router) {
         let routed = null;
@@ -1599,14 +1589,14 @@ function startServer(opts, auth, clientToken, onReady) {
           return;
         }
         if (routed) {
-          clientBody = routed.body;
+          source = routed.body;
           virtualModel = routed.from;
           counters.routes++;
         }
       }
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, source, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
@@ -1614,11 +1604,11 @@ function startServer(opts, auth, clientToken, onReady) {
         return;
       }
       if (route && virtualModel !== null) route.model = virtualModel;
-      const payload = route ? route.body : clientBody;
+      const payload = route ? route.body : source;
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target };
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, original: clientBody, xlate: route, route: mainRoute, ctx, abort, session,
+          req, res, body: payload, source, xlate: route, route: mainRoute, ctx, abort, session,
           agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
@@ -1831,15 +1821,16 @@ function startServer(opts, auth, clientToken, onReady) {
   }
 
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
-  // translates, and the request goes to the fallback upstream. Null when the fallback cannot take it. `original` is the client's body
+  // translates, and the request goes to the fallback upstream. `source` is the client's body
   // (the main route's body before its translation), so the fallback gets the same request whatever the main wire is.
-  function toFallback(pool, original, ctx, session, req, virtualModel) {
+  // Null when the fallback cannot take it.
+  function toFallback(pool, source, ctx, session, req, virtualModel) {
     if (!fallbackRoute) return null;
-    const doc = parseBody(original);
+    const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
     const model = mapModel(pool.view(), fallbackRoute.pool.view(), doc.model);
     if (model === null || hasThinkingBlock(doc)) return null;
-    const rewritten = replaceModel(original, model);
+    const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
     let translated = null;
     try {
@@ -1877,7 +1868,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
   // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
   // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, original, xlate, ctx, abort, session, agent, virtualModel = null, route, allowFallback = true }) {
+  async function poolRequest({ req, res, body, source, xlate, ctx, abort, session, agent, virtualModel = null, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1901,10 +1892,10 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, original, ctx, session, req, virtualModel) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req, virtualModel) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, original, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
+            req, res, body: via.body, source, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }

@@ -541,6 +541,27 @@ function requireFields(profile, name) {
   }
 }
 
+// Mixture-of-agents calls go to <baseUrl>/v1/messages without translation. A preset whose calls reach a profile that translates its models cannot be
+// served, so with the MoA switch on such an enabled preset is refused at load. The aggregator always runs on the main profile: a translated main profile
+// refuses every enabled preset. A reference with its own profile is checked on that profile's models.
+function checkMoaTranslation(profile, name, profiles) {
+  const translates = (models) => {
+    const wire = (tier) => (models[tier] ?? models.sonnet)?.wireApi ?? 'anthropic';
+    return wire('opus') !== 'anthropic';
+  };
+  const refuse = (presetName, role) => {
+    throw new ProfileError('bad_field', `provider profile "${name}" moa preset "${presetName}": ${role} translates its models (wireApi other than anthropic); mixture-of-agents calls are not translated, so the preset needs anthropic models there`);
+  };
+  for (const [presetName, preset] of Object.entries(profile.moa.presets)) {
+    if (!preset.enabled) continue;
+    if (translates(profile.models)) refuse(presetName, 'the main profile (aggregator and references without a profile)');
+    for (const slot of preset.reference_models) {
+      const target = profiles[slot.profile];
+      if (slot.profile && isPlain(target) && translates(isPlain(target.models) ? target.models : {})) refuse(presetName, `reference profile "${slot.profile}"`);
+    }
+  }
+}
+
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 // The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
@@ -632,6 +653,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (env.OMC_MOA === '1') checkMoaTranslation(profile, chosen, doc.profiles);
   if (catalogEnabled(env)) {
     profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
     profile.contextWindow = profile.windows[profile.models.default].contextWindow;

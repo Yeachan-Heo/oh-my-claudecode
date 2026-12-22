@@ -13,7 +13,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-launch="${PROVIDER_LAUNCH:-node $here/provider-launch.cjs}"
+if [ -n "${PROVIDER_LAUNCH:-}" ]; then read -r -a launch <<<"$PROVIDER_LAUNCH"; else launch=(node "$here/provider-launch.cjs"); fi
 sandbox="$(mktemp -d)"
 trap 'rm -rf "$sandbox"' EXIT
 
@@ -27,12 +27,12 @@ cat > "$settings" <<'JSON'
 }
 JSON
 
-unset OMC_PROVIDER_MODEL_CATALOG
-# The owner's config directory is hidden like the real HOME: the session reads the temporary HOME only.
-unset CLAUDE_CONFIG_DIR
+# The owner's config directory and state directory are hidden like the real HOME: the session reads the temporary HOME only.
+unset OMC_PROVIDER_MODEL_CATALOG CLAUDE_CONFIG_DIR OMC_PROVIDER_STATE_DIR
 
+failed=0
 for level in m-small m-big; do
   echo "== level $level"
-  # shellcheck disable=SC2086
-  $launch --settings "$settings" -p --model "$level" "/autocompact" || echo "level $level: exit $?"
+  "${launch[@]}" --settings "$settings" -p --model "$level" "/autocompact" || { echo "level $level: exit $?"; failed=1; }
 done
+exit "$failed"
