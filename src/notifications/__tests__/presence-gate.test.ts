@@ -15,7 +15,9 @@ vi.mock("../tmux.js", () => ({
 }));
 
 const mockGetNotificationConfig = vi.fn<(profileName?: string) => unknown>();
-vi.mock("../config.js", () => ({
+// The real validators stay in place: dispatch reads validateMention and the Slack validators from config.js.
+vi.mock("../config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config.js")>()),
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: () => true,
   getEnabledPlatforms: () => ["discord"],
