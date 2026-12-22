@@ -954,8 +954,8 @@ export class LspClient {
       this.persistentDocuments.add(key);
     });
     const dependenciesChanged = await this.refreshOpenDocuments(filePath);
-    // Another document opening does not change this document's snapshot. revalidateOpenDocument() queues on this document's
-    // key, so it waits only for operations on this document.
+    // Revalidation queues its didChange on the shared stdin queue, so it can sit behind another document's drain wait. See
+    // revalidateOpenDocument() for why the caller does not wait for that drain.
     if (!documentFresh || dependenciesChanged) {
       const preserveDiagnostics = this.diagnostics.has(diagnosticKey)
         && !this.invalidatedDiagnostics.has(diagnosticKey)
@@ -1435,7 +1435,16 @@ export class LspClient {
   private async revalidateOpenDocument(filePath: string, preserveDiagnostics = false): Promise<void> {
     const key = documentKey(filePath);
     await this.queueDocumentOperation(key, async () => {
-      await this.revalidateOpenDocumentKey(key, preserveDiagnostics);
+      // revalidateOpenDocumentKey queues its didChange synchronously, so the server receives it before any request the
+      // caller sends next: requests join the same FIFO stdin queue. While a write waits for drain (a didOpen of another
+      // document, for instance), the didChange cannot leave, so the caller does not wait behind it. A transport failure
+      // rejects that pending request through handleTransportFailure().
+      const revalidation = this.revalidateOpenDocumentKey(key, preserveDiagnostics);
+      if (this.notificationWaiterRejectors.size === 0) {
+        await revalidation;
+      } else {
+        void revalidation.catch(() => undefined);
+      }
     });
   }
 
