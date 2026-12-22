@@ -2,7 +2,7 @@
 /**
  * Owner probe for the Cloudflare Pages publish. CI does not run it: it needs a Cloudflare account.
  *
- * Run `npm run build`, export CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pages write) and
+ * Export CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pages write) and
  * CLOUDFLARE_PAGES_PROJECT_NAME (and OMC_PUBLISH_CREATE_PROJECT=1 when the project is new), then:
  *
  *   node scripts/probe-cloudflare-pages.mjs
@@ -13,9 +13,16 @@
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createCloudflarePagesProvider } from '../dist/tools/artifact/cloudflare-pages.js';
-import { publishArtifact } from '../dist/tools/artifact/core.js';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tsImport } from 'tsx/esm/api';
+
+// The source is loaded through tsx, as the other scripts do. A committed dist/ file would not exist for a new module,
+// and the inventory graph would count the import as a dangling edge after `npm run build`.
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const loadSource = (file) => tsImport(pathToFileURL(join(REPO_ROOT, 'src', file)).href, import.meta.url);
+const { createCloudflarePagesProvider } = await loadSource(join('tools', 'artifact', 'cloudflare-pages.ts'));
+const { publishArtifact } = await loadSource(join('tools', 'artifact', 'core.ts'));
 
 const root = mkdtempSync(join(tmpdir(), 'omc-probe-'));
 try {
