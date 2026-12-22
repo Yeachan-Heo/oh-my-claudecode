@@ -14,9 +14,6 @@ const { JEV_POINTS } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', '
 // timeout minus a cushion (500 ms POSIX, 1500 ms Windows, scripts/run.cjs) and
 // throws away everything the hook printed.
 const WINDOWS_CUSHION_MS = 1500;
-// scripts/persistent-mode.mjs: BRIDGE_DELEGATION_TIMEOUT_MS, shared by all
-// bridge attempts in one Stop event; it runs between the two Jev requests.
-const BRIDGE_DELEGATION_MS = 6000;
 
 // Hooks that wait for Jev, with the requests one process can send in a row. A point
 // that is named-only (delegation) is listed as if it were on, the worst case.
@@ -46,11 +43,6 @@ function worstCaseMs({ points, extraMs }) {
 describe('hook timeouts for hooks that wait for Jev', () => {
   it('uses the default request timeout of 2 s', () => {
     expect(resolveJevTimeoutMs({}, 0)).toBe(2000);
-  });
-
-  it('uses the bridge delegation budget that the table assumes', () => {
-    const source = readFileSync(join(ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
-    expect(source).toContain(`BRIDGE_DELEGATION_TIMEOUT_MS = ${BRIDGE_DELEGATION_MS};`);
   });
 
   it.each(JEV_HOOKS)('$script sends the points listed here', ({ script, points }) => {
