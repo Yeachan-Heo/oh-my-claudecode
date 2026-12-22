@@ -17,7 +17,9 @@ import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
 import { childEnv } from './windows-search.mjs';
 
-export const MCP_HEALTH_REFRESH_TIMEOUT_MS = 20_000;
+// claude's own MCP startup limit is 30 s by default (MCP_TIMEOUT), so claude gives up on a slow server first and reports
+// it as failed. This kill is only a backstop above that limit.
+export const MCP_HEALTH_REFRESH_TIMEOUT_MS = 60_000;
 export const MCP_HEALTH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // A record older than this is refreshed at the next session, and a refresh is started at most once per this interval.
 export const MCP_HEALTH_REFRESH_INTERVAL_MS = 60 * 60 * 1000;

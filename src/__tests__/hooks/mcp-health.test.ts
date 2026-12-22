@@ -10,6 +10,7 @@ import {
   MCP_HEALTH_MAX_AGE_MS,
   MCP_HEALTH_NOTICE_MAX_BYTES,
   MCP_HEALTH_REFRESH_INTERVAL_MS,
+  MCP_HEALTH_REFRESH_TIMEOUT_MS,
   mcpHealthNotice,
   mcpListCommand,
   parseMcpList,
@@ -196,6 +197,12 @@ describe('refreshMcpHealth', () => {
     const bin = fakeClaude(root, 'bin-header-only', "printf '%s\\n' 'Checking MCP server health...'\nexit 0");
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
     expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+});
+
+describe('MCP_HEALTH_REFRESH_TIMEOUT_MS', () => {
+  it('is longer than the 30 s MCP startup limit of claude, so that the refresh does not cut a slow server short', () => {
+    expect(MCP_HEALTH_REFRESH_TIMEOUT_MS).toBeGreaterThan(30_000);
   });
 });
 
