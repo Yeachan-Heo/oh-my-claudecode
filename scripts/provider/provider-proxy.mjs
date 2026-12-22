@@ -1110,6 +1110,7 @@ function startServer(opts, auth, clientToken, onReady) {
     extraHeaders: fallback.profile.extraHeaders,
     extraBody: fallback.profile.extraBody,
     sessionAffinityHeader: fallback.profile.sessionAffinityHeader,
+    profile: fallback.profile,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
@@ -1190,7 +1191,7 @@ function startServer(opts, auth, clientToken, onReady) {
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
   // ClawRouter identity headers from the client's agent and session ids; only with quota.adapter clawrouter-usage.
-  const routerHeaders = (clientHeaders) => (opts.profile && opts.profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
+  const routerHeaders = routerHeadersOf(opts.profile);
 
   // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
   // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
@@ -1489,7 +1490,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       const baseCtx = {
         upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target,
-        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
+        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders, routerHeaders,
       };
       if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
         const outside = keyOutsidePool(req);
@@ -1547,11 +1548,16 @@ function startServer(opts, auth, clientToken, onReady) {
           counters.routes++;
         }
       }
+      // The body before the image handling: a fallback request prepares its own turn from it.
+      const preVision = clientBody;
       // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
+      // The bridge calls the provider with the key of the account this session uses (keyOutsidePool), not the first account's.
       if (opts.profile && opts.profile.router.visionModel) {
         let turn = null;
         try {
-          turn = await vision.prepareTurn(clientBody, opts.profile, { env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs });
+          turn = await vision.prepareTurn(clientBody, opts.profile, {
+            env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs, apiKey: keyOutsidePool(req), signal: abort.signal,
+          });
         } catch (error) {
           if (!(error instanceof vision.VisionError)) throw error;
           logger.line(`vision refused: status=${error.status}`);
@@ -1564,6 +1570,8 @@ function startServer(opts, auth, clientToken, onReady) {
           if (virtualModel === null) virtualModel = turn.virtualModel;
         }
       }
+      // The client went away while the images were described: nothing is sent on.
+      if (abort.signal.aborted) return;
       let route = null;
       try {
         route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
@@ -1578,7 +1586,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const ctx = route ? { ...baseCtx, path: opts.upstream.basePath + route.path } : baseCtx;
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, source: clientBody, xlate: route, route: mainRoute, ctx, abort, session,
+          req, res, body: payload, source: preVision, xlate: route, route: mainRoute, ctx, abort, session,
           agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
@@ -1688,7 +1696,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...routerHeaders(req.headers) };
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...ctx.routerHeaders(req.headers) };
     // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
     if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
@@ -1794,7 +1802,10 @@ function startServer(opts, auth, clientToken, onReady) {
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
   // translates, and the request goes to the fallback upstream. `source` is the client's body before the translation and before any
   // profile extraBody was merged, so the fallback profile adds only its own fields. Null when the fallback cannot take it.
-  function toFallback(pool, source, ctx, session, req, virtualModel) {
+  // `source` is the client's body before the image handling of the main profile. When the main profile handles images, the turn is
+  // prepared again for the fallback profile (its own vision models, the key of its own account for the session), so no image bytes
+  // reach a fallback model that does not read them. A turn the fallback cannot serve gives null: the request is answered locally.
+  async function toFallback(pool, source, ctx, session, req, virtualModel, signal) {
     if (!fallbackRoute) return null;
     const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
@@ -1802,9 +1813,27 @@ function startServer(opts, auth, clientToken, onReady) {
     if (model === null || hasThinkingBlock(doc)) return null;
     const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
+    let turnBody = rewritten;
+    if (opts.profile && opts.profile.router.visionModel) {
+      fallbackRoute.pool.refresh();
+      const pick = accountsLib.select(fallbackRoute.pool.view(), fallbackRoute.env, { session, avoid: [], now: Date.now() });
+      let turn = null;
+      try {
+        turn = await vision.prepareTurn(rewritten, fallbackRoute.profile, {
+          env: fallbackRoute.env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs,
+          apiKey: pick.ok ? fallbackRoute.pool.key(pick.account) : null, signal,
+        });
+      } catch (error) {
+        if (!(error instanceof vision.VisionError)) throw error;
+        logger.line(`fallback vision refused: status=${error.status}`);
+        return null;
+      }
+      if (turn === null && signal.aborted) return null;
+      if (turn !== null) turnBody = turn.body;
+    }
     let translated = null;
     try {
-      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
+      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], turnBody, toolIdsFor(req.headers));
     } catch (error) {
       if (!(error instanceof wire.WireError)) throw error;
       return null;
@@ -1828,8 +1857,9 @@ function startServer(opts, auth, clientToken, onReady) {
       ctx: {
         ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target),
         sessionAffinityHeader: fallbackRoute.sessionAffinityHeader, extraHeaders: fallbackRoute.extraHeaders,
+        routerHeaders: routerHeadersOf(fallbackRoute.profile),
       },
-      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : rewritten, fallbackRoute.extraBody),
+      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : turnBody, fallbackRoute.extraBody),
     };
   }
 
@@ -1865,7 +1895,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req, virtualModel) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? await toFallback(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
         if (via) {
           const nested = await poolRequest({
             req, res, body: via.body, source, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
@@ -2082,6 +2112,12 @@ function checkFallbackStateDir(profile, env) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
   return fallback;
+}
+
+// ClawRouter identity headers for the profile a request goes to, from the client's agent and session ids, and only with
+// quota.adapter clawrouter-usage. Each route builds its own, so a fallback request carries its own profile's setting.
+function routerHeadersOf(profile) {
+  return (clientHeaders) => (profile && profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
 }
 
 function serve(opts, env) {

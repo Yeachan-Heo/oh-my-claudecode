@@ -1316,7 +1316,7 @@ Registered only when `OMC_ENABLE_TOOLS` names `offload`. The tasks are the `offl
 
 #### `offload_task`
 
-Runs one named task on a cheaper model of the profile. The worker reads the project files itself, so their text does not enter the agent context. The answer comes back as untrusted output; its last line is the cost of the call (`worker: in N / out M tokens`). Each call adds one line to `<stateDir>/offload/ledger.jsonl`.
+Runs one named task on a cheaper model of the profile. The worker reads the project files itself, so their text does not enter the agent context. The answer comes back as untrusted output; its last line is the cost of the call (`worker: in N / out M tokens`). Each call the model answered adds one line to `<stateDir>/offload/ledger.jsonl`. A call that stops at the output limit (`max_tokens`), or is refused or fails, adds no line, so its cost is not recorded there.
 
 - `summarize`: files and a question.
 - `digest`: a file with command output and a question. Names, numbers, paths and error lines are kept as written. The tool runs no shell command; the agent writes the output to a file with its own shell tool.

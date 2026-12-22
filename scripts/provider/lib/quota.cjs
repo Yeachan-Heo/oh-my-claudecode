@@ -156,7 +156,8 @@ function poolLevel(profile) {
 async function gate(profile, env = process.env, key) {
   if (profile.quota.adapter === 'none') return { refuse: false };
   const breaker = readBreaker(profile, env);
-  if (breaker && breaker.until > Date.now()) {
+  // A budget refusal is never kept as a breaker (see below); a breaker of that kind left by an older run is cleared, not honoured.
+  if (breaker && breaker.limit !== 'budget' && breaker.until > Date.now()) {
     return {
       refuse: true,
       code: EXIT.QUOTA_REFUSED,
@@ -202,8 +203,8 @@ async function gate(profile, env = process.env, key) {
   const level = quotaOnly === QUOTA_LEVELS.STOP || budgetLevel === QUOTA_LEVELS.STOP ? QUOTA_LEVELS.STOP : quotaOnly ?? budgetLevel;
   if (!level) return { refuse: false };
   if (budgetLevel === level && quotaOnly !== level) {
+    // No breaker for a budget: the budget can be raised at any time, so the next start reads it again (the read is cached).
     const reset = resetOf(budgetLimit);
-    writeBreaker(profile, env, { limit: 'budget', percent: budgetLimit.percentage, reset, level });
     return {
       refuse: true,
       code: EXIT.QUOTA_REFUSED,
@@ -214,7 +215,7 @@ async function gate(profile, env = process.env, key) {
       reset,
       message: `quota gate: start refused (level ${level}): budget used at ${budgetLimit.percentage}% `
         + `(threshold ${level === QUOTA_LEVELS.STOP ? thresholds(profile).stop : thresholds(profile).pause}%), reset: ${formatTime(reset)}; `
-        + 'the cause is quota, not the code; starts are paused until the reset',
+        + 'the cause is quota, not the code; starts are paused until the budget is raised or the period resets',
     };
   }
 
