@@ -51,6 +51,38 @@ describe('buildWebchatPack', () => {
         instructions: '',
         env: { ...process.env, OMC_PROVIDER_ADVISOR_CAP_INPUT: '100' },
       }),
-    ).toThrow(/input cap/);
+    ).toThrow(/does not fit/);
+  });
+
+  it('masks a literal after password, passwd or secret, an api key value with a digit, and npm tokens, and leaves ordinary code as it is', () => {
+    writeFileSync(
+      join(root, 'config.ts'),
+      [
+        'export interface Settings {',
+        '  apiKey: string;',
+        '}',
+        'if (apiKey === undefined) throw new Error("missing");',
+        'const cfg = { apiKey: abcd1234efgh5678 };',
+        'const password = "S3cretPassw0rd!";',
+        "passwd: 'hunter22hunter';",
+        'const secret = "s3cr3t-value";',
+        'const npm = "npm_abcdefghijklmnopqrstuvwxyz0123456789";',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(join(root, 'registry-sample.txt'), '//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789\n');
+
+    const pack = buildWebchatPack({ root, addFiles: ['config.ts', 'registry-sample.txt'], readFiles: [], includeMap: false, instructions: '' });
+
+    expect(pack).toContain('  apiKey: string;');
+    expect(pack).toContain('if (apiKey === undefined) throw');
+    expect(pack).toContain('{ apiKey: [REDACTED] }');
+    expect(pack).toContain('password = "[REDACTED]"');
+    expect(pack).toContain("passwd: '[REDACTED]'");
+    expect(pack).toContain('secret = "[REDACTED]"');
+    expect(pack).toContain('_authToken=[REDACTED]');
+    for (const secret of ['S3cretPassw0rd!', 'hunter22hunter', 's3cr3t-value', 'abcd1234efgh5678', 'npm_abcdefghijklmnopqrstuvwxyz0123456789']) {
+      expect(pack).not.toContain(secret);
+    }
   });
 });

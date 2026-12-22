@@ -32,6 +32,10 @@ const REPLACE_MARKER = '>>>>>>> REPLACE';
 const HEADER_FIRST_LINE = WEBCHAT_HEADER.split('\n')[0];
 // A heading, a list item or a quote is prose, never a path.
 const MARKDOWN_PREFIX = /^(?:#|>|[-+*]\s|\d+[.)]\s)/;
+// The prefix that a heading, a list item or a quote puts in front of a path line.
+const MARKDOWN_LEAD = /^(?:#+|>|[-+*]|\d+[.)])\s+/;
+// A name with a space that ends in a file extension and has a directory in it (`docs/My Notes.md`, `Updated src/a.ts`). A URL is prose.
+const SPACED_PATH = /(?:^|\s)[^\s]*\/[^\n]*\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 // A Windows 8.3 short name (GIT~1, PROGRA~1.TXT). The native realpath expands one that exists; one that does not cannot be checked.
 const SHORT_NAME = /~\d+(?:\.[^.]*)?$/;
 // Windows resolves with the native realpath, which expands 8.3 short names; the JS realpath keeps them.
@@ -80,11 +84,21 @@ function isPathCandidate(candidate: string, root: string | undefined): boolean {
   }
 }
 
-/** The path on the line directly above index, or null when that line is not a path. */
+/**
+ * The path on the line directly above index, or null when that line is not a path. A line that reads as a path but cannot be taken (a heading,
+ * a list item or a quote in front of it, or a name with a space that the repository does not hold) refuses the answer: it is not prose.
+ */
 function pathAbove(lines: string[], index: number, root: string | undefined): string | null {
   if (index === 0) return null;
-  const candidate = lines[index - 1].trim().replace(/^[`*]+|[`*]+$/g, '');
-  return isPathCandidate(candidate, root) ? candidate : null;
+  const line = lines[index - 1].trim().replace(/^[`*]+|[`*]+$/g, '');
+  if (isPathCandidate(line, root)) return line;
+  const named = line.replace(MARKDOWN_LEAD, '').replace(/[:,;]+$/, '');
+  if (!UNSAFE_PATH_CHARS.test(named) && !named.includes('://') && (isPathCandidate(named, root) || SPACED_PATH.test(named))) {
+    throw new WebchatError(
+      `line ${index}: "${named}" reads as a file path but is not taken as one (a heading, a list item or a quote in front of it, or a name with a space that is not in the repository); the answer is refused`,
+    );
+  }
+  return null;
 }
 
 function joinSection(lines: string[]): string {
@@ -159,17 +173,20 @@ function unbalancedFence(body: string[]): boolean {
 
 /**
  * A whole-file block closed at a bare fence line that holds a fence of its own: the lines after the close, up to the next fence, belong to
- * the file's text rather than to the answer. When the next fence has no path line above it, the block is ambiguous and is refused.
+ * the file's text rather than to the answer. The next fence starts a block only when it is bare and at least as long as the opener (a shorter
+ * one or one with a language is prose), and its path line follows the close with nothing but blank lines in between. Otherwise the block is
+ * ambiguous and is refused.
  */
-function refuseAmbiguousClose(lines: string[], close: number, path: string, root: string | undefined): void {
+function refuseAmbiguousClose(lines: string[], close: number, ticks: number, path: string, root: string | undefined): void {
   // Blank lines do not end the scan: the file's text can hold them before its next fence.
   for (let j = close + 1; j < lines.length; j++) {
     const trimmed = lines[j].trim();
     if (!FENCE.test(trimmed)) continue;
-    // Only a bare fence (no language) can be the file's own fence; a fence with a language is an example in the prose.
-    if (/^`+$/.test(trimmed) && pathAbove(lines, j, root) === null) {
+    if (!/^`+$/.test(trimmed) || trimmed.length < ticks) return;
+    const textBefore = lines.slice(close + 1, j - 1).some((line) => line.trim() !== '');
+    if (textBefore || pathAbove(lines, j, root) === null) {
       throw new WebchatError(
-        `line ${close + 1}: the block for ${path} is ambiguous: a code fence follows it with no path line (use a longer outer fence for a file that holds fences)`,
+        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} follows it after text that is not a path line of its own (use a longer outer fence for a file that holds fences)`,
       );
     }
     return;
@@ -213,7 +230,7 @@ export function parseWebchatBlocks(text: string, options: { root?: string } = {}
       const path = pathAbove(lines, i, root);
       if (path !== null) {
         const block = blockFromBody(path, body, i + 1);
-        if (block.kind === 'file') refuseAmbiguousClose(lines, close, path, root);
+        if (block.kind === 'file') refuseAmbiguousClose(lines, close, fence[1].length, path, root);
         blocks.push(block);
       } else if (body.some((line) => line.trim() === SEARCH_MARKER)) {
         throw new WebchatError(`line ${i + 1}: SEARCH/REPLACE sections without a path line above the fence`);
@@ -368,7 +385,8 @@ function lineMatches(content: string, search: string): number[] {
   const found: number[] = [];
   for (let at = content.indexOf(search); at >= 0; at = content.indexOf(search, at + 1)) {
     const end = at + search.length;
-    const startsLine = at === 0 || content[at - 1] === '\n';
+    // A first line that starts with the byte order mark (readCurrent keeps it) starts at offset 1.
+    const startsLine = at === 0 || content[at - 1] === '\n' || (at === 1 && content[0] === BOM);
     const endsLine = search.endsWith('\n') || end === content.length || content[end] === '\n' || content[end] === '\r';
     if (startsLine && endsLine) found.push(at);
   }

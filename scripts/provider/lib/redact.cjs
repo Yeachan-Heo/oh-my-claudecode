@@ -5,7 +5,7 @@
 // replaced; labels such as "Bearer" or "sk-" stay so the message is still readable.
 // Order matters: narrower patterns run before the generic long-token pattern.
 
-const SPECIFIC_SECRET_PATTERNS = [
+const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
   [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g, '$1[REDACTED]'],
@@ -19,9 +19,12 @@ const SPECIFIC_SECRET_PATTERNS = [
   // Provider keys have the form <hex>.<chars>. The whole key is masked, so no
   // tail after the dot is left behind; the hex part must not sit inside a longer word.
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],
-  // Headers and credential parameters written inline (x-api-key:, api_key=, Authorization: with or without Bearer).
-  [/\b((?:x-api-key|api-key|api_key|apikey|authorization)\s*[:=]\s*(?:Bearer\s+)?)[^\s"']+/gi, '$1[REDACTED]'],
 ];
+
+// Headers and credential parameters written inline (x-api-key:, api_key=, Authorization: with or without Bearer). The package text of the
+// webchat leaves them out (advisor-input.cjs masks its own inline credentials): a code line such as `apiKey: string;` holds one.
+const INLINE_CREDENTIAL_PATTERN = [/\b((?:x-api-key|api-key|api_key|apikey|authorization)\s*[:=]\s*(?:Bearer\s+)?)[^\s"']+/gi, '$1[REDACTED]'];
+const SPECIFIC_SECRET_PATTERNS = [...CREDENTIAL_SHAPE_PATTERNS, INLINE_CREDENTIAL_PATTERN];
 
 // The generic pattern: any run of 40 or more [A-Za-z0-9_=-] characters. It also matches commit SHAs and long identifiers, so text kept for later reading
 // (maskSpecific) leaves it out.
@@ -43,4 +46,9 @@ function maskSpecific(text) {
   return applyPatterns(text, SPECIFIC_SECRET_PATTERNS);
 }
 
-module.exports = { mask, maskSpecific, SECRET_PATTERNS };
+// The credential shapes without the inline headers and parameters (INLINE_CREDENTIAL_PATTERN).
+function maskCredentialShapes(text) {
+  return applyPatterns(text, CREDENTIAL_SHAPE_PATTERNS);
+}
+
+module.exports = { mask, maskSpecific, maskCredentialShapes, SECRET_PATTERNS };

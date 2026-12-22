@@ -101,6 +101,8 @@ describe('parseWebchatBlocks', () => {
   });
 
   it('recognizes path lines with valid filename characters: route brackets, parentheses and spaces', () => {
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'my notes.md'), 'x\n');
     const text = [
       'app/[slug]/page.tsx',
       FENCE,
@@ -116,7 +118,7 @@ describe('parseWebchatBlocks', () => {
       FENCE,
     ].join('\n');
 
-    expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual([
+    expect(parseWebchatBlocks(text, { root }).map((block) => block.path)).toEqual([
       'app/[slug]/page.tsx',
       'app/(auth)/page.tsx',
       'docs/my notes.md',
@@ -128,6 +130,34 @@ describe('parseWebchatBlocks', () => {
 
     expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual(['a.ts', 'b.ts']);
   });
+
+  it('refuses the whole answer when a bare inner fence follows text after the close (the README case that cut two files)', () => {
+    const text = `README.md\n${FENCE}\n# T\n\n${FENCE}\nnpm i\n./install.sh\n${FENCE}\n\n## Next\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('refuses a tree whose last line reads as a path, the same way', () => {
+    const text = `README.md\n${FENCE}\n# T\n\n${FENCE}\nsrc/\n  index.ts\n${FENCE}\n\n## Next\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('reads a block opened with four backticks that holds a three-backtick block, and a bare three-backtick example after prose', () => {
+    const outer = '````';
+    const text = ['README.md', outer, '# T', FENCE, 'npm i', FENCE, outer, '', 'Then run:', '', FENCE, 'npm test', FENCE, ''].join('\n');
+
+    expect(parseWebchatBlocks(text)).toEqual([{ kind: 'file', path: 'README.md', content: `# T\n${FENCE}\nnpm i\n${FENCE}\n` }]);
+  });
+
+  it.each(['### src/b.ts', '1. src/b.ts', '- src/b.ts', 'docs/My Notes.md'])(
+    'refuses the whole answer when the line above a later block is %s, and does not skip that block as prose',
+    (line) => {
+      const text = `src/a.ts\n${FENCE}ts\nx\n${FENCE}\n\n${line}\n${FENCE}ts\ny\n${FENCE}\n`;
+
+      expect(() => parseWebchatBlocks(text, { root })).toThrow(/reads as a file path/);
+    },
+  );
 });
 
 describe('applyWebchatBlocks', () => {
@@ -343,9 +373,9 @@ describe('applyWebchatBlocks', () => {
     expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
   });
 
-  it('does not take a heading or a sentence above a fence for a file name', () => {
-    expect(parseWebchatBlocks(`### src/a.ts\n${FENCE}\nx\n${FENCE}\n`)).toEqual([]);
+  it('does not take a sentence above a fence for a file name, and refuses a heading that names one', () => {
     expect(parseWebchatBlocks(`Usage (macOS/Linux)\n${FENCE}bash\nnpm i\n${FENCE}\n`)).toEqual([]);
+    expect(() => parseWebchatBlocks(`### src/a.ts\n${FENCE}\nx\n${FENCE}\n`)).toThrow(/reads as a file path/);
   });
 
   it('refuses a SEARCH section with more than one ======= line between SEARCH and REPLACE', () => {
@@ -397,5 +427,14 @@ describe('applyWebchatBlocks', () => {
     applyWebchatBlocks(root, parseWebchatBlocks(`a.txt\n${FENCE}\nnew\n${FENCE}\n`), { dryRun: false });
 
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('\uFEFFnew\n');
+  });
+
+  it('applies a SEARCH that starts on the first line of a file with a byte order mark', () => {
+    writeFileSync(join(root, 'a.cs'), Buffer.from('\uFEFFusing System;\nclass A {}\n', 'utf8'));
+    const blocks = parseWebchatBlocks('a.cs\n<<<<<<< SEARCH\nusing System;\n=======\nusing System.Linq;\n>>>>>>> REPLACE\n');
+
+    applyWebchatBlocks(root, blocks, { dryRun: false });
+
+    expect(readFileSync(join(root, 'a.cs'), 'utf8')).toBe('\uFEFFusing System.Linq;\nclass A {}\n');
   });
 });

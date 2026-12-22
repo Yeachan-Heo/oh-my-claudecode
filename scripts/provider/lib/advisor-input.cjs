@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
-const { maskSpecific } = require('./redact.cjs');
+const { maskCredentialShapes } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -604,9 +604,22 @@ function redactPatterns(text) {
   for (const pattern of SECRET_PATTERNS) s = s.replace(new RegExp(pattern.source, pattern.flags), '[REDACTED]');
   return s;
 }
-// The masking of the webchat package and of its write check: the credential shapes of redact.cjs, then the patterns above.
+// Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
+// name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
+// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. `_authToken=` and `npm_` are npm registry tokens.
+const PACKAGE_INLINE_PATTERNS = [
+  [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])[^"'\r\n]+\2/gi, '$1$2[REDACTED]$2'],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)(?=[\w~+/-]*\d)[\w~+/-]{12,}/gi, '$1[REDACTED]'],
+  [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
+  [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
+];
+
+// The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
+// patterns of the secret scan.
 function maskSecrets(text) {
-  return redactPatterns(maskSpecific(text));
+  let s = maskCredentialShapes(String(text ?? ''));
+  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+  return redactPatterns(s);
 }
 
 // The diff set of a task: `git diff <diffBase>` plus untracked files (content with headers). The shared carrier of the
