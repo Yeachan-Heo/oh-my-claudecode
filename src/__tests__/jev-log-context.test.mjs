@@ -17,7 +17,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { isJevLogContextEnabled, jevLogContextOf, resolveRequest } from '../../scripts/jev-resolve.mjs';
-import { parseJevConfig } from '../hooks/jev/config.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -71,7 +70,7 @@ function envFor(dir, overrides = {}) {
   return { TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, ...overrides };
 }
 
-describe('isJevLogContextEnabled parity with the TS config contract', () => {
+describe('isJevLogContextEnabled', () => {
   it.each([
     [{}, false],
     [{ OMC_JEV_LOG_CONTEXT: '' }, false],
@@ -81,9 +80,8 @@ describe('isJevLogContextEnabled parity with the TS config contract', () => {
     [{ OMC_JEV_LOG_CONTEXT: ' 1 ' }, true],
     [{ OMC_JEV_LOG_CONTEXT: 'true' }, true],
     [{ OMC_JEV_LOG_CONTEXT: 'TRUE' }, true],
-  ])('%j -> %s in both channels', (env, expected) => {
+  ])('%j -> %s', (env, expected) => {
     expect(isJevLogContextEnabled(env)).toBe(expected);
-    expect(parseJevConfig({ OMC_JEV_LOG_DIR: tmp, ...env }).logContext).toBe(expected);
   });
 });
 

@@ -35,7 +35,6 @@ vi.mock('node:fs', async (importOriginal) => {
 
 import { resolveJevLogMaxBytes, resolveRequest, rotateJevLog } from '../../scripts/jev-resolve.mjs';
 import { rotatedLogPaths } from '../../scripts/jev-eval.mjs';
-import { parseJevConfig } from '../hooks/jev/config.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -72,22 +71,25 @@ function envFor(dir, overrides = {}) {
   return { TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, ...overrides };
 }
 
-describe('resolveJevLogMaxBytes parity with the TS config contract', () => {
+describe('resolveJevLogMaxBytes', () => {
+  // Each expectation is the value the TS config contract gave for the same input before the TS side lost logMaxBytes
+  // (parseJevConfig): unset, empty, 0, a sign, spaces, a decimal point, an exponent, a leading zero and a value above
+  // 8589934591 all mean no rotation; a canonical positive integer is that many MiB.
   it.each([
-    [{}],
-    [{ OMC_JEV_LOG_MAX_MB: '' }],
-    [{ OMC_JEV_LOG_MAX_MB: '0' }],
-    [{ OMC_JEV_LOG_MAX_MB: '1' }],
-    [{ OMC_JEV_LOG_MAX_MB: '50' }],
-    [{ OMC_JEV_LOG_MAX_MB: ' 5 ' }],
-    [{ OMC_JEV_LOG_MAX_MB: '1e3' }],
-    [{ OMC_JEV_LOG_MAX_MB: '-1' }],
-    [{ OMC_JEV_LOG_MAX_MB: '1.5' }],
-    [{ OMC_JEV_LOG_MAX_MB: '2.5' }],
-    [{ OMC_JEV_LOG_MAX_MB: '08' }],
-    [{ OMC_JEV_LOG_MAX_MB: '9999999999999' }],
-  ])('script and TS agree for %j', (env) => {
-    expect(resolveJevLogMaxBytes(env)).toBe(parseJevConfig({ OMC_JEV_LOG_DIR: tmp, ...env }).logMaxBytes);
+    [{}, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '0' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '1' }, MIB],
+    [{ OMC_JEV_LOG_MAX_MB: '50' }, 50 * MIB],
+    [{ OMC_JEV_LOG_MAX_MB: ' 5 ' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '1e3' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '-1' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '1.5' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '2.5' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '08' }, 0],
+    [{ OMC_JEV_LOG_MAX_MB: '9999999999999' }, 0],
+  ])('%j gives %s bytes', (env, bytes) => {
+    expect(resolveJevLogMaxBytes(env)).toBe(bytes);
   });
 
   it('is 0 (no rotation) without the variable and the limit in MiB with it', () => {
