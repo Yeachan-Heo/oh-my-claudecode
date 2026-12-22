@@ -510,9 +510,10 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
   queue.draining = true;
   try {
     for (let job = queue.jobs[0]; job !== undefined; job = queue.jobs[0]) {
-      // The lease is gone (the session slept, or another session took it): no new job starts, and the mail waits for the next holder.
+      // The lease is gone (the session slept, or another session took it): no new job starts. The queued mail stays queued and
+      // runs when this session holds the lease again; the cursor and the handled keys decide what is still due then.
       if (!holdsAccount(trigger)) {
-        queue.jobs = [];
+        trigger.log(`${queue.jobs.length} queued mail kept: the mail lease is no longer held`);
         break;
       }
       const recorded = await attempt(trigger, job);
