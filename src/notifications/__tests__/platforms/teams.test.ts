@@ -432,7 +432,7 @@ describe("teams attachments", () => {
   }
 
   /** Parses an activity through the route, as the webhook does, and returns what it hands on. */
-  function parseAll(allowed: () => boolean, body: Record<string, unknown>): Promise<InboundMessage[]> {
+  async function parseAll(allowed: () => boolean, body: Record<string, unknown>): Promise<InboundMessage[]> {
     return teamsRoute({
       appId: APP,
       tenantId: TENANT,
