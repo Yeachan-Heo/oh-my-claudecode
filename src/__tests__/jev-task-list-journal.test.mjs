@@ -299,4 +299,100 @@ describe('retention of the event journal', () => {
     expect(L.readJournal(40, 100, environment)).toMatchObject({ truncated: true, since: 40, floor: 0, head: 50, records: [] });
     expect(L.readJournal(50, 100, environment)).toMatchObject({ truncated: false, since: 50, floor: 0, head: 50, records: [] });
   });
+
+  it('stops a read before a number above the head that is not on disk yet (seq=3), and returns it with the next read', () => {
+    const c = fresh();
+    // the head is 3: number 4 is being linked, so the listing stops before it
+    seedJournal(c, 3, [1, 2, 3, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 3, records: [{ seq: 1 }, { seq: 2 }, { seq: 3 }] });
+    expect(L.readJournal(0, 100, environment).hole).toBeUndefined();
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, since: 3, head: 5, records: [] });
+
+    seedJournal(c, 5, [1, 2, 3, 4, 5]);
+    expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5]);
+  });
+
+  it('moves the head up to the last record read when journal/seq lags behind it (seq=4, records 1 to 5)', () => {
+    const c = fresh();
+    seedJournal(c, 4, [1, 2, 3, 4, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(4, 100, environment)).toMatchObject({ truncated: false, since: 4, head: 5, records: [{ seq: 5 }] });
+  });
+
+  it('reports a number at or below the head that is missing as a hole, not as a write in flight (seq=5)', () => {
+    const c = fresh();
+    // the head is 5: number 4 cannot be in flight, so it is gone for good
+    seedJournal(c, 5, [1, 2, 3, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 5, hole: 4 });
+    expect(L.readJournal(0, 100, environment).records.map((r) => r.seq)).toEqual([1, 2, 3]);
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: true, since: 3, floor: 5, records: [] });
+  });
+
+  it('reports a number missing at the end of the journal as a hole, after the records before it (seq=5, records 1 to 4)', () => {
+    const c = fresh();
+    // the head is 5 and record 5 is gone: nothing lists it, so only the head shows the hole
+    seedJournal(c, 5, [1, 2, 3, 4]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 5, hole: 5 });
+    expect(L.readJournal(0, 100, environment).records.map((r) => r.seq)).toEqual([1, 2, 3, 4]);
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, head: 5, hole: 5 });
+    expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4]);
+  });
+
+  it('refuses a checkpoint right before a missing last record as truncated, with the floor after the head', () => {
+    const c = fresh();
+    seedJournal(c, 5, [1, 2, 3, 4]);
+
+    expect(L.readJournal(4, 100, envFor(c))).toMatchObject({ truncated: true, since: 4, floor: 6, head: 5, records: [] });
+  });
+
+  it('does not report a number above the head as a hole at the end of the journal (a write in flight, seq=4)', () => {
+    const c = fresh();
+    seedJournal(c, 4, [1, 2, 3, 4]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment).hole).toBeUndefined();
+    expect(L.readJournal(4, 100, environment)).toMatchObject({ truncated: false, since: 4, head: 4, records: [] });
+  });
+
+  it.skipIf(process.getuid?.() === 0)('reads consecutive records without listing the directory while the next number is on disk', () => {
+    const c = fresh();
+    seedJournal(c, 5, [1, 2, 3, 4, 5]);
+    // Listing refused, reading allowed: a batch that fills its limit from the records on disk needs no listing.
+    chmodSync(journalDir(c), 0o311);
+    try {
+      expect(L.readJournal(0, 3, envFor(c)).records.map((r) => r.seq)).toEqual([1, 2, 3]);
+    } finally {
+      chmodSync(journalDir(c), 0o755);
+    }
+  });
+
+  it('keeps reading from the oldest record that a row floor leaves', () => {
+    const c = fresh();
+    seedJournal(c, 8, [4, 5, 6, 7, 8]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, head: 8 });
+    expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5, 6, 7, 8]);
+    expect(L.readJournal(2, 100, environment)).toMatchObject({ truncated: true, since: 2, floor: 4 });
+  });
+
+  it('removes nothing and logs the reason when a retention value is not a whole number', () => {
+    const c = fresh();
+    seedJournal(c, 3, [1, 2, 3]);
+    const environment = envFor(c, { OMC_TASK_JOURNAL_RETAIN_ROWS: '500k', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+
+    expect(L.pruneJournal(environment)).toBe(0);
+
+    expect(recordNames(c)).toHaveLength(3);
+    const log = readFileSync(join(c.logs, 'task-list.jsonl'), 'utf8');
+    expect(log).toContain('journal_prune_failed');
+    expect(log).toContain('OMC_TASK_JOURNAL_RETAIN_ROWS=500k');
+  });
 });

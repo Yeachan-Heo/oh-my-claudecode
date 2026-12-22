@@ -1,9 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { request, type IncomingMessage } from 'node:http';
+import { OutgoingMessage, request, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as L from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer, type TaskEventsServer } from '../../lib/task-events-server.js';
 
@@ -58,14 +58,16 @@ function get(port: number, path: string): Promise<Reply> {
 }
 
 /** An event stream: resolves at the response headers; text keeps growing while it is open. */
-function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string; close: () => void }> {
+function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string; ended: () => boolean; close: () => void }> {
   return new Promise((resolve, reject) => {
     let text = '';
+    let ended = false;
     const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res: IncomingMessage) => {
       res.setEncoding('utf8');
       res.on('data', (chunk: string) => { text += chunk; });
       res.on('error', () => { /* a stream closed by the test */ });
-      const stream = { status: res.statusCode ?? 0, text: () => text, close: () => req.destroy() };
+      res.on('end', () => { ended = true; });
+      const stream = { status: res.statusCode ?? 0, text: () => text, ended: () => ended, close: () => req.destroy() };
       opened.push(stream);
       resolve(stream);
     });
@@ -236,5 +238,59 @@ describe('omc tasks events serve', () => {
     const text = stream.text();
     expect(text).toContain('event: truncated');
     expect(text).toContain('"floor":10');
+    // the stream closes after the truncated event: it does not keep its slot of the 48 streams
+    await waitFor(() => stream.ended(), 2000);
+    expect(stream.ended()).toBe(true);
   }, 10_000);
+
+  it('stops reading the journal while the response is full, and goes on at drain', async () => {
+    const from = L.journalHead(env());
+    for (let n = 21; n <= 23; n += 1) save(n);
+    const writes: string[] = [];
+    let stream: ServerResponse | undefined;
+    const write = OutgoingMessage.prototype.write;
+    // A reader that takes nothing: the response of the first record above `from` reports full after each record, until the test emits drain.
+    const spy = vi.spyOn(OutgoingMessage.prototype, 'write').mockImplementation(function (this: ServerResponse, ...args: unknown[]) {
+      const sent: boolean = Reflect.apply(write, this, args);
+      const chunk = args[0];
+      if (typeof chunk !== 'string' || !chunk.startsWith('id: ')) return sent;
+      if (stream === undefined && Number(chunk.slice(4).split('\n')[0]) > from) stream = this;
+      if (this !== stream) return sent;
+      writes.push(chunk);
+      return false;
+    } as typeof write);
+    try {
+      const reader = await open(server.port, `/v0/tasks/events:watch?since=${from}`);
+      expect(reader.status).toBe(200);
+      await waitFor(() => writes.length >= 3);
+      await sleep(1200);
+      // the batch of three is written whole; then nothing is read while the response is full
+      expect(writes).toHaveLength(3);
+      for (let n = 24; n <= 26; n += 1) save(n);
+      await sleep(1200);
+      expect(writes).toHaveLength(3);
+      for (let i = 0; i < 100 && writes.length < 6; i += 1) {
+        stream?.emit('drain');
+        await sleep(20);
+      }
+      await waitFor(() => reader.text().includes(`id: ${from + 6}`));
+      expect(reader.text().match(/^id: \d+$/gm)).toEqual(Array.from({ length: 6 }, (_, i) => `id: ${from + i + 1}`));
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10_000);
+
+  it('caps the heartbeat interval below the largest timer delay', async () => {
+    const from = L.journalHead(env());
+    const capped = await startTaskEventsServer({ env: env({ OMC_TASK_EVENTS_HEARTBEAT_MS: '3000000000' }), port: 0 });
+    try {
+      const reader = await open(capped.port, `/v0/tasks/events:watch?since=${from}`);
+      expect(reader.status).toBe(200);
+      await sleep(300);
+      expect(reader.text()).not.toContain(': heartbeat');
+      reader.close();
+    } finally {
+      await capped.close();
+    }
+  });
 });
