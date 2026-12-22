@@ -101,6 +101,18 @@ describe("presence hint in SessionStart and UserPromptSubmit", () => {
       expect(changed.hookSpecificOutput.additionalContext).toContain("user_presence=active");
     });
 
+    it("bounds a slow SessionStart read and still answers inside the hook budget", () => {
+      const started = Date.now();
+      const start = runHook(
+        "session-start.mjs",
+        { hook_event_name: "SessionStart", source: "startup", session_id: "presence-slow" },
+        on("sleep 5"),
+      );
+      // The read gets about a second of the inner budget, so the hook answers well before its 5 s limit.
+      expect(Date.now() - started).toBeLessThan(4500);
+      expect(start.continue).toBe(true);
+    });
+
     it("gives the state again when the prompt that first reads it exits early", () => {
       const sessionId = "presence-early";
       const base = { hook_event_name: "UserPromptSubmit", session_id: sessionId };
