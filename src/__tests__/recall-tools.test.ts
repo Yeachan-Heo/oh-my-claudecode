@@ -14,6 +14,7 @@ import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 import { memoryIndexPath } from '../hooks/wiki/memory-index.js';
@@ -187,6 +188,20 @@ describe('recall_search: the words of each store', () => {
     for (const scope of ['project-memory', 'shared-memory', 'outputs']) expect(text, scope).toContain(`scope=${scope} `);
   });
 
+  it('counts the words of a long wiki page through the memory index with OMC_MEMORY_INDEX=1', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    const filler = 'lorem ipsum dolor sit amet '.repeat(30);
+    await wikiAddTool.handler({
+      title: 'Release process',
+      content: `The database is PostgreSQL 15. ${filler}To undo a schema migration, ${filler}run the rollback script.`,
+      workingDirectory: root,
+    });
+
+    const reply = await (await recallHandler())({ query: 'database migration rollback', scopes: ['wiki'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('scope=wiki ');
+  });
+
   it('counts the words of a long wiki page, not only of the snippet around the first one', async () => {
     const filler = 'lorem ipsum dolor sit amet '.repeat(30);
     await wikiAddTool.handler({
@@ -200,6 +215,50 @@ describe('recall_search: the words of each store', () => {
     expect(replyText(reply)).toContain('scope=wiki ');
   });
 
+  it('keeps an output hit that the index matched by a stem, though its words are not in the text', async () => {
+    const store = openStore(OUTPUT_INDEX_NAME, { stateRoot: getOmcRoot(root), retentionDays: 7 });
+    if (!store) throw new Error('output index unavailable');
+    try {
+      add(store, { sourceKey: 'recall-stems', kind: 'tool:Bash', tool: 'Bash', text: 'test failed in the nightly run' });
+    } finally {
+      closeStore(store);
+    }
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: 'failing tests', scopes: ['outputs'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['outputs']);
+  });
+
+  it('finds a query word that is a field name of a shared-memory object', async () => {
+    writeEntry('release', 'undo', { rollback_command: 'scripts/undo.sh' }, undefined, root);
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: 'rollback command', scopes: ['shared-memory'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['shared-memory']);
+  });
+
+  it('reads the output index of a linked worktree that workingDirectory names', async () => {
+    execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+    const linked = join(realpathSync(tempRoot), 'linked');
+    execFileSync('git', ['worktree', 'add', '-q', linked], { cwd: root });
+    clearWorktreeCache();
+    const store = openStore(OUTPUT_INDEX_NAME, { stateRoot: await resolveOmcStateRoot(linked), retentionDays: 7 });
+    if (!store) throw new Error('output index unavailable');
+    let sha = '';
+    try {
+      sha = add(store, { sourceKey: 'recall-linked', kind: 'tool:Grep', tool: 'Grep', text: 'worktree-marker-4417 in src/a.ts' })?.sha ?? '';
+    } finally {
+      closeStore(store);
+    }
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: 'worktree-marker-4417', scopes: ['outputs'], workingDirectory: linked });
+
+    expect(result.hits.map((hit) => hit.ref)).toEqual([`output:${sha}`]);
+  });
+
   it('does not answer with the recall_search call that the session history holds', async () => {
     writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), 'session-b.jsonl'), [{
       sessionId: 'session-b',
@@ -207,6 +266,20 @@ describe('recall_search: the words of each store', () => {
       type: 'assistant',
       timestamp: '2026-12-10T10:00:00.000Z',
       message: { role: 'assistant', content: [{ type: 'tool_use', name: 'mcp__t__recall_search', input: { query: QUERY } }] },
+    }]);
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['sessions'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('no hit');
+  });
+
+  it('does not answer with the recall_search reply that the session history holds', async () => {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), 'session-c.jsonl'), [{
+      sessionId: 'session-c',
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: `recall_search: 1 hit(s) for "${QUERY}"\n[1] scope=wiki ref=wiki:deploy score=1.00\nDeploy with blue green rollout.` }] },
     }]);
 
     const reply = await (await recallHandler())({ query: QUERY, scopes: ['sessions'], workingDirectory: root }) as Reply;
@@ -227,6 +300,15 @@ describe('recall_search: word filter', () => {
     });
 
     expect(result.hits.map((hit) => hit.ref)).toEqual(['wiki:full']);
+  });
+
+  it('does not count a short query word that is only a part of a longer word of the text', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: 'how to fix a bug', scopes: ['notepad'], workingDirectory: root }, {
+      readers: { notepad: async () => [{ scope: 'notepad', ref: 'notepad:line 1', text: 'show store data' }] },
+    });
+
+    expect(result.hits).toEqual([]);
   });
 });
 
@@ -293,6 +375,20 @@ describe('recall_search: ranking, threshold and de-duplication', () => {
       },
     });
     expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+  });
+
+  it('lists output hits below half of the query words after session history, and keeps them', async () => {
+    const { recallSearch } = await recall();
+    const readers = {
+      outputs: async () => [{ scope: 'outputs' as const, ref: 'output:a', text: 'the deploy log', storeScore: 0.33 }],
+      sessions: async () => [{ scope: 'sessions' as const, ref: 'session:a', text: 'blue green deploy', storeScore: 1 }],
+    };
+
+    const one = await recallSearch({ query: QUERY, limit: 1, workingDirectory: root }, { readers });
+    const two = await recallSearch({ query: QUERY, limit: 2, workingDirectory: root }, { readers });
+
+    expect(one.hits.map((hit) => hit.scope)).toEqual(['sessions']);
+    expect(two.hits.map((hit) => hit.scope)).toEqual(['sessions', 'outputs']);
   });
 
   it('lists project scopes before session history, whatever the score', async () => {
