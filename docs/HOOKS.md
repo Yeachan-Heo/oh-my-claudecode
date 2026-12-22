@@ -154,6 +154,8 @@ The exact canonical shipped script runs in the trusted Worker path; untrusted pa
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
+With `OMC_CLI_REDIRECTION_GUARD=1` the `omc` CLI bypass of the goal guard (`omc cancel`, `omc state ...`, `omc ultragoal status|checkpoint|record-user-blocker`, see `scripts/lib/omc-cli-match.mjs`) refuses a command with a `<` or `>` outside quotes, such as `omc cancel 2>/dev/null`. Without the switch such a command passes, as before. Text inside quotes is argument text and passes either way. The same switch applies to `omc ultragoal record-user-blocker` in PostToolUse: with a redirection the call leaves no blocker mark for the AskUserQuestion guard (`OMC_ULTRAGOAL_ASK_GUARD=1`, written by `post-tool-verifier.mjs`), so the next question stays refused.
+
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
 ### Denial counter
@@ -345,6 +347,10 @@ Fires when Claude Code loads a rule or instruction file natively. The load reaso
 
 The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
+### Rule symlinks (`OMC_RULES_FOLLOW_SYMLINKS`)
+
+The rules injector reads rule files from `.github/instructions`, `.cursor/rules` and `.claude/rules` in the file's directory and in each directory above it up to the project root, and from the user rules directory. Off by default: a symbolic link entry inside one of these directories is skipped, and a rule directory that is itself a link is read as before. `OMC_RULES_FOLLOW_SYMLINKS=1` follows a link entry when its real target lies inside the project root (project rules) or inside the real path of the user rule directory (user rules). A link whose target lies outside that boundary, or a link that cannot be resolved, is skipped. A rule directory whose real path lies outside the project root is not walked. Each real directory is walked once, so a link cycle stops.
+
 ### PostToolUseFailure
 
 Fires when a tool use fails.
@@ -385,6 +391,8 @@ With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of a tracked su
 
 - **Any agent type:** with `OMC_BG_JOBS_GATE=1`, a background job the agent started that the host still lists as running; with `OMC_AGENT_YIELD=1`, a declared structured result that the agent has not submitted with `agent_yield`.
 - **OMC roles only** (`oh-my-claudecode:<role>`, or an unprefixed name of a shipped agent file): the final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. A report starting with `SUCCESS` or `FAILED:` passes the section check. Host agent types (`Explore`, `general-purpose`, custom types) are not held for their report.
+
+`OMC_SUBAGENT_REPORT_STRICT=1` (default off) changes how a final report is read in two places. A critic review record takes the verdict from the first `VERDICT:` line that starts a line (after an optional bullet, heading, quote or bold marker), not the last `VERDICT:` anywhere in the reply, so a verdict quoted in the body cannot override it. The report-section exemption of the completion gate passes a report only when it starts with the whole word `SUCCESS` or with `FAILED:`, so `SUCCESSFULLY ...` is no longer exempt. With the switch unset, both keep the reading they had before.
 
 Only the subagent hold (a running background job, an unsubmitted declared result) needs `OMC_SUBAGENT_STOP_GATE=1`. `OMC_AGENT_YIELD=1` alone turns on the omc-steps, the declaration, the recording and the `structured` field. `OMC_BG_JOBS_GATE=1` alone turns on the main Stop hook and the team loop. The declared structured result is set by an `omc-yield`, `omc-steps` or `omc-workpool` block in the Agent prompt (see `OMC_AGENT_YIELD`), so a host agent type holds it when its Agent call declared one.
 
@@ -443,6 +451,24 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Stop-gate matching switches
+
+Three switches change what the Stop gate of `persistent-mode` and the stop-reason checks of `todo-continuation` accept, and the same checks in the plugin Stop hook (`scripts/persistent-mode.mjs`, with its standalone copy `templates/hooks/persistent-mode.mjs`). With all three unset, these checks match as on dev.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STOP_GATE_STRICT_CRITIC_MATCH` | (unset) | `1` counts a Codex critic run only when it is one simple `omc ask codex --agent-prompt critic` command (optionally behind env assignments, `timeout`, `npx`, redirections or a trailing comment). Compound commands (`&&`, `;`, `\|`, `&`, newlines) and here-documents do not count, so text that follows the critic run in the same tool result is not attributed to it. Any other value keeps the default matcher, which counts the text anywhere in the command. |
+| `OMC_STOP_GATE_INACTIVE_FALLTHROUGH` | (unset) | `1` lets the lower-priority modes still block a Stop when team, ralplan or autoresearch is inactive or terminal; in the plugin Stop hook these are the team and OMC Teams checks, since the plugin has no ralplan check. It also makes the autoresearch phases `complete` and `canceled` terminal; unset, only `completed`, `cancelled`, `failed` and `stopped` are, and a mission in `complete` or `canceled` keeps blocking. Any other value ends the check at the first inactive or terminal result. |
+| `OMC_TODO_STOP_REASON_FIELDS` | (unset) | `1` reads the generic `reason` field in the user-abort and explicit-cancel checks, normalises hyphens and spaces in the rate-limit, auth and cancel checks, lets an empty `stop_reason` fall through to `stopReason`, and counts a numeric stop reason as text. Any other value matches the stop-reason fields as in the previous release. In the plugin Stop hook it covers the user-abort and auth checks (`scripts/lib/stop-reasons.mjs`, and the same functions in the template) and the rate-limit and cancel reasons of the autoresearch check, which are the only rate-limit and explicit-cancel checks that hook has. |
+
+#### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
+
+The Stop guard of an ultragoal counts a test run as progress when its output has a summary such as `5 tests passed` or `1 failing`. The singular form `1 test passed` counts only with the switch below.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_JEV_PROGRESS_SINGULAR_TESTS` | (unset) | `1` reads the singular `test` in a summary (`1 test passed`) like `tests`. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -549,13 +575,15 @@ On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass a
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
-Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written.
+Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written. The exception is a state that names its plan (`plan_id`, written by the CLI): its terminal judgement reads that plan's own `resolved` verdict, as written by the CLI, and ignores superseded goals.
 
 With the switch on, every Stop block of an active ultragoal session is judged in this order:
 
 1. **Acknowledged blocked exit**: a line of the last assistant message that starts with `BLOCKED:` (after optional markdown marks) followed by a reason of at least 20 characters releases the Stop. The reinforcement counter is not spent and the state file is not rewritten. Placeholder reasons (starting with `<`, or the template sentence) do not count. Every block message tells the model about this form.
-2. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of rows in `.omc/ultragoal/ledger.jsonl`) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
-3. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
+2. **Capped review refusal**: while the last `final_review_failed` row of the plan ledger is the capped refusal of the review blocker ceiling and no later row resumed the work, the Stop is released with a system message that hands the remaining blockers to the user. This release writes no `denials.jsonl` row.
+3. **Human-blocked classification**: while the last `blocker_classified` row of the plan ledger is `human_blocked` for the active goal and no later row changed that goal's state, the Stop is released and a `stop-acknowledged-exit` row is written to `denials.jsonl`. The ledger is the one of the plan the state names (`plan_id`), or the legacy `.omc/ultragoal/ledger.jsonl` without one.
+4. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of goal state-change rows in the ledger of the resolved plan (`.omc/ultragoal/ledger.jsonl` without a plan): `goal_started`, `goal_completed`, `goal_failed`, `goal_review_blocked`, and `steering_accepted` for a kind other than `annotate_ledger`; notes, rejected steering and blocker classifications do not count) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
+5. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
 
 A call is judged once, from its result: a call whose result is not in the transcript yet is not counted. It counts as progress when it saves a path this session had not saved yet (Write, Edit, MultiEdit, NotebookEdit; a save that reports an error saved nothing), prints a test summary that beats the best passing or lowest failing count seen, fails with an error signature not seen before, succeeds after the same tool call with the same input failed, or runs for 60 seconds or longer. Reads, searches, todo-list edits, repeated errors, further edits of an already saved path and calls whose result carries a guard-denial marker (a bracketed token with `denied` or `denial`, a 16-hex-digit id and `#<counter>`) are not progress, and a denied save does not remember its path; a denial overrides every other sign.
 
@@ -1020,7 +1048,7 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 - The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
 - The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
 - The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
-- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The message the hook writes is masked with the same profile. If masking fails, no text is returned unmasked: the result is replaced by the notice `[REDACT] masking failed` (every text value; the keys and the `type` of a block stay), and the message is the notice alone. A tool in `NO_REPLACE` keeps its result, as above.
 - The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
 - Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
 - When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
@@ -1276,6 +1304,15 @@ Both features are off unless their variable is set; the command is not registere
 |----------|---------|-------------|
 | `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
 | `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
+
+## Prompt Prerequisite Switches
+
+The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads these variables. Each changes nothing unless it is set to `1`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |
 
 ## Autopilot Switches
 
