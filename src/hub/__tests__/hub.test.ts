@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hubCommand } from '../../cli/commands/hub.js';
 import { failResult, okResult, type CoordinatorResult } from '../../coordinator/envelope.js';
-import { createHubServer, type HubCall } from '../server.js';
+import { coordinatorEnvOf, createHubServer, type HubCall } from '../server.js';
 
 // The coordinator core is replaced by this fake: it answers like the change and read tools and records every call.
 const SECRET = 'hub-test-secret-0123456789abcdef';
@@ -402,6 +402,18 @@ describe('hub mutations', () => {
       }
     }
     expect(backend.calls).toEqual([]);
+  });
+
+  it('refuses a first prompt that starts with / or ! when a session starts, and starts nothing', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    const reply = await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: ' !ls' });
+    expect(reply.status).toBe(400);
+    expect(JSON.parse(reply.body).error.code).toBe('prompt_not_allowed');
+    expect(backend.count('start_session')).toBe(0);
+  });
+
+  it('keeps the hub secret out of the environment the coordinator runs with', () => {
+    expect(coordinatorEnvOf({ OMC_HUB: '1', OMC_HUB_SECRET: SECRET, PATH: '/usr/bin' })).toEqual({ OMC_HUB: '1', PATH: '/usr/bin' });
   });
 
   it('refuses a body that is not JSON with 415', async () => {
