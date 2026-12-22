@@ -382,7 +382,6 @@ function recordedPorts(stateRoot) {
 
 /** Starts a managed Chrome. Its endpoint must answer within `timeoutMs`; a Chrome that does not is stopped before the throw. */
 async function startChrome(profile, env, stateRoot, timeoutMs) {
-  refusePersonalProfile(profile, { env });
   const { path: executable } = detectBrowser({ env });
   const port = await findFreePort({ exclude: recordedPorts(stateRoot) });
   const userDataDir = browserDataDir(profile.name);
@@ -483,6 +482,8 @@ export async function acquireBrowser({
   startTimeoutMs = START_TIMEOUT_MS,
   lockTimeoutMs = LOCK_TIMEOUT_MS,
 }) {
+  // Refused before anything is created under ~/.omc/browser. This covers the shared-session path as well as a new start.
+  if (profile.mode === 'managed') refusePersonalProfile(profile, { env });
   const stateRoot = browserStateDir();
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {

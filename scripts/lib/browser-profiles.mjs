@@ -184,30 +184,59 @@ export function browserStateDir() {
   return join(homedir(), '.omc', 'browser', '.state');
 }
 
-/** Directories of a personal browser profile. A managed profile must not use one of them, nor lie inside one. */
+/**
+ * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge and Brave. A
+ * managed profile must not use one of them, nor lie inside one. Linux roots are ~/.config and XDG_CONFIG_HOME; CHROME_CONFIG_HOME
+ * is taken whole; Windows folders sit under LOCALAPPDATA, or home/AppData/Local when that is unset.
+ */
 export function personalBrowserDirs({ home = homedir(), env = process.env } = {}) {
-  const dirs = [
-    join(home, '.config', 'google-chrome'),
-    join(home, '.config', 'google-chrome-beta'),
-    join(home, '.config', 'google-chrome-unstable'),
-    join(home, '.config', 'chromium'),
-    join(home, '.config', 'BraveSoftware'),
-    join(home, '.config', 'microsoft-edge'),
-    join(home, 'snap', 'chromium', 'common', 'chromium'),
-    join(home, '.var', 'app', 'org.chromium.Chromium', 'config', 'chromium'),
-    join(home, 'Library', 'Application Support', 'Google', 'Chrome'),
-    join(home, 'Library', 'Application Support', 'Chromium'),
-    join(home, 'Library', 'Application Support', 'BraveSoftware'),
-    join(home, 'Library', 'Application Support', 'Microsoft Edge'),
+  const linuxNames = [
+    'google-chrome',
+    'google-chrome-beta',
+    'google-chrome-unstable',
+    'chromium',
+    'BraveSoftware',
+    'microsoft-edge',
+    'microsoft-edge-beta',
+    'microsoft-edge-dev',
   ];
-  if (env.LOCALAPPDATA) {
-    dirs.push(
-      win32.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data'),
-      win32.join(env.LOCALAPPDATA, 'Chromium', 'User Data'),
-      win32.join(env.LOCALAPPDATA, 'BraveSoftware', 'Brave-Browser', 'User Data'),
-      win32.join(env.LOCALAPPDATA, 'Microsoft', 'Edge', 'User Data'),
-    );
+  const dirs = [];
+  for (const root of [join(home, '.config'), env.XDG_CONFIG_HOME]) {
+    if (root) for (const name of linuxNames) dirs.push(join(root, name));
   }
+  if (env.CHROME_CONFIG_HOME) dirs.push(env.CHROME_CONFIG_HOME);
+  dirs.push(
+    join(home, 'snap', 'chromium', 'common', 'chromium'),
+    join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'org.chromium.Chromium', 'config', 'chromium'),
+    join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
+    join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'com.microsoft.Edge', 'config', 'microsoft-edge'),
+  );
+  const appSupport = join(home, 'Library', 'Application Support');
+  dirs.push(
+    join(appSupport, 'Google', 'Chrome'),
+    join(appSupport, 'Google', 'Chrome Beta'),
+    join(appSupport, 'Google', 'Chrome Dev'),
+    join(appSupport, 'Google', 'Chrome Canary'),
+    join(appSupport, 'Chromium'),
+    join(appSupport, 'BraveSoftware'),
+    join(appSupport, 'Microsoft Edge'),
+    join(appSupport, 'Microsoft Edge Beta'),
+    join(appSupport, 'Microsoft Edge Dev'),
+  );
+  const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local');
+  dirs.push(
+    win32.join(localAppData, 'Google', 'Chrome', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Beta', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Dev', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
+    win32.join(localAppData, 'Chromium', 'User Data'),
+    win32.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Beta', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Dev', 'User Data'),
+  );
   return dirs;
 }
 
@@ -247,7 +276,9 @@ function realPathOf(path, pathMod, hops = 0) {
     // Not resolvable on this host (a Windows path on another host, or a dangling link).
     const link = readLinkOrNull(existing);
     if (link !== null && hops < 40) {
-      return realPathOf(pathMod.resolve(pathMod.dirname(existing), link, ...rest), pathMod, hops + 1);
+      // A relative link is relative to the directory the kernel reaches, so that directory is resolved first.
+      const parent = realPathOf(pathMod.dirname(existing), pathMod, hops + 1);
+      return realPathOf(pathMod.resolve(parent, link, ...rest), pathMod, hops + 1);
     }
     return pathMod.join(existing, ...rest);
   }
