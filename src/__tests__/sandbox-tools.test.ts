@@ -117,6 +117,16 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
   });
 
+  it('centres the excerpt on the words that bring the most different terms, not on "in" inside "info"', async () => {
+    // One line of about 4 KB: "in" is a whole word only at the end, "info" holds it as a substring at the start.
+    const code = "print('info ' + 'z' * 2000 + ' connection error ' + 'z' * 2000 + ' in the pool')";
+    const reply = await call('sandbox_run', { language: 'python', code, intent: 'connection error in pool' });
+    const text = replyText(reply);
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(text).toContain('connection error');
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
   it('keeps one copy of a repeated output: the same sha, and one hit in output_search', async () => {
     const code = "print('dupmark ' + 'q' * 3500)";
     const first = SHA_IN_TEXT.exec(replyText(await call('sandbox_run', { language: 'python', code })))?.[1];
