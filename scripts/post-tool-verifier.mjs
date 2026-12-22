@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
+import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -540,6 +540,8 @@ const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
   /^\s*not ok\b/m,
   /#\s+fail\s+[1-9]\d*\b/i,
   /\btest result:\s*failed\b/i,
+  /\bFailed!(?=\s)/,
+  /\bBUILD FAILED\b/,
   /^\s*test\s+.+\s+FAILED\s*$/m,
   /^--- FAIL:/m,
 ];
@@ -548,8 +550,8 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
   /\b\d+\s+passing\b/i,
   /\bAll tests passed\b/i,
-  /\bBUILD SUCCESS\b/,
-  /\bPassed!\b/,
+  /\bBUILD SUCCESS(?:FUL)?\b/,
+  /\bPassed!(?=\s)/,
   /^(?:Error: )?Exit code:?\s*0\s*$/m,
 ];
 // A Go `ok <package> <duration>` line is only a per-package summary; multi-package invocations may print it
@@ -1715,10 +1717,10 @@ async function main() {
         let backgroundRead = null;
         if (isBashTool) {
           const command = typeof toolInput.command === 'string' ? toolInput.command : '';
-          if (isBackgroundToolInvocation(toolInput)) {
+          if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
             const outputPath = tddBackgroundOutputPathOfLaunch(launchText);
-            const taskId = tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
+            const taskId = tddBackgroundTaskIdOfLaunch(rawResponse) || tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
             if (taskId && isTestCommand(command)) {
               backgroundLaunch = { taskId, command, outputPath };
             }
@@ -1750,7 +1752,7 @@ async function main() {
               };
             }
           }
-        } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
+        } else if (isTddWriteCall(toolName, toolInput) && !hasStructuredWriteFailure(rawResponse)) {
           fields = tddFieldsOfWrite(data, directory);
         }
         if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {

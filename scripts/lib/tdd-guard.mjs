@@ -41,11 +41,33 @@ const MODES = new Map([
   ['always-strict', { strict: true, needsSkill: false }],
 ]);
 
-// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them, so both read this set.
-export const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
+const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The MCP write tools of this plugin (server `t`): ast_grep_replace writes only with dryRun false (its default is true), lsp_rename
+// only with apply true. The hook does not read OMC_LSP_APPLY, so apply true counts as a write.
+const TDD_MCP_WRITE_TOOLS = new Map([
+  ['mcp__t__ast_grep_replace', (input) => input.dryRun === false],
+  ['mcp__t__lsp_rename', (input) => input.apply === true],
+]);
+
+/** True when a tool call writes a file the guard tracks: a write tool of TDD_WRITE_TOOLS, or an MCP write of this plugin. */
+export function isTddWriteCall(toolName, toolInput) {
+  if (TDD_WRITE_TOOLS.has(toolName)) return true;
+  const writes = TDD_MCP_WRITE_TOOLS.get(toolName);
+  return writes !== undefined && writes(toolInput && typeof toolInput === 'object' ? toolInput : {});
+}
 
 const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
-const TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures']);
+const TEST_DIRS = new Set(['test', 'tests', 'Tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures', 'androidTest']);
+// A .NET test project directory (MyApp.Tests, MyApp.UnitTests).
+const TEST_PROJECT_DIR = /\.[A-Za-z0-9]*Tests$/;
+// Test file names. The capital T after a lower-case letter or digit keeps Latest.cs and Contest.java out; a Java, Kotlin, PHP,
+// .NET or Swift test is named FooTest or FooTests.
+const TEST_FILE_PATTERNS = [
+  /\.test\./, /\.spec\./, /_test\.go$/, /^test_.*\.py$/, /_test\.py$/,
+  /[a-z0-9]Tests?\.(?:cs|swift|java|kt|php)$/,
+  /^conftest\.py$/, /\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
+];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
 
 export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test file was edited since the last green test run. '
@@ -53,7 +75,7 @@ export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test 
 export const ORDER_REFUSAL_FIRST = '[TDD GUARD] write the failing test first: no test file was edited yet. '
   + 'Edit the test for this change, run it and watch it fail, then change the source.';
 export const STRICT_REFUSAL = '[TDD GUARD] run the test and watch it fail first: the last red run is older than the last test edit or the last green run. '
-  + 'Run the test command directly, without a pipe (|), || or ;, so that its failure is recorded. '
+  + 'Run the test command directly, without a pipe (|), || or ; and without a redirect to a file (2>&1 is fine), so that its failure is recorded. '
   + 'Accepted forms: npm test, npm run test, pnpm run test, yarn test, bun test, npx vitest, pnpm exec vitest, vitest, jest, '
   + 'pytest, uv run pytest, go test, cargo test, make test, mvn test, ./gradlew test, dotnet test, deno test, node --test.';
 
@@ -112,8 +134,9 @@ export function relativeWritePath(data, cwd) {
 export function isTestPath(rel) {
   const parts = rel.split('/');
   const name = parts[parts.length - 1];
-  if (parts.slice(0, -1).some((part) => TEST_DIRS.has(part))) return true;
-  return name.includes('.test.') || name.includes('.spec.') || name.endsWith('_test.go') || /^test_.*\.py$/.test(name) || name.endsWith('_test.py');
+  const dirs = parts.slice(0, -1);
+  if (dirs.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
+  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
 }
 
 /** A source file that the order rule guards: a listed source extension, not a test, not a config file, not a declaration file, not under .omc/. */
@@ -158,6 +181,39 @@ const TEST_SUBCOMMANDS = new Map([
   ['make', 'test'], ['gradle', 'test'], ['./gradlew', 'test'],
 ]);
 
+// Tools with leading options between the tool and its subcommand (`npm --silent test`, `pnpm --filter x test`, `mvn -q test`), with the
+// options that take a value. Their options are skipped.
+const OPTION_TOOLS = new Map([
+  ['npm', ['--prefix', '-w', '--workspace']], ['pnpm', ['--filter', '-F', '--dir', '-C']], ['yarn', ['--cwd']], ['bun', []],
+  ['npx', ['-p', '--package']], ['bunx', ['--package']], ['mvn', ['-f', '-pl', '-P', '-s', '-rf']], ['make', ['-C', '-f']],
+  ['./gradlew', ['-p']], ['cargo', []], ['dotnet', []],
+]);
+// Wrappers that run the command after them: `poetry run pytest`, `bundle exec rspec`, `uv run pytest`.
+const RUN_WRAPPERS = new Map([['poetry', ['run']], ['bundle', ['exec']], ['uv', ['run']]]);
+const TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
+
+function skipLeadingOptions(args, valueFlags) {
+  let i = 0;
+  while (i < args.length && (args[i].startsWith('-') || args[i].startsWith('+'))) {
+    i += valueFlags.includes(args[i]) ? 2 : 1;
+  }
+  return args.slice(i);
+}
+
+/** The words of a test command without its wrappers (`timeout N`, `poetry run`, `yarn <runner>`) and leading options. */
+function unwrapTestWords(words) {
+  let rest = words;
+  if (rest[0] === 'timeout') {
+    let i = 1;
+    while (i < rest.length && rest[i].startsWith('-')) i += TIMEOUT_VALUE_FLAGS.has(rest[i]) ? 2 : 1;
+    if (i < rest.length && /^\d+(?:\.\d+)?[smhd]?$/.test(rest[i])) rest = rest.slice(i + 1);
+  }
+  if (RUN_WRAPPERS.get(rest[0])?.includes(rest[1])) rest = rest.slice(2);
+  if (OPTION_TOOLS.has(rest[0])) rest = [rest[0], ...skipLeadingOptions(rest.slice(1), OPTION_TOOLS.get(rest[0]))];
+  if (rest[0] === 'yarn' && TEST_RUNNERS.has(rest[1])) rest = rest.slice(1);
+  return rest;
+}
+
 function isCompileOnlyTestInvocation(words) {
   if (words.some((word) => word === '--no-run' || word.startsWith('--no-run='))) return true;
   if (words[0] === 'go' && words[1] === 'test') {
@@ -170,13 +226,17 @@ function isCompileOnlyTestInvocation(words) {
   if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
   // A help-only invocation prints usage and runs nothing (`node --test --help`, `go test -h`, `pytest --help`).
   if (words.some((word) => word === '--help' || word === '-h')) return true;
+  // `--version` prints the version and `vitest list` prints the test names: neither runs a test.
+  if (words.some((word) => word === '--version')) return true;
+  const runner = words.findIndex((word) => TEST_RUNNERS.has(word));
+  if (runner >= 0 && words[runner] === 'vitest' && words[runner + 1] === 'list') return true;
   return false;
 }
 
 /**
  * True for a single test command: the runners of the test list (npm test, npm run test, pnpm exec vitest, npx vitest, go test,
  * cargo test, bun test, uv run pytest, make test, pytest ...). A leading `cd <dir> &&` is allowed, since the exit code is then the
- * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's.
+ * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's. A file descriptor duplication (`2>&1`) is allowed; a redirection to a file makes it not one.
  */
 export function isTestCommand(command) {
   if (typeof command !== 'string') return false;
@@ -189,12 +249,25 @@ export function isTestCommand(command) {
     && tokens[1].type === 'word'
     && tokens[2].type === 'op' && tokens[2].value === '&&';
   const body = cdPrefix ? tokens.slice(3) : tokens;
-  if (body.some((token) => token.type === 'op' || token.type === 'redir')) return false;
-  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = [];
+  for (let i = 0; i < body.length; i += 1) {
+    const token = body[i];
+    if (token.type === 'op') return false;
+    if (token.type === 'redir') {
+      // A file descriptor duplication (2>&1) keeps the exit code of the test; its digits are the target, not an argument.
+      // A redirection to a file is not a test run.
+      const target = body[i + 1];
+      if ((token.value !== '>&' && token.value !== '<&') || target?.type !== 'word' || !/^\d+$/.test(String(wordValue(target, source) ?? ''))) return false;
+      i += 1;
+      continue;
+    }
+    if (token.type === 'word') words.push(String(wordValue(token, source) ?? ''));
+  }
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
-  const [first, second, third] = words;
+  const effective = unwrapTestWords(words);
+  const [first, second, third] = effective;
   if (first === undefined) return false;
-  if (isCompileOnlyTestInvocation(words)) return false;
+  if (isCompileOnlyTestInvocation(effective)) return false;
   if (TEST_RUNNERS.has(first)) return true;
   if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
   if (PACKAGE_MANAGERS.has(first)) {
@@ -203,7 +276,6 @@ export function isTestCommand(command) {
     if (second === 'exec' && TEST_RUNNERS.has(third)) return true;
   }
   if (TEST_SUBCOMMANDS.has(first) && TEST_SUBCOMMANDS.get(first) === second) return true;
-  if (first === 'uv' && second === 'run' && third === 'pytest') return true;
   if (first === 'node' && second === '--test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
@@ -227,7 +299,7 @@ function taskIdValue(value) {
 
 function taskIdFromObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'id']) {
+  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'backgroundTaskId', 'id']) {
     const id = taskIdValue(value[key]);
     if (id) return id;
   }

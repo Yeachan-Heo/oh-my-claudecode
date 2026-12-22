@@ -385,6 +385,8 @@ function isBashTestExecutionFailure(failure, command = '') {
     || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text);
   // Explicit test evidence wins even when assertion output mentions EACCES/ENOENT/permission denied.
   if (hasTestFailure) return true;
+  // The runner found nothing to run (no package script, no test files): no test ran, so this is not a red run.
+  if (/\bMissing script:|\bNo test files found\b/.test(text)) return false;
   if (hasExitFailure) {
     if (isAcceptedCdPrefix(command) && isCdSetupFailure(text)) return false;
     // Shell exit 126/127 without a test failure summary is a launch error (not executable / not found).
