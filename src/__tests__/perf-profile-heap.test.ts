@@ -294,6 +294,28 @@ describe('perf-profile heap: refusals', () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('escapes control characters and masks token-shaped names in text output', () => {
+    const file = writeSnapshot(
+      snapshotJson([ROOT_NODE, { name: 'sk-abcdefghijklmnopqrstuvwx' }, { name: '\u001b[2J\n(GC roots) [end: root]' }]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('\u001b');
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).toContain('sk-***');
+    expect(result.stdout).toContain('\\u001b[2J\\u000a(GC roots)');
+  });
+
+  it('caps long names in text output', () => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name: 'x'.repeat(5000) }]));
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('x'.repeat(300));
+    expect(result.stdout).toContain('x'.repeat(200));
+  });
+
   it('exits 2 when given more than two snapshot files', () => {
     const a = writeSnapshot(after);
     const result = runCli(['heap', a, a, a]);

@@ -633,6 +633,21 @@ export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {})
   return { class: className, samples };
 }
 
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
+const SECRET_TEXT = /\b((?:sk|pk|ghp|gho|ghu|ghs|ghr|github_pat|xox[abposr]|AKIA|ASIA)[-_])[A-Za-z0-9_-]{8,}/g;
+const DISPLAY_TEXT_CAP = 200;
+
+/**
+ * Makes a name from a heap snapshot safe for text output: control and bidi
+ * characters are escaped, token-shaped values are masked, and the result is capped.
+ * Snapshot strings can come from untrusted code, so they are never printed raw.
+ */
+function printableName(value) {
+  const escaped = String(value).replace(UNSAFE_TEXT, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const masked = escaped.replace(SECRET_TEXT, '$1***');
+  return masked.length > DISPLAY_TEXT_CAP ? `${masked.slice(0, DISPLAY_TEXT_CAP)}...` : masked;
+}
+
 function formatTable(header, rows) {
   const table = [header, ...rows];
   const widths = header.map((_, column) => Math.max(...table.map((row) => row[column].length)));
@@ -644,7 +659,7 @@ export function formatHeapText(result) {
   if (!Array.isArray(result)) {
     if (!result.samples.length) return `no object or closure named ${result.class}\n`;
     return `${result.samples.map(({ chain, end }) => {
-      const path = chain.map((entry) => (entry.edge === undefined ? entry.name : `${entry.name} --${entry.edge}-->`));
+      const path = chain.map((entry) => (entry.edge === undefined ? printableName(entry.name) : `${printableName(entry.name)} --${printableName(entry.edge)}-->`));
       return `${path.join(' ')}  [end: ${end}]`;
     }).join('\n')}\n`;
   }
@@ -652,11 +667,11 @@ export function formatHeapText(result) {
   if ('countDelta' in result[0]) {
     return `${formatTable(
       ['countDelta', 'sizeDelta', 'name'],
-      result.map((row) => [String(row.countDelta), String(row.sizeDelta), row.name]),
+      result.map((row) => [String(row.countDelta), String(row.sizeDelta), printableName(row.name)]),
     )}\n`;
   }
   return `${formatTable(
     ['count', 'selfSize', 'name'],
-    result.map((row) => [String(row.count), String(row.selfSize), row.name]),
+    result.map((row) => [String(row.count), String(row.selfSize), printableName(row.name)]),
   )}\n`;
 }
