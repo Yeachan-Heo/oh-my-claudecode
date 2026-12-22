@@ -21,8 +21,12 @@ const BASE_ENV_NAMES = [
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
 ];
 const BASE_ENV_PREFIXES = ['LC_', 'XDG_'];
-/** Provider key names (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...). An adapter gets them only from the secrets store, never through envAllow. */
-const PROVIDER_KEY_NAME = /_(API_KEY|AUTH_TOKEN)$/i;
+/**
+ * Credential names (provider keys such as ANTHROPIC_API_KEY, OAuth tokens such as CLAUDE_CODE_OAUTH_TOKEN, and the AWS secrets). An adapter
+ * gets them only from the secrets store, never through envAllow.
+ */
+const PROVIDER_KEY_NAME =
+  /(?:_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN)|^AWS_(?:SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_BEDROCK))$/i;
 
 /**
  * Environment for an adapter: the base names, the prefixes and the alias's envAllow names only. Windows env names are not case-sensitive
