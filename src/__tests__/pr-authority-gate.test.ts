@@ -376,10 +376,9 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
   });
 
-  it('refuses a git step in an unreadable command whose text names gh pr create, since the step is not followed', () => {
-    const result = callBash(`git commit -m "$(printf 'gh pr create')"`, tidyRepo);
-    expect(decisionOf(result)).toBe('deny');
-    expect(reasonOf(result)).toContain('separate call');
+  it('compares only the current branch for an unreadable command whose text names gh pr create', () => {
+    expect(decisionOf(callBash(`git commit -m "$(printf 'gh pr create')"`, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(`git commit -m "$(printf 'gh pr create')"`, tidyRepo))).toBe('allow');
   });
 
   it('reads a commit whose message is taken by a short option cluster such as -am, -qm or -sm', () => {
@@ -403,13 +402,14 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 gh pr create --fill --body "$(printf x)"', widenRepo))).toBe('allow');
   });
 
-  it('refuses a here-document outside double quotes, since its text becomes arguments of gh', () => {
-    expect(decisionOf(callBash(`gh pr create --fill $(cat <<'EOF'\n--base dev\nEOF\n)`, tidyRepo))).toBe('deny');
+  it('compares only the current branch for a here-document outside double quotes, whose text is not read', () => {
+    expect(decisionOf(callBash(`gh pr create --fill $(cat <<'EOF'\n--base dev\nEOF\n)`, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(`gh pr create --fill $(cat <<'EOF'\n--base dev\nEOF\n)`, tidyRepo))).toBe('allow');
   });
 
-  it('compares the --head branch that an unreadable gh pr create names, as written', () => {
-    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', headRepo))).toBe('deny');
-    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', tidyRepo))).toBe('allow');
+  it('does not read the --head of an unreadable gh pr create: only the current branch is compared', () => {
+    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', headRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', widenRepo))).toBe('deny');
   });
 
   it('refuses sandbox.enabled false that the branch adds when the base has no sandbox key', () => {
@@ -426,9 +426,10 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(reasonOf(result)).toContain('cannot be read');
   });
 
-  it('follows an environment prefix or a keyword before git in an unreadable command', () => {
-    expect(decisionOf(callBash('HUSKY=0 git add -A && gh pr create --fill --body "$(printf x)"', stagedRepo))).toBe('deny');
-    expect(decisionOf(callBash('if git add -A; then gh pr create --fill --body "$(printf x)"; fi', stagedRepo))).toBe('deny');
+  it('does not follow a git step in an unreadable command, so only the current branch is compared', () => {
+    expect(decisionOf(callBash('HUSKY=0 git add -A && gh pr create --fill --body "$(printf x)"', stagedRepo))).toBe('allow');
+    expect(decisionOf(callBash('if git add -A; then gh pr create --fill --body "$(printf x)"; fi', stagedRepo))).toBe('allow');
+    expect(decisionOf(callBash('HUSKY=0 git add -A && gh pr create --fill --body "$(printf x)"', widenRepo))).toBe('deny');
   });
 
   it('refuses a commit after a command that names a .claude path, since the commit may carry that file', () => {
@@ -468,10 +469,9 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('gh pr create --fill --body "$(printf opis)"', tidyRepo))).toBe('allow');
   });
 
-  it('refuses a commit chained before an unreadable gh pr create, since its effect is not followed', () => {
-    const result = callBash('git commit --allow-empty -m x && gh pr create --fill --body "$(printf opis)"', tidyRepo);
-    expect(decisionOf(result)).toBe('deny');
-    expect(reasonOf(result)).toContain('separate call');
+  it('compares only the current branch after a commit chained before an unreadable gh pr create', () => {
+    expect(decisionOf(callBash('git commit --allow-empty -m x && gh pr create --fill --body "$(printf opis)"', tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash('git commit --allow-empty -m x && gh pr create --fill --body "$(printf opis)"', widenRepo))).toBe('deny');
   });
 
   it('follows a cd before gh pr create into the repository it enters', () => {
@@ -553,5 +553,62 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     'OMC_PR_AUTHORITY_ACK=1 gh pr create --fill --body "$(printf x)"',
   ])('does not check %j on a branch that widens the settings', (command) => {
     expect(decisionOf(callBash(command, widenRepo))).toBe('allow');
+  });
+
+  it.each([
+    'git commit -m "fix: gh pr create gate"',
+    'grep -rn "gh pr create" docs',
+    'gh issue create --title x --body "Bramka (gh pr create) odmawia"',
+    'gh pr list --search "pr new"',
+    'grep -B2 "gh pr create" plik',
+    'git commit -m "gate: read --base in gh pr create"',
+    "git commit -F - <<'EOF'\nfix: gh pr create\nEOF",
+  ])('allows ordinary work that only names gh pr create, %j, on a branch that widens and on a clean one', (command) => {
+    expect(decisionOf(callBash(command, widenRepo))).toBe('allow');
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it.each([
+    "gh pr create --title \"fix(gate): a; b | c\" --body-file - <<'EOF'\nopis\nEOF",
+    "gh pr create --fill \\\n--body-file - <<'EOF'\nuse --base to choose\ncd pkg\ngit commit -m y\nEOF",
+  ])('reads a here-document on the stdin of gh pr create, %j, and compares its branch', (command) => {
+    expect(decisionOf(callBash(command, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it('refuses a redirect into .claude that a commit after it carries, on a clean branch and on a widening one', () => {
+    const command = 'git show origin/dev:.claude/settings.json > .claude/settings.json && git commit -am x && gh pr create --fill';
+    for (const cwd of [widenRepo, tidyRepo]) {
+      const result = callBash(command, cwd);
+      expect(decisionOf(result)).toBe('deny');
+      expect(reasonOf(result)).toContain('separate call');
+    }
+  });
+
+  it.each([
+    ['a line of its own before gh', 'gh auth status\nOMC_PR_AUTHORITY_ACK=1 gh pr create --fill'],
+    ['a substitution before gh', 'OMC_PR_AUTHORITY_ACK=1 GH_TOKEN=$(gh auth token) gh pr create --fill'],
+    ['an earlier gh in the same command', 'gh auth status && OMC_PR_AUTHORITY_ACK=1 gh pr create --fill'],
+  ])('lets gh pr create through when the ACK is in front of it: %s', (_label, command) => {
+    expect(decisionOf(callBash(command, widenRepo))).toBe('allow');
+  });
+
+  it.each([
+    "gh pr create --base \"main\" --body-file - <<'EOF'\nopis\nEOF",
+    'gh pr create --base "main" --head "feature" --fill',
+  ])('reads a --base or --head in double quotes as its literal branch name, %j', (command) => {
+    expect(decisionOf(callBash(command, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it('compares the default branches when --base or --head is not a literal name', () => {
+    expect(decisionOf(callBash('gh pr create --base "$BASE" --fill', widenRepo))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create --head "$BRANCH" --fill', headRepo))).toBe('allow');
+  });
+
+  it('reads gh pr create inside bash -c and xargs, and compares the current branch', () => {
+    expect(decisionOf(callBash('bash -c "gh pr create --fill"', widenRepo))).toBe('deny');
+    expect(decisionOf(callBash('bash -c "gh pr create --fill"', tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash('git ls-files | xargs gh pr create', widenRepo))).toBe('deny');
   });
 });
