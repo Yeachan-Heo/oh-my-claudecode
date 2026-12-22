@@ -235,6 +235,24 @@ describe('output_search: the part of a long hit that holds the word', () => {
     expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
     expect(text).toContain('tailword-end-');
   });
+
+  it('shows the word in a long line with no line break, not only the start of the line', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `json-${i}`, kind: 'tool:Bash', tool: 'Bash', text: `{"pad":"${'p'.repeat(700)}","found":"jsonword-end-${i}"}` });
+    }
+    const text = replyText(await call('output_search', { query: 'jsonword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('jsonword-end-');
+  });
+
+  it('shows the line that holds the most query words, not the first line with one of them', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `best-line-${i}`, kind: 'tool:Read', tool: 'Read', text: `alphaword alone on the first line\n${'pad '.repeat(120)}alphaword betaword gammaword end-${i}` });
+    }
+    const text = replyText(await call('output_search', { query: 'alphaword betaword gammaword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('gammaword end-');
+  });
 });
 
 describe('output tools: a linked worktree has its own index', () => {

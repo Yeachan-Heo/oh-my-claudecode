@@ -88,16 +88,33 @@ function withOutputIndex(workingDirectory: string | undefined, action: (store: F
   }
 }
 
-// The hit text from the line that holds the first query word, so a match far into a long fragment is shown.
-function fromFirstWord(text: string, words: string[]): string {
-  const lower = text.toLowerCase();
-  let first = -1;
+/** Characters kept before the first query word of a hit, so the word is not cut off at the start of the shown text. */
+const WINDOW_BEFORE = 40;
+
+// The hit text from the line that holds the most query words, from a few characters before its first one: a match far into a
+// long line or fragment is shown, not only the start of it.
+function windowAround(text: string, words: string[]): string {
+  let line = '';
+  let most = 0;
+  for (const candidate of text.split('\n')) {
+    const lower = candidate.toLowerCase();
+    const count = words.filter((word) => lower.includes(word)).length;
+    if (count > most) {
+      line = candidate;
+      most = count;
+    }
+  }
+  if (most === 0) return text;
+  const lower = line.toLowerCase();
+  let first = line.length;
   for (const word of words) {
     const index = lower.indexOf(word);
-    if (index >= 0 && (first < 0 || index < first)) first = index;
+    if (index >= 0 && index < first) first = index;
   }
-  if (first <= 0) return text;
-  return text.slice(text.lastIndexOf('\n', first - 1) + 1);
+  let start = Math.max(0, first - WINDOW_BEFORE);
+  // A window does not start on the low half of a surrogate pair.
+  if (start > 0 && /[\udc00-\udfff]/.test(line[start])) start += 1;
+  return line.slice(start);
 }
 
 // One block per hit: its sha and kind, then its text. The text of each hit gets an equal share of the reply.
@@ -107,7 +124,7 @@ function formatHits(query: string, hits: SearchHit[]): string {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const blocks = hits.map((hit, index) => {
     const head = `[${index + 1}] sha=${hit.sha} kind=${hit.kind}${hit.tool ? ` tool=${hit.tool}` : ''} ord=${hit.ord}`;
-    return `${head}\n${capBytes(fromFirstWord(hit.text, words), Math.max(0, share - bytes(head) - 1))}`;
+    return `${head}\n${capBytes(windowAround(hit.text, words), Math.max(0, share - bytes(head) - 1))}`;
   });
   return [lead, ...blocks].join('\n');
 }
