@@ -482,7 +482,7 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
 
   it('doctor fails on an executablePath that is not executable, even when CHROME_PATH points at a working Chrome', () => {
     const sb = makeSandbox({ chrome: true });
-    writeProjectConfig(sb, { browser: { profiles: { omc: { executablePath: join(sb.root, 'absent-chrome') } } } });
+    writeUserConfig(sb, { browser: { profiles: { omc: { executablePath: join(sb.root, 'absent-chrome') } } } });
     const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.bin, 'chrome') });
     expect(result.status).toBe(1);
     expect(`${result.stdout}${result.stderr}`).toContain('fail chrome: executablePath is not an executable file');
