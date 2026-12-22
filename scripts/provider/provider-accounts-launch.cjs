@@ -44,16 +44,23 @@ const fail = (code, text) => { console.error(`provider-accounts-launch: ${mask(t
 const resume = takeResume(process.argv.slice(2));
 const argv = resume.rest;
 
-// --resume-on <account id> and --session <session id>: both or neither. The two pairs leave the list; the rest is what claude gets.
+// --resume-on <account id> and --session <session id>: both or neither, each given once. Only the options before a `--` terminator are read: the text after
+// it is the prompt for claude and reaches claude unchanged. The two pairs leave the list; the rest is what claude gets.
 function takeResume(list) {
-  const on = list.indexOf('--resume-on');
-  const at = list.indexOf('--session');
+  const end = list.indexOf('--');
+  const options = end < 0 ? list : list.slice(0, end);
+  const tail = end < 0 ? [] : list.slice(end);
+  const on = options.indexOf('--resume-on');
+  const at = options.indexOf('--session');
   if (on < 0 && at < 0) return { account: null, session: null, rest: list };
-  const valueAt = (i) => (i >= 0 && i + 1 < list.length && !list[i + 1].startsWith('--') ? list[i + 1] : null);
+  if (options.filter((item) => item === '--resume-on').length > 1 || options.filter((item) => item === '--session').length > 1) {
+    fail(2, '--resume-on and --session may be given once each; start aborted');
+  }
+  const valueAt = (i) => (i >= 0 && i + 1 < options.length && !options[i + 1].startsWith('--') ? options[i + 1] : null);
   const account = valueAt(on);
   const session = valueAt(at);
   if (account === null || session === null) fail(2, '--resume-on and --session take an account id and a session id together; start aborted');
-  return { account, session, rest: list.filter((_, i) => ![on, on + 1, at, at + 1].includes(i)) };
+  return { account, session, rest: [...options.filter((_, i) => ![on, on + 1, at, at + 1].includes(i)), ...tail] };
 }
 
 let loaded;
