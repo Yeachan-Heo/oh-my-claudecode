@@ -49,7 +49,8 @@ export function createChannelServer(): Server {
 /**
  * Sends each inbox entry as a channel notification, oldest first, then moves
  * the file to `done/`. A file that does not parse is moved without a
- * notification. A failed send leaves the file in the inbox and stops.
+ * notification. A read that fails for a moment leaves its file in the inbox and
+ * the poll goes on. A failed send leaves the file in the inbox and stops.
  * Returns the number of notifications sent.
  */
 export async function deliverChannelInbox(server: Server, inboxDir: string): Promise<number> {
@@ -81,12 +82,20 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
       if (isNotFound(error)) continue;
       throw error;
     }
+    let entry: InboxEntry | null = null;
     try {
       // The claim's mtime is its acquisition time: a rename keeps the queued file's old mtime, and a stale check on that
       // would reclaim a live claim for an entry that waited in the inbox longer than the stale bound.
       const acquired = new Date();
       utimesSync(claim, acquired, acquired);
-      const entry = readEntry(claim, name);
+      entry = readEntry(claim, name);
+    } catch (error) {
+      // A read that fails for a moment puts the entry back, and the poll goes on with the next entry; the next poll reads it again.
+      console.error(`[omc-channel] ${name} cannot be read now: ${errorText(error)}; it stays in the inbox`);
+      renameSync(claim, path);
+      continue;
+    }
+    try {
       if (entry) {
         for (const content of splitUtf8(entry.content, CHANNEL_CONTENT_MAX_BYTES)) {
           const notification = {
@@ -148,7 +157,7 @@ const PERSISTENT_READ_ERRORS = new Set(['EISDIR', 'EACCES']);
 
 /**
  * The entry of a claimed file. A file that cannot be read for good is moved to done/ without a notification, so it does not hold up the
- * inbox. Any other read error (a file locked or busy for a moment) is thrown: the claim goes back to the inbox and the next poll reads it again.
+ * inbox. Any other read error (a file locked or busy for a moment) is thrown; deliverChannelInbox puts the claim back and goes on with the next entry.
  */
 function readEntry(claim: string, name: string): InboxEntry | null {
   let text: string;

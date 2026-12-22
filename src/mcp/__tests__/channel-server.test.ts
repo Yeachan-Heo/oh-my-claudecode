@@ -233,7 +233,7 @@ describe('omc-channel server', () => {
     writeFileSync(join(inbox, 'f.json'), JSON.stringify({ content: 'busy', meta: { kind: 'note' } }));
     fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
 
-    await expect(deliverChannelInbox(server, inbox)).rejects.toThrow('EMFILE');
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
     expect(existsSync(join(inbox, 'f.json'))).toBe(true);
     expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
     expect(received).toHaveLength(0);
@@ -303,6 +303,24 @@ describe('omc-channel server', () => {
 
     expect((received[0].params as { content: string }).content).toBe('fine');
     expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['dirty.json', 'good.json']);
+  });
+
+  it('keeps delivering the entries after one whose read fails for a moment', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EIO') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe('second');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 2);
+    expect((received[1].params as { content: string }).content).toBe('first');
   });
 
   it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {
