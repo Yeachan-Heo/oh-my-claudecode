@@ -2029,6 +2029,8 @@ describe('scripts/lib/provider-args.mjs', () => {
       const result = runAdvisorScriptWithPrelude(preludePath, ['copilot', '--prompt', prompt], wd, {
         SPAWN_CAPTURE_PATH: capturePath,
         OMC_COPILOT_CLI: '1',
+        OMC_COPILOT_DEFAULT_MODEL: '',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
       });
 
       expect(result.error).toBeUndefined();
@@ -2059,6 +2061,7 @@ describe('scripts/lib/provider-args.mjs', () => {
         SPAWN_CAPTURE_PATH: capturePath,
         OMC_COPILOT_CLI: '1',
         OMC_COPILOT_DEFAULT_MODEL: 'a&b',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
       });
 
       expect(result.status).toBe(1);
