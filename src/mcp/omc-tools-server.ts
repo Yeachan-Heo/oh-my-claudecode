@@ -137,7 +137,6 @@ interface ToolNameFilterOptions {
   includeAgentResult?: boolean;
   includeReportMetric?: boolean;
   includeDesktop?: boolean;
-  includeReportMetric?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
