@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 122 entries (120 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 125 entries (123 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -121,19 +121,15 @@ describe('alias-retirement registry', () => {
     // directories; additions, not alias retirements.
     // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
-    // Raised 125 -> 119 canonical when aside, import-session, migrate-config,
-    // ui-design-qa shipped as real skill directories; additions, not alias
-    // retirements.
-    // Raised 116 -> 122 canonical when streamdeck-cmux shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 115 -> 125 canonical when knowledge-agent, mem-search, mobile-qa,
-    // session-audit, team-report shipped as real skill directories; additions,
-    // not alias retirements.
+    // Raised 123 -> 116 canonical when session-audit shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 115 -> 125 canonical when migrate-config, streamdeck-cmux shipped
+    // as real skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(122);
+    expect(all).toHaveLength(125);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(120);
+    expect(canonical).toHaveLength(123);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
