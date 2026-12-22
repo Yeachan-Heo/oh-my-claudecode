@@ -937,6 +937,32 @@ describe('gitlab_view, the host of a request', () => {
     expect(hostnameOfFirstCall()).toBe('git.corp.example');
   });
 
+  it('takes the origin host for a project taken from the origin, though the environment names another host', async () => {
+    process.env.GITLAB_HOST = 'gitlab.corp.example';
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.internal.example:g/s/p.git';
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.internal.example');
+  });
+
+  it('takes the environment host for a project named in the request, though the origin is on another host', async () => {
+    process.env.GITLAB_HOST = 'gitlab.corp.example';
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.internal.example:g/s/p.git';
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
+  });
+
+  it('takes the environment host for a search over all projects, which takes no project from the origin', async () => {
+    process.env.GITLAB_HOST = 'gitlab.corp.example';
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.internal.example:g/s/p.git';
+    setRoutes([{ re: '^projects\\?search=', out: json([]) }]);
+    await tool.handler({ op: 'search_projects', query: 'p' });
+    expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
+  });
+
   it('takes the default host of the glab config when no host is named and the origin is not a known one', async () => {
     writeGlabConfig('host: git.corp.example\nhosts:\n    git.corp.example:\n        token: x\n');
     setRoutes(baseRoutes());

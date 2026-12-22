@@ -290,10 +290,13 @@ export async function resolveTarget(
     ...(config.defaultHost === undefined ? [] : [config.defaultHost]),
     ...(origin === undefined ? [] : [origin.host]),
   ];
-  // The host is fixed here, once: the request's own host; else the environment; else the origin remote when glab knows it;
-  // else the default host of glab's config; else gitlab.com, but only when no other host is named.
+  // The host is fixed here, once: the request's own host; else the origin remote when the project is taken from it (a search
+  // over all projects takes none, so it goes to the environment first); else the environment; else the origin remote when
+  // glab knows it; else the default host of glab's config; else gitlab.com, but only when no other host is named.
+  const projectFromRemote = input.project === undefined && remote !== undefined && options.needProject !== false;
   const host = (
     input.host ??
+    (projectFromRemote ? remote?.host : undefined) ??
     environmentHost() ??
     remote?.host ??
     config.defaultHost ??
