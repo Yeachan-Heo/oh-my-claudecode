@@ -527,7 +527,7 @@ describe('omc doctor mcp', () => {
   });
 
   // The fake claude shadows any real one because it comes first. Without it, PATH is an empty directory.
-  function runDoctor(path: string): { status: number | null; stdout: string } {
+  function runDoctor(path: string): { status: number | null; stdout: string; stderr: string } {
     const result = spawnSync(process.execPath, ['--import', 'tsx', CLI_ENTRY, 'doctor', 'mcp'], {
       cwd: REPO_ROOT,
       env: {
@@ -539,7 +539,7 @@ describe('omc doctor mcp', () => {
       encoding: 'utf-8',
       timeout: 120_000,
     });
-    return { status: result.status, stdout: result.stdout };
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
   it('exits 1 and prints the table when a required server failed', () => {
@@ -558,6 +558,30 @@ describe('omc doctor mcp', () => {
     const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
     expect(status).toBe(0);
     expect(stdout).toContain('gh');
+  }, 180_000);
+
+  it('exits 1 and names the config file when .omc-config.json does not parse', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), '{"mcp":{"required":["gh"]},}');
+    const bin = fakeClaude(root, 'bin-doctor-bad-json', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stderr } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stderr).toContain('.omc-config.json');
+  }, 180_000);
+
+  it('exits 1 when mcp.required is not a list of names', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({ mcp: { required: 'gh' } }));
+    const bin = fakeClaude(root, 'bin-doctor-bad-type', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stderr } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stderr).toContain('mcp.required');
+  }, 180_000);
+
+  it('reads a config that starts with a byte order mark', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    const bin = fakeClaude(root, 'bin-doctor-bom', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stdout).toContain('(required)');
   }, 180_000);
 
   it('exits 1 when claude gives no list', () => {
