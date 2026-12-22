@@ -5,10 +5,10 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
-import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { readBundleDir, refreshBundleIndex, writeBundleDir } from '../index.js';
+import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 const CONCEPT_DIRS = ['notes', 'directives', 'wiki', 'skills'];
@@ -129,23 +129,32 @@ describe('omc memory export, lint and import', () => {
     expect(logged.join('\n')).toContain('written 0, unchanged 6');
   });
 
-  it('prunes an element that left the bundle, refuses when the digest does not match, and never prunes an incomplete bundle', async () => {
+  it('prunes an element that left the source between two exports of one folder, and refuses an incomplete or edited bundle', async () => {
     await fixtureProject(src);
     const bundle = join(target, 'B');
     await memoryExportCommand({ project: src, out: bundle });
     const dest = tempDir('omc-bundle-prune-');
     await memoryImportCommand(bundle, { project: dest });
 
-    // Remove one note from the bundle and refresh the digest: the bundle is consistent again.
-    const files = readBundleDir(bundle);
-    const dropped = [...files.keys()].find((path) => path.startsWith('notes/note-'))!;
-    files.delete(dropped);
-    refreshBundleIndex(files);
-    writeBundleDir(bundle, files);
+    // The source drops one note. A second export into the same folder keeps the bundle id, so the journal of the first import applies.
+    const bundleIdLine = /bundle_id: "[^"]+"/.exec(readFileSync(join(bundle, 'index.md'), 'utf8'))![0];
+    const memory = (await loadProjectMemory(src))!;
+    await saveProjectMemory(src, { ...memory, customNotes: memory.customNotes.filter((entry) => entry.content !== 'Run npm test before a commit') });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readFileSync(join(bundle, 'index.md'), 'utf8')).toContain(bundleIdLine);
     logged.length = 0;
     expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
     expect(logged.join('\n')).toContain('removed 1');
     expect((await loadProjectMemory(dest))?.customNotes).toHaveLength(1);
+
+    // An incomplete bundle prunes nothing.
+    const rootPath = join(bundle, 'index.md');
+    const rootText = readFileSync(rootPath, 'utf8');
+    writeFileSync(rootPath, rootText.replace('complete: true', 'complete: false'));
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+    expect(errored.join('\n')).toContain('bundle is not complete');
+    writeFileSync(rootPath, rootText);
 
     // A hand-edited concept without a refreshed digest: prune is refused and nothing is removed.
     const other = [...readBundleDir(bundle).keys()].find((path) => path.startsWith('notes/note-'))!;
@@ -167,5 +176,62 @@ describe('omc memory export, lint and import', () => {
     const dest = tempDir('omc-bundle-secret-');
     await memoryImportCommand(bundle, { project: dest });
     expect(JSON.stringify(await loadProjectMemory(dest))).not.toContain(secret);
+  });
+
+  it('keeps a local secret, a private block and a commit SHA when the bundle carries only their masked form', async () => {
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    const secret = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
+    const local = `Fixed in ${sha} with ${secret} <private>draft plan</private>`;
+    await writeProjectMemory(src, [note(local)]);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const exported = [...readBundleDir(bundle).values()].join('\n');
+    expect(exported).toContain(sha);
+    expect(exported).not.toContain(secret);
+    expect(exported).not.toContain('draft plan');
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    expect(logged.join('\n')).toContain('written 0');
+    expect((await loadProjectMemory(src))?.customNotes.map((entry) => entry.content)).toEqual([local]);
+  });
+
+  it('refuses to export into a folder that holds files which are not a memory bundle', async () => {
+    await fixtureProject(src);
+    const folder = join(target, 'other');
+    writeText(join(folder, 'notes.txt'), 'not a bundle\n');
+    expect(await memoryExportCommand({ project: src, out: folder })).toBe(1);
+    expect(errored.join('\n')).toContain('not a memory bundle');
+    expect(readFileSync(join(folder, 'notes.txt'), 'utf8')).toBe('not a bundle\n');
+  });
+
+  it('lints a concept whose omc.id leaves its folder as critical, and the import refuses it without writing outside the project', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skill = join(bundle, 'skills', 'review.md');
+    writeFileSync(skill, readFileSync(skill, 'utf8').replace('  id: "review"', '  id: "../../escaped"'));
+
+    expect(await memoryLintCommand(bundle, {})).toBe(2);
+    expect(logged.join('\n')).toContain('bad_id');
+
+    const dest = tempDir('omc-bundle-escape-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(2);
+    expect(existsSync(join(dest, 'escaped.md'))).toBe(false);
+  });
+
+  it('imports a hand-edited note once: a second import of the same edited bundle adds no copy', async () => {
+    await writeProjectMemory(src, [note('Run npm test before a commit')]);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const file = join(bundle, conceptFiles(bundle).find((path) => path.startsWith('notes/note-'))!);
+    writeFileSync(file, `${readFileSync(file, 'utf8')}Edited by hand.\n`);
+
+    const dest = tempDir('omc-bundle-edited-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    const notes = (await loadProjectMemory(dest))?.customNotes ?? [];
+    expect(notes).toHaveLength(1);
+    expect(notes[0].content).toContain('Edited by hand.');
   });
 });

@@ -50,8 +50,10 @@ describe('omc memory sync', () => {
     logged.length = 0;
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(logged.join('\n')).toContain('changed 0');
+    logged.length = 0;
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(logged.join('\n')).toContain('changed 0');
+    expect((await loadProjectMemory(a))?.customNotes).toHaveLength(1);
   });
 
   it('keeps the newer of two different versions of one wiki page and puts the other in the conflicts folder', async () => {
@@ -69,6 +71,10 @@ describe('omc memory sync', () => {
     expect(existsSync(conflicts)).toBe(true);
     expect(readdirSync(conflicts).length).toBeGreaterThanOrEqual(1);
     expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('\n')).toContain('A version');
+
+    // A syncs again. A has not changed the page since its last sync and B has, so A takes B's version.
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'shared.md')?.content).toBe('B version\n');
   });
 
   it('pulls into an empty folder the same set of pages and notes as the device it came from', async () => {
@@ -88,14 +94,25 @@ describe('omc memory sync', () => {
     await writeProjectMemory(a, [note('good note')]);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
 
-    const broken = join(shared, 'broken-device');
+    // The name sorts before every device id, so a rejection that stops the loop would skip the good device.
+    const broken = join(shared, '000-broken');
     mkdirSync(broken, { recursive: true });
     writeFileSync(join(broken, 'index.md'), 'not an index\n');
     writeFileSync(join(broken, 'notes.md'), 'damaged\n');
 
     const d = tempDir('omc-sync-damaged-d-');
     expect(await memorySyncCommand({ project: d, dir: shared, pull: true })).toBe(2);
-    expect(errored.concat(logged).join('\n')).toContain('broken-device');
+    expect(errored.concat(logged).join('\n')).toContain('000-broken');
     expect((await loadProjectMemory(d))?.customNotes.map((entry) => entry.content)).toEqual(['good note']);
+  });
+
+  it('keeps one copy of a note with a commit SHA and a private block through repeated syncs on both devices', async () => {
+    const a = tempDir('omc-sync-sha-a-');
+    const b = tempDir('omc-sync-sha-b-');
+    const local = 'Fixed in 0123456789abcdef0123456789abcdef01234567 <private>draft</private>';
+    await writeProjectMemory(a, [note(local)]);
+    for (const project of [a, b, a, b]) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    expect((await loadProjectMemory(a))?.customNotes.map((entry) => entry.content)).toEqual([local]);
+    expect((await loadProjectMemory(b))?.customNotes).toHaveLength(1);
   });
 });
