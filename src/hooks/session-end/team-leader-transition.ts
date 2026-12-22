@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 
 // Kept light on purpose: the plugin SessionEnd hook imports this module as its first action, before the heavier hook code loads.
@@ -21,8 +21,19 @@ export function teamTransitionHostPid(): number {
   return Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid;
 }
 
+/**
+ * The directory whose `.omc/` holds the hand-over marker and the teams of a session: the git worktree root (the same root
+ * resolveToWorktreeRoot picks inside git), or the directory itself outside git. The SessionEnd writer and the SessionStart reader
+ * both resolve through this function, so they cannot disagree.
+ */
+export function teamTransitionRoot(directory: string): string {
+  const resolved = path.resolve(directory);
+  const root = process.env.OMC_STATE_DIR ? getGitTopLevel(resolved) : getWorktreeRoot(resolved);
+  return root ?? resolved;
+}
+
 export function teamTransitionMarkerPath(directory: string, hostPid: number): string {
-  return path.join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state', 'team-leader-transition', `${hostPid}.json`);
+  return path.join(getOmcRoot(teamTransitionRoot(directory)), 'state', 'team-leader-transition', `${hostPid}.json`);
 }
 
 /** SessionEnd side: a /clear or /resume records the ending session for its host. Other reasons write nothing. */

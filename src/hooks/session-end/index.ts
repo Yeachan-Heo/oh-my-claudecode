@@ -13,7 +13,7 @@ import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepar
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
-import { teamTransitionHostPid, teamTransitionMarkerPath, type TeamLeaderTransitionMarker } from './team-leader-transition.js';
+import { teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot, type TeamLeaderTransitionMarker } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
   AGENT_YIELD_DIRS,
@@ -838,7 +838,7 @@ async function waitForTransitionMarker(markerPath: string): Promise<void> {
 
 export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
-  const root = resolveToWorktreeRoot(directory);
+  const root = teamTransitionRoot(directory);
   const hostPid = teamTransitionHostPid();
   const markerPath = teamTransitionMarkerPath(root, hostPid);
   if (!fs.existsSync(markerPath)) {
