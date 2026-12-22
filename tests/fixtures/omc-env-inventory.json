@@ -102,6 +102,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
