@@ -133,6 +133,16 @@ describe('jev-local-server answers', () => {
     expect(body.answers.done.noul).toBeCloseTo(0.8, 6);
   });
 
+  it('keeps a noul answer within 0-1 when the spellings of yes add up to more than 1', async () => {
+    engineHandler = (_body, res) => res.end(JSON.stringify(logprobReply([['yes', 0.7], ['Yes', 0.4]], 'yes')));
+    const response = await jevPost({ state: { task: 'x' }, questions: { done: DONE } });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(() => validateJevResponse(body)).not.toThrow();
+    expect(body.answers.done.noul).toBe(1);
+    expect(body.answers.done.confidence).toBeLessThanOrEqual(1);
+  });
+
   it('without engine logprobs answers from the reply text at confidence 0.5, writes a log line, and claims no distribution', async () => {
     engineHandler = (_body, res) => res.end(JSON.stringify(plainReply('B')));
     const body = await (await jevPost({ state: { task: 'x' }, questions: { route: ROUTE } })).json();
@@ -140,6 +150,16 @@ describe('jev-local-server answers', () => {
     expect(body.answers.route.confidence).toBe(0.5);
     expect(body.answers.route).not.toHaveProperty('probabilities');
     expect(logLines.join('\n')).toContain('no-logprobs');
+  });
+
+  it('without engine logprobs refuses an empty reply (502) instead of taking the first choice or score 0', async () => {
+    for (const content of ['', '\n', '   ', null]) {
+      engineHandler = (_body, res) => res.end(JSON.stringify(plainReply(content)));
+      const choice = await jevPost({ state: { task: 'x' }, questions: { route: ROUTE } });
+      expect(choice.status).toBe(502);
+      const score = await jevPost({ state: { task: 'x' }, questions: { effort: SCALE } });
+      expect(score.status).toBe(502);
+    }
   });
 
   it('answers 504 when the engine stays silent past the per-question limit', async () => {

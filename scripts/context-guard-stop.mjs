@@ -10,6 +10,9 @@
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
  * Set OMC_SKIP_HOOKS=context-guard-stop to disable this guard.
  *
+ * When the context check continues and OMC_CONTENT_RULES=1, this hook also runs the content rules' Stop block
+ * (final-text rules, scripts/lib/content-rules.mjs). The skip switch above disables that step too.
+ *
  * Safety rules:
  *   - Never block context_limit stops (would cause compaction deadlock)
  *   - Never block user-requested stops (respect Ctrl+C / cancel)
@@ -20,6 +23,8 @@
  *   - { continue: true, suppressOutput: true } otherwise
  */
 
+import console from 'node:console';
+import process from 'node:process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -27,6 +32,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
+import { isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 
 const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
@@ -44,45 +50,7 @@ const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
 const MAX_BLOCKS = 2;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
-
-/**
- * Detect if stop was triggered by context-limit related reasons.
- * Mirrors the logic in persistent-mode.mjs to stay consistent.
- */
-function isContextLimitStop(data) {
-  const reasons = [
-    data.stop_reason,
-    data.stopReason,
-    data.end_turn_reason,
-    data.endTurnReason,
-    data.reason,
-  ]
-    .filter((value) => typeof value === 'string' && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
-  const contextPatterns = [
-    'context_limit', 'context_window', 'context_exceeded',
-    'context_full', 'max_context', 'token_limit',
-    'max_tokens', 'conversation_too_long', 'input_too_long',
-  ];
-
-  return reasons.some((reason) => contextPatterns.some(p => reason.includes(p)));
-}
-
-/**
- * Detect if stop was triggered by user abort.
- */
-function isUserAbort(data) {
-  if (data.user_requested || data.userRequested) return true;
-
-  const reason = (data.stop_reason || data.stopReason || '').toLowerCase();
-  const exactPatterns = ['aborted', 'abort', 'cancel', 'interrupt'];
-  const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
-
-  return (
-    exactPatterns.some(p => reason === p) ||
-    substringPatterns.some(p => reason.includes(p))
-  );
-}
+const CONTINUE = { continue: true, suppressOutput: true };
 
 function hasLocalGitMarker(startDir) {
   if (!startDir) return false;
@@ -204,10 +172,46 @@ function buildStopRecoveryAdvice(contextPercent, blockCount) {
     `(.omc/state, .omc/notepad.md). (Block ${blockCount}/${MAX_BLOCKS})`;
 }
 
+// The context check's stop decision: a block once the context is high, otherwise CONTINUE. Errors continue the stop.
+async function contextStopDecision(data) {
+  try {
+    // CRITICAL: Never block context-limit stops (compaction deadlock)
+    if (isContextLimitStop(data)) return CONTINUE;
+
+    // Respect user abort
+    if (isUserAbort(data)) return CONTINUE;
+
+    const sessionId = data.session_id || data.sessionId || '';
+    const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
+    const transcriptPath = resolveTranscriptPath(rawTranscriptPath, data.cwd);
+    const pct = (await resolveContextPercent(data, transcriptPath, data.cwd)) ?? 0;
+
+    if (pct >= CRITICAL_THRESHOLD) return CONTINUE;
+
+    if (pct >= THRESHOLD) {
+      // Check retry guard
+      const blockCount = getBlockCount(sessionId);
+      if (blockCount >= MAX_BLOCKS) {
+        // Already blocked enough times — let it through
+        return CONTINUE;
+      }
+
+      incrementBlockCount(sessionId);
+
+      return { decision: 'block', reason: buildStopRecoveryAdvice(pct, blockCount + 1) };
+    }
+
+    return CONTINUE;
+  } catch {
+    // On any error, allow stop (never block on hook failure)
+    return CONTINUE;
+  }
+}
+
 async function main() {
   try {
     if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      console.log(JSON.stringify(CONTINUE));
       return;
     }
 
@@ -220,51 +224,18 @@ async function main() {
         if (notice) deliverSystemMessage(notice);
       } catch { /* keep-awake never breaks the stop hook */ }
     }
+    let output = await contextStopDecision(data);
 
-    // CRITICAL: Never block context-limit stops (compaction deadlock)
-    if (isContextLimitStop(data)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
+    // Content rules (OMC_CONTENT_RULES=1) run only when the context check continues; the module is loaded only then.
+    if (!output.decision && process.env.OMC_CONTENT_RULES === '1') {
+      const { stopContentBlock } = await import('./lib/content-rules.mjs');
+      output = (await stopContentBlock(data)) ?? output;
     }
 
-    // Respect user abort
-    if (isUserAbort(data)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
-    const sessionId = data.session_id || data.sessionId || '';
-    const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
-    const transcriptPath = resolveTranscriptPath(rawTranscriptPath, data.cwd);
-    const pct = (await resolveContextPercent(data, transcriptPath, data.cwd)) ?? 0;
-
-    if (pct >= CRITICAL_THRESHOLD) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
-    if (pct >= THRESHOLD) {
-      // Check retry guard
-      const blockCount = getBlockCount(sessionId);
-      if (blockCount >= MAX_BLOCKS) {
-        // Already blocked enough times — let it through
-        console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-        return;
-      }
-
-      incrementBlockCount(sessionId);
-
-      console.log(JSON.stringify({
-        decision: 'block',
-        reason: buildStopRecoveryAdvice(pct, blockCount + 1)
-      }));
-      return;
-    }
-
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify(output));
   } catch {
     // On any error, allow stop (never block on hook failure)
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify(CONTINUE));
   }
 }
 

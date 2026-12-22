@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { attestBinary } from '../binary-attestation.js';
 import { runWorkerActivationGate } from '../worker-activation-gate.js';
 import {
   awaitWorkerLaunchAcknowledgement,
@@ -15,6 +16,32 @@ import {
   runWorkerLaunchBootstrap,
 } from '../worker-launch-ack.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
+
+const fsFault = vi.hoisted(() => ({
+  target: undefined as string | undefined,
+  remaining: 0,
+}));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    writeFile: async (
+      path: Parameters<typeof actual.writeFile>[0],
+      data: Parameters<typeof actual.writeFile>[1],
+      options?: Parameters<typeof actual.writeFile>[2],
+    ) => {
+      if (
+        fsFault.target &&
+        fsFault.remaining > 0 &&
+        String(path).startsWith(`${fsFault.target}.tmp.`)
+      ) {
+        fsFault.remaining -= 1;
+        throw Object.assign(new Error('transient write failure'), { code: 'EIO' });
+      }
+      return actual.writeFile(path, data, options);
+    },
+  };
+});
 
 
 let cwd: string;
@@ -109,6 +136,84 @@ describe('worker recovery activation gate', () => {
       launch_nonce: launchAttempt.nonce,
       pane_attempt_id: 'attempt-a',
     });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to spawn a provider whose binary changed after attestation', async () => {
+    const readyPath = join(cwd, 'attest-ready.json');
+    const activatePath = join(cwd, 'attest-activate.json');
+    const runPath = join(cwd, 'attest-run.json');
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-attest', 2, 'attempt-attest');
+    const record = { recovery_id: 'recovery-attest', worker_name: 'worker-1', replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const binDir = join(cwd, 'bin');
+    mkdirSync(binDir);
+    const binary = join(binDir, 'codex');
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+
+    await expect(runWorkerActivationGate({
+      recoveryId: 'recovery-attest', workerName: 'worker-1', replacementGeneration: 2,
+      paneAttemptId: 'attempt-attest', readyPath, activatePath, runPath,
+      providerArgv: [binary], agentType: 'codex', binaryAttestation: attestation,
+      launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+    })).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
+    expect(existsSync(`${runPath}.launched`)).toBe(false);
+    expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+      outcome: 'binary_attestation_failed',
+      cleanup_verified: true,
+      provider_pid: null,
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+    });
+  });
+
+  it.runIf(process.platform !== 'win32')('persists the refusal terminal when its first publication fails transiently', async () => {
+    const readyPath = join(cwd, 'attest-retry-ready.json');
+    const activatePath = join(cwd, 'attest-retry-activate.json');
+    const runPath = join(cwd, 'attest-retry-run.json');
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-attest-retry', 2, 'attempt-attest-retry');
+    const record = { recovery_id: 'recovery-attest-retry', worker_name: 'worker-1', replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest-retry', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const binDir = join(cwd, 'bin');
+    mkdirSync(binDir);
+    const binary = join(binDir, 'codex');
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+    fsFault.target = `${runPath}.terminal`;
+    fsFault.remaining = 1;
+    try {
+      await expect(runWorkerActivationGate({
+        recoveryId: 'recovery-attest-retry', workerName: 'worker-1', replacementGeneration: 2,
+        paneAttemptId: 'attempt-attest-retry', readyPath, activatePath, runPath,
+        providerArgv: [binary], agentType: 'codex', binaryAttestation: attestation,
+        launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+      })).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
+      expect(fsFault.remaining).toBe(0);
+      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+        outcome: 'binary_attestation_failed',
+        cleanup_verified: true,
+        provider_pid: null,
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      });
+    } finally {
+      fsFault.target = undefined;
+      fsFault.remaining = 0;
+    }
   });
 
   it.runIf(process.platform !== 'win32')('keeps a nested recovery provider in the durable bootstrap group during rollback', async () => {
@@ -319,6 +424,45 @@ describe('worker recovery activation gate', () => {
     await expect.poll(() => isProcessAlive(childPid), { timeout: 2_000, interval: 20 }).toBe(false);
     expect(isProcessAlive(process.pid)).toBe(true);
     expect(existsSync(`${runPath}.launched`)).toBe(false);
+  });
+
+  it('does not claim cleanup_verified when a contained provider leaves a background child running', async () => {
+    vi.stubEnv('OMC_WORKER_LAUNCH_RECOVERY_GATE_CONTAINED', '1');
+    const readyPath = join(cwd, 'contained-child-ready.json');
+    const activatePath = join(cwd, 'contained-child-activate.json');
+    const runPath = join(cwd, 'contained-child-run.json');
+    const childPidPath = join(cwd, 'contained-child.pid');
+    const launchAttempt = await acceptedAttempt('worker-1', '%12', 'recovery-contained-child', 12, 'attempt-contained-child');
+    const record = { recovery_id: 'recovery-contained-child', worker_name: 'worker-1', replacement_generation: 12,
+      pane_attempt_id: 'attempt-contained-child', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const script = [
+      "const fs=require('node:fs')",
+      "const cp=require('node:child_process')",
+      "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref()",
+      `fs.writeFileSync(${JSON.stringify(childPidPath)},String(child.pid))`,
+      // Stay alive past the gate's 150 ms identity check. A root that exits inside that window is
+      // reported as provider_spawn_failed, which would skip the containment path this test covers.
+      'setTimeout(()=>process.exit(0),1000)',
+    ].join(';');
+
+    const result = await runWorkerActivationGate({
+      recoveryId: 'recovery-contained-child', workerName: 'worker-1', replacementGeneration: 12, paneAttemptId: 'attempt-contained-child',
+      readyPath, activatePath, runPath, providerArgv: [process.execPath, '-e', script],
+      launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+    });
+    const childPid = Number(readFileSync(childPidPath, 'utf8'));
+    try {
+      // Under containment the gate can only signal launch.sh by pid, so the terminal record must say
+      // cleanup_unverified with cleanup_verified false. The run result depends on whether the supervisor
+      // still finds the provider alive when it terminates it, so only the two possible results are accepted.
+      expect(['ran', 'provider_cleanup_unverified']).toContain(result.outcome);
+      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({ outcome: 'cleanup_unverified', cleanup_verified: false });
+    } finally {
+      try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+    }
   });
 
   it('does not publish launched evidence when the provider executable cannot spawn', async () => {

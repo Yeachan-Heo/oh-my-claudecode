@@ -7,6 +7,7 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
 import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
@@ -129,6 +130,8 @@ export interface TeamTask {
   depends_on?: string[];
   version?: number;
   claim?: TeamTaskClaim;
+  /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
+  last_claim_launch_attempt_id?: string;
   created_at: string;
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;
@@ -222,6 +225,10 @@ export type TaskRecoveryRequeueResult =
   | { ok: true; task: TeamTaskV2; reservation: TeamTaskRecoveryReservation; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict' };
 
+export type TaskRecoveryReleaseResult =
+  | { ok: true; task: TeamTaskV2 }
+  | { ok: false; error: 'task_not_found' | 'claim_conflict' };
+
 export type TaskRecoveryAdoptionResult =
   | { ok: true; task: TeamTaskV2; claimToken: string; checkpoint: TaskRecoveryCheckpoint; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' };
@@ -242,7 +249,7 @@ export type RecoverDeadWorkerV2Error =
   | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed'
   | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed'
   | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
-  | 'stale_state_revision' | 'config_commit_failed';
+  | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 
 export interface RecoverDeadWorkerV2OutcomeBase {
   requestId: string;
@@ -321,6 +328,8 @@ export interface WorkerLaunchDescriptor {
   model: string | null;
   binary: string;
   args: string[];
+  /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+  binary_attestation?: WorkerBinaryAttestation;
 }
 
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
@@ -393,6 +402,8 @@ export interface TeamManifestV2 {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -431,6 +442,7 @@ export interface WorkerInfo {
   replacement_generation?: number;
   pane_attempt_id?: string;
   launch_attempt_id?: string;
+  proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
 }
@@ -495,6 +507,8 @@ export interface TeamConfig {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;

@@ -67,7 +67,8 @@ const args = process.argv.slice(2);
 if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ ts: Date.now(), argv: args }) + '\\n');
 let scenario = {};
 try { scenario = JSON.parse(fs.readFileSync(process.env.OMC_FAKE_SCENARIO, 'utf8')); } catch { /* no scenario: empty answers */ }
-const print = (o) => { console.log(JSON.stringify(o)); process.exit(0); };
+// No process.exit here: exit can cut a large write to the pipe short; the script then ends by itself (exit code 0).
+const print = (o) => { process.stdout.write(JSON.stringify(o) + '\\n'); };
 if (args[0] === 'team' && args[1] === 'api' && args[2] === 'list-tasks') {
   if (scenario.listTasksExit) process.exit(scenario.listTasksExit);
   print(scenario.listTasks ?? { ok: true, data: { count: 0, tasks: [] } });
@@ -92,7 +93,6 @@ if (args[0] === 'team' && args[1] === 'shutdown') {
   process.exit(scenario.exit ?? 0);
 }
 if (args[0] === 'team' && args[1] === 'status') { console.log('team=' + args[2] + ' phase=executing\\nworker=' + (scenario.worker ?? 'worker-1') + ' working_dir=/x'); process.exit(0); }
-process.exit(0);
 `, { mode: 0o755 });
     // Fake provider-team: logs argv, creates the team state directory FAKE_TEAM_DIR/<team name> (ptask-<id>-actual, or -2 with FAKE_TEAM_NAME=2, or the slug of the text with FAKE_TEAM_NAME=slug), by default at once, with FAKE_TEAM_DIR_AFTER_STOP only when the stop file FAKE_TEAM_STOP exists; exits with FAKE_TEAM_EXIT, waits for the stop file FAKE_TEAM_STOP.
     FAKE_TEAM = join(bin, 'team-fake.cjs');
@@ -238,6 +238,14 @@ process.exit(code);
     check(/OK: model acme-small/.test(r.stdout) && r.stdout.includes('context window 1000000'), js(r.stdout));
     check(!r.stdout.includes(KEY) && !r.stderr.includes(KEY), 'key in the output');
   });
+
+  // The doctor starts claude against the profile's model server: with a local service that does not start, the doctor takes no lease, so
+  // the server is not up and claude must not be called; the doctor fails instead.
+  it('(D9) doctor against a local model service that does not start: claude is not called and the doctor exits non-zero', () => {
+    const f = fixture({ localService: { command: process.execPath, args: ['-e', 'process.exit(1)'], readyTimeoutMs: 1000, idleStopMs: 60000 } });
+    const r = doctor(f, { FAKE_SCENARIO: 'ok' });
+    check(r.status !== 0 && r.called === false, js({ s: r.status, called: r.called, o: r.stdout.slice(0, 300), e: r.stderr.slice(0, 300) }));
+  }, 60000);
 
   it('(2) the --settings file as for a worker of a provider role: 0600, no mcpServers, subagents on the subagent model, OMC_JEV=off, the test address, PATH with the shims, the Bash guard; the key not in the file', () => {
     const f = fixture();
@@ -454,6 +462,135 @@ process.exit(code);
     check(!('cause' in w) && !('handoff' in w), `evaluation without the module: ${js(w)}`);
     const z = f.task(id);
     check(z.verdict && z.verdict.status === 'completed' && !('result_raw' in z.verdict) && !Number.isNaN(Date.parse(z.verdict_ts)), js({ verdict: z.verdict, ts: z.verdict_ts }));
+  });
+
+  // A task whose OMC result is `report`, run through its first result: the sweep after it removes the team and the OMC task (a repository with only its base
+  // commit: the sweep's leader event holds). Returns the task file after the sweep, and the parsed output of the repeated result, which runs without the OMC task.
+  const sweptReport = async (id, report, { extraEnv = {}, prepare = null } = {}) => {
+    const f = fixture();
+    if (prepare) prepare(f);
+    mkdirSync(f.cwd, { recursive: true });
+    const git = (args) => spawnSync('git', args, { cwd: f.cwd, encoding: 'utf8' });
+    expect(git(['init', '-q']).status).toBe(0);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'test']);
+    writeFileSync(join(f.cwd, 'file.txt'), 'one\n');
+    git(['add', 'file.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x` });
+    const task = { id: 'task-1', subject: `ptask-${id} x`, status: 'completed', owner: 'worker-1' };
+    const first = f.scenario({ listTasks: { ok: true, data: { count: 1, tasks: [task] } }, readTask: { 'task-1': { ...task, result: report } } });
+    const rr = f.run(['result', id], first, extraEnv);
+    check(rr.status === 0 && JSON.parse(rr.stdout).result_raw === report, `first result: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
+    check(await waitFor(() => typeof (f.task(id) || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task(id))}`);
+    const gone = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
+    const again = f.run(['result', id], gone);
+    check(again.status === 0, `repeated result: ${js({ s: again.status, o: again.stdout.slice(0, 300), e: again.stderr.slice(0, 200) })}`);
+    return { z: f.task(id), out: JSON.parse(again.stdout), f };
+  };
+
+  it('(L7b) the opportunistic sweep after the first result removes the OMC task, and a repeated result still prints the report: it is kept in the task file beside the verdict', async () => {
+    const id = 'ccc33333';
+    const { z, out } = await sweptReport(id, 'REPORT-TEXT');
+    const verdict = z.verdict;
+    check(verdict && verdict.status === 'completed' && !('result_raw' in verdict), `the verdict: ${js(verdict)}`);
+    check(out.result_raw === 'REPORT-TEXT' && z.result_saved === 'REPORT-TEXT', js({ out, saved: z.result_saved }));
+  });
+
+  it('(L7c) the report kept after the sweep masks the credential shapes only: a 40-hex commit SHA and a long identifier stay readable, an sk- key is masked', async () => {
+    const sha = '3f2a9c1d5e7b8a0c4d6e1f2a3b4c5d6e7f8a9b0c';
+    const identifier = 'feature_x-long-identifier-name-here-for-test';
+    const report = `committed ${sha} on ${identifier} with key sk-abcdefghijklmnopqrstuvwx`;
+    const { z, out } = await sweptReport('ddd44444', report);
+    const masked = `committed ${sha} on ${identifier} with key sk-[REDACTED]`;
+    check(out.result_raw === masked && z.result_saved === masked, js({ out: out.result_raw, saved: z.result_saved }));
+    check(!('result_saved_truncated' in z) && out.result_saved_truncated === undefined, js({ saved: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
+  it('(L7d) a report over the cap is kept cut to 262144 characters: the cut is marked in the task file and in the repeated output, and no surrogate pair is split', async () => {
+    // 262143 code points of words, then the emoji as the 262144th code point (two UTF-16 units): the cut keeps it whole. The spaces keep the filler clear of the token patterns.
+    const kept = `${'ok '.repeat(87381)}\u{1F600}`;
+    const { z, out } = await sweptReport('eee55555', `${kept}tail`);
+    check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
+    check(z.result_saved_truncated === true && out.result_saved_truncated === true, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
+  it('(L7e) the task file that keeps a report is private to its owner (mode 0600) even in a traversable state directory with umask 022; a long unprefixed credential stays in the readable report but only its owner can read the file', async () => {
+    const umaskPreload = join(tmp.dir, 'umask-022.cjs');
+    writeFileSync(umaskPreload, 'process.umask(0o022);\n');
+    const credential = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0';
+    const report = `credential ${credential} kept readable`;
+    const { z, out, f } = await sweptReport('fff66666', report, {
+      extraEnv: { NODE_OPTIONS: `--require=${umaskPreload}` },
+      prepare: (f) => {
+        chmodSync(tmp.dir, 0o755);
+        chmodSync(f.dir, 0o755);
+        mkdirSync(f.tasks, { recursive: true });
+        chmodSync(f.state, 0o755);
+        chmodSync(f.tasks, 0o755);
+      },
+    });
+    const file = join(f.tasks, 'fff66666.json');
+    const mode = statSync(file).mode & 0o777;
+    check(mode === 0o600, `task file mode: ${mode.toString(8)}`);
+    check(z.result_saved === report && out.result_raw === report, js({ saved: z.result_saved, out: out.result_raw }));
+  });
+
+  it('(L7f) an exact-cap Unicode report (262144 code points, 262145 UTF-16 units) survives whole and unmarked in the task file and the repeated output', async () => {
+    const kept = `${'ok '.repeat(87381)}\u{1F600}`;
+    const { z, out } = await sweptReport('eee55556', kept);
+    check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
+    check(!('result_saved_truncated' in z) && out.result_saved_truncated === undefined, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
+  it('(L7g) the result line ends when the stdout reader closes mid-write: EPIPE breaks the write loop instead of retrying forever', async () => {
+    const f = fixture();
+    const id = 'aaa77777';
+    const report = 'ok '.repeat(60000);
+    f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, verdict: { status: 'completed', cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T00:00:01.000Z', result_saved: report });
+    const scenario = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
+    const child = spawn(process.execPath, [TASK, 'result', id], {
+      env: { ...f.env, OMC_FAKE_SCENARIO: scenario, OMC_PROVIDER_TASK_RESULT_MODULE: join(f.dir, 'no-result.cjs'), OMC_PROVIDER_TASK_LOG_MODULE: join(f.dir, 'no-journal.cjs') },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const ended = new Promise((done) => { child.once('exit', (code) => done(code)); child.once('error', () => done(null)); });
+    // The report is larger than the pipe buffer: the write waits on EAGAIN until the reader goes away; EPIPE ends the command.
+    await sleep(100);
+    child.stdout.destroy();
+    const code = await Promise.race([ended, sleep(3000).then(() => 'timeout')]);
+    if (code === 'timeout') child.kill('SIGKILL');
+    check(code === 0, `the result command did not exit on a closed stdout reader: ${js({ code })}`);
+  });
+
+  it('(L7h) a transient EAGAIN and a partial stdout write are retried: the result line stays complete and parseable', () => {
+    const f = fixture();
+    const id = 'bbb88888';
+    const report = 'ok '.repeat(100);
+    f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, verdict: { status: 'completed', cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T00:00:01.000Z', result_saved: report });
+    const writesLog = join(f.dir, 'stdout-writes.log');
+    const preload = join(f.dir, 'eagain-write.cjs');
+    writeFileSync(preload, `const fs = require('node:fs');
+if (String(process.argv[1] || '').endsWith('provider-task.cjs')) {
+  const real = fs.writeSync;
+  const log = (s) => fs.appendFileSync(process.env.OMC_TEST_WRITE_LOG, s + '\\n');
+  let calls = 0;
+  fs.writeSync = function (fd, buf, offset, length, position) {
+    if (fd !== 1 || !Buffer.isBuffer(buf)) return real.apply(this, arguments);
+    calls += 1;
+    if (calls === 1 || calls === 3) { log('EAGAIN'); const err = new Error('EAGAIN'); err.code = 'EAGAIN'; throw err; }
+    if (calls === 2) { const part = Math.max(1, Math.floor(length / 2)); const n = real.call(fs, fd, buf, offset, part, position); log('PARTIAL:' + n); return n; }
+    log('WRITE');
+    return real.apply(this, arguments);
+  };
+}
+`);
+    const scenario = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
+    const r = f.run(['result', id], scenario, { NODE_OPTIONS: `--require=${preload}`, OMC_TEST_WRITE_LOG: writesLog });
+    check(r.status === 0, `result exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    check(out.result_raw === report, `stdout length: ${r.stdout.length}`);
+    const events = readFileSync(writesLog, 'utf8').trim().split('\n');
+    check(events.filter((x) => x === 'EAGAIN').length === 2 && events.some((x) => x.startsWith('PARTIAL:')) && events.includes('WRITE'), js(events));
   });
 
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
