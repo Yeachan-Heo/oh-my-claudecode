@@ -221,13 +221,35 @@ function locatorBlock(): string {
   return block.replace(/^ {3}/gm, '');
 }
 
+// Single-quotes a value for a POSIX shell, the way SKILL.md tells the agent to.
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 // Runs the locator block the way the host gives it: `${CLAUDE_SKILL_DIR}` substituted with the skill directory (host), or left
 // for bash to expand against an unset variable (the file read as a compacted install gives it). `npmCopy` installs a copy of
 // the skill in the global npm package, under a private prefix.
-function runLocator({ host, plugin, omc, npmCopy, file }: { host: boolean; plugin?: string; omc?: string; npmCopy?: boolean; file?: string }) {
+function runLocator({
+  host,
+  plugin,
+  omc,
+  npmCopy,
+  file,
+  format = 'pdf',
+  template,
+}: {
+  host: boolean;
+  plugin?: string;
+  omc?: string;
+  npmCopy?: boolean;
+  file?: string;
+  format?: string;
+  template?: string;
+}) {
   const dir = tempDir();
   const name = file ?? 'notes.md';
   write(join(dir, name), '# Notes\n');
+  const templatePath = template === undefined ? undefined : write(join(dir, template), 'template');
   const env: NodeJS.ProcessEnv = { ...process.env, npm_config_prefix: join(dir, 'npm prefix'), HOME: dir, USERPROFILE: dir };
   delete env.CLAUDE_SKILL_DIR;
   delete env.CLAUDE_PLUGIN_ROOT;
@@ -242,12 +264,14 @@ function runLocator({ host, plugin, omc, npmCopy, file }: { host: boolean; plugi
     cpSync(join(PLUGIN_ROOT, 'scripts', 'lib'), join(pkgRoot, 'scripts', 'lib'), { recursive: true });
   }
   const text = locatorBlock()
-    .split('<format>').join('pdf')
+    .split('<format>').join(format)
     .split(" --available-skill '<name>'").join('')
-    .split("'<file.md>'").join(`'${name}'`);
+    .split(" --renderer '<name>'").join('')
+    .split(" --template '<template>'").join(templatePath === undefined ? '' : ` --template ${shellQuote(templatePath)}`)
+    .split("'<file.md>'").join(shellQuote(name));
   const run = host ? text.split('${CLAUDE_SKILL_DIR}').join(SKILL_DIR) : text;
   const r = spawnSync('bash', ['-c', run], { encoding: 'utf8', cwd: dir, env, timeout: 60_000 });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  return { dir, status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
 describe('doc-delivery SKILL.md: the locator block reaches the script', () => {
@@ -301,6 +325,47 @@ describe('doc-delivery SKILL.md: step 4 runs the script command', () => {
     expect(SKILL_MD).toContain("-- '<file.md>'");
     expect(SKILL_MD).toContain("--available-skill '<name>'");
   });
+});
+
+describe('doc-delivery SKILL.md: --template and --renderer sit before -- in the block', () => {
+  const blockLine = SKILL_MD.split('\n').find((line) => line.includes('document-renderer.mjs" --format')) ?? '';
+
+  it('the block shows --template and --renderer, each with a single-quoted value, before the Markdown file', () => {
+    expect(blockLine).toContain(" --template '<template>'");
+    expect(blockLine).toContain(" --renderer '<name>'");
+    expect(blockLine.indexOf(' --template ')).toBeLessThan(blockLine.indexOf(" -- '<file.md>'"));
+  });
+
+  it('steps 3 and 4 both run the shellCommand', () => {
+    const step3 = SKILL_MD.split('\n').find((line) => line.startsWith('3. ')) ?? '';
+    const step4 = SKILL_MD.split('\n').find((line) => line.startsWith('4. ')) ?? '';
+    expect(step3).toContain('run its `shellCommand`');
+    expect(step4).toContain('Run the `shellCommand`');
+  });
+
+  it.skipIf(process.platform === 'win32')('a template named with a space, an apostrophe and $(...) reaches the shellCommand as one argument and runs nothing', () => {
+    const template = "Board $(touch PWNED) it's.docx";
+    const r = runLocator({ host: true, format: 'docx', template });
+    expect(r.status).toBe(0);
+    const selected = JSON.parse(r.stdout) as { template: string; shellCommand: string };
+    expect(selected.template).toBe(join(r.dir, template));
+    // A stand-in omc records its arguments one per line; the real export is never run.
+    const bin = join(r.dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'omc'), ['#!/bin/sh', ': > args.txt', 'for a in "$@"; do printf \'%s\\n\' "$a" >> args.txt; done', ''].join('\n'));
+    chmodSync(join(bin, 'omc'), 0o755);
+    const exec = spawnSync('bash', ['-c', selected.shellCommand], {
+      encoding: 'utf8',
+      cwd: r.dir,
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+      timeout: 60_000,
+    });
+    expect(exec.status).toBe(0);
+    expect(existsSync(join(r.dir, 'PWNED'))).toBe(false);
+    expect(readFileSync(join(r.dir, 'args.txt'), 'utf8').split('\n').slice(0, -1)).toEqual([
+      'docs', 'export', 'notes.md', '--to', 'docx', '--out', 'notes.docx', '--reference-doc', join(r.dir, template),
+    ]);
+  }, 60_000);
 });
 
 describe('document-renderer.mjs: a template the builtin export cannot apply', () => {
