@@ -1,18 +1,22 @@
 /**
  * One isolated `claude -p` run: a single prompt on stdin, the answer on stdout, no tools, no MCP servers, no saved
  * session. Used where a background step turns outside text into a document (meeting notes), so the model that reads
- * that text cannot call tools or MCP servers. The run starts in a neutral directory, not the caller's. User and project
- * hooks and settings still load, so this is not a sandbox. The text it reads goes in the untrusted-content envelope
- * (frameUntrusted).
+ * that text cannot call tools or MCP servers. Each run starts in a directory made for that run (mode 0700, removed
+ * when the process exits) and loads only user settings: no project or local settings, so no hooks from a directory
+ * the caller does not own. This is not a sandbox: user settings and CLAUDE.md files in parent directories still load.
+ * The text it reads goes in the untrusted-content envelope (frameUntrusted).
  */
 
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
+import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
+import { join } from 'path';
 
 const OUTPUT_MAX_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 /** After SIGTERM, a run that is still alive is killed with SIGKILL this long later. */
 const KILL_GRACE_MS = 5_000;
+const MAX_TURNS = 3;
 
 export interface IsolatedClaudeOptions {
   systemPrompt: string;
@@ -20,12 +24,10 @@ export interface IsolatedClaudeOptions {
   /** Written to stdin. */
   input: string;
   timeoutMs?: number;
-  maxTurns?: number;
-  env?: NodeJS.ProcessEnv;
 }
 
 /** The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. */
-export function isolatedClaudeArgs(systemPrompt: string, model: string, maxTurns = 3): string[] {
+export function isolatedClaudeArgs(systemPrompt: string, model: string): string[] {
   return [
     '-p',
     '--model',
@@ -35,8 +37,10 @@ export function isolatedClaudeArgs(systemPrompt: string, model: string, maxTurns
     '--disallowedTools',
     'mcp__*',
     '--strict-mcp-config',
+    '--setting-sources',
+    'user',
     '--max-turns',
-    String(maxTurns),
+    String(MAX_TURNS),
     '--permission-prompts',
     'none',
     '--no-session-persistence',
@@ -45,16 +49,28 @@ export function isolatedClaudeArgs(systemPrompt: string, model: string, maxTurns
   ];
 }
 
-/** Resolves with the model's answer. Rejects on a non-zero exit, a timeout, or an answer over the size cap. */
+/**
+ * Resolves with the model's answer. Rejects on a non-zero exit, a timeout, or an answer over the size cap. The run
+ * directory is removed after the process exits, on every outcome.
+ */
 export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<string> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const args = isolatedClaudeArgs(options.systemPrompt, options.model, options.maxTurns);
+  const args = isolatedClaudeArgs(options.systemPrompt, options.model);
   return new Promise<string>((resolve, reject) => {
-    const child = spawn('claude', args, {
-      cwd: tmpdir(),
-      env: { ...(options.env ?? process.env), DISABLE_OMC: '1' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    // mkdtemp picks a fresh random name and creates it with mode 0700, so no other user can pre-create or write into it.
+    const dir = mkdtempSync(join(tmpdir(), 'omc-isolated-claude-'));
+    const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
+    let child: ChildProcess;
+    try {
+      child = spawn('claude', args, {
+        cwd: dir,
+        env: { ...process.env, DISABLE_OMC: '1' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      removeDir();
+      throw error;
+    }
     const stop = (): void => {
       child.kill('SIGTERM');
       setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS).unref();
@@ -86,8 +102,14 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderr.length < 2000) stderr += chunk.toString('utf8');
     });
-    child.on('error', (error) => finish(error));
+    child.on('error', (error) => {
+      // Without a pid no process started, so nothing can write into the directory any more.
+      if (child.pid === undefined) removeDir();
+      finish(error);
+    });
     child.on('close', (code) => {
+      // The directory goes only after the process has exited: a run still alive after a timeout may still use it.
+      removeDir();
       if (code === 0) finish(null, Buffer.concat(chunks).toString('utf8'));
       else finish(new Error(`claude exited with code ${code}: ${stderr.trim()}`));
     });
