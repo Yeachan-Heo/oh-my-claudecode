@@ -76,8 +76,8 @@ const LABELS = {
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
 };
-// The refusal of a push that an alias or a shell text runs under the team PR flow. Only the push written as the command is exempt (destructiveLabel).
-const PUSH_BY_ALIAS = 'git push that an alias or a shell text runs (write the push as a plain command)';
+// The refusal of a push that an alias runs under the team PR flow (prFlowAliasLabel).
+const PUSH_BY_ALIAS = 'git push that an alias runs (write the push as a plain command)';
 
 // The cap on candidate shell text and option suffixes a command may expand to while its shell options are read.
 // Text beyond it is refused, not parsed.
@@ -771,8 +771,20 @@ function assignedValues(commands, inherited = new Map()) {
       if (!values.includes(value)) assigned.set(name, [...values, value]);
     }
   }
-  if (commands.some((words) => configWrite(words) || setsShellSource(words))) assigned.set(CONFIG_WRITTEN, ['']);
+  if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
   return assigned;
+}
+
+// Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, env -S). The git commands after
+// it may run an alias the guard does not read, so they are refused as unknown (expandGitAliases). A text the guard cannot read is taken as writing one.
+function writesConfigSource(commands, depth = 0) {
+  return commands.some((words) => {
+    if (configWrite(words) || setsShellSource(words) || depth >= GIT_ALIAS_DEPTH) return true;
+    const text = shellCommand(words);
+    if (text === null) return false;
+    if (text.includes(OVERSIZED) || text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
+    return writesConfigSource(shellCommands(text), depth + 1);
+  });
 }
 
 // The aliases a git command defines, by lower-case name, each with its values: the -c and --config-env settings of the command, and each GIT_CONFIG_KEY_n
@@ -1238,12 +1250,12 @@ function withoutRedirections(args) {
 // Whether a checkout or restore pathspec names the whole tree, so the command discards every dirty tracked file. Git reads the magic
 // first: `:/` and `:(top)` anchor the pattern at the top. The rest is resolved the way git resolves it: `.` and empty segments drop out,
 // and `..` cancels the segment before it. Nothing left names every path, and so does one segment made of stars and question marks with a
-// star (`*`, `**`, `?*`, `*?`) or `[!/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
+// star (`*`, `**`, `?*`, `*?`) or `[!/]*` or `[^/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
 // with `**` (`**/*`) names every path too; without glob magic `**/*` matches only the paths with a slash, so it passes. A `..` above the top
 // is dropped as well: the directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so
 // `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here, so a word that a
 // substitution leaves empty is never the whole tree.
-const ONE_SEGMENT_EVERY_PATH = /^(?:\[!\/\])?[*?]*\*[*?]*$/;
+const ONE_SEGMENT_EVERY_PATH = /^(?:\[[!^]\/\])?[*?]*\*[*?]*$/;
 function namesWholeTree(pathspec) {
   if (pathspec === '') return false;
   let pattern = pathspec;
@@ -1416,7 +1428,9 @@ function destructiveCommandLabel(command, cwd) {
         const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
         // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
-        if (label && !COMMIT_LABELS.has(label)) {
+        // Under the team PR flow a push is not read from the splitter: a quoted here-document body can hold a push text. The lexer (the fallback below)
+        // reads the pushes of the line, and prFlowViolation and prFlowAliasLabel judge them.
+        if (label && !COMMIT_LABELS.has(label) && !(activePrFlow && label === LABELS.push)) {
           return index < topLevel
             ? destructiveTarget(label, tokens, location)
             : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
@@ -1606,6 +1620,71 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
   return null;
 }
 
+// The team PR flow's alias pass (prFlowAliasLabel). A push that an alias runs (PUSH_BY_ALIAS) and an alias the guard cannot read (ALIAS_LABEL) are
+// refused whatever OMC_GIT_GUARDRAILS says. The pass reads the line with the second detector's lexer (parsedSubcommands), so the body of a quoted
+// here-document is data, and it reads every command of the line: a destructive command before the alias does not hide it. A push written as a command
+// is judged by prFlowViolation and is not read here. Inside the text of an alias (viaAlias), every push is an alias push.
+function prFlowAliasLabel(command) {
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    return aliasPassLabel(command, new Map(), false, 0);
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+function aliasPassLabel(command, inherited, viaAlias, depth) {
+  if (depth > GIT_ALIAS_DEPTH) return ALIAS_LABEL;
+  const parsed = tokenizeBash(command);
+  // A text the lexer cannot read that names git may hold an alias the guard cannot see.
+  if (parsed.errors.length > 0 || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) {
+    return /\bgit\b/.test(command) ? ALIAS_LABEL : null;
+  }
+  const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
+  const assigned = assignedValues(subcommands, inherited);
+  for (const subcommand of subcommands) {
+    const own = ownAssigned(subcommand, assigned);
+    for (let j = 0; j < subcommand.length; j += 1) {
+      // A git word starts a git command (the command itself, or one a wrapper runs); a word that runs a shell text starts that text.
+      const label =
+        commandName(subcommand[j]) === 'git'
+          ? gitAliasLabel(subcommand.slice(j), own, viaAlias, depth)
+          : runsText(subcommand[j])
+            ? shellAliasLabel(subcommand.slice(j), own, viaAlias, depth)
+            : null;
+      if (label) return label;
+    }
+  }
+  return null;
+}
+
+// The git command at the head of `tokens`: a push inside an alias text, a push an alias expands to, an alias the guard cannot read, and the text of
+// a '!' alias (read as a shell text, with the aliases it exports).
+function gitAliasLabel(tokens, own, viaAlias, depth) {
+  if (viaAlias && gitInvocation(tokens, own)?.subcommand === 'push') return PUSH_BY_ALIAS;
+  for (const words of expandGitAliases(tokens, own).slice(1)) {
+    if (words.includes(GIT_ALIAS_UNKNOWN)) return ALIAS_LABEL;
+    if (commandStart(words)?.executable === 'git') {
+      if (gitInvocation(words, own)?.subcommand === 'push') return PUSH_BY_ALIAS;
+    } else {
+      const label = shellAliasLabel(words, own, true, depth);
+      if (label) return label;
+    }
+  }
+  return null;
+}
+
+// The alias pass of the shell text that `tokens` runs (sh -c, eval, a wrapper's text). An unreadable text is refused with the label of its marker.
+function shellAliasLabel(tokens, own, viaAlias, depth) {
+  const text = shellCommand(tokens);
+  if (text === null) return null;
+  if (text.includes(OVERSIZED)) return OVERSIZED_LABEL;
+  if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
+  if (text.includes(UNDECODED)) return UNDECODED_LABEL;
+  return aliasPassLabel(text, own, viaAlias, depth + 1);
+}
+
 // The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
 // branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
 // command would remove.
@@ -1656,19 +1735,18 @@ async function main() {
       process.stderr.write(`${prFlowMessage(reason)}\n`);
       process.exit(2);
     }
+    // An alias that runs a push, or that the guard cannot read, is refused whatever OMC_GIT_GUARDRAILS says (prFlowAliasLabel).
+    const aliasReason = prFlowAliasLabel(command);
+    if (aliasReason) {
+      process.stderr.write(`${prFlowMessage(aliasReason)}\n`);
+      process.exit(2);
+    }
     activePrFlow = prFlow;
   }
 
   const target = destructiveCommandLabel(command, directory);
   if (!target) process.exit(0);
   const { label } = target;
-
-  // Under the team PR flow a push left here is not the written worker push (destructiveLabel exempts only that one): an alias or a shell text
-  // runs it. It is refused whatever OMC_GIT_GUARDRAILS says.
-  if (activePrFlow && label === LABELS.push) {
-    process.stderr.write(`${prFlowMessage(PUSH_BY_ALIAS)}\n`);
-    process.exit(2);
-  }
 
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';

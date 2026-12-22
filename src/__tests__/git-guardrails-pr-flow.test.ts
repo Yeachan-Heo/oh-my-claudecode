@@ -410,6 +410,60 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('nice -n 5 git push origin HEAD', { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(2);
   });
 
+  // A push written as the command is judged by prFlowViolation under the PR flow, so with the guard off the worker's own push passes whatever
+  // options stand before push. With the guard on the general guard still reads it (the test above).
+  it.each([
+    'git --no-pager push -u origin HEAD',
+    'git -P push origin HEAD',
+    'timeout -k 5 60 git push origin HEAD',
+    'nice -n 5 git push origin HEAD',
+  ])('allows the worker push %s with OMC_GIT_GUARDRAILS=0', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' })).toBe(0);
+  });
+
+  // The alias pass reads every command of the line: an alias that runs a push, or that the guard cannot read, is refused after another command
+  // with its own label, whatever OMC_GIT_GUARDRAILS says.
+  for (const guard of ['0', '1']) {
+    it.each([
+      "git branch -D stale && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin main' git p",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin main' git p",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!f(){ git push \"$@\"; }; f' git p origin main",
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0="push origin $B" git p',
+      'git -c include.path=/tmp/a p',
+      'GIT_CONFIG_GLOBAL=/tmp/a git p',
+    ])(`refuses an alias the PR flow cannot allow (OMC_GIT_GUARDRAILS=${guard}): %s`, (command) => {
+      setBranch(WORKER_BRANCH);
+      expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: guard })).toBe(2);
+    });
+  }
+
+  // Controls: a benign alias from the environment passes with the guard off, and a git -c alias that names a remote is refused by prFlowViolation.
+  it('allows a benign environment alias with the guard off', () => {
+    setBranch(WORKER_BRANCH);
+    expect(
+      runGuard("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.s GIT_CONFIG_VALUE_0='status --short' git s", { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' }),
+    ).toBe(0);
+  });
+
+  it('refuses a git -c alias that pushes, with the guard off', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard("git -c alias.p='push origin main' p", { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' })).toBe(2);
+  });
+
+  // The splitter reads the here-document body as commands: a push text in a quoted body is data, so a worker's commit does not refuse.
+  it.each(['0', '1'])('allows a worker commit whose here-document names git push (OMC_GIT_GUARDRAILS=%s)', (guard) => {
+    setBranch(WORKER_BRANCH);
+    const command = "git commit -m \"$(cat <<'EOF'\nfix: handle `git push` errors\nEOF\n)\" && git push -u origin HEAD";
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: guard })).toBe(0);
+  });
+
+  it.each(['0', '1'])('allows a gh pr create whose body names git push (OMC_GIT_GUARDRAILS=%s)', (guard) => {
+    setBranch(WORKER_BRANCH);
+    const command = "gh pr create --body \"$(cat <<'EOF'\nSee `git push` above\nEOF\n)\"";
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: guard })).toBe(0);
+  });
+
   // A persistent alias of git or gh is a second name for a push or a merge: its definition is refused as a change.
   it('refuses a git or gh alias that names a push or a merge, and allows a read of one', () => {
     setBranch(WORKER_BRANCH);

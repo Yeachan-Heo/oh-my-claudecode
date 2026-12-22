@@ -279,6 +279,9 @@ describe('git-guardrails hook', () => {
     ["git checkout -- '?*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '*?'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '[!/]*'", 'git checkout . (working-tree discard)'],
+    // The same segment spelled with a caret (git reads ^ in a bracket as !): the whole tree too.
+    ["git checkout -- '[^/]*'", 'git checkout . (working-tree discard)'],
+    ["git restore '[^/]*'", 'git restore . (working-tree discard)'],
     ["git checkout -- './[!/]*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- ':(glob)**/*'", 'git checkout . (working-tree discard)'],
     ["git restore -- ':(glob)**/*'", 'git restore . (working-tree discard)'],
@@ -910,7 +913,13 @@ describe('git-guardrails hook', () => {
     ['sh -c \'git r\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' sh -c \'git r\'"', 'git reset --hard'],
     // A config source set by the git command itself (a location or an include in its prefix, or an include option) makes its non-builtin subcommand an
     // unknown alias. A config read, or a location set for another command, does not (see the allowed list).
-    ['HOME=/tmp/h find . -exec git -c alias.b=\'!git nuke\' b \\;', 'git alias to inspect'],
+    // The alias of a '!' text is read with the assignments of the command that runs the text: the assigned alias r reaches the git r in the text.
+    // The export of the text repeats GIT_CONFIG_KEY_0, so r has more than one value and is refused as unknown.
+    ['GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' find . -exec git -c alias.b=\'!git r\' b \\;', 'git alias to inspect'],
+    // A config write in a shell text marks the git commands after it: the alias it writes is not read, so they are refused as unknown.
+    ['sh -c "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
+    ['bash -c "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
+    ['eval "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
     ['GIT_CONFIG_GLOBAL=/dev/null git lfs pull', 'git alias to inspect'],
     // An alias that expands to a commit with -n is the hook bypass, whatever the alias is called.
     ['git -c alias.c=\'commit -n\' c -m x', 'git commit --no-verify'],
