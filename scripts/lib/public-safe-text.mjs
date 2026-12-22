@@ -48,7 +48,11 @@ const CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|o
 const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/-][A-Za-z0-9._~+/=-]*`;
 const OPAQUE_VALUE_RUN = '[A-Za-z]{16,}';
 // A quoted literal without a space: a space makes it a sentence that names a credential (`password: "Password is required"`).
-const QUOTED_SECRET_VALUE = String.raw`["'\x60][^"'\x60\s]+["'\x60]`;
+// Prose reads only double and single quotes: a backtick names code (`fix refresh token `expiresAt` handling`).
+const QUOTED_SECRET_VALUE = String.raw`["'][^"'\s]+["']`;
+// After an assignment a backtick literal is a value, unless it interpolates (`tok_${id}` is code).
+const BACKTICK_SECRET_VALUE = String.raw`\x60(?![^\x60\s]*\$\{)[^\x60\s]+\x60`;
+const ASSIGNED_QUOTED_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SECRET_VALUE})`;
 // A number of at most five digits is a count or a code, not a credential value (`token = 0`).
 const SHORT_NUMBER_VALUE = String.raw`(?![0-9]{1,5}(?![A-Za-z0-9._~+/=-]))`;
 // The value an assignment label carries. A quoted literal without a space is a value. So is an unquoted run that is not a
@@ -59,16 +63,22 @@ const SHORT_NUMBER_VALUE = String.raw`(?![0-9]{1,5}(?![A-Za-z0-9._~+/=-]))`;
 const VALUE_RUN = String.raw`[^\s\x60'"<>(){}\[\];,]`;
 const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
 // A chain of identifiers starts with a letter run (`res.v2.next`); a provider token starts with digits (`ya29.a0AfH6...`).
-const IDENTIFIER_CHAIN = String.raw`(?![A-Za-z]+(?:\.[A-Za-z_][A-Za-z0-9_]*)+${VALUE_END})`;
-const SPECIAL_VALUE = String.raw`(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+${VALUE_END}`;
+// A chain that ends in a digit (`john.Smith99`) is a value, not code.
+const IDENTIFIER_CHAIN = String.raw`(?![A-Za-z]+(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?<![0-9])${VALUE_END})`;
+// A value that starts with an operator or a placeholder is code (`&str`, `&cfg.Password`, `!!process.env.X`, `$1`, `%s`),
+// and a `?.` member access is code (`config?.s3Secret`). A value that ends with `!` or `?` is a non-null or optional
+// marker (`String!`, `JWT_SECRET!`). A password may still carry these characters inside (`P@ssw0rd!2024`).
+const CODE_VALUE_START = String.raw`(?![&*!]|\$[0-9]+${VALUE_END}|%[a-zA-Z]${VALUE_END}|${VALUE_RUN}*\?\.)`;
+const SPECIAL_VALUE = String.raw`${CODE_VALUE_START}(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+(?<![!?])${VALUE_END}`;
 const UNQUOTED_SECRET_VALUE = String.raw`${SHORT_NUMBER_VALUE}${IDENTIFIER_CHAIN}(?:${SHAPE_VALUE_TOKEN}${VALUE_END}|${SPECIAL_VALUE})`;
-const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${UNQUOTED_SECRET_VALUE})`;
+const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SECRET_VALUE}|${UNQUOTED_SECRET_VALUE})`;
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
 const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
 
-// Provider-issued token shapes: the issuer prefix makes them recognizable without a label.
-const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b|\bglpat-[a-z0-9_-]{20,}|\bhf_[a-z0-9]{30,}`;
+// Provider-issued token shapes: the issuer prefix makes them recognizable without a label. A SendGrid key (`SG.` and two
+// segments, one with a digit) has short segments, so the identifier-chain exception does not reach it.
+const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b|\bglpat-[a-z0-9_-]{20,}|\bhf_[a-z0-9]{30,}|\bsg\.(?=[a-z0-9_-]*[0-9])[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}`;
 
 const SECRET_LIKE = new RegExp(
   String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` +
@@ -78,17 +88,18 @@ const SECRET_LIKE = new RegExp(
     `(?:${PROVIDER_TOKEN})|` +
     String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
-    String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)["']?\s*:\s*[a-z]{16,}${VALUE_END}|` +
+    // A quoted header name is code (`'x-api-key': resolvedProviderKey`): no quote may stand between the name and the colon.
+    String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)\s*:\s*[a-z]{16,}${VALUE_END}|` +
     // A camel-case label (`botToken`, `maxToken`) carries a value only when quoted: unquoted it is code (`maxToken: 200000`).
-    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${QUOTED_SECRET_VALUE}))`,
+    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}))`,
   'gi',
 );
 
 // A `:` before a home root starts a list element (`PATH=$PATH:/home/x`); URLs are masked before this rule. A UNC path needs
-// a server and a share of two or more characters each, after a single backslash, so a regex source such as `'\\btoken\\b'`
+// a server and a share (two or more characters, or a letter and `$` such as `c$`), after a single backslash, so a regex source such as `'\\btoken\\b'`
 // is not one.
 const LOCAL_PATH_SURFACE = new RegExp(
-  String.raw`(?:(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\(?!\\)[A-Za-z0-9_.-]{2}${TOKEN_RUN}*)|(?<=:)/(?:home|Users|root)/(?:${TOKEN_RUN}+)?)`,
+  String.raw`(?:(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\(?!\\)(?:[A-Za-z0-9_.-]{2}|[A-Za-z]\$)${TOKEN_RUN}*)|(?<=:)/(?:home|Users|root)/(?:${TOKEN_RUN}+)?)`,
   'gi',
 );
 const MULTI_SLASH_LOCAL_PATH = new RegExp(
@@ -118,9 +129,10 @@ const CATEGORIZED_RULES = [
 
 const SHAPE_RULES = [
   { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
-  // An env line (`NAME=value`, optionally after `export`) whose value is a letter run of 16 characters or more. The
-  // uppercase name at the start of a line is what makes it env syntax; `const NAME=...` is code.
-  { pattern: new RegExp(String.raw`^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*=[A-Za-z]{16,}${VALUE_END}`, 'gm'), category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
+  // An env line (`NAME=value`, optionally after `export`) whose value is a letter run of 16 characters or more.
+  // The uppercase name at the start of a line is what makes it env syntax; `const NAME=...` is code. The name must carry a
+  // credential word (KEY, TOKEN, SECRET, PASS, CREDENTIAL): `NODE_ENV=productionenvironment` is configuration.
+  { pattern: new RegExp(String.raw`^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS|CREDENTIAL)[A-Z0-9_]*=[A-Za-z]{16,}${VALUE_END}`, 'gm'), category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
   { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: EXPLICIT_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'file or path: local location', subject: 'masked' },
