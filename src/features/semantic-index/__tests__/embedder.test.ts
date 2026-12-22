@@ -177,6 +177,60 @@ describe('embedTexts', () => {
     await expect(embedTexts(config(), ['one', 'two'], FAST)).rejects.toThrow('malformed response');
   });
 
+  it('orders OpenAI-compatible rows by their index, whatever the order they arrive in', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 1, embedding: [0, 1] },
+        { index: 0, embedding: [1, 0] },
+      ],
+    });
+    const vectors = await embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST);
+
+    expect(vectors).toEqual([
+      [1, 0],
+      [0, 1],
+    ]);
+  });
+
+  it('rejects an OpenAI-compatible row without an integer index', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'a row has no integer index',
+    );
+  });
+
+  it('rejects an OpenAI-compatible index that repeats', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { index: 0, embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'index 0 appears more than once',
+    );
+  });
+
+  it('rejects an OpenAI-compatible index outside 0..count-1', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { index: 2, embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'index 2 is outside 0..1',
+    );
+  });
+
   it('reports an answer that is not JSON as a malformed response', async () => {
     server.rawBody = '<html>gateway</html>';
 

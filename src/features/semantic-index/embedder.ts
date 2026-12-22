@@ -36,17 +36,41 @@ function isVector(value: unknown): value is number[] {
   return Array.isArray(value) && value.length > 0 && value.every((n) => typeof n === 'number' && Number.isFinite(n));
 }
 
+/**
+ * The embeddings of an OpenAI-compatible answer in input order. Each row needs an integer index in 0..count-1, and no index
+ * may repeat, so every input gets exactly one row.
+ */
+function inInputOrder(data: unknown[], count: number): unknown[] {
+  const rows = new Array<unknown>(count);
+  const seen = new Set<number>();
+  for (const row of data) {
+    const { index, embedding } = (typeof row === 'object' && row !== null ? row : {}) as {
+      index?: unknown;
+      embedding?: unknown;
+    };
+    if (typeof index !== 'number' || !Number.isInteger(index)) {
+      throw new Error('embedding provider returned a malformed response: a row has no integer index');
+    }
+    if (index < 0 || index >= count) {
+      throw new Error(`embedding provider returned a malformed response: index ${index} is outside 0..${count - 1}`);
+    }
+    if (seen.has(index)) {
+      throw new Error(`embedding provider returned a malformed response: index ${index} appears more than once`);
+    }
+    seen.add(index);
+    rows[index] = embedding;
+  }
+  return rows;
+}
+
 /** The vectors of one answer, in input order. Throws when the answer does not carry one vector of one size per input. */
 function vectorsOf(provider: SemanticProvider, body: unknown, count: number): number[][] {
   const payload = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
   let rows: unknown = null;
   if (provider === 'ollama') {
     rows = payload.embeddings;
-  } else if (Array.isArray(payload.data)) {
-    rows = (payload.data as Array<{ index?: unknown; embedding?: unknown } | null>)
-      .slice()
-      .sort((a, b) => Number(a?.index) - Number(b?.index))
-      .map((row) => row?.embedding);
+  } else if (Array.isArray(payload.data) && payload.data.length === count) {
+    rows = inInputOrder(payload.data, count);
   }
   if (!Array.isArray(rows) || rows.length !== count || !rows.every(isVector)) {
     throw new Error('embedding provider returned a malformed response');
