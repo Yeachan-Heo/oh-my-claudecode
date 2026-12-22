@@ -4,8 +4,9 @@
  * compressed tool result: its marker names the sha12 that output_fetch reads back.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
@@ -13,7 +14,8 @@ import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_OUTPUT_INDEX', 'OMC_DISABLE_TOOLS', 'OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS'] as const;
 const ON = { OMC_OUTPUT_INDEX: '1' };
@@ -221,6 +223,66 @@ describe('output_search: sources, limit and the bound of a reply', () => {
     expect(hitsOf(await call('output_search', { query: 'bulkword', limit: 2 }))).toBe(2);
     expect(hitsOf(await call('output_search', { query: 'bulkword' }))).toBe(8);
     expect((await call('output_search', { query: 'bulkword', limit: 9 })).isError).toBe(true);
+  });
+});
+
+describe('output_search: the part of a long hit that holds the word', () => {
+  it('shows the line with the query word, not only the start of a long hit', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `tail-${i}`, kind: 'tool:Read', tool: 'Read', text: `${'pad '.repeat(300)}\ntailword-end-${i}` });
+    }
+    const text = replyText(await call('output_search', { query: 'tailword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('tailword-end-');
+  });
+});
+
+describe('output tools: a linked worktree has its own index', () => {
+  let tempRoot = '';
+  let mainRoot = '';
+  let worktree = '';
+  let savedStateDir: string | undefined;
+  let savedCwd = '';
+
+  beforeAll(() => {
+    tempRoot = realpathSync(mkdtempSync(join(homedir(), '.output-tools-')));
+    mainRoot = join(tempRoot, 'main');
+    worktree = join(tempRoot, 'linked');
+    mkdirSync(mainRoot);
+    execFileSync('git', ['init', '-q'], { cwd: mainRoot });
+    execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: mainRoot });
+    execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: mainRoot });
+    savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    savedCwd = process.cwd();
+    process.chdir(mainRoot);
+    clearWorktreeCache();
+  });
+
+  afterAll(() => {
+    process.chdir(savedCwd);
+    clearWorktreeCache();
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('reads the index the hook wrote for the worktree when workingDirectory names it, not the main checkout index', async () => {
+    // The hook writes to the state root of the directory of the tool call, as resolveOmcStateRoot gives it.
+    const store = openStore('output', { stateRoot: await resolveOmcStateRoot(worktree), retentionDays: 7 });
+    if (!store) throw new Error('output index unavailable');
+    let sha = '';
+    try {
+      sha = add(store, { sourceKey: 'linked-worktree', kind: 'tool:Grep', tool: 'Grep', text: 'worktree-marker-4417 in src/a.ts' })?.sha ?? '';
+    } finally {
+      closeStore(store);
+    }
+    expect(sha).not.toBe('');
+
+    const fromWorktree = replyText(await call('output_search', { query: 'worktree-marker-4417', workingDirectory: worktree }));
+    expect(fromWorktree).toContain(sha);
+    expect(replyText(await call('output_search', { query: 'worktree-marker-4417' }))).toContain('no hit');
+    expect(replyText(await call('output_fetch', { sha, workingDirectory: worktree }))).toContain('worktree-marker-4417');
   });
 });
 
