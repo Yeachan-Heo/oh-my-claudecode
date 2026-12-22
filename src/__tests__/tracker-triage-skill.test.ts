@@ -22,9 +22,19 @@ describe('tracker-triage skill', () => {
     const { metadata } = parseFrontmatter(text);
 
     expect(metadata.name).toBe('tracker-triage');
-    expect(text).toContain('OMC_TRACKER=1 omc tracker dupcheck');
-    expect(text).toContain('OMC_TRACKER=1 omc tracker bisect');
+    expect(text).toContain('omc tracker dupcheck --title "$(cat "$title_file")"');
+    expect(text).toContain('omc tracker bisect --good <ref> --bad <ref>');
+    expect(text).not.toContain('OMC_TRACKER=1 omc');
+    expect(text).not.toContain('--title "<title>"');
+    expect(text).toContain("<<'ISSUE_TITLE'");
     expect(text).toContain('ranking of candidates, not a reproduction');
+  });
+
+  it('checks the switch itself, and says that bisect needs git only', () => {
+    const text = readFileSync(SKILL_FILE, 'utf8');
+
+    expect(text).toContain('echo "$OMC_TRACKER"');
+    expect(text).toContain('bisect reads only git');
   });
 
   it('keeps SKILL.md small and every referenced file present and small', () => {
@@ -46,7 +56,9 @@ describe('issue-create duplicate step', () => {
     const text = readFileSync(join(REPO_ROOT, 'skills', 'issue-create', 'SKILL.md'), 'utf8');
 
     expect(text).toContain('OMC_TRACKER=1');
+    expect(text).toContain('echo "$OMC_TRACKER"');
     expect(text).toContain('omc tracker dupcheck');
+    expect(text).toContain('--title "$(cat <title file>)" --body-file <draft file> --repo "<repo>" --json');
     expect(text).toContain('gh issue list --repo <repo>');
   });
 });

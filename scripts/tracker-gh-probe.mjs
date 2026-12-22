@@ -2,7 +2,7 @@
 /**
  * Owner probe for `omc tracker`: asks the real gh CLI the questions the tracker code depends on.
  *   node scripts/tracker-gh-probe.mjs [owner/name]
- * It needs gh logged in and reads only: issue and pull request lists, one label filter, the repository name.
+ * It needs gh logged in and reads only: issue and pull request lists, one label filter, one search query, the repository name.
  * It prints counts and field names, never tokens or issue bodies. Exit 0 when every check passes, 1 otherwise.
  */
 
@@ -30,17 +30,23 @@ function check(name, run) {
   }
 }
 
-let repo = process.argv[2];
+let repo;
 check('gh repo view', () => {
-  repo = repo || gh(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']).trim();
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error(`not owner/name: ${repo}`);
-  return repo;
+  const given = process.argv[2];
+  const name = gh(['repo', 'view', ...(given ? [given] : []), '--json', 'nameWithOwner', '-q', '.nameWithOwner']).trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(name)) throw new Error(`not owner/name: ${name}`);
+  repo = name;
+  return name;
 });
 
 if (repo) {
   check('issue list with the json fields', () => {
     const items = JSON.parse(gh(['issue', 'list', '--repo', repo, '--state', 'all', '--limit', '3', '--json', ISSUE_FIELDS]));
     return `${items.length} issues; fields: ${Object.keys(items[0] ?? {}).join(',') || '(none to read)'}`;
+  });
+  check('issue list with --search', () => {
+    const items = JSON.parse(gh(['issue', 'list', '--repo', repo, '--state', 'all', '--search', 'omc-tracker-probe', '--limit', '3', '--json', 'number']));
+    return `${items.length} issues for a search`;
   });
   check('issue list with --label duplicate', () => {
     const items = JSON.parse(gh(['issue', 'list', '--repo', repo, '--state', 'all', '--label', 'duplicate', '--limit', '3', '--json', 'number']));
