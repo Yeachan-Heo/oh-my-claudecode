@@ -7,10 +7,12 @@
 const { readFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { CREDENTIAL_ENV, isAnthropicUrl } = require('./env.cjs');
-const { projectSettingSources } = require('./settings.cjs');
+const { managedSettingsFiles, projectSettingSources } = require('./settings.cjs');
 
 // The env names that a settings env block must not set for a process with a leased token: the credentials and the gateway client header.
 const REFUSED_ENV = Object.freeze([...CREDENTIAL_ENV, 'ANTHROPIC_CUSTOM_HEADERS']);
+// The provider switches: a settings env block that sets one sends the requests to another provider than the subscription account.
+const PROVIDER_SWITCHES = Object.freeze(['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']);
 const hasOwn = (object, name) => Object.prototype.hasOwnProperty.call(object, name);
 
 // Claude Code reads a --settings value that starts with '{' (after white space) as the JSON text itself; any other value is a file name.
@@ -35,15 +37,22 @@ function refusedField(data) {
   const credential = REFUSED_ENV.find((name) => hasOwn(envBlock, name));
   if (credential) return `env.${credential}`;
   if (hasOwn(envBlock, 'ANTHROPIC_BASE_URL') && !isAnthropicUrl(envBlock.ANTHROPIC_BASE_URL)) return 'env.ANTHROPIC_BASE_URL';
+  // Any scrub value but "1" lets the child keep the token in its Bash and hook environment.
+  if (hasOwn(envBlock, 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB') && envBlock.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB !== '1') return 'env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB';
+  const provider = PROVIDER_SWITCHES.find((name) => hasOwn(envBlock, name));
+  if (provider) return `env.${provider}`;
   return null;
 }
 
 // The refusal of one settings object text, as a message that names `label` and the field only, or null. Text that is not a JSON object is a refusal
 // too, because the check cannot pass without the object.
 function textRefusal(text, label) {
+  // A byte order mark (Windows editors) is no part of the JSON, and a file without text sets nothing: no source, as settings.cjs reads it.
+  const body = text.replace(/^\uFEFF/, '');
+  if (body.trim() === '') return null;
   let data;
   try {
-    data = JSON.parse(text);
+    data = JSON.parse(body);
   } catch {
     return `${label} is not valid JSON to check the subscription login`;
   }
@@ -68,7 +77,8 @@ function fileRefusal(file, label, required) {
 // the user settings and their local copy, the project settings and the local project settings (a missing one is no source), and the --settings values
 // of the arguments (a relative file resolves from projectDir; a missing file is a refusal).
 function subscriptionSettingsRefusal({ configDir, projectDir, settingsArgs }) {
-  const defaults = [join(configDir, 'settings.json'), join(configDir, 'settings.local.json'), ...projectSettingSources(projectDir).map((source) => source.file)];
+  // The managed settings (the system file and its drop-ins) apply above every level, so they are read too.
+  const defaults = [join(configDir, 'settings.json'), join(configDir, 'settings.local.json'), ...managedSettingsFiles(), ...projectSettingSources(projectDir).map((source) => source.file)];
   for (const file of defaults) {
     const refusal = fileRefusal(file, 'the settings file', false);
     if (refusal) return refusal;
