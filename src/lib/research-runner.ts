@@ -4,7 +4,7 @@
  * process, or the server stops. Protocol: one JSON line per request and per reply (scripts/research_runner.py).
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { existsSync } from 'fs';
 import * as path from 'path';
 import { createInterface } from 'readline';
@@ -113,6 +113,35 @@ function failRunner(runner: Runner, error: Error): void {
   runner.pending.clear();
 }
 
+/**
+ * Kills the interpreter and every process it started. The interpreter is spawned detached, so it leads its own process
+ * group, which is signalled on Unix. On Windows taskkill /T takes the tree. Callers use this before the exit event, so
+ * the pid is still the interpreter's own and cannot have been reused.
+ */
+function killRunnerTree(child: ChildProcessWithoutNullStreams): void {
+  if (child.pid === undefined) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+        stdio: 'ignore',
+        timeout: 5000,
+        windowsHide: true,
+      });
+      return;
+    } catch {
+      // taskkill failed: the tree is gone, or taskkill is missing. The interpreter itself is killed below.
+    }
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch {
+      // no process group: the interpreter itself is killed below
+    }
+  }
+  child.kill('SIGKILL');
+}
+
 function startFailure(error: NodeJS.ErrnoException, python: string): Error {
   if (error.code === 'ENOENT') {
     return new ResearchRunnerStartError(
@@ -163,6 +192,8 @@ function startRunner(projectRoot: string): Runner {
     cwd: projectRoot,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    // Own process group, so killRunnerTree also ends the processes that the code starts.
+    detached: true,
   });
   const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '', lineBytes: 0, stopReason: null };
   child.stderr.setEncoding('utf-8');
@@ -176,8 +207,9 @@ function startRunner(projectRoot: string): Runner {
   child.on('error', (error: NodeJS.ErrnoException) => {
     if (runner.stopReason === null) failRunner(runner, startFailure(error, python));
   });
+  // A broken request pipe leaves the interpreter running, so it is stopped like on any other stop.
   child.stdin.on('error', (error) => {
-    if (runner.stopReason === null) failRunner(runner, error);
+    if (runner.stopReason === null) void terminate(runner, error);
   });
   child.on('exit', (code, signal) =>
     failRunner(
@@ -194,7 +226,7 @@ function installExitHook(): void {
   exitHookInstalled = true;
   // The in-process server exits without its shutdown handler: kill the interpreters on the way out.
   process.once('exit', () => {
-    for (const runner of runners.values()) runner.child.kill('SIGKILL');
+    for (const runner of runners.values()) killRunnerTree(runner.child);
   });
 }
 
@@ -259,7 +291,7 @@ async function terminate(runner: Runner, reason: Error): Promise<void> {
     return;
   }
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  child.kill('SIGKILL');
+  killRunnerTree(child);
   await exited;
 }
 

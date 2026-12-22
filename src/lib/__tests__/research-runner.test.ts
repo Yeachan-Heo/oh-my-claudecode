@@ -37,6 +37,15 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** Resolves true once the process is gone. A killed process may wait a moment to be reaped by its parent. */
+async function waitUntilGone(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (!isRunning(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return false;
+}
+
 afterEach(async () => {
   await stopAllResearchRunners();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -65,6 +74,20 @@ describe('executeInResearchRunner: a line that is not JSON', () => {
     );
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe('research runner sent a line that is not JSON');
+    expect(isRunning(pidOf(root))).toBe(false);
+  });
+});
+
+describe('executeInResearchRunner: the processes the code starts', () => {
+  it('ends a child process of the interpreter together with the interpreter at the time limit', async () => {
+    // The interpreter starts a child that sleeps, writes the child's pid to .venv/bin/child, then waits for it.
+    const root = projectWithInterpreter(['sleep 30 &', 'echo $! > "$(dirname "$0")/child"', 'wait']);
+    await expect(executeInResearchRunner('run-child', root, 'print(1)', 2000)).rejects.toBeInstanceOf(
+      ResearchRunnerTimeoutError,
+    );
+    const child = Number(readFileSync(join(root, '.venv', 'bin', 'child'), 'utf8'));
+    expect(child).toBeGreaterThan(0);
+    expect(await waitUntilGone(child)).toBe(true);
     expect(isRunning(pidOf(root))).toBe(false);
   });
 });
