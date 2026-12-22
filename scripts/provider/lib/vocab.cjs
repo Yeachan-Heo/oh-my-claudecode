@@ -109,6 +109,7 @@ const WORKER_EVENT_RESULTS = Object.freeze({
   RESUMED_ON: 'resumed_on',
   POOL_EXHAUSTED: 'pool_exhausted',
   RESUME_LIMIT: 'resume_limit',
+  ABORTED_LOCAL_SERVICE: 'aborted-local-service',
   END: 'end',
   INTEGRITY: 'integrity',
 });

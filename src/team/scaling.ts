@@ -18,6 +18,7 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   resolveValidatedBinaryPath,
@@ -92,6 +93,10 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
+import {
+  prFlowPublishBase,
+  shouldInjectContract,
+} from "./cli-worker-contract.js";
 import {
   ensureWorkerWorktree,
   installWorktreeRootAgents,
@@ -1422,7 +1427,7 @@ export async function scaleUpOwned(
               sanitized,
               workerName,
               workerAgentType,
-              env,
+              withPrFlowEnv(env, config.pr_flow_base_branch),
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
             ...cliHomeEnv(workerCliHome),
@@ -1449,6 +1454,13 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+                // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
+                ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
+                  ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                  : {}),
+                ...(canonical && shouldInjectContract(canonical, workerAgentType)
+                  ? { reviewerRole: true }
+                  : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);
               const overlayContent = await readFile(overlayPath, "utf-8");
