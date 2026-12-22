@@ -33,6 +33,8 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  PATH: 'path',
+  GEOIP: 'geoip',
   MEMORY_DIRECTIVES: 'memory-directives',
   REPORT_METRIC: 'report-metric',
   PATCH: 'patch',

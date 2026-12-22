@@ -82,6 +82,8 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  path: 3000,
+  geoip: 600,
   'memory-directives': 700,
   patch: 1700,
   encoding: 2000,
