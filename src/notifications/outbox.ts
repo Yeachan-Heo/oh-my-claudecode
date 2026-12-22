@@ -55,6 +55,8 @@ export interface DrainReport {
   sent: number;
   corrupt: number;
   expired: number;
+  /** An observation the relay refused with 422: removed, not kept, since nothing reads it. */
+  refused: number;
   pending: number;
 }
 
@@ -358,11 +360,12 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
   }
   await response.arrayBuffer().catch(() => undefined);
   if (response.ok) return "sent";
+  if (response.status === 422 && entry.kind === "observation") return "refused";
   if (CORRUPT_STATUSES.has(response.status)) return "corrupt";
   return "pending";
 }
 
-/** The claimed file follows its outcome: sent is removed, corrupt is quarantined, pending goes back to the queue. */
+/** The claimed file follows its outcome: sent and refused are removed, corrupt is quarantined, pending goes back to the queue. */
 function settle(file: string, outcome: DeliveryOutcome): void {
   if (outcome === "corrupt") {
     quarantine(file, "corrupt");
@@ -383,20 +386,22 @@ function settle(file: string, outcome: DeliveryOutcome): void {
  * Sends the queued deliveries, oldest first, 16 at a time. Each batch is claimed
  * just before it is sent, so concurrent drains send each delivery once, and a drain
  * that runs long never holds claims old enough to look abandoned. 2xx removes the
- * file; 400, 413 and 422 move it to corrupt/; a delivery older than seven days moves
+ * file; 400, 413 and 422 move it to corrupt/, except that a 422 for an observation
+ * removes it (refused); a delivery older than seven days moves
  * to expired/ without a request; anything else returns to the queue for the next drain.
  * A claim that a drain left unfinished for ten minutes returns to the queue too.
  */
 export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: number } = {}): Promise<DrainReport> {
-  const report: DrainReport = { sent: 0, corrupt: 0, expired: 0, pending: 0 };
+  const report: DrainReport = { sent: 0, corrupt: 0, expired: 0, refused: 0, pending: 0 };
   const root = outboxRoot();
   if (!existsSync(root)) return report;
   const now = options.now ?? Date.now();
   const fetchImpl = options.fetchImpl ?? fetch;
   releaseStaleClaims(Date.now());
 
-  // Lists the queue without claiming it. An unreadable file is claimed and quarantined here;
-  // a file that is gone (another drain took it) fails the claim and is left alone.
+  // Lists the queue without claiming it. An unreadable file is claimed here and quarantined
+  // only if it is still unreadable after the claim; a file that is gone (another drain took it)
+  // fails the claim and is left alone.
   const queued: Array<{ file: string; entry: OutboxEntry }> = [];
   for (const name of readdirSync(root)) {
     if (!name.endsWith(".json")) continue;

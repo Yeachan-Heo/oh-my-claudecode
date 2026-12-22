@@ -1,7 +1,7 @@
 /**
  * Remote observation capture (OMC_OBS_REMOTE=1): a captured event is queued as a
  * kind "observation" delivery. The relay refuses observations (nothing reads them
- * yet), so the sender moves the refused delivery to corrupt/ and does not retry it.
+ * yet) with 422, so the sender removes the refused delivery and does not retry it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
@@ -63,7 +63,7 @@ describe("remote observation capture", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("queues the event as kind observation while the relay is down, then the relay refuses it and it is not retried", async () => {
+  it("queues the event as kind observation while the relay is down, then the relay refuses it and the sender removes it", async () => {
     const port = await reservePort();
     const env = {
       OMC_OBS_REMOTE: "1",
@@ -73,7 +73,6 @@ describe("remote observation capture", () => {
     };
 
     expect(queueObservation(event, env)).toBe(true);
-    const [file] = queuedFiles();
     expect(queuedFiles()).toHaveLength(1);
     const queued = JSON.parse(readFileSync(join(outboxRoot(), file), "utf8"));
     expect(queued.kind).toBe("observation");
@@ -82,12 +81,12 @@ describe("remote observation capture", () => {
     await new Promise<void>((resolve) => relay?.listen(port, "127.0.0.1", () => resolve()));
 
     const report = await drainOutbox();
-    expect(report).toMatchObject({ sent: 0, corrupt: 1, pending: 0 });
+    expect(report).toMatchObject({ sent: 0, corrupt: 0, refused: 1, pending: 0 });
     expect(queuedFiles()).toHaveLength(0);
-    expect(readdirSync(join(outboxRoot(), "corrupt"))).toEqual([file]);
+    expect(existsSync(join(outboxRoot(), "corrupt"))).toBe(false);
 
     // A refused delivery is not retried: the next drain has nothing to send.
-    expect(await drainOutbox()).toMatchObject({ sent: 0, corrupt: 0, pending: 0 });
+    expect(await drainOutbox()).toMatchObject({ sent: 0, corrupt: 0, refused: 0, pending: 0 });
   });
 
   it("queues nothing when the switch is off or the URL is not loopback http or https", () => {

@@ -225,6 +225,23 @@ describe("notification outbox", () => {
     expect(readdirSync(join(outboxRoot(), "corrupt"))).toHaveLength(1);
   });
 
+  it("moves a notify delivery the receiver rejects with 422 to corrupt/", async () => {
+    enqueueDelivery("notify-422", queuedInput(receiver.url));
+    receiver.status = 422;
+
+    expect(await drainOutbox()).toMatchObject({ sent: 0, corrupt: 1, refused: 0, pending: 0 });
+    expect(readdirSync(join(outboxRoot(), "corrupt"))).toEqual(["notify-422.json"]);
+  });
+
+  it("removes an observation the receiver rejects with 422 and keeps nothing in corrupt/", async () => {
+    enqueueDelivery("observation-422", { ...queuedInput(receiver.url), kind: "observation" });
+    receiver.status = 422;
+
+    expect(await drainOutbox()).toMatchObject({ sent: 0, corrupt: 0, refused: 1, pending: 0 });
+    expect(queuedFiles()).toHaveLength(0);
+    expect(existsSync(join(outboxRoot(), "corrupt"))).toBe(false);
+  });
+
   it("keeps a delivery the receiver answers with 503", async () => {
     await notify("session-idle", { sessionId: "s1" });
     receiver.status = 503;
