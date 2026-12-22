@@ -661,6 +661,22 @@ export function cleanupModeStates(directory: string, sessionId?: string): { file
 }
 
 /**
+ * Removes the mission state file of this session (state/sessions/<id>/mission-state.json). It belongs to the ending
+ * session alone, so the attention queue stops listing its missions. The shared file is cleaned by cleanupMissionState.
+ */
+export function cleanupSessionMissionState(directory: string, sessionId: string): boolean {
+  try {
+    const sessionPath = resolveSessionStatePaths('mission-state', sessionId, directory).sessionScoped;
+    if (!fs.existsSync(sessionPath)) return false;
+    fs.rmSync(sessionPath, { force: true });
+    return true;
+  } catch {
+    // Best-effort, as the other cleanups of the session end.
+    return false;
+  }
+}
+
+/**
  * Clean up mission-state.json entries belonging to this session.
  * Without this, the HUD keeps showing stale mode/mission info after session end.
  *
@@ -1022,6 +1038,7 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   const removed = cleanupTransientState(directory, sessionId);
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
+  cleanupSessionMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
