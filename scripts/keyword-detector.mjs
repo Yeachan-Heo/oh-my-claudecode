@@ -2351,10 +2351,11 @@ async function main() {
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
     // It is computed before the early-return paths (named workflows, explicit ralplan, team and ralph follow-ups), which
-    // include it in their output; its seen record is committed only when that output is emitted.
+    // include it in their output; its seen record is committed only when that output is emitted. A retired or /ask prompt
+    // gets no output from this hook and is not counted, so it writes no record.
     let workContextNoteText = '';
     let commitWorkContextNote = () => {};
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
         files: () => scanProjectFiles(projectScanDirectory(directory)),

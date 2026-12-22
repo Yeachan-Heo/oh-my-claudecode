@@ -31,7 +31,7 @@ export const KNOWLEDGE_WORK_NOTE = [
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
 export const KNOWLEDGE_TERMS = [
-  'raport', 'report', 'badawcz', 'research', 'literatur', 'literature', 'strategi', 'strategy',
+  'raport', 'report', 'badawcz', 'research', 'literatur', 'strategi', 'strategy',
   'prezentacj', 'presentation', 'podsumowani', 'summar', 'interview', 'market', 'stakeholder', 'proposal',
 ];
 export const DEV_TERMS = [
@@ -103,14 +103,24 @@ export function writeWorkContextMode(omcRoot, mode) {
 }
 
 /**
- * The project root for a directory: the nearest workspace marker before home, then the nearest git root, then the
- * directory itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which files are scanned.
+ * The project root for a directory: the nearest git root, then (only when no git root holds the directory) the nearest
+ * workspace marker, then the directory itself. The search stops before home, so a git repo at home is the root only for
+ * a directory that is home itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which
+ * files are scanned.
  */
 export function projectScanDirectory(directory) {
   const start = resolve(directory);
   const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
   let cursor = start;
+  for (;;) {
+    if (cursor === home && cursor !== start) break;
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
   if (process.env.OMC_DISABLE_MULTIREPO !== '1') {
+    cursor = start;
     for (;;) {
       if (cursor === home) break;
       if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
@@ -119,13 +129,7 @@ export function projectScanDirectory(directory) {
       cursor = parent;
     }
   }
-  cursor = start;
-  for (;;) {
-    if (existsSync(join(cursor, '.git'))) return cursor;
-    const parent = dirname(cursor);
-    if (parent === cursor) return start;
-    cursor = parent;
-  }
+  return start;
 }
 
 /**

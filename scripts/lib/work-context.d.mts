@@ -76,8 +76,8 @@ export const DEV_TERMS: readonly string[];
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
 /**
- * The project root a scan starts from: the nearest workspace marker before home, then the nearest git root, then the
- * directory itself.
+ * The project root a scan starts from: the nearest git root, then the nearest workspace marker (only when no git root
+ * holds the directory), then the directory itself. The search stops before home.
  */
 export function projectScanDirectory(directory: string): string;
 
