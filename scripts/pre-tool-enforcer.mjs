@@ -3793,6 +3793,7 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
     // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
     if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
@@ -3815,13 +3816,6 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
-    }
     // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
     // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {

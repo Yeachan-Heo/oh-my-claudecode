@@ -1750,33 +1750,6 @@ sessionCmd
   });
 
 /**
- * Memory command - inspect and remove project memory directives
- */
-const memoryCmd = program
-  .command('memory')
-  .description('Inspect and edit project memory');
-
-const memoryDirectivesCmd = memoryCmd
-  .command('directives')
-  .description('List and remove project memory directives');
-
-memoryDirectivesCmd
-  .command('list')
-  .description('List directives with their ids and whether they are active')
-  .option('--json', 'Output as JSON')
-  .action(async (options) => {
-    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
-  });
-
-memoryDirectivesCmd
-  .command('remove <id>')
-  .description('Remove a directive by the id shown in `omc memory directives list`')
-  .action(async (id: string) => {
-    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
-    if (exitCode !== 0) process.exit(exitCode);
-  });
-
-/**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
 program
