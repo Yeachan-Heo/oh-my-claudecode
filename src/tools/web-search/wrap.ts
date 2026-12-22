@@ -1,7 +1,8 @@
 /**
  * The reply of web_search: a meta line, then the rows inside one untrusted-data envelope. The envelope is the frame the
  * hooks use (untrustedEnvelopeAround in scripts/lib/context-text-sanitize.mjs). The whole reply stays within
- * WEB_SEARCH_BUDGET_BYTES: every URL is kept, and the longest texts are cut first, so the shorter texts stay whole.
+ * WEB_SEARCH_BUDGET_BYTES: the longest texts are cut first, so the shorter texts stay whole. The last rows go only when
+ * the URLs alone do not fit.
  */
 
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';

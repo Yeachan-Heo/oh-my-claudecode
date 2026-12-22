@@ -154,6 +154,17 @@ describe('default registry', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
   });
+
+  it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
+    expect(enabled.filter((tool) => tool.category === 'web').map((tool) => tool.name)).toEqual(['web_search']);
+  });
+
+  it('registers no web tool when OMC_DISABLE_TOOLS names web too', () => {
+    const disabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web', OMC_DISABLE_TOOLS: 'web' });
+    expect(disabled.filter((tool) => tool.category === 'web')).toEqual([]);
+  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {

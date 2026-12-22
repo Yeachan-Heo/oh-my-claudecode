@@ -83,6 +83,20 @@ describe('web_search with Perplexity', () => {
       { kind: 'results', title: 'C1', url: 'https://c.example/1', snippet: 'c1' },
     ]);
   });
+
+  it.each([
+    { name: 'an OpenRouter error in a 200 body', env: { OPENROUTER_API_KEY: 'ok' }, body: { error: { message: 'upstream failed' } } },
+    { name: 'an OpenRouter answer without a message', env: { OPENROUTER_API_KEY: 'ok' }, body: { choices: [{}] } },
+    { name: 'a Search API error in a 200 body', env: { PERPLEXITY_API_KEY: 'pk' }, body: { error: { message: 'quota exceeded' } } },
+  ])('reports $name as a failure and does not cache it', async ({ env, body }) => {
+    const { calls, fetchImpl } = routedFetch({
+      'https://openrouter.ai': { body },
+      'https://api.perplexity.ai': { body },
+    });
+    expect((await search(env, fetchImpl)).isError).toBe(true);
+    expect((await search(env, fetchImpl)).isError).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
 });
 
 describe('web_search with Exa', () => {
@@ -95,7 +109,11 @@ describe('web_search with Exa', () => {
     const result = await search({ EXA_API_KEY: 'ek' }, fetchImpl);
     expect(calls[0].url).toBe('https://api.exa.ai/search');
     expect(calls[0].init.headers?.['x-api-key']).toBe('ek');
-    expect(JSON.parse(calls[0].init.body ?? '{}')).toMatchObject({ query: 'q', numResults: 5 });
+    expect(JSON.parse(calls[0].init.body ?? '{}')).toEqual({
+      query: 'q',
+      numResults: 5,
+      contents: { text: { maxCharacters: 1000 } },
+    });
     expect(rowsOf(result)).toEqual([
       { kind: 'results', title: 'E', url: 'https://e.example/x', snippet: 'et', published: '2025-02-03' },
     ]);
@@ -143,6 +161,17 @@ describe('web_search with SearXNG', () => {
     expect(rowsOf(result)).toEqual([
       { kind: 'results', title: 'S', url: 'https://s.example/z', snippet: 'sc', published: '2024-07-08' },
     ]);
+  });
+
+  it('returns at most count rows when the instance answers with more hits', async () => {
+    const results = Array.from({ length: 8 }, (_, index) => ({
+      title: `S${index}`,
+      url: `https://s.example/${index}`,
+      content: 'c',
+    }));
+    const { fetchImpl } = routedFetch({ 'https://search.example': { body: { results } } });
+    const result = await search({ SEARXNG_BASE_URL: 'https://search.example' }, fetchImpl);
+    expect(rowsOf(result)).toHaveLength(5);
   });
 
   it.each([
