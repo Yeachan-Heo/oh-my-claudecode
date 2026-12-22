@@ -11,7 +11,8 @@ import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
-import { channelFingerprint, ensureChannelKeys, readChannel } from './channel.js';
+import { channelFingerprint, ensureChannelKeys, knockUntilDecided, readChannel } from './channel.js';
+import { sendKnock } from './client.js';
 import { guardEnabled } from './guard.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
@@ -332,6 +333,44 @@ export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string,
     ctx.err(`peers failed: ${messageOf(error)}`);
     return 1;
   }
+}
+
+/**
+ * Knocks at the address of another instance until its owner accepts or revokes this one. Each answer is printed: the first knock
+ * goes now, and the next one every 30 seconds while the answer is pending. Exits 0 when accepted, 1 when revoked.
+ */
+export async function knockCommand(ctx: A2aCommandContext, address: string): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(address);
+  } catch {
+    ctx.err(`not a URL: ${address}`);
+    return 1;
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    ctx.err('the address must be http or https');
+    return 1;
+  }
+  if (!readIdentity(stateDir)) {
+    ctx.err('no identity in this state dir; run omc a2a id first');
+    return 1;
+  }
+  const answer: { status?: string } = {};
+  await knockUntilDecided({
+    send: async () => {
+      try {
+        answer.status = await sendKnock({ stateDir, address, env: ctx.env });
+      } catch (error) {
+        ctx.err(`knock failed: ${messageOf(error)}`);
+        throw error;
+      }
+      ctx.out(`${address} answered ${answer.status}`);
+    },
+    isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
+  });
+  return answer.status === 'accepted' ? 0 : 1;
 }
 
 /** Lists peers as name, status and address. */

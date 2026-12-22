@@ -6,7 +6,7 @@ import { sendKnock } from '../client.js';
 import { claudeCore, sessionIdFor } from '../core.js';
 import { A2A_PATH, signedHeaders, verifyReply } from '../request-sig.js';
 import { startA2aServer, type A2aCore } from '../server.js';
-import { readIdentity, readTrust } from '../trust.js';
+import { readIdentity, readTrust, writeTrust } from '../trust.js';
 import { makePeer, rpc, settle, trust } from './support.js';
 
 const ON = { OMC_A2A: '1' };
@@ -231,6 +231,19 @@ describe('A2A server contract', () => {
     const impostor = makePeer('alpha');
     await expect(sendKnock({ stateDir: impostor.dir, address: server!.url, env: ON })).rejects.toThrow(/belongs to another/);
     expect(readTrust(bravo.dir).peers.filter((peer) => peer.name === 'alpha')).toHaveLength(1);
+  });
+
+  it('refuses a knock once 20 peers wait as pending, and keeps the peers already waiting', async () => {
+    const waiting = Array.from({ length: 20 }, (_, index) => ({
+      name: `waiting-${index}`,
+      publicKey: `waiting-key-${index}`,
+      status: 'pending' as const,
+    }));
+    writeTrust(bravo.dir, { peers: [...readTrust(bravo.dir).peers, ...waiting] });
+    const late = makePeer('late');
+    await expect(sendKnock({ stateDir: late.dir, address: server!.url, env: ON })).rejects.toThrow(/too many pending/);
+    expect(readTrust(bravo.dir).peers.map((peer) => peer.name)).not.toContain('late');
+    expect(readTrust(bravo.dir).peers.filter((peer) => peer.status === 'pending')).toHaveLength(20);
   });
 
   it('refuses to start while OMC_A2A is off', async () => {

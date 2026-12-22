@@ -54,6 +54,8 @@ export interface A2aHttpReply {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
+/** Peers that may wait as pending at once. A knock beyond that is refused until the owner decides on one of them. */
+const MAX_PENDING_KNOCKS = 20;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const NO_IDENTITY = 'no identity in this state dir: run omc a2a id first';
 
@@ -61,6 +63,7 @@ const ERR_PARSE = -32700;
 const ERR_METHOD = -32601;
 const ERR_PARAMS = -32602;
 const ERR_TASK = -32001;
+const ERR_LIMIT = -32002;
 
 function rpcError(id: unknown, code: number, message: string): A2aHttpReply {
   return { status: 200, body: { jsonrpc: '2.0', id: id ?? null, error: { code, message } } };
@@ -126,6 +129,9 @@ function knock(stateDir: string, identity: Identity, request: A2aRequest, id: un
   }
   const sameKey = store.peers.find((peer) => peer.publicKey === card.publicKey);
   if (sameKey) return rpcResult(id, { status: sameKey.status });
+  if (store.peers.filter((peer) => peer.status === 'pending').length >= MAX_PENDING_KNOCKS) {
+    return rpcError(id, ERR_LIMIT, 'too many pending peers: the owner has to decide on them first');
+  }
   writeTrust(stateDir, { peers: [...store.peers, { ...card, status: 'pending' }] });
   return rpcResult(id, { status: 'pending' });
 }

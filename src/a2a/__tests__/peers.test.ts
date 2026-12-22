@@ -10,7 +10,7 @@ import {
   setPeerStatusCommand,
   type A2aCommandContext,
 } from '../commands.js';
-import { decodeCard, encodeCard } from '../trust.js';
+import { decodeCard, encodeCard, readTrust } from '../trust.js';
 
 const PEERS_ENV = { OMC_A2A: '1', OMC_A2A_PEERS: '1' };
 
@@ -120,6 +120,30 @@ describe('omc a2a identity and peers (OMC_A2A_PEERS=1)', () => {
 
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'accepted')).toBe(1);
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'revoked')).toBe(1);
+  });
+
+  it('sets the channel key of a known peer with the same key and returns it to pending', async () => {
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    await identityCommand(ctx(alpha), { name: 'alpha' });
+    const plainCard = out[0];
+    await identityCommand(ctx(beta), { name: 'beta' });
+    out = [];
+
+    expect(await addPeerCommand(ctx(beta), plainCard)).toBe(0);
+    expect(await setPeerStatusCommand(ctx(beta), 'alpha', 'accepted')).toBe(0);
+
+    // The same instance again, now with its channel key (it runs with OMC_A2A_GUARD=1).
+    expect(await identityCommand(ctx(alpha, { ...PEERS_ENV, OMC_A2A_GUARD: '1' }), {})).toBe(0);
+    const guardedCard = out.at(-1)!;
+    const channelKey = decodeCard(guardedCard).channelKey;
+    expect(channelKey).toBeDefined();
+    expect(await addPeerCommand(ctx(beta), guardedCard)).toBe(0);
+    expect(out.at(-1)).toBe('added alpha as pending');
+    expect(readTrust(beta).peers).toEqual([expect.objectContaining({ name: 'alpha', status: 'pending', channelKey })]);
+
+    expect(await addPeerCommand(ctx(beta), guardedCard)).toBe(1);
+    expect(err.at(-1)).toContain('"alpha" already exists');
   });
 
   it('refuses a second peer that reuses a peer name or key already in the trust file', async () => {

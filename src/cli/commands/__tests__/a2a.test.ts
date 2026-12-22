@@ -1,5 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { a2aCommand } from '../a2a.js';
+import { TaskStore, tasksFileOf } from '../../../a2a/tasks.js';
+import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
 describe('omc a2a command tree', () => {
   const cmd = a2aCommand();
@@ -18,5 +22,88 @@ describe('omc a2a command tree', () => {
     const discover = cmd.commands.find((c) => c.name() === 'discover');
     expect(discover?.registeredArguments.map((a) => a.name())).toEqual(['url']);
     expect(discover?.options.map((o) => o.long)).toContain('--add');
+  });
+
+  it('has knock with an address argument', () => {
+    const knock = cmd.commands.find((c) => c.name() === 'knock');
+    expect(knock?.registeredArguments.map((a) => a.name())).toEqual(['address']);
+  });
+});
+
+describe('omc a2a serve, knock and tasks through the command tree', () => {
+  const saved = new Map<string, string | undefined>();
+  let logs: string[];
+  let errors: string[];
+
+  /** Sets environment variables for one test; afterEach puts every changed one back. */
+  function setEnv(vars: Record<string, string | undefined>): void {
+    for (const [key, value] of Object.entries(vars)) {
+      if (!saved.has(key)) saved.set(key, process.env[key]);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+
+  beforeEach(() => {
+    logs = [];
+    errors = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      logs.push(String(line));
+    });
+    vi.spyOn(console, 'error').mockImplementation((line?: unknown) => {
+      errors.push(String(line));
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    saved.clear();
+    process.exitCode = 0;
+  });
+
+  it('serve refuses without OMC_A2A_PEERS=1 and starts nothing', async () => {
+    setEnv({ OMC_A2A: '1', OMC_A2A_PEERS: undefined });
+    await a2aCommand().parseAsync(['serve'], { from: 'user' });
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('OMC_A2A_PEERS=1');
+    expect(logs).toEqual([]);
+  });
+
+  it('knock refuses without OMC_A2A_PEERS=1 and sends nothing', async () => {
+    setEnv({ OMC_A2A: '1', OMC_A2A_PEERS: undefined });
+    await a2aCommand().parseAsync(['knock', 'https://example.com'], { from: 'user' });
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('OMC_A2A_PEERS=1');
+  });
+
+  it('tasks list refuses while OMC_A2A is off', async () => {
+    setEnv({ OMC_A2A: undefined });
+    await a2aCommand().parseAsync(['tasks', 'list'], { from: 'user' });
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('OMC_A2A=1');
+  });
+
+  it('tasks list prints the text of a held message under its task', async () => {
+    setEnv({ OMC_A2A: '1' });
+    const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
+    const before = existsSync(file) ? readFileSync(file) : undefined;
+    try {
+      const store = new TaskStore(file);
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID() });
+      store.update(task.taskId, { message: 'first held line\nsecond held line' });
+
+      await a2aCommand().parseAsync(['tasks', 'list'], { from: 'user' });
+
+      expect(process.exitCode).toBeFalsy();
+      expect(logs.some((line) => line.startsWith(`${task.taskId} `) && line.includes(' alpha '))).toBe(true);
+      expect(logs.join('\n')).toContain('  first held line\n  second held line');
+    } finally {
+      if (before === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, before);
+    }
   });
 });

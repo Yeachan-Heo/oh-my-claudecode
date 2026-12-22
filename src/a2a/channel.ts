@@ -128,6 +128,8 @@ export async function knockUntilDecided(options: {
   while (!options.isDecided()) {
     // A peer that is down does not end the wait: the next knock tries again.
     await options.send().catch(() => undefined);
+    // An answer that decides the peer ends the wait at once, without another interval.
+    if (options.isDecided()) return;
     await new Promise<void>((resolve) => setTimeout(resolve, interval));
   }
 }

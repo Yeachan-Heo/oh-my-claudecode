@@ -130,11 +130,24 @@ export function writeTrust(stateDir: string, store: TrustStore): void {
   atomicWriteFileSync(trustFile(stateDir), `${JSON.stringify(store, null, 2)}\n`);
 }
 
-/** Adds a card as a pending peer. A peer may not reuse this identity's key or name, or another peer's name or key. */
+/**
+ * Adds a card as a pending peer. A peer may not reuse this identity's key or name, or another peer's name or key.
+ * A card of a known peer with the same key that brings a channel key the peer did not have, or a different one, sets that key
+ * and returns the peer to pending: the owner accepts it again, and the fingerprint is compared again.
+ */
 export function addPendingPeer(store: TrustStore, card: PeerCard, identity: Identity): TrustStore {
   if (card.publicKey === identity.publicKey) throw new Error('that card is this identity');
   if (card.name === identity.name) throw new Error(`a peer cannot use this identity's name "${card.name}"`);
-  if (store.peers.some((peer) => peer.name === card.name)) throw new Error(`a peer named "${card.name}" already exists`);
+  const known = store.peers.find((peer) => peer.name === card.name);
+  if (known) {
+    const channelKey = card.channelKey;
+    if (known.publicKey !== card.publicKey || channelKey === undefined || channelKey === known.channelKey) {
+      throw new Error(`a peer named "${card.name}" already exists`);
+    }
+    return {
+      peers: store.peers.map((peer) => (peer === known ? { ...peer, channelKey, status: 'pending' as const } : peer)),
+    };
+  }
   if (store.peers.some((peer) => peer.publicKey === card.publicKey)) throw new Error('that key is already a peer');
   return { peers: [...store.peers, { ...card, status: 'pending' }] };
 }

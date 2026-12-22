@@ -17,6 +17,7 @@ import {
   addPeerCommand,
   discoverAgent,
   identityCommand,
+  knockCommand,
   listAgents,
   listPeersCommand,
   loginAgent,
@@ -129,6 +130,13 @@ Examples:
     .description('List peers with their status and address')
     .action(async () => {
       process.exitCode = await listPeersCommand(commandContext());
+    });
+
+  cmd
+    .command('knock <address>')
+    .description('Ask another instance to accept this one; prints each answer and waits until its owner decides (needs OMC_A2A_PEERS=1)')
+    .action(async (address: string) => {
+      process.exitCode = await knockCommand(commandContext(), address);
     });
 
   const tasks = cmd
