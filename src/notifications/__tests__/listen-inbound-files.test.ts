@@ -22,7 +22,11 @@ vi.mock("../telegram-voice.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../telegram-voice.js")>()),
   runFfmpeg: vi.fn(async (args: string[]) => {
     const { copyFileSync } = await import("node:fs");
-    copyFileSync(args[args.indexOf("-i") + 1], args[args.length - 1]);
+    const input = args[args.indexOf("-i") + 1];
+    const output = args[args.length - 1];
+    // A real ffmpeg cannot write its output over its input, so the stand-in refuses that as well.
+    if (input === output) throw new Error(`ffmpeg: ${output} is both input and output`);
+    copyFileSync(input, output);
   }),
 }));
 
@@ -368,7 +372,10 @@ describe("a Discord file from the sender reaches the session", () => {
       { [url]: { body: "PNG-BYTES", type: "image/png" } },
     );
 
-    await reply.pollDiscord(config, daemonState(), new reply.RateLimiter(60));
+    const state = daemonState();
+    await reply.pollDiscord(config, state, new reply.RateLimiter(60));
+    // A room message that the route queue still holds is injected here; the sendToPane assertion below then fails.
+    await reply.deliverRoutedMessages(config, state, new reply.RateLimiter(60));
 
     const { events } = rooms.readRoomEvents(rooms.roomsDir(), "discord-bot:C1", 0);
     expect(events.map((event) => event.text)).toContain("zobacz [attachment: omitted]");
@@ -422,6 +429,89 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
       expect(readFileSync(path, "utf-8")).toBe("TXT-BYTES");
     } finally {
       // The loop ends only through its shutdown handler: call it, with exit stubbed, so no listener outlives the test.
+      await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
+      const shutdown = onSpy.mock.calls.find(([signal]) => signal === "SIGTERM")?.[1] as (() => void) | undefined;
+      shutdown?.();
+      await loop;
+      for (const [signal, listener] of onSpy.mock.calls) {
+        if (signal === "SIGTERM" || signal === "SIGINT") process.removeListener(signal, listener as () => void);
+      }
+      onSpy.mockRestore();
+      exitSpy.mockRestore();
+    }
+  });
+});
+
+describe("with OMC_CHANNEL_MEDIA off, a file is neither downloaded nor injected", () => {
+  it("gives a Discord message with a file its text only, and downloads nothing", async () => {
+    delete process.env.OMC_CHANNEL_MEDIA;
+    registerReference("discord-bot", "ref-7");
+    const url = `${DISCORD_CDN}/A7/shot.png`;
+    serve(
+      [discordMessage("M7", "ref-7", "zobacz", [{ id: "A7", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
+      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+    );
+
+    await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(firstSentText()).toContain("zobacz");
+    expect(firstSentText()).not.toContain("[attachment: ");
+    expect(fileRequests).toEqual([]);
+    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M7"))).toBe(false);
+  });
+
+  it("injects nothing for a Slack file_share event and takes the next plain message", async () => {
+    delete process.env.OMC_CHANNEL_MEDIA;
+    writeConfig({
+      enabled: true,
+      "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId: "CH1" },
+      reply: { enabled: true, authorizedSlackUserIds: ["UA"], pollIntervalMs: 10 },
+    });
+    registerReference("slack-bot", "1700000000.000100");
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const onSpy = vi.spyOn(process, "on");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    const loop = reply.pollLoop();
+    try {
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 10_000 });
+      const socket = FakeWebSocket.instances[0];
+      socket.emit("open");
+      socket.emit("message", { data: JSON.stringify({ type: "hello" }) });
+      // The file_share event is dropped without the switch. The plain message after it is the sync point: frames are handled in order.
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "events_api",
+          envelope_id: "E3",
+          payload: {
+            event: {
+              type: "message",
+              subtype: "file_share",
+              channel: "CH1",
+              user: "UA",
+              ts: "1700000003.000400",
+              thread_ts: "1700000000.000100",
+              text: "",
+              files: [{ id: "F3", name: "notes.txt", mimetype: "text/plain", size: 7, url_private_download: "https://files.slack.com/files-pri/T1-F3/notes.txt" }],
+            },
+          },
+        }),
+      });
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "events_api",
+          envelope_id: "E4",
+          payload: {
+            event: { type: "message", channel: "CH1", user: "UA", ts: "1700000004.000500", thread_ts: "1700000000.000100", text: "just text" },
+          },
+        }),
+      });
+
+      await vi.waitFor(() => expect(mockSendToPane).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      expect(String(mockSendToPane.mock.calls[0][1])).toContain("just text");
+      expect(String(mockSendToPane.mock.calls[0][1])).not.toContain("[attachment: ");
+      expect(fileRequests).toEqual([]);
+    } finally {
       await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
       const shutdown = onSpy.mock.calls.find(([signal]) => signal === "SIGTERM")?.[1] as (() => void) | undefined;
       shutdown?.();
