@@ -123,6 +123,18 @@ describe('budget-gate hook: hard token budget', () => {
     const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), HARD);
     expect(result.stdout.trim()).toBe('');
   });
+  it('keeps the report path whole under OMC_STATE_DIR when a USD note follows it', async () => {
+    const fx = makeFixture([1200]);
+    const customDir = join(fx.dir, 'd'.repeat(150));
+    const env = { ...HARD, OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json'), OMC_STATE_DIR: customDir };
+    const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), env);
+    const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
+    expect(Buffer.byteLength(reason, 'utf8')).toBeLessThanOrEqual(400);
+    const reportPath = /Write the budget report to (\S+budget-report\.md) and stop/.exec(reason)?.[1] ?? '';
+    expect(reportPath.startsWith(customDir)).toBe(true);
+    const write = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: reportPath } }), env);
+    expect(write.stdout.trim()).toBe('');
+  });
 });
 
 describe('budget-gate hook: spend of the whole session', () => {
@@ -156,6 +168,28 @@ describe('budget-gate hook: spend of the whole session', () => {
     expect(log).toContain('pricing file unreadable');
     const tokens = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
     expect(decisionOf(tokens.stdout).permissionDecision).toBe('deny');
+  });
+  it('states the USD lower bound when a model has no price and the pricing file is valid', async () => {
+    const fx = makeFixture([]);
+    const prices = join(fx.dir, 'prices.json');
+    writeFileSync(prices, JSON.stringify({ 'm-x': { input: 1000 } }));
+    writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
+    await runHook(base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: prices });
+    const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
+    expect(log).toContain('USD is a lower bound: 1 message(s) use a model without a price');
+  });
+
+  it('logs the USD note once per session, not on every call', async () => {
+    const fx = makeFixture([]);
+    const prices = join(fx.dir, 'prices.json');
+    writeFileSync(prices, JSON.stringify({ 'm-x': { input: 1000 } }));
+    writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
+    const payload = base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } });
+    const env = { OMC_BUDGET_ENFORCE: 'shadow', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: prices };
+    await runHook(payload, env);
+    await runHook(payload, env);
+    const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
+    expect(log.split('\n').filter((line) => line.includes('"rule":"budget-usd"'))).toHaveLength(1);
   });
 });
 
@@ -203,5 +237,12 @@ describe('budget-gate hook: repeated call action', () => {
     const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_LOOP_ACTION: 'ask' });
     expect(decisionOf(result.stdout).permissionDecision).toBe('ask');
     expect(existsSync(join(fx.dir, '.omc', 'state', 'sessions', SESSION, 'tool-loop-main.json'))).toBe(true);
+  });
+
+  it('denies, never asks, a repeated call once the budget is exhausted', async () => {
+    const fx = makeFixture([1200]);
+    loopState(fx, 3, 'ls');
+    const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { ...HARD, OMC_LOOP_ACTION: 'ask' });
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
   });
 });

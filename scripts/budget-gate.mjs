@@ -90,6 +90,15 @@ function writeGateState(path, state) {
   renameSync(tmp, path);
 }
 
+/** Sets a once-per-session flag in the gate state; true only the first time it is set. */
+function claimOnce(path, flag) {
+  const state = readGateState(path);
+  if (state[flag] === true) return false;
+  state[flag] = true;
+  writeGateState(path, state);
+  return true;
+}
+
 /** Counts one call of a subagent; true when the call exceeds the limit. */
 function overStepLimit(path, agentId, maxSteps) {
   const state = readGateState(path);
@@ -220,7 +229,9 @@ async function main() {
   const detail = spend === null
     ? 'transcript unavailable; no estimate attempted'
     : `~${spend.tokens} tokens${tokenBudget !== null ? `/${tokenBudget}` : ''}${spend.costUsd !== null && usdBudget !== null ? `, ~${spend.costUsd.toFixed(4)} USD/${usdBudget}` : ''} (${percent}%)`;
-  if (note !== null) logEnforcement({ stateRoot, rule: 'budget-usd', mode, outcome: 'warn', detail: note, latencyMs });
+  if (note !== null && claimOnce(stateFile(stateRoot, key), 'warnedUsd')) {
+    logEnforcement({ stateRoot, rule: 'budget-usd', mode, outcome: 'warn', detail: note, latencyMs });
+  }
 
   const blockedByPlan = planDecision !== null && planDecision.decision !== 'eligible';
   if (spend !== null && ratio >= 1 || blockedByPlan) {
@@ -234,19 +245,13 @@ async function main() {
     if (ALLOWED_TOOLS.has(payload.tool_name) || isBudgetReportWrite(payload, stateRoot)) passCall();
     logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'block', detail, latencyMs });
     const caveat = note !== null ? ` ${note}.` : '';
-    decide('deny', `${why}${caveat} Write the budget report to ${budgetReportPath(stateRoot)} and stop; do not start new work.`);
+    decide('deny', `${why} Write the budget report to ${budgetReportPath(stateRoot)} and stop; do not start new work.${caveat}`);
     process.exit(0);
   }
 
-  if (enforce === 'hard' && ratio >= 0.9 && loopReason === null) {
-    const file = stateFile(stateRoot, key);
-    const state = readGateState(file);
-    if (state.warned90 !== true) {
-      state.warned90 = true;
-      writeGateState(file, state);
-      emit({ additionalContext: capBytes(`[BUDGET] ${mode} run at ${percent}% of its budget. Finish the current unit, then stop with a budget report.`, CONTEXT_LIMIT_BYTES) });
-      process.exit(0);
-    }
+  if (enforce === 'hard' && ratio >= 0.9 && loopReason === null && claimOnce(stateFile(stateRoot, key), 'warned90')) {
+    emit({ additionalContext: capBytes(`[BUDGET] ${mode} run at ${percent}% of its budget. Finish the current unit, then stop with a budget report.`, CONTEXT_LIMIT_BYTES) });
+    process.exit(0);
   }
   passCall();
 }
