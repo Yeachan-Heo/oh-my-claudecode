@@ -104,9 +104,15 @@ export const hostUsage = (tokens) => (opts) => ({ context: { tokens, window: 200
 export const MATCHERS = Symbol('matchers');
 export function load(mod) {
   const handlers = { [MATCHERS]: {} };
+  const byCommand = new Map();
   (mod?.register ?? register)((event, a, b) => {
     handlers[event] = b ?? a;
     if (b) handlers[MATCHERS][event] = a;
+    // Several command hooks share the event `command.run` (each names its command in its matcher): the event goes to the hook of the command it carries.
+    if (b && a?.command !== undefined) {
+      byCommand.set(a.command, b);
+      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? (() => undefined))(ctx, e, next);
+    }
   });
   return handlers;
 }

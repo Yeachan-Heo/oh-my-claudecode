@@ -123,8 +123,17 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
 
 function load() {
   const handlers = {};
-  // on(event, fn) or on(event, filter, fn): the handler is the last argument.
-  register((event, ...rest) => { handlers[event] = rest[rest.length - 1]; });
+  const byCommand = new Map();
+  // on(event, fn) or on(event, filter, fn): the handler is the last argument. Two command hooks share command.run: the event goes to the hook of the command it carries.
+  register((event, ...rest) => {
+    const hook = rest[rest.length - 1];
+    const matcher = rest.length > 1 ? rest[0] : undefined;
+    handlers[event] = hook;
+    if (matcher?.command !== undefined) {
+      byCommand.set(matcher.command, hook);
+      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? (() => undefined))(ctx, e, next);
+    }
+  });
   return handlers;
 }
 
@@ -3087,13 +3096,13 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
     const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'ui.render', 'tool.call', 'http.fetch']);
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'ui.render', 'command.run', 'tool.call', 'http.fetch']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/tool-output-cut.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs', 'omc-compaction-extras.mjs', 'jev-step-summary.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/tool-output-cut.mjs', '../scripts/lib/jev-shake.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs', 'omc-compaction-extras.mjs', 'jev-step-summary.mjs', 'jev-shake.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3929,7 +3938,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'ui.render', 'tool.call', 'http.fetch']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'ui.render', 'command.run', 'tool.call', 'http.fetch']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
