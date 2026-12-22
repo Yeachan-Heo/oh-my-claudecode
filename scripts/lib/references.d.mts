@@ -27,7 +27,7 @@ export function loadReferences(cwd: string, options?: { strict?: boolean }): Ref
 export function referenceContextBlock(cwd: string): string;
 export function referenceMentionNotes(prompt: string, cwd: string): string;
 export function isInsideReferenceClone(target: string, cwd: string): boolean;
-export function syncReferences(cwd: string, options?: { refresh?: boolean }): ReferenceSyncResult[];
+export function syncReferences(cwd: string, options?: { refresh?: boolean; strict?: boolean }): ReferenceSyncResult[];
 
 export interface ReferenceSpec {
   path?: string;

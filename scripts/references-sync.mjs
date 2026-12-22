@@ -7,8 +7,8 @@ hardenWindowsExeSearch();
 const cwd = process.argv[2];
 if (cwd) {
   try {
-    syncReferences(cwd);
+    syncReferences(cwd, { strict: false });
   } catch {
-    // Best-effort: a failed clone is retried on the next session start.
+    // Best-effort: a failed clone is retried after the daily interval, or at once by `omc references sync`.
   }
 }

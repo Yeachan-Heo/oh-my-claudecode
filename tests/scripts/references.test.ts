@@ -324,6 +324,17 @@ describe('repository references: validation, clone and cache', () => {
     );
   }, 90_000);
 
+  it('clones the user repository in the background when the project file has a syntax error', () => {
+    const url = makeRemote();
+    writeUser({ r: { repository: url, branch: 'main' } });
+    writeFileSync(join(project, '.omc', 'references.json'), '{"references": {"docs": {"path": "../d"}');
+    // The detached child runs references-sync.mjs by itself, so it is run here in the foreground.
+    const sync = spawnSync(process.execPath, [referencesSync, project], { encoding: 'utf8', timeout: 60000 });
+    expect(sync.error).toBeUndefined();
+    expect(sync.status, sync.stderr).toBe(0);
+    expect(readFileSync(join(referenceCacheDir(url, 'main'), 'README'), 'utf8')).toBe('hi\n');
+  }, 90_000);
+
   it('removes a stale staging directory of an interrupted clone and keeps a fresh one', () => {
     const url = makeRemote();
     writeUser({ r: { repository: url, branch: 'main' } });

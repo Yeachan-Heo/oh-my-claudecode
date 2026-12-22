@@ -235,8 +235,10 @@ function isSyncDue(entry) {
 
 // Clones each repository reference that has no clone yet, and refreshes each clone that is due. `refresh` makes every
 // clone due (`omc references sync`); the background sync passes nothing, so a clone is attempted at most once a day.
-export function syncReferences(cwd, { refresh = false } = {}) {
-  return loadReferences(cwd, { strict: true })
+// `strict` (default true, the CLI) throws on a broken references file; the background sync passes `strict: false`, reads it
+// as empty like the hooks do, and still clones the user's repositories.
+export function syncReferences(cwd, { refresh = false, strict = true } = {}) {
+  return loadReferences(cwd, { strict })
     .filter((entry) => entry.kind === 'repository')
     .map((entry) => {
       if (entry.error) return { alias: entry.alias, ok: false, error: entry.error };
