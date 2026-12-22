@@ -1,6 +1,7 @@
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { coordinatorEnabled, isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { resumeBackgroundSession, runBackgroundCommand } from '../../scripts/lib/bg-session.mjs';
+import { assertUnderRoots } from './start.js';
 import { readHostAgents, type HostAgent } from './agents.js';
 import { CoordinatorError, refuseOptionLike } from './envelope.js';
 import { lastSeq, readAllEvents, readEvents, type CoordinatorEvent } from './events.js';
@@ -60,6 +61,7 @@ export function sendPrompt(args: Record<string, unknown>, env: NodeJS.ProcessEnv
   const onFork = args.on_fork === undefined ? 'adopt' : args.on_fork;
   if (onFork !== 'adopt' && onFork !== 'stop') throw new CoordinatorError('on_fork_invalid', 'on_fork is adopt or stop');
   const entry = entryOf(session);
+  assertUnderRoots(entry.cwd, env);
   const row = hostRowOf(entry, readHostAgents(starterOf(env), env));
   if (!row) throw new CoordinatorError('session_not_found', `session ${session} is not on the host`);
   if (row.state === 'working') throw new CoordinatorError('session_busy', 'the session is working; wait for its turn to end');
@@ -88,12 +90,16 @@ export function sendPrompt(args: Record<string, unknown>, env: NodeJS.ProcessEnv
     throw new CoordinatorError('session_forked', `the host continued the session as a copy ${String(newId)}; the copy was stopped`);
   }
   if (forked) {
+    // The copy has its own full session id; the hooks of the copy find the session by it.
+    const copy = readHostAgents(starterOf(env), env).find((item) => item.id === newId);
+    const copySessionId = typeof copy?.sessionId === 'string' && copy.sessionId !== '' ? copy.sessionId : null;
     updateRegistry((entries) => ({
-      entries: entries.map((item) => (item.key === entry.key ? { ...item, id: newId, sessionId: null, forked: true, updatedAt: new Date().toISOString() } : item)),
+      entries: entries.map((item) => (item.key === entry.key ? { ...item, id: newId, sessionId: copySessionId, forked: true, updatedAt: new Date().toISOString() } : item)),
       value: undefined,
     }));
   }
-  return { key: entry.key, turn_id: turnId, id: newId, forked };
+  // The log end before the send: wait_turn with this after_seq returns the first turn completed after the send.
+  return { key: entry.key, after_seq: turnId, id: newId, forked };
 }
 
 export async function waitTurn(args: Record<string, unknown>, env: NodeJS.ProcessEnv, afterSeq: number, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -161,6 +167,7 @@ export function registerSession(args: Record<string, unknown>, env: NodeJS.Proce
   if (known) return { key: known.key, id: known.id, sessionId: known.sessionId, registered: true };
   const row = readHostAgents(starterOf(env), env).find((item) => item.sessionId === sessionId);
   if (!row) throw new CoordinatorError('session_not_found', `session ${sessionId} is not on the host`);
+  assertUnderRoots(typeof row.cwd === 'string' ? row.cwd : '', env);
   const now = new Date().toISOString();
   updateRegistry((entries) => ({
     entries: [...entries, {

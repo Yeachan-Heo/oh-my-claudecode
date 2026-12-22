@@ -36,6 +36,8 @@ async function post(url: string, body: CoordinatorEvent): Promise<void> {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
+      // A redirect would send the event body to another address, which the https or loopback check never saw.
+      redirect: 'error',
     });
   } catch {
     // no retries: a failed post is not delivered again, and never stops the coordinator

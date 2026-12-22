@@ -67,7 +67,7 @@ Change tools (listed and run only with `OMC_COORDINATOR_MCP_MUTATIONS=1`):
 |---|---|
 | `omc_coordinator_start_session` | Start a session: `cwd`, `prompt` (required), `name`, `model`, `profile`, `worktree`, `permission_mode`, `deny_instead_of_prompting`, `idempotency_key` |
 | `omc_coordinator_stop_session` | `claude stop` on the short id |
-| `omc_coordinator_send_prompt` | Send a message to an idle session; `on_fork` is `adopt` (default) or `stop` |
+| `omc_coordinator_send_prompt` | Send a message to an idle session; `on_fork` is `adopt` (default) or `stop`; returns `after_seq`, which `wait_turn` takes as its `after_seq` |
 | `omc_coordinator_submit_answer` | Answer an open question by option label |
 | `omc_coordinator_decide_permission` | Allow or deny an open permission request |
 | `omc_coordinator_report_status` | Write a note into the event log |

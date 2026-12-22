@@ -67,7 +67,7 @@ afterAll(() => {
 describe('delegate_plan and delegate_execute', () => {
   it('delegate_plan starts a session whose first prompt is the ralplan command for the task', async () => {
     const result = await callCoordinatorTool('delegate_plan', { cwd: project, task: 'add a cache', permission_mode: 'plan' }, CALL);
-    expect(result).toMatchObject({ ok: true, data: { id: 'abc12345', turn_id: 0 } });
+    expect(result).toMatchObject({ ok: true, data: { id: 'abc12345', after_seq: 0 } });
     const [argv] = startRuns();
     expect(argv.at(-1)).toBe('/oh-my-claudecode:ralplan add a cache');
     expect(argv).toEqual(expect.arrayContaining(['--permission-mode', 'plan']));
@@ -76,16 +76,23 @@ describe('delegate_plan and delegate_execute', () => {
   it('a repeated idempotency key replays the first start: no second start, replayed true and no turn id', async () => {
     const first = await callCoordinatorTool('delegate_plan', { cwd: project, task: 'add a cache', idempotency_key: 'k-replay' }, CALL);
     const second = await callCoordinatorTool('delegate_plan', { cwd: project, task: 'add a cache', idempotency_key: 'k-replay' }, CALL);
-    expect(first).toMatchObject({ ok: true, data: { replayed: false, turn_id: 0 } });
-    expect(second).toMatchObject({ ok: true, data: { replayed: true, turn_id: null } });
+    expect(first).toMatchObject({ ok: true, data: { replayed: false, after_seq: 0 } });
+    expect(second).toMatchObject({ ok: true, data: { replayed: true, after_seq: null } });
     expect((second as { data: { id: string } }).data.id).toBe((first as { data: { id: string } }).data.id);
     expect(startRuns()).toHaveLength(1);
   });
 
-  it('delegate_execute starts a session that carries out the named plan file', async () => {
+  it('delegate_execute starts a session that carries out the plan file it names, as the absolute path', async () => {
+    mkdirSync(join(project, '.omc', 'plans'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'plans', 'cache.md'), '# cache\n');
     const result = await callCoordinatorTool('delegate_execute', { cwd: project, plan_path: 'plans/cache.md' }, CALL);
     expect(result).toMatchObject({ ok: true });
-    expect(startRuns()[0].at(-1)).toContain('plans/cache.md');
+    expect(startRuns()[0].at(-1)).toContain(join(project, '.omc', 'plans', 'cache.md'));
+  });
+
+  it('delegate_execute refuses a plan file that is not there, before any start', async () => {
+    expect(await callCoordinatorTool('delegate_execute', { cwd: project, plan_path: 'plans/none.md' }, CALL)).toMatchObject({ error: { code: 'file_not_found' } });
+    expect(startRuns()).toHaveLength(0);
   });
 
   it('a delegation with no task or plan is refused before any start', async () => {

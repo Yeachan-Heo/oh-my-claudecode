@@ -93,7 +93,12 @@ const SPECS: Record<string, ToolSpec> = {
     },
     handler: (args, env) => {
       const session = requireString(args, 'session');
-      const row = findHostRow(readHostAgents(starterOf(env), env), session);
+      // The registry key of a started session is a random key, not the host id: the registry entry maps it to the host row.
+      const entry = findEntry(readRegistry(), session);
+      const rows = readHostAgents(starterOf(env), env);
+      const row = entry
+        ? rows.find((item) => (entry.id !== null && item.id === entry.id) || (entry.sessionId !== null && item.sessionId === entry.sessionId))
+        : findHostRow(rows, session);
       if (!row) throw new CoordinatorError('session_not_found', `no session ${session} on the host`);
       const entries = readRegistry();
       return { session: { ...row, registered: registeredFlag(entries, row) } };
@@ -120,7 +125,12 @@ const SPECS: Record<string, ToolSpec> = {
         required: ['cwd', 'prompt'],
       },
     },
-    handler: (args, env) => startSession(args, env),
+    handler: (args, env) => {
+      if (typeof args.prompt === 'string' && /^[/!]/.test(args.prompt.trimStart())) {
+        throw new CoordinatorError('prompt_not_allowed', 'a prompt that starts with / or ! is a command of the host, not a message: it is not started');
+      }
+      return startSession(args, env);
+    },
   },
   stop_session: {
     kind: 'change',
@@ -176,7 +186,7 @@ const SPECS: Record<string, ToolSpec> = {
     kind: 'change',
     definition: {
       name: 'omc_coordinator_send_prompt',
-      description: 'Send a prompt to an idle session (state done). A prompt starting with / or ! is refused. Returns the turn_id to wait for.',
+      description: 'Send a prompt to an idle session (state done). A prompt starting with / or ! is refused. Returns after_seq: pass it to wait_turn as after_seq.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -198,7 +208,7 @@ const SPECS: Record<string, ToolSpec> = {
         type: 'object',
         properties: {
           session: SESSION_PROP,
-          after_seq: { type: 'number', description: 'The turn_id from send_prompt' },
+          after_seq: { type: 'number', description: 'The after_seq from send_prompt or delegate' },
           timeout_ms: { type: 'number', description: 'Wait at most this long (default 300000, max 3600000)' },
         },
         required: ['session'],
