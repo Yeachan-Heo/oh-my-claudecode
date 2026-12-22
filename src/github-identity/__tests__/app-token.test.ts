@@ -21,7 +21,7 @@ interface Recorded {
   body: unknown;
 }
 
-type Scenario = 'one-repo' | 'two-repos' | 'wider-permissions' | 'extra-permission-key' | 'no-repositories' | 'unauthorized';
+type Scenario = 'one-repo' | 'two-repos' | 'wider-permissions' | 'extra-permission-key' | 'metadata-write' | 'no-repositories' | 'unauthorized';
 
 let server: Server;
 let baseUrl: string;
@@ -37,8 +37,8 @@ function reply(raw: string): { status: number; body: unknown } {
     scenario === 'two-repos'
       ? [{ full_name: 'acme/widgets' }, { full_name: 'acme/other' }]
       : [{ full_name: 'acme/widgets' }];
-  // As the real API does, every installation token also carries `metadata: read`.
-  const granted = { metadata: 'read', ...requested };
+  // As the real API does, every installation token also carries `metadata: read`, unless a scenario grants more.
+  const granted = { metadata: scenario === 'metadata-write' ? 'write' : 'read', ...requested };
   const permissions =
     scenario === 'wider-permissions' ? { ...granted, contents: 'write' }
     : scenario === 'extra-permission-key' ? { ...granted, administration: 'read' }
@@ -160,6 +160,21 @@ describe('GitHub App installation token', () => {
         nowSec: NOW,
       }),
     ).rejects.toThrow(/permissions-mismatch/);
+  });
+
+  it('refuses a reply that grants metadata write when it was not asked for', async () => {
+    scenario = 'metadata-write';
+    await expect(
+      mintInstallationToken({
+        appId: 123,
+        installationId: 77,
+        repo: 'acme/widgets',
+        permissions: { contents: 'read' },
+        privateKeyPem: keys.privateKey,
+        apiBaseUrl: baseUrl,
+        nowSec: NOW,
+      }),
+    ).rejects.toThrow(/permissions-mismatch: the app token grants metadata: write/);
   });
 
   it('refuses a reply that grants a permission key that was not asked for, and a reply without repositories', async () => {
