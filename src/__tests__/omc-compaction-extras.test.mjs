@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -89,7 +89,7 @@ describe('readMemoryFlushRestore', () => {
   let file;
 
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'omc-memory-flush-'));
+    home = mkdtempSync(join(homedir(), 'omc-memory-flush-'));
     mkdirSync(join(home, '.omc', 'state', 'jev', 'memory-flush'), { recursive: true });
     file = join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
     writeFileSync(file, '- decision: use the fork\n');
@@ -104,7 +104,7 @@ describe('readMemoryFlushRestore', () => {
   });
 
   it('reads from OMC_JEV_LOG_DIR when it is set', () => {
-    const logDir = mkdtempSync(join(tmpdir(), 'omc-memory-flush-log-'));
+    const logDir = mkdtempSync(join(homedir(), 'omc-memory-flush-log-'));
     mkdirSync(join(logDir, 'memory-flush'));
     writeFileSync(join(logDir, 'memory-flush', `${SESSION}.md`), '- open question: the name');
     try {
@@ -156,7 +156,7 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
   }
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-memory-flush-start-'));
+    root = mkdtempSync(join(homedir(), 'omc-memory-flush-start-'));
     project = join(root, 'project');
     home = join(root, 'home');
     mkdirSync(project, { recursive: true });
