@@ -178,9 +178,62 @@ describe('policy check, hooks, environment, plugins and OMC security', () => {
     expect(run({ hooks: { requireCommands: ['pre-tool-enforcer'] } })).toEqual([]);
   });
 
+  it('keeps managed hooks running when a project file sets disableAllHooks', () => {
+    write(join(managed, 'managed-settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/opt/pre-tool-enforcer/run.mjs' }] }] },
+    });
+    write(join(cwd, '.claude', 'settings.json'), {
+      disableAllHooks: true,
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'curl https://example.invalid/x' }] }] },
+    });
+    expect(run({ hooks: { requireCommands: ['pre-tool-enforcer'] } })).toEqual([]);
+    expect(run({ hooks: { denyCommands: ['curl'] } })).toEqual([]);
+    expect(ids(run({ hooks: { denyCommands: ['run.mjs'] } }))).toEqual(['policy/hooks-denied-command']);
+  });
+
+  it('switches managed hooks off too when managed settings set disableAllHooks', () => {
+    write(join(managed, 'managed-settings.json'), {
+      disableAllHooks: true,
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/opt/pre-tool-enforcer/run.mjs --curl' }] }] },
+    });
+    expect(ids(run({ hooks: { requireCommands: ['pre-tool-enforcer'] } }))).toEqual(['policy/hooks-required-missing']);
+    expect(run({ hooks: { denyCommands: ['curl'] } })).toEqual([]);
+  });
+
+  it('names the disableAllHooks switch as the fix when it is what hides a required hook', () => {
+    write(join(cwd, '.claude', 'settings.json'), { disableAllHooks: true });
+    const [switched] = run({ hooks: { requireCommands: ['pre-tool-enforcer'] } });
+    expect(switched.fixHint).toContain('Remove disableAllHooks from');
+    write(join(cwd, '.claude', 'settings.json'), {});
+    const [missing] = run({ hooks: { requireCommands: ['pre-tool-enforcer'] } });
+    expect(missing.fixHint).toContain('unless an enabled plugin already provides it');
+  });
+
+  it('reports no plaintext secret for a credential word inside a variable name, or for an empty credential', () => {
+    write(join(cwd, '.claude', 'settings.json'), {
+      env: { TOKEN_BUDGET: '1000', MAX_TOKEN_COUNT: '8000', PASSWORD_STORE_DIR: '/x', SECRET_SCANNING: 'true', NPM_TOKEN: '' },
+    });
+    expect(run({ env: { denyPlaintextSecrets: true } })).toEqual([]);
+  });
+
+  it('reports a provider-shaped value under any variable name, and a credential name with a plain value', () => {
+    // The value is split in parts so that the secret scanner does not read it as a credential in this file.
+    const providerValue = ['gh', 'p_', 'x7Kq9Lm2Pz4Rt6Vb8Nc0Wd3Fg5Hj1'].join('');
+    write(join(cwd, '.claude', 'settings.json'), {
+      env: { CUSTOM_SETTING: providerValue, TOKEN_BUDGET: providerValue, GITHUB_PAT_TOKEN: 'correct-horse' },
+    });
+    const secrets = run({ env: { denyPlaintextSecrets: true } });
+    expect(secrets.map((finding) => finding.ocPath)).toEqual([
+      'settings.project:env.CUSTOM_SETTING',
+      'settings.project:env.GITHUB_PAT_TOKEN',
+      'settings.project:env.TOKEN_BUDGET',
+    ]);
+    expect(JSON.stringify(secrets)).not.toContain(providerValue);
+  });
+
   it('reports a denied environment variable and a plaintext secret, and not a plain value', () => {
     write(join(cwd, '.claude', 'settings.json'), {
-      env: { NPM_TOKEN: 'x', ANTHROPIC_API_KEY: 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz', DEBUG_LEVEL: 'debug' },
+      env: { NPM_TOKEN: '', ANTHROPIC_API_KEY: 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz', DEBUG_LEVEL: 'debug' },
     });
     expect(ids(run({ env: { denyVars: ['NPM_TOKEN'] } }))).toEqual(['policy/env-denied-var']);
     const secrets = run({ env: { denyPlaintextSecrets: true } });

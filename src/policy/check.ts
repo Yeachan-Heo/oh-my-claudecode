@@ -24,6 +24,9 @@ export interface CheckOptions {
 
 type CheckContext = CheckOptions & { evidence: PolicyEvidence };
 
+/** The label of the managed settings sources in the evidence (evidence.ts). */
+const MANAGED_SETTINGS_LABEL = 'settings.managed';
+
 function finding(checkId: string, ocPath: string, message: string, fixHint: string): PolicyFinding {
   return { checkId, ocPath, message, fixHint };
 }
@@ -182,9 +185,17 @@ function hookCommands(evidence: PolicyEvidence): { command: string; source: Sett
 
 function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
-  // disableAllHooks switches every hook off, so no required hook runs. The highest source that sets it decides.
-  const disabledAll = settingValues(ctx.evidence, ['disableAllHooks'])[0]?.value === true;
-  const commands = disabledAll ? [] : hookCommands(ctx.evidence);
+  // The highest source that sets disableAllHooks decides. Managed settings switch off every hook. Any other source
+  // switches off only the hooks outside the managed settings, as Claude Code does.
+  const switchSetting = settingValues(ctx.evidence, ['disableAllHooks'])[0];
+  const allCommands = hookCommands(ctx.evidence);
+  let commands = allCommands;
+  if (switchSetting?.value === true) {
+    commands = switchSetting.source.label === MANAGED_SETTINGS_LABEL
+      ? []
+      : allCommands.filter((hook) => hook.source.label === MANAGED_SETTINGS_LABEL);
+  }
+  const switchedOffBy = switchSetting?.value === true ? switchSetting.source.file : undefined;
   for (const required of section.requireCommands ?? []) {
     // The name must stand as a whole word in the command: "pre-tool-enforcer" does not match "pre-tool-enforcer-old".
     const escaped = required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -194,7 +205,9 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
         'policy/hooks-required-missing',
         'policy.jsonc:hooks.requireCommands',
         `no hook command in the settings files contains "${required}"; hooks that enabled plugins bring in are not read`,
-        `Add a hook that runs "${required}" to .claude/settings.json`,
+        switchedOffBy === undefined
+          ? `Add a hook that runs "${required}" to .claude/settings.json, unless an enabled plugin already provides it`
+          : `Remove disableAllHooks from ${switchedOffBy}, or add a hook that runs "${required}" to .claude/settings.json`,
       ));
     }
   }
@@ -211,6 +224,9 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
   return findings;
 }
 
+/** A variable name whose last word is a credential word: NPM_TOKEN, DB_PASSWORD, OPENAI_API_KEY. */
+const CREDENTIAL_NAME = /(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIALS?)$/i;
+
 function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
   for (const source of ctx.evidence.settings) {
@@ -225,11 +241,12 @@ function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>
           `Remove "${name}" from env in ${source.file}`,
         ));
       }
-      if (section.denyPlaintextSecrets === true && typeof value === 'string') {
-        // The name and the value are scanned together. The underscores become hyphens: the scanner reads a label only
-        // at a word boundary, and an underscore is a word character, so OPENAI_API_KEY would hide API_KEY.
-        const hits = classifyPrivateText(`${name.replace(/_/g, '-')}=${value}`, new Set([CATEGORY_CREDENTIAL]));
-        if (hits.length > 0) {
+      if (section.denyPlaintextSecrets === true && typeof value === 'string' && value.trim() !== '') {
+        // A non-empty value is a plaintext credential when its name ends in a credential word (ANTHROPIC_AUTH_TOKEN,
+        // DB_PASSWORD), or when its shape is a credential's under any name. A credential word at the start or in the
+        // middle of a name (TOKEN_BUDGET, PASSWORD_STORE_DIR) is not one.
+        const credential = CREDENTIAL_NAME.test(name) || classifyPrivateText(value, new Set([CATEGORY_CREDENTIAL])).length > 0;
+        if (credential) {
           findings.push(finding(
             'policy/env-plaintext-secret',
             ocPathOf(source, ['env', name]),
