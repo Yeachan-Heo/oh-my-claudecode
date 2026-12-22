@@ -326,3 +326,15 @@ describe('Kiro through the gateway', () => {
     expect(count()).toBe(1);
   });
 });
+
+describe('probe-kiro-session.sh', () => {
+  it('starts the gateway before the session and stops it in its exit trap', () => {
+    const text = readFileSync(join(PROVIDER_DIR, 'probe-kiro-session.sh'), 'utf8');
+    const start = text.indexOf('provider-proxy.mjs" start');
+    const launch = text.indexOf('provider-launch.cjs" --settings');
+    expect(start).toBeGreaterThan(-1);
+    expect(launch).toBeGreaterThan(start);
+    expect(text).toContain('trap cleanup EXIT');
+    expect(text).toContain('provider-proxy.mjs" stop --profile kiro');
+  });
+});
