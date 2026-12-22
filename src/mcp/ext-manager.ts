@@ -146,6 +146,13 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
 
 /** Starts a registry server, lists its tools and registers them under this server's names. */
 async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promise<ActiveServer> {
+  // The whole start, pagination included, ends at one deadline; each request gets what is left of it.
+  const deadline = Date.now() + START_LIMIT_MS;
+  const remaining = (): number => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new Error(`no answer within ${START_LIMIT_MS / 1000} s`);
+    return ms;
+  };
   const client = new Client({ name: 'omc-ext-manager', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: entry.command as string,
@@ -160,12 +167,18 @@ async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promis
     config.onChange();
   };
   try {
-    await client.connect(transport, { timeout: START_LIMIT_MS });
-    const listed = await client.listTools(undefined, { timeout: START_LIMIT_MS });
+    await client.connect(transport, { timeout: remaining() });
+    const listed: Tool[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: remaining() });
+      listed.push(...page.tools);
+      cursor = page.nextCursor;
+    } while (cursor);
     const taken = new Set(getExtTools().map((tool) => tool.name));
     const tools: ToolDef[] = [];
     const skipped: string[] = [];
-    for (const remote of listed.tools) {
+    for (const remote of listed) {
       const hostName = `ext__${name}__${remote.name}`;
       if (!TOOL_NAME_PATTERN.test(hostName) || taken.has(hostName)) {
         config.log(`${name}: tool ${remote.name} skipped: name ${hostName} is not usable`);

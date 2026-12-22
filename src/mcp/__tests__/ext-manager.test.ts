@@ -241,6 +241,14 @@ describe('extension manager', () => {
     expect(textOf(result)).toContain('[image content]');
   });
 
+  it('lists the tools of every page, not only the first', async () => {
+    registerRawServer({ paged: true });
+    const result = await toolNamed('ext_enable').handler({ name: 'raw' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('ext__raw__say, ext__raw__hidden');
+    expect(buildAllTools(EXT_ENV).map((tool) => tool.name)).toContain('ext__raw__hidden');
+  });
+
   it('closeAllExtServers ends an enabled server without telling the host', async () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
