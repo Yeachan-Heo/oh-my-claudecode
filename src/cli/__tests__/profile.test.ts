@@ -694,6 +694,18 @@ describe('extractProfileFlag', () => {
     expect(() => extractProfileFlag(['--profile'])).toThrow();
     expect(() => extractProfileFlag(['-P', '--print'])).toThrow();
   });
+
+  it('stops at the -- terminator and passes it with every later argument unchanged', () => {
+    expect(extractProfileFlag(['--', '--profile', 'praca'])).toEqual({
+      profileName: undefined,
+      remainingArgs: ['--', '--profile', 'praca'],
+    });
+    expect(extractProfileFlag(['--profile', 'kopia', '--', '-P'])).toEqual({
+      profileName: 'kopia',
+      remainingArgs: ['--', '-P'],
+    });
+    expect(() => extractProfileFlag(['--', '--profile'])).not.toThrow();
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('omc launch with profiles', () => {
