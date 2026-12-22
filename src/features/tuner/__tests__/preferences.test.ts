@@ -96,7 +96,7 @@ describe('preference tuner', () => {
     expect(readCalls(box)[0].argv).toContain('--no-session-persistence');
 
     const memory = await loadProjectMemory(box.project);
-    expect(formatContextSummary(memory!, { tunerOn: true, now: NOW })).toContain('Use spaces (provisional)');
+    expect(formatContextSummary(memory!, { tunerOn: true, now: NOW })).toContain('- note (provisional): Use spaces');
   });
 
   it('the start context keeps the old text and reports the waiting correction when the tuner is off', async () => {
