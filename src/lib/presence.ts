@@ -295,45 +295,79 @@ export async function presenceHint(options: PresenceHintOptions): Promise<string
   return line;
 }
 
-// The chat handoff gate asks two yes-or-no questions: is the screen locked, and what does the user's own command answer.
+// The chat handoff gate asks two questions: is the screen locked, and since when. The user's own command is asked separately.
 const COMMAND_TIMEOUT_MS = 5000;
 /** The lock probes are quick local calls; a hung one must not hold a hook for long. */
 const LOCK_PROBE_TIMEOUT_MS = 1000;
 /** One answer is reused this long, so the platforms of one dispatch share a single probe. */
 const LOCK_CACHE_MS = 5000;
 
-let lockCache: { platform: NodeJS.Platform; at: number; locked: boolean } | undefined;
+export type ScreenState = "locked" | "unlocked" | "unknown";
 
-/** Standard output of a command, or "" when it cannot run. */
-function commandOutput(file: string, args: string[], timeout: number): string {
-  const result = spawnSync(file, args, { encoding: "utf-8", timeout });
-  return result.error ? "" : result.stdout;
+export interface ScreenLockReading {
+  state: ScreenState;
+  /** Epoch milliseconds when the system says the current lock began; undefined when it does not say. */
+  lockedSinceMs?: number;
 }
 
-function probeScreenLocked(platform: NodeJS.Platform): boolean {
-  if (platform === "linux") {
-    const session = process.env.XDG_SESSION_ID ? [process.env.XDG_SESSION_ID] : [];
-    return commandOutput("loginctl", ["show-session", ...session, "-p", "LockedHint"], LOCK_PROBE_TIMEOUT_MS).includes(
-      "LockedHint=yes",
-    );
-  }
-  if (platform === "darwin") {
-    return commandOutput("ioreg", ["-n", "Root", "-d1"], LOCK_PROBE_TIMEOUT_MS).includes("CGSSessionScreenIsLocked");
-  }
-  return false;
+let lockCache: { platform: NodeJS.Platform; at: number; reading: ScreenLockReading } | undefined;
+
+/** Standard output of a command that exits 0, or undefined when it cannot run, fails or times out. */
+function commandOutput(file: string, args: string[], timeout: number): string | undefined {
+  const result = spawnSync(file, args, { encoding: "utf-8", timeout, windowsHide: true });
+  return result.error || result.status !== 0 ? undefined : result.stdout;
+}
+
+/** The session loginctl is asked about: XDG_SESSION_ID, or the user's display session when the variable is unset. */
+function linuxSessionId(): string | undefined {
+  const fromEnv = process.env.XDG_SESSION_ID?.trim();
+  if (fromEnv) return fromEnv;
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  const display = commandOutput(
+    "loginctl",
+    ["show-user", String(uid), "-p", "Display", "--value"],
+    LOCK_PROBE_TIMEOUT_MS,
+  );
+  return display?.trim() || undefined;
+}
+
+function probeLinux(): ScreenLockReading {
+  const session = linuxSessionId();
+  if (session === undefined) return { state: "unknown" };
+  const output = commandOutput(
+    "loginctl",
+    ["show-session", session, "-p", "LockedHint", "-p", "IdleSinceHint"],
+    LOCK_PROBE_TIMEOUT_MS,
+  );
+  if (output === undefined) return { state: "unknown" };
+  if (/^LockedHint=no$/m.test(output)) return { state: "unlocked" };
+  if (!/^LockedHint=yes$/m.test(output)) return { state: "unknown" };
+  // IdleSinceHint is the microsecond time the desktop marked the session idle, which it does at lock; 0 when unset.
+  const since = /^IdleSinceHint=(\d+)$/m.exec(output);
+  const sinceUs = since ? Number(since[1]) : 0;
+  return { state: "locked", lockedSinceMs: sinceUs > 0 ? Math.floor(sinceUs / 1000) : undefined };
+}
+
+function probeDarwin(): ScreenLockReading {
+  const output = commandOutput("ioreg", ["-n", "Root", "-d1"], LOCK_PROBE_TIMEOUT_MS);
+  if (output === undefined) return { state: "unknown" };
+  // ioreg does not give the lock time, so the handoff gate sends while the screen is locked.
+  return { state: output.includes("CGSSessionScreenIsLocked") ? "locked" : "unlocked" };
 }
 
 /**
- * Linux: loginctl reports LockedHint=yes for the session; the sensor needs XDG_SESSION_ID in the environment, because
- * without it loginctl is asked without a session. macOS: ioreg lists CGSSessionScreenIsLocked while the screen is
- * locked. Other platforms and failed probes report unlocked. The answer is reused for LOCK_CACHE_MS.
+ * Screen state for the handoff gate. Linux: loginctl LockedHint of the session, with IdleSinceHint as the lock time.
+ * macOS: ioreg lists CGSSessionScreenIsLocked while the screen is locked; it gives no lock time. Other platforms and
+ * probes that fail report `unknown`. The answer is reused for LOCK_CACHE_MS.
  */
-export function isScreenLocked(platform: NodeJS.Platform = process.platform): boolean {
+export function readScreenLock(platform: NodeJS.Platform = process.platform): ScreenLockReading {
   const now = Date.now();
-  if (lockCache && lockCache.platform === platform && now - lockCache.at < LOCK_CACHE_MS) return lockCache.locked;
-  const locked = probeScreenLocked(platform);
-  lockCache = { platform, at: now, locked };
-  return locked;
+  if (lockCache && lockCache.platform === platform && now - lockCache.at < LOCK_CACHE_MS) return lockCache.reading;
+  const reading: ScreenLockReading =
+    platform === "linux" ? probeLinux() : platform === "darwin" ? probeDarwin() : { state: "unknown" };
+  lockCache = { platform, at: now, reading };
+  return reading;
 }
 
 /** True when the shell command exits with status 0. */
