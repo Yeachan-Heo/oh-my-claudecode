@@ -51,9 +51,9 @@ describe('formatMergeConflictForLeader', () => {
       **Leader: choose strategy.** To resolve, run:
 
       \`\`\`sh
-      git checkout omc-team/test-team-leader && git merge --no-ff omc-team/test-team/writer
+      git checkout 'omc-team/test-team-leader' && git merge --no-ff 'omc-team/test-team/writer'
       # resolve conflicts in the files listed above
-      git add src/foo.ts src/bar.ts
+      git add -- 'src/foo.ts' 'src/bar.ts'
       git commit
       \`\`\`
 
@@ -75,12 +75,12 @@ describe('formatMergeConflictForLeader', () => {
 
   it('includes resolution recipe with correct branches', () => {
     const result = formatMergeConflictForLeader(BASE_MERGE_ARGS);
-    expect(result).toContain('git checkout omc-team/test-team-leader && git merge --no-ff omc-team/test-team/writer');
+    expect(result).toContain("git checkout 'omc-team/test-team-leader' && git merge --no-ff 'omc-team/test-team/writer'");
   });
 
   it('includes git add with all conflicting files', () => {
     const result = formatMergeConflictForLeader(BASE_MERGE_ARGS);
-    expect(result).toContain('git add src/foo.ts src/bar.ts');
+    expect(result).toContain("git add -- 'src/foo.ts' 'src/bar.ts'");
   });
 
   it('is pure: same input → same output', () => {
@@ -206,5 +206,50 @@ describe('conflict-path sanitization', () => {
     });
     expect(result).toContain('src/a.ts');
     expect(result).toContain('lib/b.tsx');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shell safety of the sh recipe in formatMergeConflictForLeader
+// ---------------------------------------------------------------------------
+
+describe('formatMergeConflictForLeader shell recipe', () => {
+  const recipeLines = (text: string): string[] => {
+    const match = text.match(/```sh\n([\s\S]*?)\n```/);
+    return match ? match[1].split('\n') : [];
+  };
+
+  it('single-quotes a command substitution in a conflicting path', () => {
+    const result = formatMergeConflictForLeader({
+      ...BASE_MERGE_ARGS,
+      conflictingFiles: ['$(touch /tmp/pwned).ts'],
+    });
+    expect(recipeLines(result)).toContain("git add -- '$(touch /tmp/pwned).ts'");
+  });
+
+  it('keeps a leading-dash path and a path with a semicolon as single quoted arguments', () => {
+    const result = formatMergeConflictForLeader({
+      ...BASE_MERGE_ARGS,
+      conflictingFiles: ['--all', 'a.ts; id'],
+    });
+    expect(recipeLines(result)).toContain("git add -- '--all' 'a.ts; id'");
+  });
+
+  it('escapes single quotes in a conflicting path', () => {
+    const result = formatMergeConflictForLeader({
+      ...BASE_MERGE_ARGS,
+      conflictingFiles: ["it's.ts"],
+    });
+    expect(recipeLines(result)).toContain("git add -- 'it'\\''s.ts'");
+  });
+
+  it('single-quotes the branch names in the recipe', () => {
+    const result = formatMergeConflictForLeader({
+      ...BASE_MERGE_ARGS,
+      workerBranch: 'w$(id)',
+    });
+    expect(recipeLines(result)).toContain(
+      "git checkout 'omc-team/test-team-leader' && git merge --no-ff 'w$(id)'"
+    );
   });
 });

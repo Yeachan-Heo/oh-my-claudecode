@@ -602,4 +602,43 @@ describe("session-registry", () => {
       expect(mappings[0].messageId).toBe("123");
     });
   });
+  describe("legacy registry migration", () => {
+    let omcHome: string;
+
+    beforeEach(() => {
+      // Read paths follow OMC_HOME only when the test-only override is unset.
+      delete process.env["OMC_TEST_REGISTRY_DIR"];
+      omcHome = mkdtempSync(join(tmpdir(), "omc-session-registry-home-"));
+      process.env["OMC_HOME"] = omcHome;
+    });
+
+    afterEach(() => {
+      delete process.env["OMC_HOME"];
+      rmSync(omcHome, { recursive: true, force: true });
+    });
+
+    it("keeps legacy mappings readable after the first registerMessage on a new state root", () => {
+      const makeMapping = (messageId: string): SessionMapping => ({
+        platform: "telegram",
+        messageId,
+        sessionId: "session-legacy",
+        tmuxPaneId: "%0",
+        tmuxSessionName: "main",
+        event: "session-start",
+        createdAt: new Date().toISOString(),
+      });
+      writeFileSync(
+        join(omcHome, "reply-session-registry.jsonl"),
+        [makeMapping("101"), makeMapping("102")]
+          .map((m) => JSON.stringify(m))
+          .join("\n") + "\n",
+      );
+
+      expect(registerMessage(makeMapping("103"))).toBe(true);
+
+      expect(lookupByMessageId("telegram", "101")).not.toBeNull();
+      expect(lookupByMessageId("telegram", "102")).not.toBeNull();
+      expect(lookupByMessageId("telegram", "103")).not.toBeNull();
+    });
+  });
 });

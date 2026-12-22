@@ -46,6 +46,8 @@ export interface HookInput {
     toolOutput?: unknown;
     /** Working directory */
     directory?: string;
+    /** agent_id of the subagent that made this tool call; absent in the main thread */
+    agent_id?: string;
 }
 /**
  * Output format for Claude Code hooks (to stdout)

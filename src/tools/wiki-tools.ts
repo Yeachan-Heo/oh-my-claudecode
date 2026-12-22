@@ -19,12 +19,13 @@ import {
   deletePage,
   appendLog,
   resolvePageFilename,
+  resolvePageReference,
   resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import type { WikiCategory } from '../hooks/wiki/types.js';
+import type { WikiCategory, WikiIngestResult, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
 
@@ -40,7 +41,7 @@ const WIKI_CATEGORIES: [string, ...string[]] = [
  * error message uses the caller-supplied label and a basename-only trusted
  * root so host paths the caller did not supply are not disclosed.
  */
-function resolveWikiRoot(
+export function resolveWikiRoot(
   workingDirectory: string | undefined,
 ): { ok: true; root: string } | { ok: false; error: ForeignWorkingDirectoryError } {
   const resolution: WorkingDirectoryResolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
@@ -87,7 +88,7 @@ export const wikiIngestTool: ToolDefinition<{
     confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level (default: medium)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
-  handler: async (args) => {
+  handler: async (args: WikiIngestToolArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -108,12 +109,13 @@ export const wikiIngestTool: ToolDefinition<{
         category: args.category as WikiCategory,
         sources: args.sources,
         confidence: args.confidence as 'high' | 'medium' | 'low' | undefined,
+        relations: args.relations,
       });
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}`,
         }],
       };
     } catch (error) {
@@ -126,6 +128,54 @@ export const wikiIngestTool: ToolDefinition<{
       };
     }
   },
+};
+
+/** Arguments of wiki_ingest. `relations` is present only in the graph-mode tool. */
+type WikiIngestToolArgs = {
+  title: string;
+  content: string;
+  tags: string[];
+  category: string;
+  sources?: string[];
+  confidence?: 'high' | 'medium' | 'low';
+  relations?: WikiRelationInput[];
+  workingDirectory?: string;
+};
+
+/** Lines for the relations that were rejected or ignored by an ingest. Empty when there is nothing to report. */
+function formatRelationOutcome(result: WikiIngestResult): string {
+  const lines: string[] = [];
+  if (result.notice) lines.push(`- Relations ignored: ${result.notice}`);
+  for (const rejected of result.rejectedRelations ?? []) {
+    lines.push(`- Rejected relation ${rejected.rel} -> ${rejected.to}: ${rejected.reason}`);
+  }
+  return lines.map(line => `\n${line}`).join('');
+}
+
+const wikiRelationArgSchema = z.object({
+  rel: z.string().max(50).describe('Relation name from the SCHEMA.md Relations table'),
+  to: z.string().max(200).describe('Target page title or filename'),
+  evidence: z.string().max(1000).describe('Quote from the content that states the relation'),
+  source: z.string().max(200).optional().describe('Source identifier (default: the first ingest source)'),
+  since: z.string().max(50).optional().describe('Start of validity'),
+  confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level'),
+});
+
+const wikiIngestGraphSchema = {
+  ...wikiIngestTool.schema,
+  relations: z.array(wikiRelationArgSchema).max(20).optional().describe(
+    'Typed relations this content states (graph mode). Recorded only when the wiki SCHEMA.md has a Relations section.',
+  ),
+};
+
+/**
+ * wiki_ingest with the relations argument. Registered only when OMC_WIKI_GRAPH=1;
+ * without the switch the argument is not part of the tool surface.
+ */
+export const wikiIngestGraphTool: ToolDefinition<typeof wikiIngestGraphSchema> = {
+  ...wikiIngestTool,
+  description: `${wikiIngestTool.description} Graph mode: pass relations with evidence quotes.`,
+  schema: wikiIngestGraphSchema,
 };
 
 // ============================================================================
@@ -399,6 +449,11 @@ export const wikiListTool: ToolDefinition<{
   },
 };
 
+/** The name a page reference is reported by in a not-found answer: the reference, with `.md` added when it has none. */
+function reportedPageName(page: string): string {
+  return page.endsWith('.md') ? page : `${page}.md`;
+}
+
 // ============================================================================
 // wiki_read
 // ============================================================================
@@ -426,14 +481,14 @@ export const wikiReadTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
+      const filename = resolvePageReference(root, args.page);
       const page = readPage(root, filename);
 
       if (!page) {
         return {
           content: [{
             type: 'text' as const,
-            text: `Wiki page not found: ${filename}`,
+            text: `Wiki page not found: ${reportedPageName(args.page)}`,
           }],
           isError: true,
         };
@@ -495,14 +550,14 @@ export const wikiDeleteTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
+      const filename = resolvePageReference(root, args.page);
       const deleted = deletePage(root, filename);
 
       if (!deleted) {
         return {
           content: [{
             type: 'text' as const,
-            text: `Wiki page not found: ${filename}`,
+            text: `Wiki page not found: ${reportedPageName(args.page)}`,
           }],
           isError: true,
         };
@@ -546,3 +601,10 @@ export const wikiTools = [
   wikiReadTool,
   wikiDeleteTool,
 ];
+
+/** The wiki tools for a server: wiki_ingest takes relations only in graph mode. */
+export function wikiToolsFor(graphMode: boolean) {
+  return graphMode
+    ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
+    : wikiTools;
+}

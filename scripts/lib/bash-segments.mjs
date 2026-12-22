@@ -2,17 +2,17 @@
 // list or pipeline operators: its words, its leading assignments and its redirections. The split reads the tokens of tokenizeBash
 // and decides nothing about the commands; it refuses (ok: false, with the reason) every text whose simple commands it cannot
 // read exactly: a lexer error, a newline or subshell operator, a command or process substitution, a backtick, a control construct
-// at the start of a command, an empty command, and a here-document (unless heredocStdin is set, which reads the operator and
-// its delimiter; the body is not read).
+// at the start of a command, an empty command, a here-document (unless heredocStdin is set, which reads the operator and
+// its delimiter; the body is not read), and a $'...' word whose escapes do not decode (decodedWordValue).
 //
 // Exports: splitSimpleCommands(command, { heredocStdin }) -> { ok, reason, segments }.
 //   segment: { words, assignments, redirects, operatorBefore }
-//     words: the values of the command words (quote removal applied; expansions read as written in the text)
+//     words: the values of the command words (quote removal and the $'...' escapes applied; expansions read as written in the text)
 //     assignments: the values of the NAME=value words before the command word
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
 
-import { tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
 
 const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&']);
 const REFUSED_OPERATORS = {
@@ -30,6 +30,7 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
 
 const refused = (reason) => ({ ok: false, reason, segments: [] });
+const UNDECODED_ANSI_C = 'ANSI-C word that does not decode';
 
 // A command word whose value the shell may change before it runs the command: an expansion, a glob, or a leading tilde.
 function commandWordExpands(word) {
@@ -54,12 +55,16 @@ function buildSegments(tokens, src, heredocStdin) {
       if (HEREDOC_OPERATORS.has(t.value)) {
         if (!heredocStdin) return refused('here-document');
         heredocPending = true;
-        current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: wordValue(t.target, src) });
+        const delimiter = decodedWordValue(t.target, src);
+        if (delimiter === null) return refused(UNDECODED_ANSI_C);
+        current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: delimiter });
         continue;
       }
       const target = tokens[i + 1];
       if (!target || target.type !== 'word') return refused('redirection without a target');
-      current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: wordValue(target, src) });
+      const value = decodedWordValue(target, src);
+      if (value === null) return refused(UNDECODED_ANSI_C);
+      current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: value });
       i++;
       continue;
     }
@@ -98,18 +103,23 @@ export function splitSimpleCommands(command, { heredocStdin = false } = {}) {
   const segments = [];
   for (const seg of built.segments) {
     const words = [];
+    const values = [];
     const assignments = [];
     for (const w of seg.words) {
-      const value = wordValue(w, src);
+      const value = decodedWordValue(w, src);
+      if (value === null) return refused(UNDECODED_ANSI_C);
       if (words.length === 0 && ASSIGNMENT.test(value)) assignments.push(value);
-      else words.push(w);
+      else {
+        words.push(w);
+        values.push(value);
+      }
     }
     if (words.length > 0) {
-      if (CONTROL_WORDS.has(wordValue(words[0], src))) return refused(`control construct ${wordValue(words[0], src)}`);
+      if (CONTROL_WORDS.has(values[0])) return refused(`control construct ${values[0]}`);
       if (commandWordExpands(words[0])) return refused('expansion in the command word');
     }
     segments.push({
-      words: words.map((w) => wordValue(w, src)),
+      words: values,
       assignments,
       redirects: seg.redirects,
       operatorBefore: seg.operatorBefore,

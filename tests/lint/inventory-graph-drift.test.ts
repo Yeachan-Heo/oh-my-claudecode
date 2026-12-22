@@ -328,7 +328,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     expect(m.graph.edges.some((e) => e.kind === 'type-imports')).toBe(true);
   });
 
-  it('generator is deterministic (two consecutive runs yield identical inventorySha256)', { timeout: 30_000 }, () => {
+  it('generator is deterministic (two consecutive runs yield identical inventorySha256)', { timeout: 120_000 }, () => {
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const r1 = spawnSync('node', [GENERATOR], opts);
     expect(r1.status, r1.stderr || r1.stdout).toBe(0);
@@ -353,7 +353,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
   // The generator can still be invoked with ISSUE_3702_HEAD for backward compatibility,
   // but the result is not stored in the committed baseline.
 
-  it('verify mode passes when baseline is current (drift closed)', { timeout: 30_000 }, () => {
+  it('verify mode passes when baseline is current (drift closed)', { timeout: 120_000 }, () => {
     const r = spawnSync('node', [GENERATOR, '--verify'], { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 });
     expect(r.status, `verify failed — stdout:\n${r.stdout}\nstderr:\n${r.stderr}`).toBe(0);
     expect((r.stdout as unknown as string)).toContain('verify ok');

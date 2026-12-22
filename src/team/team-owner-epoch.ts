@@ -29,9 +29,10 @@ export type OwnerFenceCheck = { ok: true; record: OwnerEpochRecord } | { ok: fal
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
+  // Same rules as JSON.stringify: an undefined array element becomes null and an undefined property is omitted.
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalize(item ?? null)).join(',')}]`;
   const record = value as Record<string, unknown>;
-  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
+  return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
 }
 
 function digest(value: unknown): string {
@@ -48,7 +49,8 @@ function parseRecord(path: string, expectedEpoch?: number): OwnerEpochRecord | n
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as OwnerEpochRecord;
     if (parsed.schema_version !== 1 || !Number.isSafeInteger(parsed.epoch) || parsed.epoch < 1
       || (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch)
-      || typeof parsed.nonce !== 'string' || typeof parsed.pid !== 'number'
+      || typeof parsed.nonce !== 'string' || parsed.nonce.length === 0
+      || !Number.isSafeInteger(parsed.pid) || parsed.pid < 1
       || !isValidProcessStartIdentity(parsed.process_started_at) || typeof parsed.payload_hash !== 'string') return null;
     const { payload_hash, ...unsigned } = parsed;
     return digest(unsigned) === payload_hash ? parsed : null;
@@ -288,15 +290,18 @@ export function readLatestOwnerEpoch(cwd: string, teamName: string): OwnerEpochR
 /** Publish a complete, canonical epoch through a hard link. Epoch files are never reclaimed. */
 export function publishOwnerEpoch(cwd: string, teamName: string, epoch: number, input: OwnerEpochInput = {}): OwnerEpochRecord {
   if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('invalid_owner_epoch');
+  const pid = input.pid ?? process.pid;
+  const nonce = input.nonce ?? randomUUID();
+  if (!Number.isSafeInteger(pid) || pid < 1 || nonce.length === 0) throw new Error('invalid_owner_epoch');
   const target = absPath(cwd, TeamPaths.ownerEpoch(teamName, epoch));
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  const start = input.processStartedAt ?? currentProcessStartIdentity(input.pid ?? process.pid);
+  const start = input.processStartedAt ?? currentProcessStartIdentity(pid);
   if (!isValidProcessStartIdentity(start)) throw new Error('process_start_identity_unavailable');
   const unsigned = {
     schema_version: 1 as const,
     epoch,
-    nonce: input.nonce ?? randomUUID(),
-    pid: input.pid ?? process.pid,
+    nonce,
+    pid,
     process_started_at: start,
     created_at: new Date().toISOString(),
     ...(input.heartbeat ? { heartbeat: input.heartbeat } : {}),

@@ -7,8 +7,9 @@
  */
 
 import { createHash } from 'crypto';
-import { relative } from 'path';
-import type { RuleMetadata, MatchResult } from './types.js';
+import { isAbsolute, relative } from 'path';
+import vm from 'vm';
+import type { ContentRule, RuleMetadata, MatchResult } from './types.js';
 
 /**
  * Simple glob pattern matcher.
@@ -136,13 +137,50 @@ function matchExpandedGlob(pattern: string, filePath: string): boolean {
 }
 
 /**
+ * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
+ */
+function matchingGlob(
+  globs: string | string[],
+  currentFilePath: string,
+  projectRoot: string | null,
+  excludeOutsideRoot: boolean
+): string | undefined {
+  const patterns = Array.isArray(globs) ? globs : [globs];
+  if (patterns.length === 0) return undefined;
+
+  const relativePath = projectRoot
+    ? relative(projectRoot, currentFilePath)
+    : currentFilePath;
+
+  // Normalize path separators to forward slashes for matching
+  const normalizedPath = relativePath.replace(/\\/g, '/');
+
+  // A project rule's globs do not match a file outside its project root (its relative path starts with `..` or is absolute).
+  // A user-level rule keeps the relative path it always had.
+  if (excludeOutsideRoot && projectRoot && (normalizedPath === '..' || normalizedPath.startsWith('../') || isAbsolute(relativePath))) return undefined;
+
+  for (const pattern of patterns) {
+    if (matchGlob(pattern, normalizedPath)) {
+      return `glob: ${pattern}`;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Check if a rule should apply to the current file based on metadata.
+ * With OMC_CONTENT_RULES=1 a rule with a content `condition` is never a path rule: it is matched by matchContentRules.
+ * With the switch off such a file is a path rule as before, so its globs and alwaysApply still apply.
  */
 export function shouldApplyRule(
   metadata: RuleMetadata,
   currentFilePath: string,
   projectRoot: string | null
 ): MatchResult {
+  if (metadata.condition !== undefined && process.env.OMC_CONTENT_RULES === '1') {
+    return { applies: false };
+  }
+
   if (metadata.alwaysApply === true) {
     return { applies: true, reason: 'alwaysApply' };
   }
@@ -152,25 +190,125 @@ export function shouldApplyRule(
     return { applies: false };
   }
 
-  const patterns = Array.isArray(globs) ? globs : [globs];
-  if (patterns.length === 0) {
-    return { applies: false };
-  }
+  const reason = matchingGlob(globs, currentFilePath, projectRoot, true);
+  return reason ? { applies: true, reason } : { applies: false };
+}
 
-  const relativePath = projectRoot
-    ? relative(projectRoot, currentFilePath)
-    : currentFilePath;
+/** Characters of the text a content condition reads; a longer text is cut before matching. */
+export const CONTENT_TEXT_LIMIT = 65536;
+/** Time one condition may take on one text. A condition that takes longer is timed out and its rule is disabled (a condition cut short by CONTENT_CALL_TIMEOUT_MS is skipped instead). */
+export const CONTENT_RULE_TIMEOUT_MS = 100;
+/** Time all conditions of one call may take together. */
+export const CONTENT_CALL_TIMEOUT_MS = 500;
 
-  // Normalize path separators to forward slashes for matching
-  const normalizedPath = relativePath.replace(/\\/g, '/');
+export interface ContentMatchInput {
+  /** The text the rules read: tool input, tool output or the final assistant text */
+  on: 'tool-input' | 'tool-output' | 'final-text';
+  /** Name of the tool of the call (empty for a final-text match) */
+  toolName: string;
+  /** The file the call names (tool input `file_path`), for rules with globs */
+  filePath?: string;
+  /** The text the conditions are matched against */
+  text: string;
+}
 
-  for (const pattern of patterns) {
-    if (matchGlob(pattern, normalizedPath)) {
-      return { applies: true, reason: `glob: ${pattern}` };
+export interface ContentMatchResult {
+  /** Rules whose conditions matched, in the order given */
+  matches: ContentRule[];
+  /** Rules whose own condition did not finish within CONTENT_RULE_TIMEOUT_MS: the caller disables them */
+  timedOut: ContentRule[];
+  /**
+   * Applicable rules that were not decided: their condition was cut short by the call budget (CONTENT_CALL_TIMEOUT_MS), they came
+   * after the budget ran out, or the text was cut and they did not match the cut text. A caller must not read them as no match.
+   */
+  skipped: ContentRule[];
+  /** True when the text was longer than CONTENT_TEXT_LIMIT and only its first part was matched */
+  truncated: boolean;
+}
+
+/** True when globs (a string, a list, or the parsed value of an empty key) holds at least one non-empty pattern. */
+function hasGlobPatterns(globs: string | string[]): boolean {
+  return Array.isArray(globs) ? globs.some((pattern) => pattern !== '') : globs !== '';
+}
+
+function toolListMatches(tools: string[] | undefined, toolName: string): boolean {
+  if (!tools) return true;
+  const name = toolName.toLowerCase();
+  return tools.some((tool) => tool.toLowerCase() === name);
+}
+
+/**
+ * 'match', 'no' or 'timeout' for one condition (a string or a list of strings: any one matches) on one text. The regular
+ * expression runs inside node:vm, so its backtracking can be cut by the timeout; `sandbox` is one context per call.
+ */
+function conditionOutcome(
+  metadata: RuleMetadata,
+  sandbox: vm.Context,
+  timeoutMs: number,
+): 'match' | 'no' | 'timeout' {
+  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition ?? ''];
+  const flags = metadata.conditionFlags ?? 'i';
+  for (const condition of conditions) {
+    let regex: RegExp;
+    try {
+      regex = new RegExp(condition, flags);
+    } catch {
+      continue; // an invalid condition is skipped when its rule is loaded; a match cannot use it
+    }
+    sandbox.re = regex;
+    try {
+      if (vm.runInContext('re.test(text)', sandbox, { timeout: timeoutMs })) return 'match';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return 'timeout';
+      throw error;
     }
   }
+  return 'no';
+}
 
-  return { applies: false };
+/**
+ * Match content rules against the text of one call or response. A rule applies when its `on` is the given event, its
+ * `tools` list holds the tool (when it has one), its globs (when it has any) match `filePath` when the call names one, and
+ * its condition matches the text. The text is cut to CONTENT_TEXT_LIMIT. Each condition has CONTENT_RULE_TIMEOUT_MS and all
+ * conditions of the call together CONTENT_CALL_TIMEOUT_MS. A rule that runs past its own CONTENT_RULE_TIMEOUT_MS is reported
+ * in `timedOut`; a rule that is cut short by the call budget, or not reached before it ran out, is reported in `skipped`.
+ */
+export function matchContentRules(rules: ContentRule[], input: ContentMatchInput): ContentMatchResult {
+  const matches: ContentRule[] = [];
+  const timedOut: ContentRule[] = [];
+  const skipped: ContentRule[] = [];
+  const truncated = input.text.length > CONTENT_TEXT_LIMIT;
+  const text = truncated ? input.text.slice(0, CONTENT_TEXT_LIMIT) : input.text;
+  const sandbox = vm.createContext({ re: null as RegExp | null, text });
+  let spentMs = 0;
+
+  for (const rule of rules) {
+    const { metadata } = rule;
+    if ((metadata.on ?? 'tool-input') !== input.on) continue;
+    if (!toolListMatches(metadata.tools, input.toolName)) continue;
+    // Globs filter only a call that names a file: a call without one (Bash, final-text) is not filtered by them.
+    const { globs } = metadata;
+    if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot, !rule.userLevel)) continue;
+
+    const budgetMs = Math.min(CONTENT_RULE_TIMEOUT_MS, CONTENT_CALL_TIMEOUT_MS - spentMs);
+    if (budgetMs < 1) {
+      skipped.push(rule);
+      continue;
+    }
+    const started = Date.now();
+    const outcome = conditionOutcome(metadata, sandbox, Math.floor(budgetMs));
+    spentMs += Math.max(Date.now() - started, 1);
+    if (outcome === 'timeout') {
+      // A timeout under the call budget says nothing about the rule's own speed: the rule is not disabled for it.
+      if (budgetMs < CONTENT_RULE_TIMEOUT_MS) skipped.push(rule);
+      else timedOut.push(rule);
+    } else if (outcome === 'match') {
+      matches.push(rule);
+    } else if (truncated) {
+      skipped.push(rule);
+    }
+  }
+  return { matches, timedOut, skipped, truncated };
 }
 
 /**

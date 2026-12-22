@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { validateUrlForSSRF, validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
+import {
+  validateUrlForSSRF,
+  validateAnthropicBaseUrl,
+  validateServiceUrl,
+} from '../utils/ssrf-guard.js';
 
 describe('SSRF Guard', () => {
   describe('validateUrlForSSRF', () => {
@@ -152,6 +156,12 @@ describe('SSRF Guard', () => {
         expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
 
+      it('accepts the HTTP default port 80 whether or not the URL writes it', () => {
+        expect(validateAnthropicBaseUrl('http://127.0.0.1:80', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('https://127.0.0.1', { allowLoopbackPort: 80 }).allowed).toBe(false);
+      });
+
       it('denies https on the loopback address', () => {
         expect(validateAnthropicBaseUrl(`https://127.0.0.1:${PORT}`, { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
@@ -207,5 +217,42 @@ describe('IPv6 non-public range coverage', () => {
 
   it('preserves a public IPv6 endpoint', () => {
     expect(validateUrlForSSRF('https://[2001:4860:4860::8888]/api').allowed).toBe(true);
+  });
+});
+
+describe('validateServiceUrl', () => {
+  const loopbackHttp = { allowLoopbackHttp: true };
+
+  it.each([
+    'https://hindsight.example.com',
+    'https://192.168.1.20:8443',
+    'https://127.0.0.1:8443',
+  ])('accepts https service %s without the loopback option', (url) => {
+    expect(validateServiceUrl(url).allowed).toBe(true);
+  });
+
+  it.each([
+    'http://localhost:8888',
+    'http://127.0.0.1:8888',
+    'http://[::1]:8888',
+  ])('accepts plain http only for loopback %s when allowed', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(true);
+  });
+
+  it.each([
+    'http://example.com',
+    'http://127.0.0.1.example.com',
+    'http://192.168.1.20:8888',
+    'http://[::2]:8888',
+  ])('refuses plain http to a non-loopback host %s', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
+  });
+
+  it('refuses plain http to loopback when the loopback option is off', () => {
+    expect(validateServiceUrl('http://127.0.0.1:8888').allowed).toBe(false);
+  });
+
+  it.each(['ftp://127.0.0.1', 'file:///etc/hosts', 'not a url', ''])('refuses %j', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
   });
 });

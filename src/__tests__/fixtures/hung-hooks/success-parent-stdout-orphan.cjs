@@ -9,8 +9,10 @@ process.stdout.write('hook-ok\n');
 process.stderr.write('hook-err\n');
 
 const child = spawn(process.execPath, ['-e', `
-  const { writeFileSync } = require('node:fs');
-  writeFileSync(process.argv[1], String(process.pid));
+  const { renameSync, writeFileSync } = require('node:fs');
+  const tempPath = process.argv[1] + '.tmp-' + process.pid;
+  writeFileSync(tempPath, String(process.pid));
+  renameSync(tempPath, process.argv[1]);
   setInterval(() => {}, 1e9);
 `, pidfile], {
   detached: true,
