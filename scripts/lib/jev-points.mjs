@@ -18,8 +18,7 @@
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
- * share one literal between their variants; paths with extra sets
- * (loop-continuation) carry their own.
+ * share one literal between their variants.
  *
  * Statuses (`experimental | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
@@ -47,27 +46,14 @@ export const DEFAULT_EXCERPT_CHARS = 200;
  */
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
-  intent: 1000,
-  'loop-continuation': 2000,
 };
 
 /**
- * Priority of each judgment point under OMC_JEV_MAX_RPM. Gate and routing
- * decisions are high, prompt classification medium, advisory detectors low.
- * A point missing here is medium.
+ * Priority of each judgment point under OMC_JEV_MAX_RPM. A point missing here
+ * is medium.
  */
 export const POINT_PRIORITY = {
   'model-routing': 'high',
-  'loop-continuation': 'high',
-  'ralph-verdict': 'high',
-  intent: 'medium',
-  'skill-trigger': 'medium',
-  'task-size': 'medium',
-  'slop-warning': 'low',
-  'simplifier-trigger': 'low',
-  'context-pruning': 'low',
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
@@ -84,68 +70,6 @@ export const BREAKER_MAX_SECONDS = 1800;
 export const NOUL_YES_THRESHOLD = 0.5;
 
 // --- question sets, one literal per distinct definition ---
-
-const INTENT_QUESTIONS = {
-  intent: {
-    type: 'noul',
-    instructions:
-      'Does this user prompt start an Intent-intake request (a non-engineer contributor stating a problem/goal/constraints to start the requirements intake flow)?',
-    criteria: {
-      true: 'The prompt states a problem, goal, or constraints from a contributor and starts the Intent intake — a goal-level intent.md with problem/goal/users-and-systems/constraints/open-questions, not a solution design.',
-      false: 'Everything else: solution or engineering work, informational questions, or an existing workflow. Not an Intent-intake request.',
-    },
-  },
-};
-
-const LOOP_CONTINUATION_NOUL_QUESTIONS = {
-  task_complete: {
-    type: 'noul',
-    instructions: 'Is the task complete — is there no substantive work left for this mode?',
-    criteria: {},
-  },
-};
-
-const LOOP_CONTINUATION_SCORE_QUESTIONS = {
-  iteration_progress: {
-    type: 'score',
-    instructions: 'How much substantive progress did the current iteration make?',
-    criteria: {
-      no_progress: 'No progress',
-      minor_progress: 'Minor progress',
-      moderate_progress: 'Moderate progress',
-      substantial_progress: 'Substantial progress',
-    },
-  },
-};
-
-// One list for both paths. gemini, cursor and antigravity are not in it: the
-// script path has no detector and no action for them, so neither path asks Jev
-// about them. TypeScript detection and action for them are unchanged. codex
-// stays as the script list had it, although the script has no detector for it.
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
-    },
-  },
-};
 
 const MODEL_ROUTING_BASE_QUESTIONS = {
   'model-tier': {
@@ -201,64 +125,6 @@ const MODEL_ROUTING_ENV_VARIANTS = {
   },
 };
 
-const CONTEXT_PRUNING_QUESTIONS = {
-  staleness: {
-    type: 'score',
-    instructions: 'How stale is this context candidate?',
-    criteria: {
-      fresh: 'Fresh — keep',
-      recent: 'Recent',
-      aging: 'Aging',
-      stale: 'Stale — prune candidate',
-    },
-  },
-};
-
-const VERDICT_QUESTIONS = {
-  completion_criteria_met: {
-    type: 'noul',
-    instructions: 'Does the completion claim satisfy the PRD acceptance criteria for this mode?',
-    criteria: {
-      true: 'All acceptance criteria are demonstrably satisfied by the evidence',
-      false: 'At least one criterion is unmet or evidence is missing',
-    },
-  },
-};
-
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
-
-const SLOP_WARNING_QUESTIONS = {
-  slop_advisory: {
-    type: 'noul',
-    instructions: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    criteria: {
-      true: 'Contains fallback/workaround phrasing outside doc or self-referential context',
-      false: 'No advisory-worthy language',
-    },
-  },
-};
-
-const SIMPLIFIER_TRIGGER_QUESTIONS = {
-  simplification_worthy: {
-    type: 'noul',
-    instructions: 'Is this change simplification-worthy enough to inject the simplifier delegation?',
-    criteria: {
-      true: 'The change would benefit from a simplification pass (duplication, speculative flexibility, over-abstraction)',
-      false: 'Change is already minimal or not code',
-    },
-  },
-};
-
 const DELEGATION_QUESTIONS = {
   delegation: {
     type: 'choice',
@@ -274,42 +140,6 @@ const DELEGATION_QUESTIONS = {
 // --- the registry ---
 
 export const JEV_POINTS = {
-  intent: {
-    status: 'retired',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'keyword-detector',
-    summary: 'Is this prompt an Intent-intake request?',
-    variants: {
-      ts: { questionSets: [INTENT_QUESTIONS] },
-      script: { questionSets: [INTENT_QUESTIONS] },
-    },
-  },
-  'loop-continuation': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'Stop',
-    hook: 'persistent-mode',
-    summary: 'Is the task complete, and how much progress did the iteration make?',
-    variants: {
-      ts: { questionSets: [LOOP_CONTINUATION_NOUL_QUESTIONS, LOOP_CONTINUATION_SCORE_QUESTIONS] },
-      script: { questionSets: [LOOP_CONTINUATION_NOUL_QUESTIONS] },
-    },
-  },
-  'skill-trigger': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'keyword-detector',
-    summary: 'Which skill or mode should this prompt trigger?',
-    variants: {
-      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-    },
-  },
   'model-routing': {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -320,65 +150,6 @@ export const JEV_POINTS = {
     variants: {
       ts: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS] },
       script: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS], envVariants: MODEL_ROUTING_ENV_VARIANTS },
-    },
-  },
-  'context-pruning': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'PostToolUse',
-    hook: 'post-tool-verifier',
-    summary: 'How stale is this context candidate?',
-    variants: {
-      ts: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
-      script: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
-    },
-  },
-  'ralph-verdict': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'Stop',
-    hook: 'ralph',
-    summary: 'Does the completion claim satisfy the PRD acceptance criteria?',
-    variants: {
-      ts: { questionSets: [VERDICT_QUESTIONS] },
-    },
-  },
-  'task-size': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'task-size-detector',
-    summary: 'Is this task small, medium or large?',
-    variants: {
-      ts: { questionSets: [TASK_SIZE_QUESTIONS] },
-      script: { questionSets: [TASK_SIZE_QUESTIONS] },
-    },
-  },
-  'slop-warning': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'PreToolUse',
-    hook: 'pre-tool-enforcer',
-    summary: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    variants: {
-      ts: { questionSets: [SLOP_WARNING_QUESTIONS] },
-      script: { questionSets: [SLOP_WARNING_QUESTIONS] },
-    },
-  },
-  'simplifier-trigger': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'Stop',
-    hook: 'code-simplifier',
-    summary: 'Is this change simplification-worthy?',
-    variants: {
-      ts: { questionSets: [SIMPLIFIER_TRIGGER_QUESTIONS] },
-      script: { questionSets: [SIMPLIFIER_TRIGGER_QUESTIONS] },
     },
   },
   delegation: {
@@ -419,13 +190,12 @@ export const JEV_PROFILE_NAMES = ['all-shadow'];
 
 /**
  * The points a profile opts in, in registry order; undefined for a name that is
- * not a profile. The sets come from the point statuses, so a point joins or
- * leaves a profile by its status alone:
- * - all-shadow: every point except the named-only ones and the retired ones.
+ * not a profile:
+ * - all-shadow: every point except the named-only ones.
  */
 export function profilePoints(profile) {
   if (profile === 'all-shadow') {
-    return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name) && JEV_POINTS[name].status !== 'retired');
+    return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name));
   }
   return undefined;
 }

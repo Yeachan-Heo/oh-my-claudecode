@@ -96,8 +96,7 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
 };
 
 /**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
+ * Priority order for keyword detection.
  */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',
@@ -1289,8 +1288,6 @@ export interface TaskSizeFilterOptions {
   largeWordLimit?: number;
   /** Suppress heavy modes for small tasks. Default: true */
   suppressHeavyModesForSmallTasks?: boolean;
-  /** Jev-provided task size result (used in active mode). Overrides heuristic if provided. */
-  jevTaskSizeResult?: TaskSizeResult;
 }
 
 /**
@@ -1318,7 +1315,6 @@ export function getAllKeywordsWithSizeCheck(
     smallWordLimit = 50,
     largeWordLimit = 200,
     suppressHeavyModesForSmallTasks = true,
-    jevTaskSizeResult,
   } = options;
 
   // Claude Code handles ultrathink natively. Keep it out of bridge routing
@@ -1326,11 +1322,11 @@ export function getAllKeywordsWithSizeCheck(
   const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
 
   if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
-    return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
+    return { keywords, taskSizeResult: null, suppressedKeywords: [] };
   }
 
   const thresholds: TaskSizeThresholds = { smallWordLimit, largeWordLimit };
-  const taskSizeResult = jevTaskSizeResult ?? classifyTaskSize(text, thresholds);
+  const taskSizeResult = classifyTaskSize(text, thresholds);
 
   // Only suppress heavy modes for small tasks
   if (taskSizeResult.size !== 'small') {
