@@ -32,7 +32,7 @@ export function observationId(parts: readonly unknown[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-/** A row the store and the reducer accept. The id count must fit the scope: one for item, at least one for set, none for none. */
+/** A row the store and the reducer accept. The id count must fit the scope: one for item, at least one for set. */
 export function isUtilityObservation(value: unknown): value is UtilityObservation {
   if (typeof value !== 'object' || value === null) return false;
   const row = value as Record<string, unknown>;
@@ -46,9 +46,7 @@ export function isUtilityObservation(value: unknown): value is UtilityObservatio
   const ids: unknown[] = memoryIds;
   if (!ids.every(id => typeof id === 'string' && id !== '')) return false;
   if (row.scope === 'item') return ids.length === 1;
-  if (row.scope === 'set') return ids.length > 0;
-  if (row.scope === 'none') return ids.length === 0;
-  return false;
+  return row.scope === 'set' && ids.length > 0;
 }
 
 export function appendObservation(root: string, observation: UtilityObservation): void {

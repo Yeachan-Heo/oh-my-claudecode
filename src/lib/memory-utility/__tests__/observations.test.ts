@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import { join } from 'path';
 import {
   appendObservation,
@@ -30,7 +30,7 @@ describe('memory utility observations', () => {
   let root: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'utility-observations-'));
+    root = mkdtempSync(join(homedir(), 'utility-observations-'));
     // A git root keeps the state under the root itself; a non-git root would share $HOME/.omc.
     execFileSync('git', ['init', '-q'], { cwd: root });
   });
@@ -45,7 +45,7 @@ describe('memory utility observations', () => {
     expect(utilityEnabled({})).toBe(false);
   });
 
-  it('accepts item rows with one id, set rows with ids and none rows without ids', () => {
+  it('accepts item rows with one id and set rows with ids', () => {
     expect(isUtilityObservation(row())).toBe(true);
     expect(isUtilityObservation(row({
       scope: 'set',
@@ -53,7 +53,6 @@ describe('memory utility observations', () => {
       label: 'helpful',
       evidence: 'deterministic_effect',
     }))).toBe(true);
-    expect(isUtilityObservation(row({ scope: 'none', memory_ids: [] }))).toBe(true);
   });
 
   it('rejects other schemas, labels, evidence tiers and id counts for the scope', () => {
@@ -62,7 +61,9 @@ describe('memory utility observations', () => {
     expect(isUtilityObservation(row({ evidence: 'guess' as never }))).toBe(false);
     expect(isUtilityObservation(row({ memory_ids: ['wiki:a', 'wiki:b'] }))).toBe(false);
     expect(isUtilityObservation(row({ scope: 'set', memory_ids: [] }))).toBe(false);
-    expect(isUtilityObservation(row({ scope: 'none' }))).toBe(false);
+    expect(isUtilityObservation(row({ scope: 'none', memory_ids: [] }))).toBe(false);
+    expect(isUtilityObservation(row({ evidence: 'insufficient' as never }))).toBe(false);
+    expect(isUtilityObservation(row({ evidence: 'controlled_replay' as never }))).toBe(false);
     expect(isUtilityObservation(null)).toBe(false);
   });
 
