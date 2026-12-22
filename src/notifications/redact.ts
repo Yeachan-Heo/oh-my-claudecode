@@ -43,6 +43,8 @@ const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
   [/\b(gho_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(ghs_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(github_pat_)[A-Za-z0-9_]+/g, '$1****'],
+  // GitLab tokens: glpat-, glptt-, gldt-, glrt-, and the other prefixes GitLab issues
+  [/\b(gl(?:pat|ptt|dt|rt|cbt|imt|agent|ft|soat)-)[A-Za-z0-9_-]{16,}/g, '$1****'],
   // AWS access key IDs: AKIA... and the temporary ASIA...
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
