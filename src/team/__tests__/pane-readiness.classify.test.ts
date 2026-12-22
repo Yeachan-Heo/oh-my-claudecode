@@ -287,6 +287,14 @@ describe('claudeDialogFocus', () => {
     expect(claudeDialogFocus(midDraw, 'claude_directory')).toBeNull();
     expect(claudeDialogFocus(`${read('claude/2.1.328/trust-yes-focused.txt')}\n${midDraw}`, 'claude_directory')).toBeNull();
   });
+
+  it('reads no focus while neither choice of a live dialog is marked', () => {
+    expect(claudeDialogFocus(trust.replace(' ❯ No, exit', '   No, exit'), 'claude_directory')).toBeNull();
+  });
+
+  it('reads no focus while both choices of a live dialog are marked', () => {
+    expect(claudeDialogFocus(trust.replace('   Yes, I trust this folder', ' ❯ Yes, I trust this folder'), 'claude_directory')).toBeNull();
+  });
 });
 
 describe('Claude Code first-run dialogs', () => {

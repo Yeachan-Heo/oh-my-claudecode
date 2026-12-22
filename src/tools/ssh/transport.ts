@@ -1,6 +1,6 @@
 /**
  * The ssh transport of the ssh tools: one ssh process per operation, started with the arguments of the host entry and
- * no local shell. The binary is OMC_SSH_BIN when it is set, otherwise the ssh of resolveSshExecutable.
+ * no local shell. The binary is OMC_SSH_BIN when it is set, otherwise the one resolveSshExecutable finds.
  *
  * A file operation sends one JSON request on stdin and reads one JSON line back from stdout. A failed connection (ssh
  * exit 255 with no JSON line) is reported as connection_failed and is never retried, so a write is sent at most once.
@@ -13,7 +13,7 @@ import { sshTargetArgs, type SshHostEntry } from '../../lib/ssh-hosts.js';
 
 export const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const STDERR_TAIL_BYTES = 2048;
-/** Exit status of ssh itself for a connection or authentication failure. */
+/** Exit status of ssh itself for a connection or authentication failure; a remote command can also exit 255. */
 export const SSH_CONNECT_FAILED = 255;
 
 export interface SshRun {

@@ -210,6 +210,8 @@ function formatSkillsMessage(skills, sanitize = null, envelope = null) {
 async function learnedSkillsContext(data) {
   const prompt = data.prompt || '';
   if (!bridge || !prompt) return '';
+  // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
+  if (offRecordSwitchOn() && isNoRecallPrompt(prompt)) return '';
   const directory = data.cwd || process.cwd();
 
   // Resolve session id: payload wins over env var (hook context)

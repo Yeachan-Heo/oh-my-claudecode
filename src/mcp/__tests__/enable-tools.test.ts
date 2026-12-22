@@ -90,6 +90,8 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   'ssh-files': 3500,
   image: 2600,
+  path: 3000,
+  geoip: 600,
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
