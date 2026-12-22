@@ -133,7 +133,8 @@ function ensureCache(cloneUrl: string, cacheDir: string, pr: number): void {
 }
 
 function cloneRound(cacheDir: string, clone: string, pr: number, head: string): void {
-  git(['clone', '-q', '--no-checkout', cacheDir, clone]);
+  // The clone is PR-writable: with hardlinks its object files would be the cache's files, and a write would reach the cache.
+  git(['clone', '-q', '--no-checkout', '--no-hardlinks', cacheDir, clone]);
   git(['-C', clone, 'fetch', '-q', cacheDir, `+refs/omc/pr/${pr}:refs/omc/pr/${pr}`]);
   git(['-C', clone, 'checkout', '-q', '--detach', head]);
 }

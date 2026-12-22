@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareRound } from '../prepare.js';
@@ -53,6 +53,13 @@ function git(cwd: string, args: string[]): string {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+function objectFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? objectFiles(path) : [path];
+  });
 }
 
 /** Adds a side commit and a merge of it on top of the fixture head, and points refs/pull/7/head at the merge. */
@@ -139,6 +146,13 @@ describe('verify-pr prepare', () => {
     const clone = join(result.roundDir, 'clone');
     const head = readFileSync(join(clone, '.git', 'HEAD'), 'utf8');
     expect(head.trim()).toBe(origin.headSha);
+  });
+
+  it('copies the cache objects into the round clone, so no object file of the clone is shared with the cache', () => {
+    const result = prepareRound(options({ trustPrHead: true }));
+    const files = objectFiles(join(result.roundDir, 'clone', '.git', 'objects'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) expect(statSync(file).nlink).toBe(1);
   });
 
   it('snapshots the comment ids before the round', () => {
