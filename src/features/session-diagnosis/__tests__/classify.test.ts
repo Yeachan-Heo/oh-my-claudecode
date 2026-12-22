@@ -564,6 +564,64 @@ describe('session stuck: command', () => {
     fx.cleanup();
   });
 
+  it('masks the key of a line with two BEGIN lines, and keeps the log after its END', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const lines = [
+      'INFO start',
+      '-----BEGIN PRIVATE KEY----- QUJDRUZHSElKS0xNTk9QUQ== -----BEGIN PRIVATE KEY----- Zm9vYmFy -----END PRIVATE KEY----- INFO same line',
+      'INFO after',
+    ];
+    writeDebugLog(fx.root, 'sess1', lines.join('\n') + '\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('INFO same line');
+    expect(out).toContain('INFO after');
+    expect(out).not.toContain('QUJDRUZHSElKS0xNTk9QUQ');
+    expect(out).not.toContain('Zm9vYmFy');
+    fx.cleanup();
+  });
+
+  it('hides the key body after a line that has END before BEGIN, and says so', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const lines = [
+      'INFO start',
+      '-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----',
+      'QUJDRUZHSElKS0xNTk9QUQ==',
+      'INFO after',
+    ];
+    writeDebugLog(fx.root, 'sess1', lines.join('\n') + '\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).not.toContain('QUJDRUZHSElKS0xNTk9QUQ');
+    expect(out).not.toContain('INFO after');
+    expect(out).toContain('log tail hidden: a key block has no END line');
+    fx.cleanup();
+  });
+
+  it('drops the key body that a window cut leaves before END on its first line', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const logTailBytes = 256 * 1024;
+    const escapedNewline = String.fromCharCode(92) + 'n';
+    // The window starts at the key body: its first line holds the END line and no BEGIN line.
+    const head = `INFO start\n{"private_key":"-----BEGIN PRIVATE KEY-----${escapedNewline}`;
+    const fragment = `QUJDRUZHSElKS0xNTk9QUQ${escapedNewline}-----END PRIVATE KEY-----${escapedNewline}"}\n`;
+    const rest = 'INFO after\n';
+    const pad = 'x'.repeat(logTailBytes - fragment.length - rest.length - 1) + '\n';
+    writeDebugLog(fx.root, 'sess1', head + fragment + rest + pad);
+    const evidence = await collectProcessEvidence(4242, {
+      procRoot: fx.root,
+      runner: fakeRunner(LISTING_EMPTY).runner,
+      sleep: fx.sleep,
+      sampleMs: SAMPLE_MS,
+      configDir: join(fx.root, '.claude'),
+      sessionId: 'sess1',
+    });
+    const tail = evidence!.logTail!.join('\n');
+    expect(tail).not.toContain('QUJDRUZHSElKS0xNTk9QUQ');
+    expect(tail).toContain('INFO after');
+    fx.cleanup();
+  });
+
   it('reads the debug log from CLAUDE_CONFIG_DIR when it is set', async () => {
     const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
     const configDir = join(fx.root, 'cfg');

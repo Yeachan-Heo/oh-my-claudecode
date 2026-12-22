@@ -23,8 +23,9 @@ const LOG_TAIL_BYTES = 256 * 1024;
 // Socket and session listings are read whole up to this size, so a long `ss` output is not lost to the 1 MiB default.
 const SESSION_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
 // A private key block (PEM, PGP or SSH2 style), recognised by its header and footer lines.
-const KEY_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 -]*PRIVATE KEY/;
-const KEY_END_LINE = /-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY/;
+// Lazy type classes: each marker match ends at its own PRIVATE KEY, so a scan for the next marker is not hidden inside it.
+const KEY_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 -]*?PRIVATE KEY/;
+const KEY_END_LINE = /-{4,5} ?END [A-Z0-9 -]*?PRIVATE KEY/;
 // Stands in for the log lines after a key block that has no END line: they may be key material, so they are not shown.
 const KEY_TAIL_HIDDEN = '[log tail hidden: a key block has no END line]';
 
@@ -216,7 +217,7 @@ function countConnections(runner: SessionRunner, pid: number): number | null {
 /**
  * Lines of a window that opens inside a key block. When the first END line comes before the first BEGIN line (a BEGIN and
  * its END on one line count as BEGIN first), the lines before that END are the body of a block whose BEGIN is outside the
- * window: they are replaced by one mark, END is kept.
+ * window: they are replaced by one mark, and the END line keeps only its text from END on, as the text before END is body too.
  */
 function cutKeyBodyBeforeBegin(lines: string[]): string[] {
   const end = lines.findIndex((line) => KEY_END_LINE.test(line));
@@ -224,22 +225,30 @@ function cutKeyBodyBeforeBegin(lines: string[]): string[] {
   const begin = lines.findIndex((line) => KEY_BEGIN_LINE.test(line));
   if (begin >= 0 && begin < end) return lines;
   if (begin === end && lines[end].search(KEY_BEGIN_LINE) < lines[end].search(KEY_END_LINE)) return lines;
-  return ['***', ...lines.slice(end)];
+  const endLine = lines[end];
+  return ['***', endLine.slice(endLine.search(KEY_END_LINE)), ...lines.slice(end + 1)];
 }
 
-/** A line that opens a key block: it has a BEGIN line and no END after that BEGIN on the same line. */
+/** Start of the last match of a key marker in the line, or -1. */
+function lastMarkerIndex(line: string, marker: RegExp): number {
+  const all = new RegExp(marker.source, 'g');
+  let last = -1;
+  for (let match = all.exec(line); match; match = all.exec(line)) last = match.index;
+  return last;
+}
+
+/** A line that opens a key block: its last BEGIN line has no END after it on the same line. */
 function opensKeyBlock(line: string): boolean {
-  const begin = line.search(KEY_BEGIN_LINE);
-  if (begin < 0) return false;
-  const end = line.search(KEY_END_LINE);
-  return end < 0 || end > begin;
+  const begin = lastMarkerIndex(line, KEY_BEGIN_LINE);
+  return begin >= 0 && lastMarkerIndex(line, KEY_END_LINE) < begin;
 }
 
-/** The text before a BEGIN line is masked, the header is kept, and nothing after the header is kept. */
+/** The text before the last BEGIN line is masked, the header is kept, and nothing after the header is kept. */
 function keyBeginHeader(line: string): string {
-  const match = KEY_BEGIN_LINE.exec(line);
-  if (!match) return '***';
-  return `${maskSecrets(line.slice(0, match.index))}${match[0]} ***`;
+  const begin = lastMarkerIndex(line, KEY_BEGIN_LINE);
+  if (begin < 0) return '***';
+  const header = KEY_BEGIN_LINE.exec(line.slice(begin))?.[0] ?? '***';
+  return `${maskSecrets(line.slice(0, begin))}${header} ***`;
 }
 
 /**
@@ -303,8 +312,11 @@ function readLogTail(configDir: string, sessionId: string): string[] | null {
   const lines = text.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
   if (lines.length === 0) return [];
-  const masked = maskWindow(cutKeyBodyBeforeBegin(lines));
-  if (windowStart > 0) masked.shift();
+  const cut = cutKeyBodyBeforeBegin(lines);
+  const masked = maskWindow(cut);
+  // A window that starts mid-line has a fragment as its first line, and its output comes first. A cut that replaced the fragment
+  // with its mark has no such output to drop.
+  if (windowStart > 0 && cut === lines) masked.shift();
   return masked.slice(-LOG_TAIL_LINES);
 }
 
