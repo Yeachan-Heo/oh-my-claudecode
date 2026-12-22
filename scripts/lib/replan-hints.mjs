@@ -3,11 +3,13 @@
  * Replanning hints from explicit human feedback.
  *
  * The record follows replan_hint_v0 in loopx (Apache-2.0, docs/product/foundations/reward-style-replanning.md):
- * a prefer or avoid hint with a summary, a strength, source refs, an expiry and hard_gate false. A hint only
- * reorders candidates; it never grants permission or overrides a gate, claim, or scope.
+ * a prefer or avoid hint with a summary, a strength, source refs, an expiry and hard_gate false. A hint is advisory:
+ * it never grants permission or overrides a gate, claim, or scope.
  *
- * Derived hints are computed from human_reward rows of .omc/ultragoal/decisions.jsonl on every read, so the
- * reward stays the source of truth. Manual hints and the ids of retired hints live in .omc/state/replan-hints.json.
+ * Every function takes omcRoot, the state root as getOmcRoot (src/lib/worktree-paths.ts) or resolveOmcStateRoot
+ * (scripts/lib/state-root.mjs) returns it. Derived hints are computed from the human_reward rows of the decisions file of
+ * the plan being handled, on every read, so the reward stays the source of truth. Manual hints and the ids of retired
+ * hints live in <omcRoot>/state/replan-hints.json.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -17,12 +19,13 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 
 const DAY_MS = 86_400_000;
 const SUMMARY_MAX = 200;
-const TOPIC_MAX = 80;
 const DEFAULT_EXPIRES_AFTER_DAYS = 30;
 const MAX_EXPIRES_AFTER_DAYS = 365;
 const DEFAULT_PREFER_MIN = 4;
 const DEFAULT_AVOID_MAX = 2;
 const DEFAULT_STRENGTH = 'medium';
+const REWARD_MIN = 1;
+const REWARD_MAX = 5;
 const HINT_KINDS = new Set(['prefer', 'avoid']);
 const STRENGTH_WEIGHT = { low: 1, medium: 2, high: 3 };
 const BLOCK_HINT_LIMIT = 3;
@@ -37,12 +40,17 @@ export class ReplanHintError extends Error {
   }
 }
 
-export function replanHintsStorePath(cwd) {
-  return join(cwd, '.omc', 'state', 'replan-hints.json');
+export function replanHintsStorePath(omcRoot) {
+  return join(omcRoot, 'state', 'replan-hints.json');
 }
 
-export function replanDecisionsPath(cwd) {
-  return join(cwd, '.omc', 'ultragoal', 'decisions.jsonl');
+/**
+ * The decisions file of one plan: ultragoal/plans/<planId>/decisions.jsonl with a plan id, else the legacy
+ * ultragoal/decisions.jsonl. Mirrors ultragoalDecisionsPath in src/ultragoal/artifacts.ts, which writes these rows.
+ */
+export function replanDecisionsPath(omcRoot, planId) {
+  if (planId) return join(omcRoot, 'ultragoal', 'plans', planId, 'decisions.jsonl');
+  return join(omcRoot, 'ultragoal', 'decisions.jsonl');
 }
 
 /** The reward scale thresholds: a human_reward at or above preferMin gives a prefer hint, at or below avoidMax an avoid hint. */
@@ -70,8 +78,9 @@ function readOptionalFile(path) {
   }
 }
 
-function readStore(cwd) {
-  const raw = readOptionalFile(replanHintsStorePath(cwd));
+/** Throws when the store is damaged: writers must not overwrite it, and readers report it (see replanHintsContext callers). */
+function readStore(omcRoot) {
+  const raw = readOptionalFile(replanHintsStorePath(omcRoot));
   if (raw.trim() === '') return { hints: [], retired: [] };
   const data = JSON.parse(raw);
   return {
@@ -80,13 +89,13 @@ function readStore(cwd) {
   };
 }
 
-function writeStore(cwd, store) {
-  atomicWriteFileSync(replanHintsStorePath(cwd), `${JSON.stringify({ version: 1, ...store }, null, 2)}\n`);
+function writeStore(omcRoot, store) {
+  atomicWriteFileSync(replanHintsStorePath(omcRoot), `${JSON.stringify({ version: 1, ...store }, null, 2)}\n`);
 }
 
-function readDecisionRows(cwd) {
+function readDecisionRows(omcRoot, planId) {
   const rows = [];
-  for (const line of readOptionalFile(replanDecisionsPath(cwd)).split('\n')) {
+  for (const line of readOptionalFile(replanDecisionsPath(omcRoot, planId)).split('\n')) {
     if (line.trim() === '') continue;
     try {
       rows.push(JSON.parse(line));
@@ -97,12 +106,14 @@ function readDecisionRows(cwd) {
   return rows;
 }
 
-/** One hint per human_reward row whose reward is outside the band between the thresholds. */
+/** One hint per human_reward row whose reward is on the 1 to 5 scale and outside the band between the thresholds. */
 export function deriveReplanHints(rows, thresholds) {
   const hints = [];
   for (const row of rows) {
     if (row?.decision_kind !== 'human_reward' || typeof row.preview_id !== 'string' || typeof row.ts !== 'string') continue;
     const reward = Number(row.reward);
+    // A value outside the scale gives no hint: its direction is unknown.
+    if (!(reward >= REWARD_MIN && reward <= REWARD_MAX)) continue;
     let hintKind;
     if (reward >= thresholds.preferMin) hintKind = 'prefer';
     else if (reward <= thresholds.avoidMax) hintKind = 'avoid';
@@ -113,7 +124,6 @@ export function deriveReplanHints(rows, thresholds) {
     hints.push({
       id: ref,
       hint_kind: hintKind,
-      topic: null,
       strength: DEFAULT_STRENGTH,
       summary,
       source_refs: [ref],
@@ -141,14 +151,6 @@ function checkStrength(value) {
   return value;
 }
 
-function checkTopic(value) {
-  if (value === undefined || value === null) return null;
-  const topic = collapse(value);
-  if (topic === '') return null;
-  if (topic.length > TOPIC_MAX) throw invalid(`topic is longer than ${TOPIC_MAX} characters.`);
-  return topic;
-}
-
 function checkExpiresAfterDays(value) {
   if (value === undefined) return DEFAULT_EXPIRES_AFTER_DAYS;
   const days = Number(value);
@@ -165,12 +167,11 @@ function checkSourceRefs(value) {
 }
 
 /** Adds a manual hint. Refused without source_refs; the id is generated and hard_gate is always false. */
-export function addReplanHint(cwd, input, now = new Date()) {
+export function addReplanHint(omcRoot, input, now = new Date()) {
   if (!HINT_KINDS.has(input.hint_kind)) throw invalid('hint_kind must be prefer or avoid.');
   const hint = {
     id: `hint-${randomBytes(6).toString('hex')}`,
     hint_kind: input.hint_kind,
-    topic: checkTopic(input.topic),
     strength: checkStrength(input.strength ?? DEFAULT_STRENGTH),
     summary: checkSummary(input.summary),
     source_refs: checkSourceRefs(input.source_refs),
@@ -178,17 +179,17 @@ export function addReplanHint(cwd, input, now = new Date()) {
     expires_after_days: checkExpiresAfterDays(input.expires_after_days),
     hard_gate: false,
   };
-  const store = readStore(cwd);
+  const store = readStore(omcRoot);
   store.hints.push(hint);
-  writeStore(cwd, store);
+  writeStore(omcRoot, store);
   return hint;
 }
 
-function allHints(cwd, thresholds) {
-  const store = readStore(cwd);
+function allHints(omcRoot, thresholds, planId) {
+  const store = readStore(omcRoot);
   return {
     store,
-    hints: [...deriveReplanHints(readDecisionRows(cwd), thresholds), ...store.hints],
+    hints: [...deriveReplanHints(readDecisionRows(omcRoot, planId), thresholds), ...store.hints],
   };
 }
 
@@ -203,57 +204,59 @@ function byPriority(a, b) {
   return a.created_at < b.created_at ? 1 : -1;
 }
 
-/** The hints that apply now: not retired, not expired, strongest and newest first. */
-export function listReplanHints(cwd, { now = new Date(), thresholds }) {
-  const { store, hints } = allHints(cwd, thresholds);
+/** The hints that apply now: not retired, not expired, strongest and newest first. planId picks the decisions of that plan. */
+export function listReplanHints(omcRoot, { now = new Date(), thresholds, planId }) {
+  const { store, hints } = allHints(omcRoot, thresholds, planId);
   return hints
     .filter((hint) => !store.retired.includes(hint.id) && isActive(hint, now))
     .sort(byPriority);
 }
 
 /** Retires a manual hint (removed) or a derived hint (its id is kept in the retired list). */
-export function retireReplanHint(cwd, id, { thresholds }) {
-  const { store, hints } = allHints(cwd, thresholds);
+export function retireReplanHint(omcRoot, id, { thresholds, planId }) {
+  const { store, hints } = allHints(omcRoot, thresholds, planId);
   if (!hints.some((hint) => hint.id === id)) throw new ReplanHintError('unknown_hint', `Unknown hint id: ${id}`);
   const manualCount = store.hints.length;
   store.hints = store.hints.filter((hint) => hint.id !== id);
   if (store.hints.length === manualCount && !store.retired.includes(id)) store.retired.push(id);
-  writeStore(cwd, store);
+  writeStore(omcRoot, store);
 }
 
 /** Changes a manual hint. Derived hints are read-only: retire them and add a manual hint instead. */
-export function editReplanHint(cwd, id, patch, { thresholds }) {
-  const store = readStore(cwd);
+export function editReplanHint(omcRoot, id, patch, { thresholds, planId }) {
+  const store = readStore(omcRoot);
   const hint = store.hints.find((candidate) => candidate.id === id);
   if (!hint) {
-    if (deriveReplanHints(readDecisionRows(cwd), thresholds).some((candidate) => candidate.id === id)) {
+    if (deriveReplanHints(readDecisionRows(omcRoot, planId), thresholds).some((candidate) => candidate.id === id)) {
       throw new ReplanHintError('derived_hint', 'A derived hint is read-only: retire it and add a manual hint instead.');
     }
     throw new ReplanHintError('unknown_hint', `Unknown hint id: ${id}`);
   }
   if (patch.summary !== undefined) hint.summary = checkSummary(patch.summary);
   if (patch.strength !== undefined) hint.strength = checkStrength(patch.strength);
-  if (patch.topic !== undefined) hint.topic = checkTopic(patch.topic);
   if (patch.expires_after_days !== undefined) hint.expires_after_days = checkExpiresAfterDays(patch.expires_after_days);
-  writeStore(cwd, store);
+  writeStore(omcRoot, store);
   return hint;
 }
 
 /**
- * The [REPLAN HINTS] block: at most three hints, at most 600 bytes. A hint that would exceed the byte limit is left out.
- * Returns an empty string when no hint fits.
+ * The [REPLAN HINTS] block: at most three hints, at most 600 bytes. A hint that would exceed the byte limit is skipped,
+ * and the hints after it are still tried. Returns an empty string when no hint fits.
  */
 export function buildReplanHintsBlock(hints) {
   const lines = [BLOCK_HEADER];
-  for (const hint of hints.slice(0, BLOCK_HINT_LIMIT)) {
+  let count = 0;
+  for (const hint of hints) {
+    if (count === BLOCK_HINT_LIMIT) break;
     const line = `- ${hint.hint_kind} (${hint.strength}): ${hint.summary} [${hint.source_refs[0]}]`;
-    if (Buffer.byteLength([...lines, line].join('\n'), 'utf8') > BLOCK_MAX_BYTES) break;
+    if (Buffer.byteLength([...lines, line].join('\n'), 'utf8') > BLOCK_MAX_BYTES) continue;
     lines.push(line);
+    count += 1;
   }
   return lines.length === 1 ? '' : lines.join('\n');
 }
 
-/** The block for the hints active in cwd now, or an empty string. Callers check the OMC_REPLAN_HINTS switch first. */
-export function replanHintsContext(cwd, thresholds, now = new Date()) {
-  return buildReplanHintsBlock(listReplanHints(cwd, { now, thresholds }));
+/** The block for the hints active in omcRoot now, or an empty string. Callers check the OMC_REPLAN_HINTS switch first. */
+export function replanHintsContext(omcRoot, thresholds, { now = new Date(), planId } = {}) {
+  return buildReplanHintsBlock(listReplanHints(omcRoot, { now, thresholds, planId }));
 }

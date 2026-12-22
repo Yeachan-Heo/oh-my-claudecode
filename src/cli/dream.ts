@@ -60,7 +60,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LIMIT = 20;
 /** A file counts as a refactor warning when it changed in at least this many of the commits read. */
 const REFACTOR_MIN_COMMITS = 3;
-/** A blocker text is consolidated when at least this many goal_blocked rows carry it. */
+/** A blocker text is consolidated when at least this many blocker rows carry it (see BLOCKER_EVENTS). */
+const BLOCKER_EVENTS = new Set(['goal_blocked', 'goal_user_blocked', 'goal_review_blocked']);
 const BLOCKER_MIN_ROWS = 2;
 const PLAN_MAX_AGE_DAYS = 30;
 /** Wishes made from proposals start with this prefix; they are not proposals again. */
@@ -130,12 +131,25 @@ function recentCommitFiles(cwd: string, limit: number): { commits: number; files
   return { commits: commits.length, files };
 }
 
-/** Blocker texts of the ultragoal ledger's goal_blocked rows, with how many rows carry each one. */
+/** The legacy ultragoal ledger and the ledger of every plan under ultragoal/plans. */
+function ultragoalLedgerPaths(cwd: string): string[] {
+  const paths = [ultragoalLedgerPath(cwd)];
+  const plansDir = join(getOmcRoot(cwd), 'ultragoal', 'plans');
+  if (existsSync(plansDir)) {
+    for (const name of readdirSync(plansDir).sort()) {
+      if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) paths.push(ultragoalLedgerPath(cwd, name));
+    }
+  }
+  return paths;
+}
+
+/** Blocker texts of the ultragoal ledgers, with how many blocker rows carry each one. */
 function blockerCounts(cwd: string): Map<string, number> {
   const counts = new Map<string, number>();
-  const path = ultragoalLedgerPath(cwd);
-  if (!existsSync(path)) return counts;
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
+  const lines = ultragoalLedgerPaths(cwd)
+    .filter((path) => existsSync(path))
+    .flatMap((path) => readFileSync(path, 'utf8').split('\n'));
+  for (const line of lines) {
     if (line.trim() === '') continue;
     let row: unknown;
     try {
@@ -143,7 +157,7 @@ function blockerCounts(cwd: string): Map<string, number> {
     } catch {
       continue;
     }
-    if (!isRecord(row) || row.event !== 'goal_blocked') continue;
+    if (!isRecord(row) || typeof row.event !== 'string' || !BLOCKER_EVENTS.has(row.event)) continue;
     const evidence = row.evidence;
     if (typeof evidence !== 'string') continue;
     const key = evidence.replace(/\s+/g, ' ').trim();
@@ -178,7 +192,7 @@ export function collectDreamProposals(options: { cwd: string; limit: number; now
         'dreaming_memory_consolidation',
         blocker,
         `The same blocker was recorded ${rows} times in the ultragoal ledger: ${blocker}`,
-        `ultragoal ledger: ${rows} goal_blocked rows`,
+        `ultragoal ledgers: ${rows} blocker rows`,
       ),
     );
   }
@@ -242,8 +256,11 @@ export function dreamDecisionCommand(
     switch (result.status) {
       case 'accepted':
         return { code: 0, stdout: `Submitted ${id}: open in omc wish list.` };
-      case 'duplicate':
-        return { code: 0, stdout: `Updated ${id}: it was already on the wish list and is open again.` };
+      case 'duplicate': {
+        const status = listWishes(omcRoot).find((record) => record.wish_key === wishKey)?.status;
+        if (status === 'open') return { code: 0, stdout: `Updated ${id}: it is already open in omc wish list.` };
+        return { code: 1, stdout: `${id} is ${status}; the wish list keeps it and nothing changed.` };
+      }
       case 'wish_limit_turn':
         return { code: 1, stdout: `Another wish was recorded in this turn; submit ${id} in a later turn.` };
       case 'wish_list_full':
@@ -267,7 +284,7 @@ export function dreamDecisionCommand(
 const LOOP_TEMPLATE = [
   'Dreaming check. Run it only when the task list is empty; if the task list has open items, stop here.',
   '',
-  '1. Run `OMC_DREAM=1 omc dream dry-run --limit 20 --json` and read the proposals.',
+  '1. Run `omc dream dry-run --limit 20 --json` and read the proposals.',
   '2. Print one line per proposal: its id, its classification and its text.',
   '3. Change nothing. The proposals are advisory; the user decides which of them to keep.',
   '',

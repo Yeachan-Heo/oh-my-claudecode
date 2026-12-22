@@ -1,12 +1,15 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
   addReplanHint,
   buildReplanHintsBlock,
   editReplanHint,
   listReplanHints,
+  replanDecisionsPath,
   replanThresholdsFrom,
   retireReplanHint,
 } from '../../../../scripts/lib/replan-hints.mjs';
@@ -30,47 +33,50 @@ function humanReward(previewId: string, reward: number, reason = 'validated outc
 
 describe('replan hints store', () => {
   let cwd: string;
+  let omcRoot: string;
 
   beforeEach(() => {
-    cwd = mkdtempSync(join(tmpdir(), 'replan-hints-'));
+    // A git repository under the home directory: its state root is <repo>/.omc, as the hook and ultragoal resolve it.
+    cwd = mkdtempSync(join(homedir(), 'replan-hints-'));
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe', windowsHide: true });
+    omcRoot = getOmcRoot(cwd);
   });
 
   afterEach(() => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  function writeDecisions(rows: object[]): void {
-    mkdirSync(join(cwd, '.omc', 'ultragoal'), { recursive: true });
-    writeFileSync(join(cwd, '.omc', 'ultragoal', 'decisions.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  function writeDecisions(rows: object[], planId?: string): void {
+    const path = replanDecisionsPath(omcRoot, planId);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
   }
 
   it('refuses a manual hint without source_refs', () => {
-    expect(() => addReplanHint(cwd, {
+    expect(() => addReplanHint(omcRoot, {
       hint_kind: 'prefer',
       summary: 'Prefer validated outcome evidence.',
       strength: 'medium',
-      topic: 'outcome evidence',
     }, T0)).toThrow(/source_refs/);
   });
 
   it('lists an added hint until its expiry and drops it afterwards', () => {
-    addReplanHint(cwd, {
+    addReplanHint(omcRoot, {
       hint_kind: 'prefer',
       summary: 'Prefer validated outcome evidence.',
       strength: 'medium',
-      topic: 'outcome evidence',
       source_refs: ['decision:manual-1'],
       expires_after_days: 1,
     }, T0);
 
-    expect(listReplanHints(cwd, { now: new Date(T0.getTime() + DAY_MS - 1), thresholds })).toHaveLength(1);
-    expect(listReplanHints(cwd, { now: new Date(T0.getTime() + DAY_MS), thresholds })).toEqual([]);
+    expect(listReplanHints(omcRoot, { now: new Date(T0.getTime() + DAY_MS - 1), thresholds })).toHaveLength(1);
+    expect(listReplanHints(omcRoot, { now: new Date(T0.getTime() + DAY_MS), thresholds })).toEqual([]);
   });
 
   it('derives one prefer hint with its preview id from a human_reward row rated 4', () => {
     writeDecisions([humanReward('abc123', 4)]);
 
-    const hints = listReplanHints(cwd, { now: T0, thresholds });
+    const hints = listReplanHints(omcRoot, { now: T0, thresholds });
 
     expect(hints).toHaveLength(1);
     expect(hints[0]).toMatchObject({
@@ -84,6 +90,13 @@ describe('replan hints store', () => {
     });
   });
 
+  it('reads the decisions of the named plan only', () => {
+    writeDecisions([humanReward('plan1', 4)], 'plan-a');
+
+    expect(listReplanHints(omcRoot, { now: T0, thresholds, planId: 'plan-a' }).map((hint) => hint.id)).toEqual(['decision:plan1']);
+    expect(listReplanHints(omcRoot, { now: T0, thresholds })).toEqual([]);
+  });
+
   it('derives an avoid hint at or below the avoid threshold and none between the thresholds', () => {
     writeDecisions([
       humanReward('low1', 2, 'docs-only churn'),
@@ -91,56 +104,81 @@ describe('replan hints store', () => {
       { decision_kind: 'other', reward: 1, preview_id: 'other1', ts: T0.toISOString() },
     ]);
 
-    const hints = listReplanHints(cwd, { now: T0, thresholds });
+    const hints = listReplanHints(omcRoot, { now: T0, thresholds });
 
     expect(hints.map((hint) => [hint.id, hint.hint_kind])).toEqual([['decision:low1', 'avoid']]);
+  });
+
+  it('derives no hint from a reward outside the 1 to 5 scale', () => {
+    writeDecisions([humanReward('zero', 0), humanReward('six', 6), humanReward('neg', -1)]);
+
+    expect(listReplanHints(omcRoot, { now: T0, thresholds })).toEqual([]);
   });
 
   it('retires a derived hint and refuses an unknown id', () => {
     writeDecisions([humanReward('abc123', 4)]);
 
-    retireReplanHint(cwd, 'decision:abc123', { now: T0, thresholds });
+    retireReplanHint(omcRoot, 'decision:abc123', { now: T0, thresholds });
 
-    expect(listReplanHints(cwd, { now: T0, thresholds })).toEqual([]);
-    expect(() => retireReplanHint(cwd, 'decision:missing', { now: T0, thresholds })).toThrow(/unknown/i);
+    expect(listReplanHints(omcRoot, { now: T0, thresholds })).toEqual([]);
+    expect(() => retireReplanHint(omcRoot, 'decision:missing', { now: T0, thresholds })).toThrow(/unknown/i);
   });
 
   it('edits a manual hint and refuses to edit a derived one', () => {
-    const hint = addReplanHint(cwd, {
+    const hint = addReplanHint(omcRoot, {
       hint_kind: 'prefer',
       summary: 'Prefer evidence.',
       strength: 'low',
-      topic: 'outcome evidence',
       source_refs: ['decision:manual-2'],
     }, T0);
 
-    editReplanHint(cwd, hint.id, { summary: 'Prefer validated outcome evidence.', strength: 'high' }, { now: T0, thresholds });
+    editReplanHint(omcRoot, hint.id, { summary: 'Prefer validated outcome evidence.', strength: 'high' }, { now: T0, thresholds });
 
-    expect(listReplanHints(cwd, { now: T0, thresholds })[0]).toMatchObject({
+    expect(listReplanHints(omcRoot, { now: T0, thresholds })[0]).toMatchObject({
       summary: 'Prefer validated outcome evidence.',
       strength: 'high',
     });
     writeDecisions([humanReward('abc123', 4)]);
-    expect(() => editReplanHint(cwd, 'decision:abc123', { summary: 'changed' }, { now: T0, thresholds })).toThrow(/derived/i);
+    expect(() => editReplanHint(omcRoot, 'decision:abc123', { summary: 'changed' }, { now: T0, thresholds })).toThrow(/derived/i);
   });
 
   it('builds a block with at most three hints inside 600 bytes, and no block without hints', () => {
     const long = 'x'.repeat(198);
     for (let index = 0; index < 5; index++) {
-      addReplanHint(cwd, {
+      addReplanHint(omcRoot, {
         hint_kind: 'avoid',
         summary: `${long}${index}`,
         strength: 'high',
-        topic: 'docs-only',
         source_refs: [`decision:manual-${index}`],
       }, T0);
     }
 
-    const block = buildReplanHintsBlock(listReplanHints(cwd, { now: T0, thresholds }));
+    const block = buildReplanHintsBlock(listReplanHints(omcRoot, { now: T0, thresholds }));
 
     expect(block.startsWith('[REPLAN HINTS]')).toBe(true);
     expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(600);
     expect(block.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(2);
     expect(buildReplanHintsBlock([])).toBe('');
+  });
+
+  it('skips a hint that does not fit the byte limit and keeps the hints after it', () => {
+    addReplanHint(omcRoot, {
+      hint_kind: 'avoid',
+      summary: '界'.repeat(200),
+      strength: 'high',
+      source_refs: ['decision:wide'],
+    }, T0);
+    addReplanHint(omcRoot, {
+      hint_kind: 'prefer',
+      summary: 'Prefer evidence.',
+      strength: 'medium',
+      source_refs: ['decision:short'],
+    }, T0);
+
+    const block = buildReplanHintsBlock(listReplanHints(omcRoot, { now: T0, thresholds }));
+
+    expect(block.split('\n').filter((line) => line.startsWith('- '))).toEqual([
+      '- prefer (medium): Prefer evidence. [decision:short]',
+    ]);
   });
 });
