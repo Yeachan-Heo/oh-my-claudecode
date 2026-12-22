@@ -76,6 +76,30 @@ jobs:
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
+  browser-launcher:
+    # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test` job runs on Node 20,
+    # where the suites that spawn the launcher are skipped, so this job runs that file on Node 22.
+    name: Browser launcher (Node 22)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run browser launcher suites
+        run: npx vitest run tests/scripts/browser-mcp.test.ts
+
   test-windows:
     name: Test (Windows path suite)
     if: github.event_name != 'push' || github.ref_type != 'tag'
