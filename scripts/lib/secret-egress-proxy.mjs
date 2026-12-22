@@ -111,7 +111,7 @@ function createCa(paths) {
 }
 
 /**
- * Makes the local CA (once) and the bundle that adds it to the system roots. The CA key is mode 0600. Two proxies that start
+ * Makes the local CA (once) and the bundle the command gets: the system roots, the local CA and the NODE_EXTRA_CA_CERTS roots. The CA key is mode 0600. Two proxies that start
  * together on a first use share one CA: creation is under a lock, and the bundle is replaced by a rename, so a running command
  * never reads a half-written file. Throws a SecretError that names the missing tool when openssl or the system bundle is absent.
  */
@@ -123,10 +123,11 @@ export function ensureCa(dir = secretsDir()) {
   });
   const roots = systemBundle();
   if (!roots) throw new SecretError('no system CA bundle found: protected secrets need one (omc secret proxy doctor)');
+  const extra = extraCaOf();
   const tmp = `${paths.bundle}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${readFileSync(roots, 'utf8')}\n${readFileSync(paths.pem, 'utf8')}`, { mode: 0o600 });
+  writeFileSync(tmp, `${pemEnd(readFileSync(roots, 'utf8'))}${pemEnd(readFileSync(paths.pem, 'utf8'))}${extra}`, { mode: 0o600 });
   renameSync(tmp, paths.bundle);
-  return { ...paths, system: roots };
+  return { ...paths, system: roots, extra };
 }
 
 // A leaf certificate for one host, signed by the local CA. Made with openssl in a private temporary directory.
@@ -181,16 +182,19 @@ function replaceBytes(buffer, from, to) {
   return Buffer.concat(parts);
 }
 
-// The upstream is verified against the system CA bundle and the file NODE_EXTRA_CA_CERTS names, as the command's own clients are.
-// Passing `ca` turns off Node's own roots and that variable, so both are read here. An unreadable extra file is reported and skipped.
-function upstreamTrustOf(systemRoots) {
+// A PEM text ended by a line break: a file without one would run its last certificate into the next text joined after it.
+const pemEnd = (text) => (text.endsWith('\n') ? text : `${text}\n`);
+
+// The roots that NODE_EXTRA_CA_CERTS names, as PEM text ('' when unset). Passing `ca` to an upstream turns off Node's own roots and
+// that variable, so the roots are read here. An unreadable file is reported and skipped.
+function extraCaOf() {
   const extra = process.env.NODE_EXTRA_CA_CERTS;
-  if (!extra) return systemRoots;
+  if (!extra) return '';
   try {
-    return `${systemRoots}\n${readFileSync(extra, 'utf8')}`;
+    return pemEnd(readFileSync(extra, 'utf8'));
   } catch (error) {
-    process.stderr.write(`omc secret: cannot read NODE_EXTRA_CA_CERTS (${extra}): ${error?.code ?? 'error'}; upstreams are verified against the system bundle only\n`);
-    return systemRoots;
+    process.stderr.write(`omc secret: cannot read NODE_EXTRA_CA_CERTS (${extra}): ${error?.code ?? 'error'}; the command trusts the system bundle and the local CA, the upstreams the system bundle only\n`);
+    return '';
   }
 }
 
@@ -214,8 +218,8 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     selected.set(name, entry);
   }
   const paths = ensureCa(dir);
-  // A test passes the CA of its server; otherwise the upstream is verified as the command's own clients are.
-  const upstreamTrust = upstreamCa ?? upstreamTrustOf(readFileSync(paths.system, 'utf8'));
+  // A test passes the CA of its server; otherwise the upstream is verified against the system bundle and the NODE_EXTRA_CA_CERTS roots.
+  const upstreamTrust = upstreamCa ?? `${pemEnd(readFileSync(paths.system, 'utf8'))}${paths.extra}`;
   // One credential per run, carried in HTTP(S)_PROXY: another local process that reaches the port cannot use the secrets.
   const token = randomBytes(24).toString('hex');
   const expectedAuth = `Basic ${Buffer.from(`omc:${token}`).toString('base64')}`;
@@ -406,7 +410,7 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     SSL_CERT_FILE: bundle,
     CURL_CA_BUNDLE: bundle,
     REQUESTS_CA_BUNDLE: bundle,
-    NODE_EXTRA_CA_CERTS: paths.pem,
+    NODE_EXTRA_CA_CERTS: bundle,
     GIT_SSL_CAINFO: bundle,
   };
   for (const name of selected.keys()) env[name] = placeholderOf(name);

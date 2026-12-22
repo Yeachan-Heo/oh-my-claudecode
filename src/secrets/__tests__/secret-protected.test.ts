@@ -126,6 +126,27 @@ async function withProxy<T>(run: (env: NodeJS.ProcessEnv) => Promise<T>, names: 
   }
 }
 
+// A TLS client that connects straight to the upstream, with no proxy in between. Node reads NODE_EXTRA_CA_CERTS when it starts.
+const TLS_CLIENT = `
+const tls = require('node:tls');
+const socket = tls.connect({ host: '127.0.0.1', port: Number(process.env.PORT), servername: 'api.test' }, () => {
+  process.stdout.write('trusted\\n');
+  socket.end();
+});
+socket.on('error', (error) => {
+  process.stdout.write('error: ' + error.code + '\\n');
+  process.exitCode = 1;
+});
+`;
+
+function runNode(script: string, env: NodeJS.ProcessEnv): Promise<{ status: number; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['-e', script], { env, encoding: 'utf8', timeout: 30_000 }, (error, stdout) => {
+      resolve({ status: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout });
+    });
+  });
+}
+
 function sh(command: string, env: NodeJS.ProcessEnv): Promise<{ status: number; stdout: string }> {
   return new Promise((resolve) => {
     execFile('bash', ['-c', command], { env, encoding: 'utf8', timeout: 30_000 }, (error, stdout) => {
@@ -350,6 +371,35 @@ describe('protected secrets through the egress proxy', () => {
       expect(result.stdout).not.toContain(VALUE);
     } finally {
       await untrusted.close();
+    }
+  });
+
+  it('puts the NODE_EXTRA_CA_CERTS roots in the bundle the command gets, also when the file has no final line break', async () => {
+    const extra = join(work, 'extra-no-break.pem');
+    writeFileSync(extra, serverCert.trimEnd());
+    process.env.NODE_EXTRA_CA_CERTS = extra;
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const bundle = readFileSync(proxy.env.SSL_CERT_FILE as string, 'utf8');
+      expect(bundle).toContain(serverCert);
+      expect(bundle).not.toMatch(/-----END CERTIFICATE-----[^\n]/);
+      expect(proxy.env.NODE_EXTRA_CA_CERTS).toBe(proxy.env.SSL_CERT_FILE);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('lets a TLS client the command runs, connecting with no proxy, trust the NODE_EXTRA_CA_CERTS root', async () => {
+    const extra = join(work, 'extra-direct.pem');
+    writeFileSync(extra, serverCert);
+    process.env.NODE_EXTRA_CA_CERTS = extra;
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const result = await runNode(TLS_CLIENT, { ...process.env, ...proxy.env, PORT: String(httpsPort) });
+      expect(result.stdout).toBe('trusted\n');
+      expect(result.status).toBe(0);
+    } finally {
+      await proxy.close();
     }
   });
 

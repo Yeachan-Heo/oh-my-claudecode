@@ -229,11 +229,17 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
 }
 
-// The words a shell runs, for the check of a model command, in two forms: the quotes and apostrophes are removed, or the quotes, apostrophes
-// and backticks are removed, so "omc" and a backtick inside a word read as the bare command. A check that matches either form refuses it.
-// Quoted text is not exempt: a commit message that names these commands is refused too.
+// The words a shell runs, for the check of a model command, in three forms: the quotes and apostrophes are removed, or the quotes,
+// apostrophes and backticks are removed, so "omc" and a backtick inside a word read as the bare command; or the line continuations
+// are joined and the backslash escapes resolved (o\mc and omc s\ecret read as omc and secret), with the quotes removed. A backslash
+// before a space stays, since the shell reads it as one word. A check that matches any form refuses the command. Quoted text is not
+// exempt: a commit message that names these commands is refused too.
 function commandWordForms(command) {
-  return [command.replace(/["']/g, ''), command.replace(/["'`]/g, '')];
+  return [
+    command.replace(/["']/g, ''),
+    command.replace(/["'`]/g, ''),
+    command.replace(/\\\r?\n/g, '').replace(/\\(?=\S)/g, '').replace(/["']/g, ''),
+  ];
 }
 
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.

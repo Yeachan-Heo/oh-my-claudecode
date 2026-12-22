@@ -172,6 +172,22 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('om``c secret get STRIPE_KEY --nonce n')).not.toBeNull();
   });
 
+  it('refuses a command whose words carry backslash escapes or a line continuation, which the shell reads as the bare words', () => {
+    expect(denyModelSecretGet('o\\mc secret get STRIPE_KEY --nonce abc')).not.toBeNull();
+    expect(denyModelSecretGet('omc s\\ecret proxy --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret pro\\xy --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('"o\\mc" secret get STRIPE_KEY --nonce abc')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret \\\nget STRIPE_KEY --nonce abc')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
+  });
+
+  it('allows Windows paths with backslashes, which name no command', () => {
+    expect(denyModelSecretGet('type C:\\Users\\me\\omc\\secret\\proxy.txt')).toBeNull();
+    expect(denyModelSecretGet('copy C:\\tools\\omc\\bin\\omc.cmd C:\\backup\\')).toBeNull();
+    expect(denyModelSecretGet('dir C:\\repo\\omc secret\\get-notes')).toBeNull();
+    expect(denyModelSecretGet('cd C:\\omc\\secret && dir proxy')).toBeNull();
+  });
+
   it('does not backtrack over a long one-line command (the path check ran in quadratic time)', () => {
     expect(denyModelSecretGet(`curl -d '${'{"a": "b c"} '.repeat(20_000)}' https://api.example.com/x`)).toBeNull();
   });

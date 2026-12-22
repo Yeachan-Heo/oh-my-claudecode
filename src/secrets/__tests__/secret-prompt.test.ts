@@ -135,3 +135,67 @@ describe('readHiddenValue when the terminal goes away', () => {
     expect(await stateOf(pending)).toBe('rejected');
   });
 });
+
+/** The output of a fake terminal: the escape sequences and label written to it. */
+function recordingOutput(written: string[]): NodeJS.WriteStream {
+  return { write: (text: string) => { written.push(text); return true; } } as unknown as NodeJS.WriteStream;
+}
+
+describe('readHiddenValue with bracketed paste', () => {
+  it('turns bracketed paste on while the value is read, and off once it is read', async () => {
+    const tty = new FakeTty();
+    const written: string[] = [];
+    const pending = readHiddenValue('Value', asStream(tty), recordingOutput(written));
+    expect(written.join('')).toContain('\x1b[?2004h');
+    tty.type('sk-123\r');
+    await expect(pending).resolves.toBe('sk-123');
+    expect(written.join('')).toContain('\x1b[?2004l');
+  });
+
+  it('refuses a paste of several lines whose reads are split, instead of keeping its first line', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~line1\r');
+    tty.type('line2\r\x1b[201~');
+    await expect(pending).rejects.toThrow('--value-file');
+  });
+
+  it('refuses a paste of several lines whose start marker is split over two reads', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[2');
+    tty.type('00~line1\r');
+    tty.type('line2\r\x1b[201~');
+    await expect(pending).rejects.toThrow('--value-file');
+  });
+
+  it('keeps a one-line paste whose end marker is split over two reads', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~sk-123\r\x1b[2');
+    tty.type('01~');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it('takes a plain Enter after a one-line paste as the end of the value', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~sk-123\x1b[201~');
+    tty.type('\r');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it.each([
+    ['the terminal ends', (tty: FakeTty) => tty.emit('end')],
+    ['the terminal fails', (tty: FakeTty) => tty.emit('error', new Error('EIO: input/output error'))],
+    ['Ctrl-C is pressed', (tty: FakeTty) => tty.type('\x1b[200~sk-1\x03')],
+  ])('turns bracketed paste off when %s before the value ends', async (_name, stop) => {
+    const tty = new FakeTty();
+    const written: string[] = [];
+    const pending = readHiddenValue('Value', asStream(tty), recordingOutput(written));
+    stop(tty);
+    await expect(pending).rejects.toThrow();
+    expect(written.join('')).toContain('\x1b[?2004h');
+    expect(written.join('')).toContain('\x1b[?2004l');
+  });
+});
