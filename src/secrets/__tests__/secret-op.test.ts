@@ -268,11 +268,21 @@ describe('1Password items in the secrets store', () => {
     expect(readAudit(dir).map((row) => row.decision)).toContain('read');
   });
 
-  it.skipIf(IS_WINDOWS)('says so when the value of an item cannot be read to mask it', () => {
+  it.skipIf(IS_WINDOWS)('withholds the output when the value of an item cannot be read to mask it, and names the item and the reason', () => {
     fakeOpOnPath();
     store.setOpItem(dir, { name: 'OTHER', ref: 'op://V/I/missing', policy: 'auto' }, T0);
     const out = postToolUse('omc secret get OTHER --nonce abc', 'out 123:ABC');
-    expect(out.hookSpecificOutput?.additionalContext).toMatch(/OTHER could not be read to mask it/);
+    expect(out.hookSpecificOutput?.additionalContext).toMatch(/OTHER \(failed\) could not be read to mask it/);
+    expect(out.hookSpecificOutput?.updatedToolOutput).toEqual({ stdout: expect.stringContaining('OTHER (failed)'), stderr: '' });
+    expect(JSON.stringify(out)).not.toContain('123:ABC');
+  });
+
+  it('withholds the output when the store cannot be read to mask an env secret the command used', () => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'store.json'), '{ not json');
+    const out = postToolUse('omc secret get STRIPE_KEY --nonce abc', 'value sk-env-value-5150');
+    expect(JSON.stringify(out)).not.toContain('sk-env-value-5150');
+    expect(out.hookSpecificOutput?.updatedToolOutput).toEqual({ stdout: expect.stringContaining('STRIPE_KEY'), stderr: '' });
   });
 
   it.each(['op-probe.mjs', 'probe-github-identity.mjs'])('%s imports hardenWindowsExeSearch and calls it before its first child starts', (file) => {

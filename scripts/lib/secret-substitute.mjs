@@ -77,6 +77,11 @@ function opVariable(name) {
   return `OMC_OP_${name}`;
 }
 
+// The shell variable that holds the value of an env secret for one command, read before the command like a 1Password item.
+function envVariable(name) {
+  return `OMC_SECRET_${name}`;
+}
+
 // The decision of a 1Password item's policy at `now`: allow, or deny / pending with the reason the audit log keeps.
 function opVerdict(entry, now) {
   if (entry.policy === 'deny') return { decision: 'deny', reason: 'policy deny' };
@@ -118,12 +123,13 @@ function refuseOp(dir, name, decision, reason, message, now) {
  * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits in single quotes, or names a secret the
  * command may not use, or a 1Password item whose policy refuses it.
  *
- * An env marker becomes a nonce read: `$(omc secret get NAME --nonce N)` inside double quotes, `"$(...)"` where it stands bare. A
- * protected marker becomes the variable `${NAME}`, and the whole command runs under
+ * An env marker becomes the variable `${OMC_SECRET_NAME}`, quoted where it stands bare. A protected marker becomes the variable
+ * `${NAME}`, and the whole command runs under
  * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
  * applies to env secrets and 1Password items only: the proxy checks the host of every request for a protected secret.
  *
- * A 1Password item is read before the command, into its variable: `OMC_OP_NAME="$(omc secret get NAME --nonce N)" && { <command> }`.
+ * The reads of env secrets and 1Password items run before the command, each into its variable:
+ * `OMC_SECRET_NAME="$(omc secret get NAME --nonce N)" && OMC_OP_NAME="$(omc secret get NAME --nonce N)" && { <command> }`.
  * A read that fails stops the command; an empty substitution would run it with an empty value.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
@@ -170,17 +176,16 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
       return { deny: `[SECRETS] ${name} is not used: the audit log cannot be written` };
     }
   }
-  const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
-  const opNames = names.filter((name) => entries.get(name).source === 'op');
+  const isProtected = (name) => entries.get(name).source !== 'op' && entries.get(name).kind === 'protected';
+  const protectedNames = names.filter(isProtected);
+  const readNames = names.filter((name) => !isProtected(name));
+  const variableOf = (name) => (entries.get(name).source === 'op' ? opVariable(name) : envVariable(name));
   const replaced = command.replace(MARKER, (_, name, offset, whole) => {
-    if (entries.get(name).source === 'op') {
-      return quotingAt(whole, offset) === 'double' ? `\${${opVariable(name)}}` : `"\${${opVariable(name)}}"`;
-    }
-    if (entries.get(name).kind === 'protected') return `\${${name}}`;
-    const read = `$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})`;
-    return quotingAt(whole, offset) === 'double' ? read : `"${read}"`;
+    if (isProtected(name)) return `\${${name}}`;
+    const variable = `\${${variableOf(name)}}`;
+    return quotingAt(whole, offset) === 'double' ? variable : `"${variable}"`;
   });
-  const reads = opNames.map((name) => `${opVariable(name)}="$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`);
+  const reads = readNames.map((name) => `${variableOf(name)}="$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`);
   const body = reads.length === 0 ? replaced : `${reads.join(' && ')} && {\n${replaced}\n}`;
   if (protectedNames.length === 0) return { command: body };
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(body)}` };

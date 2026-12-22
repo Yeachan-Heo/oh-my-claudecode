@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { denyModelSecretGet, rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
 import { secretCommand } from '../../cli/commands/secret.js';
@@ -36,19 +36,43 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
+/** Runs a rewritten command under bash, with an `omc` on PATH that runs `stub`; returns the exit status. */
+function runWithStubOmc(command: string, stub: string): number | null {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const omc = join(bin, 'omc');
+  writeFileSync(omc, `#!/bin/sh\n${stub}\n`);
+  chmodSync(omc, 0o755);
+  return spawnSync('bash', ['-c', command], {
+    cwd: home,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+  }).status;
+}
+
 describe('env secrets in a Bash command', () => {
-  it('replaces a marker inside double quotes with a nonce read that stays inside them, and the value is not in the command', () => {
+  it('reads an env value before the command and refers to it inside double quotes; the value is not in the command', () => {
     const result = rewriteSecretCommand(STRIPE_CALL, { dir });
     expect(result).not.toBeNull();
     expect(result?.deny).toBeUndefined();
-    expect(result?.command).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(result?.command).toMatch(/^OMC_SECRET_STRIPE_KEY="\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" && \{\n/);
+    expect(result?.command).toContain('Bearer ${OMC_SECRET_STRIPE_KEY}"');
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
   });
 
-  it('quotes the nonce read when the marker stands bare', () => {
+  it('quotes the variable when the marker stands bare', () => {
     const result = rewriteSecretCommand('printf %s {{omc-secret:STRIPE_KEY}} https://api.stripe.com/x', { dir });
-    expect(result?.command).toMatch(/"\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(result?.command).toMatch(/printf %s "\$\{OMC_SECRET_STRIPE_KEY\}" https/);
+  });
+
+  it.skipIf(process.platform === 'win32')('a failed nonce read of an env secret stops the command; a read that works runs it with the value', () => {
+    const command = rewriteSecretCommand('printf %s {{omc-secret:STRIPE_KEY}} > out.txt', { dir })?.command ?? '';
+    expect(command).toMatch(/^OMC_SECRET_STRIPE_KEY="\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" && \{/);
+    expect(runWithStubOmc(command, "echo 'read failed' >&2; exit 1")).not.toBe(0);
+    expect(existsSync(join(home, 'out.txt'))).toBe(false);
+    expect(runWithStubOmc(command, "printf '%s' 'sk-stub'")).toBe(0);
+    expect(readFileSync(join(home, 'out.txt'), 'utf8')).toBe('sk-stub');
   });
 
   it('refuses a marker inside single quotes, where it would not be read', () => {

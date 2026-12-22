@@ -1281,36 +1281,47 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
+// The replacement of a withheld tool result: every text field is emptied and the notice takes the place of stdout, so the result keeps
+// the shape the tool gave (a Bash result is an object of stdout, stderr and flags). A result that is not an object becomes the notice.
+function withheldResponse(response, notice) {
+  if (typeof response !== 'object' || response === null || Array.isArray(response)) return notice;
+  const replaced = {};
+  for (const [key, value] of Object.entries(response)) replaced[key] = typeof value === 'string' ? '' : value;
+  replaced.stdout = notice;
+  return replaced;
+}
+
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
  * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
  * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
- * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * tool result is present only when masking changed something. A non-empty `withheld` notice replaces the whole result with it;
+ * the message is masked as usual. Each part is skipped on its own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
  * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
  * once the text is part of the message.
  */
-// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
-// be read gives none: no value can be known from it. A 1Password item keeps no value in the store: when the command names it, its
-// value is read again here, in memory only, and masked like an env value. Each such read is audited. A read that fails leaves that
-// value unmasked, and `notice` names the item.
+// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A 1Password item keeps
+// no value in the store: when the command names it, its value is read again here, in memory only, and masked like an env value. Each
+// such read is audited. When a value the command used cannot be read, the output of that command is withheld whole: `withheld` is the
+// notice that replaces it, and it names the item or the store and the reason, never a value.
 const OP_MASK_READ_DEADLINE_MS = 5_000;
 // The secret a command uses: the marker the model wrote, or the nonce read that the hook wrote in its place.
 const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce\b/g;
 
 async function loadSecretLiterals(toolInput) {
-  const none = { literals: [], notice: '' };
+  const none = { literals: [], withheld: '' };
   if (!process.env.OMC_ENABLE_TOOLS) return none;
+  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const named = [...new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]))];
+  const withhold = (reason) => ({ literals: [], withheld: `[REDACT] the output is withheld: ${reason}` });
   try {
     const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
     if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return none;
     const store = await import('./lib/secret-store.mjs');
     const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
     const entries = store.loadEntries(store.secretsDir());
-    const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
-    const named = new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]));
-    const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.has(entry.name));
-    if (items.length === 0) return { literals: secretMaskLiterals(entries), notice: '' };
+    const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.includes(entry.name));
+    if (items.length === 0) return { literals: secretMaskLiterals(entries), withheld: '' };
     const { opRead } = await import('./lib/onepassword.mjs');
     const { recordAudit } = await import('./lib/secret-audit.mjs');
     const values = [];
@@ -1323,25 +1334,24 @@ async function loadSecretLiterals(toolInput) {
         // The value is only used for masking: a row that cannot be written does not stop the masking.
       }
       if (read.ok) values.push({ value: read.value });
-      else unread.push(item.name);
+      else unread.push(`${item.name} (${read.status})`);
     }
-    return {
-      literals: secretMaskLiterals([...entries, ...values]),
-      notice: unread.map((name) => `[REDACT] the 1Password value of ${name} could not be read to mask it: the output is not masked for it`).join(' | '),
-    };
+    if (unread.length > 0) return withhold(`the 1Password value of ${unread.join(', ')} could not be read to mask it`);
+    return { literals: secretMaskLiterals([...entries, ...values]), withheld: '' };
   } catch {
-    return none;
+    // Without the store no value of the command's secrets is known, so its output cannot be masked: it is withheld.
+    return named.length === 0 ? none : withhold(`the secrets store cannot be read to mask ${named.join(', ')}`);
   }
 }
 
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [], withheld = '' } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
   // secrets group is on, with the patterns off unless the switch is on.
   const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
-  if (!patterns && literals.length === 0) {
+  if (!patterns && literals.length === 0 && !withheld) {
     composed.message = text;
     return composed;
   }
@@ -1349,20 +1359,25 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
-  try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
-    if (NO_REPLACE.has(toolName)) {
-      if (result.changed) {
-        notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
-        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+  if (withheld) {
+    composed.updatedToolOutput = withheldResponse(rawResponse, withheld);
+    composed.rows.push({ tool_name: toolName, reason: 'withheld' });
+  } else {
+    try {
+      const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+      if (NO_REPLACE.has(toolName)) {
+        if (result.changed) {
+          notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
+          composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+        }
+      } else {
+        if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
+        if (result.changed) composed.updatedToolOutput = result.value;
       }
-    } else {
-      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
-      if (result.changed) composed.updatedToolOutput = result.value;
+    } catch {
+      notices.push(REDACT_FAILED_NOTICE);
+      composed.rows.push({ tool_name: toolName, reason: 'error' });
     }
-  } catch {
-    notices.push(REDACT_FAILED_NOTICE);
-    composed.rows.push({ tool_name: toolName, reason: 'error' });
   }
 
   try {
@@ -1661,12 +1676,12 @@ async function main() {
       data,
       combineMessages(
         baseMessage,
-        secretMasking.notice,
+        secretMasking.withheld,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
       ),
-      { contentRules, literals: secretMasking.literals },
+      { contentRules, literals: secretMasking.literals, withheld: secretMasking.withheld },
     );
 
     const response = { continue: true };
