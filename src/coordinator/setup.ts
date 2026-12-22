@@ -147,7 +147,7 @@ export async function runSetup(
     }
     // A registration names the bundle, so a bundle that is not there is refused before anything is printed or written.
     if (!existsSync(bundle)) {
-      throw new CoordinatorError('bundle_missing', `the coordinator bundle is not at ${bundle}; reinstall the plugin`);
+      throw new CoordinatorError('bundle_missing', `bridge/session-coordinator-mcp.cjs is missing at ${bundle}; run npm run build in the package checkout, then run setup again`);
     }
     if (options.client === 'claude') {
       lines.push(`claude mcp add --scope user omc_coordinator -- ${quote(node)} ${quote(bundle)}`);

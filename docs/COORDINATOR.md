@@ -16,7 +16,7 @@ omc session-coordinator status                           # the registry as JSON
 ```
 
 `--write` keeps a copy of the old config under the coordinator's `backups` directory and replaces only the block between
-`# BEGIN OMC SESSION COORDINATOR` and `# END OMC SESSION COORDINATOR`. The Claude MCP registry (`~/.claude.json`) is not changed by setup.
+`# BEGIN OMC SESSION COORDINATOR` and `# END OMC SESSION COORDINATOR`. The Claude MCP registry (`~/.claude.json`) is not changed by setup. The bundle `bridge/session-coordinator-mcp.cjs` is not committed: in a git checkout run `npm run build` first. Setup exits 1 with `bundle_missing` and names the file until it exists, and it registers nothing.
 
 ## Switches and limits
 
