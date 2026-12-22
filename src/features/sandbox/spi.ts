@@ -52,7 +52,10 @@ export type SandboxErrorCode =
   | 'snapshot_ambiguous'
   | 'fidelity_unavailable'
   | 'git_failed'
-  | 'unsafe_branch_location';
+  | 'registry_invalid'
+  | 'unsafe_branch_location'
+  | 'submodule_dirty'
+  | 'embedded_repository';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
@@ -72,9 +75,13 @@ export interface SandboxProvider {
   readonly peakTier: FidelityTier;
   snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor;
   fork(snapshotId: string): SandboxBranchHandle;
-  destroy(branchIsolationId: string): void;
-  /** Releases the parent holder of a snapshot; the snapshot goes once no holder is left. */
-  release(snapshotId: string): void;
+  /** Removes a branch. Returns false when there was no such branch, so nothing was removed. */
+  destroy(branchIsolationId: string): boolean;
+  /**
+   * Releases the parent holder of a snapshot; the snapshot goes once no holder is left. Returns false when the
+   * snapshot is unknown or the parent does not hold it, so nothing was released.
+   */
+  release(snapshotId: string): boolean;
   list(): SandboxListing;
 }
 

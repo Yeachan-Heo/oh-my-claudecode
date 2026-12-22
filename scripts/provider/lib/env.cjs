@@ -88,6 +88,7 @@ const HOOK_ENV = Object.freeze([
   'OMC_PROVIDER_STATE_DIR',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_PROVIDER_GUARD',
+  'OMC_PROVIDER_FILE_ROOT_REAL',
   'OMC_PROVIDER_TASK_ID',
   'OMC_PROVIDER_MAX_TOOL_CALLS',
   'OMC_PROVIDER_RESCUE',
@@ -201,7 +202,8 @@ function isAccountPoolGateway(env) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(env.ANTHROPIC_BASE_URL);
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    // URL.port is empty for the HTTP default port, so port 80 reads as '80' here.
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }

@@ -12,7 +12,7 @@
 // them. The copy holds the client token, so only a copy under the accounts settings directory is accepted; its path is printed (the resume command
 // names it), its content never is.
 'use strict';
-const { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, realpathSync } = require('node:fs');
 const { basename, dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
@@ -39,7 +39,7 @@ const GUARD_PATH = join(__dirname, 'provider-bash-guard.cjs');
 const NAME = 'provider-accounts';
 const USAGE = [
   'usage: provider-accounts.cjs <command> [options]',
-  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins)',
+  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins, the global pin and the last failures of each account)',
   '  pin <id> [--session <id> | --global] [--strict]   pin a session, or every session without a pin (--global, terminal only)',
   '  auto [--session <id> | --global]     remove the pin of a session, or the global pin',
   '  reset <id>                            clear the benches of an account',
@@ -99,7 +99,7 @@ function listing(command, flags, profile, env, inSession) {
     return row;
   });
   if (flags.json) {
-    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin } : { accounts: rows })}\n`);
+    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin, failures: status.failures } : { accounts: rows })}\n`);
     return EXIT.OK;
   }
   const columns = [
@@ -116,6 +116,8 @@ function listing(command, flags, profile, env, inSession) {
     const pins = status.pins.map((pin) => ({ session: pin.session, account: pin.account, mode: mode(pin) }));
     out(pins.length === 0 ? 'pins: none\n' : `pins:\n${table(pins, [{ key: 'session', title: 'SESSION' }, { key: 'account', title: 'ACCOUNT' }, { key: 'mode', title: 'MODE' }])}`);
     out(status.globalPin ? `global pin: ${status.globalPin.account} (${mode(status.globalPin)})\n` : 'global pin: none\n');
+    const failures = status.failures.map((f) => ({ account: f.account, time: f.t, error: f.error, session: f.session }));
+    out(failures.length === 0 ? 'failures: none\n' : `failures:\n${table(failures, [{ key: 'account', title: 'ACCOUNT' }, { key: 'time', title: 'TIME' }, { key: 'error', title: 'ERROR' }, { key: 'session', title: 'SESSION' }])}\n`);
   }
   return EXIT.OK;
 }
@@ -187,18 +189,6 @@ function readCopy(file) {
   return data;
 }
 
-// The copy is replaced through a temporary file with mode 0600, so a session never reads half of it.
-function writeCopy(file, data) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  try {
-    renameSync(tmp, file);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
-  }
-}
-
 // Adds the account keys to the env block of the copy, under the accounts state lock. The gateway must be running: its address,
 // port and client token come from its state directory. The token is written to the copy and never printed.
 function addAccountKeys(profile, env, file) {
@@ -207,7 +197,7 @@ function addAccountKeys(profile, env, file) {
   const accountsDir = statePath(profile, env, 'accounts');
   return withAccountsLock(accountsDir, () => {
     const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, proxyDir: proxyDir(profile, env), guardPath: GUARD_PATH });
-    writeCopy(file, full);
+    settingsLib.writeSettingsCopy(file, full);
     return true;
   });
 }
@@ -215,7 +205,7 @@ function addAccountKeys(profile, env, file) {
 // Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
-    writeCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
+    settingsLib.writeSettingsCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
     return true;
   });
 }

@@ -35,6 +35,7 @@ vi.mock('fs/promises', async (importOriginal) => {
 import {
   DispatchLockTimeoutError,
   enqueueDispatchRequest,
+  readDispatchRequestStrict,
   transitionDispatchRequest,
   type TeamDispatchRequest,
 } from '../dispatch-queue.js';
@@ -330,6 +331,95 @@ describe('dispatch queue store integrity', () => {
       await expect(readFile(storePath, 'utf8')).resolves.toBe(seeded);
       await expect(readFile(join(legacyLockDir, 'owner'), 'utf8')).resolves.toBe('12345.1.abc');
       expect(existsSync(join(dispatchDir, 'requests.lock'))).toBe(false);
+    });
+  });
+
+  describe('writes leave the rows they do not modify as stored', () => {
+    it('enqueue and transition do not rewrite other rows', async () => {
+      const foreignRow: Record<string, unknown> = { ...pending({ request_id: 'foreign-1' }), team_name: 'foreign-team' };
+      const unknownStatusRow: Record<string, unknown> = { ...pending({ request_id: 'status-1' }), status: 'delivered_v2' };
+      await writeFile(storePath, JSON.stringify([foreignRow, unknownStatusRow, pending()]), 'utf8');
+
+      await enqueueDispatchRequest(teamName, { kind: 'nudge', to_worker: 'worker-2', trigger_message: 'ping' }, cwd);
+      await transitionDispatchRequest(teamName, 'request-1', 'pending', 'notified', {}, cwd);
+
+      const rows = await storedRows();
+      expect(rows).toHaveLength(4);
+      expect(rows[0]).toEqual(foreignRow);
+      expect(rows[1]).toEqual(unknownStatusRow);
+      expect(rows[2]).toMatchObject({ request_id: 'request-1', status: 'notified' });
+    });
+
+    it('enqueue stores mailbox text trimmed, so the strict reader accepts the row', async () => {
+      const { request } = await enqueueDispatchRequest(teamName, {
+        kind: 'mailbox', to_worker: 'worker-1', message_id: ' msg-1 ', trigger_message: 'Check your mailbox\n',
+      }, cwd);
+
+      await expect(readDispatchRequestStrict(teamName, request.request_id, cwd)).resolves.toMatchObject({
+        kind: 'valid',
+        request: { message_id: 'msg-1', trigger_message: 'Check your mailbox' },
+      });
+    });
+
+    it('enqueue refuses a worker_index that the strict reader rejects', async () => {
+      await expect(enqueueDispatchRequest(teamName, {
+        kind: 'mailbox', to_worker: 'worker-1', worker_index: -1, message_id: 'msg-1', trigger_message: 'Check your mailbox.',
+      }, cwd)).rejects.toThrow(/worker_index/);
+
+      expect(existsSync(storePath)).toBe(false);
+    });
+
+    it('a repeated transition keeps the first notified and failed timestamps', async () => {
+      await writeFile(storePath, JSON.stringify([
+        pending({ request_id: 'notified-1', status: 'notified', notified_at: '2026-07-13T00:01:00.000Z' }),
+        pending({ request_id: 'failed-1', status: 'failed', failed_at: '2026-07-13T00:03:00.000Z' }),
+      ]), 'utf8');
+
+      await transitionDispatchRequest(teamName, 'notified-1', 'notified', 'notified', {}, cwd);
+      await transitionDispatchRequest(teamName, 'failed-1', 'failed', 'failed', {}, cwd);
+
+      const rows = await storedRows();
+      expect(rows[0]).toMatchObject({ status: 'notified', notified_at: '2026-07-13T00:01:00.000Z' });
+      expect(rows[1]).toMatchObject({ status: 'failed', failed_at: '2026-07-13T00:03:00.000Z' });
+    });
+
+    it('a transition whose from-status does not match returns null and leaves the store unchanged', async () => {
+      await writeFile(storePath, JSON.stringify([
+        pending({ request_id: 'delivered-1', status: 'delivered', delivered_at: '2026-07-13T00:02:00.000Z' }),
+      ]), 'utf8');
+      const before = await readFile(storePath, 'utf8');
+
+      await expect(transitionDispatchRequest(teamName, 'delivered-1', 'pending', 'delivered', {}, cwd)).resolves.toBeNull();
+      await expect(readFile(storePath, 'utf8')).resolves.toBe(before);
+    });
+
+    it('a transition refuses a foreign-team or unknown-status row and leaves it as stored', async () => {
+      const foreignRow: Record<string, unknown> = { ...pending({ request_id: 'foreign-1' }), team_name: 'foreign-team' };
+      const unknownStatusRow: Record<string, unknown> = { ...pending({ request_id: 'status-1' }), status: 'delivered_v2' };
+      await writeFile(storePath, JSON.stringify([foreignRow, unknownStatusRow, pending()]), 'utf8');
+
+      await expect(transitionDispatchRequest(teamName, 'foreign-1', 'pending', 'notified', {}, cwd)).resolves.toBeNull();
+      await expect(transitionDispatchRequest(teamName, 'status-1', 'pending', 'notified', {}, cwd)).resolves.toBeNull();
+
+      const rows = await storedRows();
+      expect(rows[0]).toEqual(foreignRow);
+      expect(rows[1]).toEqual(unknownStatusRow);
+      await expect(transitionDispatchRequest(teamName, 'request-1', 'pending', 'notified', {}, cwd))
+        .resolves.toMatchObject({ request_id: 'request-1', status: 'notified' });
+    });
+
+    it('a stored row without request_id gets a stable id once a write persists the store', async () => {
+      const legacyRow = { kind: 'nudge', team_name: teamName, to_worker: 'worker-1', trigger_message: 'Legacy work.' };
+      await writeFile(storePath, JSON.stringify([legacyRow]), 'utf8');
+
+      await enqueueDispatchRequest(teamName, { kind: 'nudge', to_worker: 'worker-2', trigger_message: 'ping' }, cwd);
+
+      const rows = await storedRows();
+      expect(typeof rows[0].request_id).toBe('string');
+      expect(rows[0].request_id).not.toBe('');
+      // A nudge row is never strict-valid (the strict reader accepts only mailbox rows), so the stable id is checked by a transition.
+      await expect(transitionDispatchRequest(teamName, rows[0].request_id as string, 'pending', 'notified', {}, cwd))
+        .resolves.toMatchObject({ request_id: rows[0].request_id, status: 'notified' });
     });
   });
 });
