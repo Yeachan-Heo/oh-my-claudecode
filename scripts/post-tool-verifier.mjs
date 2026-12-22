@@ -1465,7 +1465,8 @@ async function main() {
             const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
             const listText = listRecord ? lib.renderList(listRecord) : null;
             const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
-            if (text) listOutput = listReplyOutput(text);
+            // The reply replaces the output the model reads, so it is masked with the stored secret literals as the rest of the output is.
+            if (text) listOutput = listReplyOutput(maskSecretLiterals(text, secretLiterals));
           }
         }
       } catch { /* never breaks the hook */ }
