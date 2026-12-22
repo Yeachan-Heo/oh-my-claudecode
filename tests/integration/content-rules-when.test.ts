@@ -262,6 +262,13 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: path })).not.toContain('Cut tail rule.');
   });
 
+  it('reads intent for a PreToolUse deny from the transcript of the main session', async () => {
+    writeRule('.omc/rules/pre-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by intent.');
+    const transcript = writeTranscript('pre-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: transcript }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
   it('checks the tool, command and bytes keys of a Bash call', async () => {
     writeRule('.omc/rules/by-command.md', ['on: tool-output', 'when: { tool: "Bash", command: "^npm (test|run)", bytes: ">20" }'].join('\n'), 'Command matched.');
     expect(await postAdditionalContext('npm run build', CLEAN_OUTPUT)).toContain('Command matched.');
