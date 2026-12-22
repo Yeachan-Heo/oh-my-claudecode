@@ -6,7 +6,7 @@
  * - <omcRoot>/state/sessions/<sid>/recover.json: where the session ran and how it was started.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { homedir, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
@@ -118,9 +118,11 @@ export function processInfo(pid) {
     process.kill(pid, 0);
   } catch (error) {
     if (error && error.code === 'ESRCH') return null;
-    throw error;
+    // EPERM: the process belongs to another user. Its command line is still in the process table, so ps reads it.
+    if (!error || error.code !== 'EPERM') throw error;
   }
-  const out = execFileSync('ps', ['-o', 'ppid=,lstart=,args=', '-p', String(pid)], {
+  // -ww: the whole command line, whatever COLUMNS says (ps cuts it to COLUMNS when its output is not a terminal).
+  const out = execFileSync('ps', ['-ww', '-o', 'ppid=,lstart=,args=', '-p', String(pid)], {
     encoding: 'utf8',
     env: psEnvironment(),
     stdio: ['ignore', 'pipe', 'ignore'],
@@ -177,10 +179,11 @@ function hostOrNull(lookup) {
 /**
  * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
  * pid now belongs to another process (a start time that differs beyond the tolerance). A claude host at the recorded pid
- * is never false. Null when no host was recorded, the process table cannot be read, or a start time does not read.
+ * is never false. Null when no host was recorded, the record comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
  */
 export function hostAlive(record, lookup = processInfo) {
   if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
+  if (foreignHost(record)) return null;
   let info;
   try {
     info = lookup(record.hostPid);
@@ -195,9 +198,61 @@ export function hostAlive(record, lookup = processInfo) {
   return Math.abs(current - recorded) <= HOST_START_TOLERANCE_SECONDS;
 }
 
-/** SessionStart: index the project and write where this session runs and which claude host runs it. A no-op unless OMC_RECOVER=1. */
+/** The machine id of this process (/etc/machine-id, else the dbus copy). Null where neither can be read. */
+export function machineIdNow() {
+  for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+    try {
+      const id = readFileSync(file, 'utf8').trim();
+      if (id) return id;
+    } catch {
+      // the next file, if any
+    }
+  }
+  return null;
+}
+
+/** The pid namespace of this process (Linux). A container has its own: its pids name other processes outside it. Null elsewhere. */
+export function pidNamespaceNow() {
+  try {
+    return readlinkSync('/proc/self/ns/pid');
+  } catch {
+    return null;
+  }
+}
+
+/** A record written on another machine or in another pid namespace: its host pid says nothing about this process table. */
+function foreignHost(record) {
+  const machine = machineIdNow();
+  if (typeof record.machineId === 'string' && machine !== null && record.machineId !== machine) return true;
+  const namespace = pidNamespaceNow();
+  return typeof record.pidNamespace === 'string' && namespace !== null && record.pidNamespace !== namespace;
+}
+
+/** The config directory a transcript lives in: the part of its path before `/projects/`. Null when there is no such part. */
+function configDirOfTranscript(transcriptPath) {
+  if (typeof transcriptPath !== 'string') return null;
+  const at = transcriptPath.indexOf('/projects/');
+  return at > 0 ? transcriptPath.slice(0, at) : null;
+}
+
+/**
+ * With the switch off an existing record keeps its files but loses its host, so the session is not listed until a start with the
+ * switch on records one again. A missing record stays missing: nothing is written.
+ */
+function forgetHostOfRecord(omcRoot, sid) {
+  const record = readRecoverRecord(omcRoot, sid);
+  if (!record) return;
+  const forgotten = { ...record, hostPid: null, hostStart: null, machineId: null, pidNamespace: null };
+  writeFileSync(recoverRecordPath(omcRoot, sid), `${JSON.stringify(forgotten, null, 2)}\n`, 'utf8');
+}
+
+/** SessionStart: index the project and write where this session runs and which claude host runs it. Without OMC_RECOVER=1 it only forgets the host of an existing record. */
 export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup = processInfo }) {
-  if (!recoverEnabled(env) || !isSafeSessionId(sessionId)) return;
+  if (!isSafeSessionId(sessionId)) return;
+  if (!recoverEnabled(env)) {
+    forgetHostOfRecord(omcRoot, sessionId);
+    return;
+  }
   recordProject(globalStateRoot(env), { projectRoot: directory, omcRoot, ts: new Date().toISOString() });
   mkdirSync(sessionDir(omcRoot, sessionId), { recursive: true });
   const host = hostOrNull(lookup);
@@ -208,7 +263,9 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     permission_mode: data.permission_mode ?? null,
     model: data.model ?? null,
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
-    configDir: env.CLAUDE_CONFIG_DIR || null,
+    configDir: env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || configDirOfTranscript(data.transcript_path) || null,
+    machineId: machineIdNow(),
+    pidNamespace: pidNamespaceNow(),
     hostPid: host?.pid ?? null,
     hostStart: host?.start ?? null,
   }, null, 2)}\n`, 'utf8');

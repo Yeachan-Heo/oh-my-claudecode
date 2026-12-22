@@ -17,7 +17,7 @@ import {
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { buildTmuxShellCommand, buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
@@ -63,9 +63,12 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
   return 0;
 }
 
-/** The host's own plugin folder is found again by the host; any other saved plugin root is passed explicitly. */
-function isHostPluginDir(root: string): boolean {
-  const hostPlugins = resolve(join(getClaudeConfigDir(), 'plugins'));
+/**
+ * The plugin folder of the saved config directory (of the omc process when none is saved) is found again by the host; any other saved
+ * plugin root is passed explicitly.
+ */
+export function isHostPluginDir(root: string, configDir: string | null): boolean {
+  const hostPlugins = resolve(join(configDir ?? getClaudeConfigDir(), 'plugins'));
   const target = resolve(root);
   return target === hostPlugins || target.startsWith(`${hostPlugins}${sep}`);
 }
@@ -105,7 +108,7 @@ function resumeOne(
   }
 
   const argv = ['--resume', sid];
-  if (candidate.pluginRoot && !isHostPluginDir(candidate.pluginRoot)) argv.push('--plugin-dir', candidate.pluginRoot);
+  if (candidate.pluginRoot && !isHostPluginDir(candidate.pluginRoot, candidate.configDir)) argv.push('--plugin-dir', candidate.pluginRoot);
   if (candidate.permissionMode === 'bypassPermissions') {
     if (options.allowBypass) argv.push('--dangerously-skip-permissions');
     else out(`${sid}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
@@ -113,9 +116,10 @@ function resumeOne(
     out(`${sid}: permission mode not recorded; resumed in the default mode`);
   }
   argv.push(options.prompt ?? DEFAULT_RESUME_PROMPT);
-  const command = candidate.configDir
-    ? buildTmuxShellCommandWithEnv('claude', argv, { CLAUDE_CONFIG_DIR: candidate.configDir })
-    : buildTmuxShellCommand('claude', argv);
+  // OMC_RECOVER=1 in the tmux session: the resumed session records its host again, so the next interruption can be found.
+  const tmuxEnv: Record<string, string> = { OMC_RECOVER: '1' };
+  if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
+  const command = buildTmuxShellCommandWithEnv('claude', argv, tmuxEnv);
   if (options.dryRun) {
     out(`${sid}: ${command}`);
     return 0;

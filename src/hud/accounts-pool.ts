@@ -154,7 +154,7 @@ function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
 }
 
 /**
- * One line for the HUD. Segments are joined with " | ", the separator the HUD wraps at: a segment that fits the width stays whole, so the free account
+ * One line for the HUD. Segments are joined with " | "; the HUD joins them with its dim separator and wraps at it: a segment that fits the width stays whole, so the free account
  * and the command file (`notices/<session>.txt` under OMC_ACCOUNTS_STATE_DIR) stay visible at 80 columns.
  */
 export function renderAccountPool(view: AccountPoolView): string {

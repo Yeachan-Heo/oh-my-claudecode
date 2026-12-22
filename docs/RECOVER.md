@@ -4,13 +4,13 @@ After a restart, a crash, or a shutdown, the Claude Code sessions that were runn
 OMC records where each session ran and which claude process ran it. `omc recover` lists the interrupted sessions and
 resumes them.
 
-The switch is off by default. With it off, no recovery file is written and no pending question is kept.
+The switch is off by default. With it off, no recovery file is written and no pending question is kept. A SessionStart with it off clears the host fields of an existing record, so that session is not listed; it writes no new file.
 
 ## What gets recorded
 
 - `<omc state root>/state/sessions/<session id>/recover.json` at SessionStart: working directory, transcript path, boot
   time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
-  pid and start time).
+  pid and start time), the machine id and the pid namespace (Linux, when readable).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
@@ -27,13 +27,13 @@ A session is listed only when all three hold:
 2. Its mode state for that run is still `active: true`. A mode switched off by a direct write leaves no end edge, so
    this is read from the state file.
 3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another program
-   (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive.
+   (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive. A record from another machine (machine id) or another pid namespace is not proof either: the session is not listed.
 
 A session without proof for the third point is not listed. A running session is never listed, however it was started
 (`claude`, `claude -r`, `claude --continue` or `claude --resume`). The host process is the first ancestor of the
-SessionStart hook whose command is `claude`, or `node` or `bun` running `claude-code/cli.js`. When none is found, nothing
-is recorded for the session and it is never listed. The check reads the process table with `ps` (Linux and macOS), run with
-the C locale and the UTC zone, so the start time reads the same whatever the hook or the CLI was started with.
+SessionStart hook whose command is one of the host forms listed below. When none is found, the record is still written, without a host pid,
+and the session is never listed. The check reads the process table with `ps` (Linux and macOS), run with
+the C locale and the UTC zone, so the start time reads the same whatever the hook or the CLI was started with. A process owned by another user, which cannot be signalled (EPERM), is read through `ps` the same way.
 
 The host process is recognized by its command line: `claude`; `node` or `bun` running `claude-code/cli.js`; the app binary
 `~/.claude/remote/ccd-cli/<version>`; and the native install `~/.local/share/claude/versions/<version>`. The remote server
@@ -51,9 +51,9 @@ omc recover auto
   session was last started. Reason `host-exited`: its host process ended in the same boot, for example after a crash or
   a closed terminal.
 - `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
-  id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The plugin root is passed with `--plugin-dir` when
-  it is outside the host's plugin folder. The saved `CLAUDE_CONFIG_DIR` is set for the resumed session. The
-  bypass-permissions mode is not restored unless `--allow-bypass` is given. When no permission mode was recorded, the
+  id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The tmux session gets `OMC_RECOVER=1`, so the resumed session records its host again. The plugin root is passed with `--plugin-dir` when
+  it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before `/projects/`. The
+  bypass-permissions mode is not restored unless `--allow-bypass` is given. Without a recorded bypassPermissions mode, `--allow-bypass` changes nothing. When no permission mode was recorded, the
   session resumes in the default mode and the output says so.
 - `auto` resumes the sessions with reason `boot-changed`, at most 10 per run; the rest are reported as
   `skipped, over --max 10`. The limit is fixed for `auto`. Sessions with reason `host-exited` are left to `resume`. It

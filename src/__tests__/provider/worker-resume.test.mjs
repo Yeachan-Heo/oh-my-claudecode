@@ -43,7 +43,7 @@ const FAKE_CLAUDE = [
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   // FAKE_SHRINK=1: the second run cuts failures.jsonl down to the rows of this start (as the writer does when it keeps the newest half) and ends.
   "if (process.env.FAKE_SHRINK === '1' && n === 2) { const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl'; const mine = fs.readFileSync(file, 'utf8').split('\\n').filter((line) => line.includes(JSON.stringify(process.env.OMC_ACCOUNTS_WORKER_ID))); fs.writeFileSync(file, mine.map((line) => line + '\\n').join('')); process.exit(0); }",
-  "if (process.env.FAKE_SECOND_ROW === '1' && n === 2) setTimeout(() => fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ t: new Date().toISOString(), session_id: sessionId, error: 'rate_limit', worker_id: process.env.OMC_ACCOUNTS_WORKER_ID }) + '\n'), 3000);",
+  "if (process.env.FAKE_SECOND_ROW === '1' && n === 2) setTimeout(() => fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ t: new Date().toISOString(), session_id: sessionId, error: 'rate_limit', worker_id: process.env.OMC_ACCOUNTS_WORKER_ID }) + '\\n'), 3000);",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",

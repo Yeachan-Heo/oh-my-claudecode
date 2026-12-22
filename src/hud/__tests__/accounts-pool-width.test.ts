@@ -3,8 +3,9 @@ import { render } from '../render.js';
 import type { AccountPoolView } from '../accounts-pool.js';
 import { DEFAULT_HUD_CONFIG, type HudConfig, type HudRenderContext } from '../types.js';
 
-// A terminal 80 columns wide, configured as src/hud/index.ts does it (maxWidth from the terminal, wrap mode): the renderer wraps the
-// account pool line at " | " and truncates a segment that does not fit. The test goes through render(), not through the truncation alone.
+// A terminal 80 columns wide, configured as src/hud/index.ts does it (maxWidth from the terminal, wrap mode), with the default layout: the account
+// pool shares the main line with [OMC] and the model. The renderer wraps that line at its dim separator and truncates a segment that does not fit,
+// so the test goes through render() with the default layout, not only through the truncation.
 const WIDTH = 80;
 const SESSION = '3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f';
 const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
@@ -52,7 +53,6 @@ function createConfig(): HudConfig {
       maxOutputLines: 10,
     },
     contextLimitWarning: { ...DEFAULT_HUD_CONFIG.contextLimitWarning, threshold: 101 },
-    layout: { line1: [], main: ['accountPool'], detail: [] },
   };
 }
 
@@ -61,7 +61,7 @@ async function renderedLines(accountPool: AccountPoolView): Promise<string[]> {
   return output.split('\n').map((line) => line.replace(ANSI_REGEX, ''));
 }
 
-describe('account pool line at 80 columns through the HUD renderer', () => {
+describe('account pool line at 80 columns through the HUD renderer, default layout', () => {
   const notice = {
     session: SESSION,
     account: 'anthropic-work-main',
@@ -69,17 +69,21 @@ describe('account pool line at 80 columns through the HUD renderer', () => {
     command: `OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on anthropic-personal --session ${SESSION}`,
   };
 
-  it('keeps the free account and the command file whole, each segment on its own line', async () => {
+  it('keeps the free account and the command file whole, on lines of at most 80 columns', async () => {
     const lines = await renderedLines({ accountId: 'anthropic-work-main', mode: 'auto', benched: null, lastChange: null, notice, gatewayDown: false });
+    const text = lines.join('\n');
     expect(lines.every((line) => line.length <= WIDTH)).toBe(true);
-    expect(lines.join('\n')).not.toContain('...');
-    expect(lines).toContain('limit on anthropic-work-main, free account: anthropic-personal');
-    expect(lines).toContain(`full command: notices/${SESSION}.txt`);
+    expect(text).not.toContain('...');
+    expect(text).toContain('[OMC');
+    expect(text).toMatch(/sonnet/i);
+    expect(text).toContain('limit on anthropic-work-main, free account: anthropic-personal');
+    expect(text).toContain(`full command: notices/${SESSION}.txt`);
   });
 
   it('names no command file when the notice carries no command', async () => {
     const lines = await renderedLines({ accountId: 'anthropic-work-main', mode: 'auto', benched: null, lastChange: null, notice: { ...notice, next: null, command: null }, gatewayDown: false });
-    expect(lines.join('\n')).not.toContain('full command');
-    expect(lines).toContain('limit on anthropic-work-main, no free account');
+    const text = lines.join('\n');
+    expect(text).not.toContain('full command');
+    expect(text).toContain('limit on anthropic-work-main, no free account');
   });
 });

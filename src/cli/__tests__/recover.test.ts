@@ -202,6 +202,22 @@ describe('omc recover', () => {
     expect(calls(f)[0][calls(f)[0].length - 1]).toContain('--dangerously-skip-permissions');
   });
 
+  it('resume sets OMC_RECOVER=1 in the tmux session, so the resumed session records its host again', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
+    expect(calls(f)[0][calls(f)[0].length - 1]).toContain("'OMC_RECOVER=1'");
+  });
+
+  it('a saved plugin root inside the plugin folder of the saved config dir is not passed again', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', { configDir: '/srv/claude-config', pluginRoot: '/srv/claude-config/plugins/omc' });
+    useFake(f);
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
+    expect(calls(f)[0][calls(f)[0].length - 1]).not.toContain('--plugin-dir');
+  });
+
   it('a saved plugin root outside the host plugin folder is passed as --plugin-dir', async () => {
     const f = fixture();
     sessionRow(f, 'abc', { pluginRoot: '/tmp/dev-omc' });

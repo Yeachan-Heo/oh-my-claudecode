@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -111,6 +111,32 @@ describe('session recovery records', () => {
     runScript('session-start.mjs', payload, quietHome, { OMC_RECOVER: '' });
     expect(existsSync(join(quietHome, '.omc', 'recover', 'projects.jsonl'))).toBe(false);
   });
+
+  it('with the switch off, SessionStart clears the host of an existing record and writes no new file', () => {
+    const { home, project, sessionDir } = sandbox();
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, 'recover.json'), JSON.stringify({ cwd: project, bootTime: 1, hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: 'm', pidNamespace: 'pid:[1]' }));
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home, { OMC_RECOVER: '' });
+    const record = JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ cwd: project, bootTime: 1, hostPid: null, hostStart: null, machineId: null, pidNamespace: null });
+    expect(existsSync(join(home, '.omc', 'recover', 'projects.jsonl'))).toBe(false);
+  });
+
+  it('SessionStart takes the config dir from OMC_CLAUDE_CONFIG_DIR, or from the transcript path when no config dir variable is set', () => {
+    const { home, project, sessionDir } = sandbox();
+    const transcript = join(project, '.alt-config', 'projects', 'p', 's1.jsonl');
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup', transcript_path: transcript }, home, { CLAUDE_CONFIG_DIR: '', OMC_CLAUDE_CONFIG_DIR: '' });
+    expect(JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8')).configDir).toBe(join(project, '.alt-config'));
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup', transcript_path: join(project, 'x.jsonl') }, home, { CLAUDE_CONFIG_DIR: '', OMC_CLAUDE_CONFIG_DIR: '/srv/omc-config' });
+    expect(JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8')).configDir).toBe('/srv/omc-config');
+  });
+
+  it.skipIf(process.platform !== 'linux')('SessionStart records the machine id and the pid namespace of the hook', () => {
+    const { home, project, sessionDir } = sandbox();
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home);
+    const record = JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ machineId: expect.any(String), pidNamespace: readlinkSync('/proc/self/ns/pid') });
+  });
 });
 
 describe('claude host process', () => {
@@ -145,11 +171,12 @@ describe('claude host process', () => {
     const lib = await loadLib();
     const saved = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TZ: process.env.TZ };
     try {
+      process.env.TZ = 'UTC';
       const plain = lib.processInfo(process.pid);
       expect(plain?.start).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/);
       process.env.LANG = 'de_DE.UTF-8';
       process.env.LC_ALL = 'de_DE.UTF-8';
-      process.env.TZ = 'Europe/Warsaw';
+      process.env.TZ = 'Pacific/Kiritimati';
       const other = lib.processInfo(process.pid);
       expect(other?.start).toBe(plain?.start);
       expect(lib.hostAlive({ hostPid: process.pid, hostStart: plain?.start }, lib.processInfo)).toBe(true);
@@ -158,6 +185,40 @@ describe('claude host process', () => {
         if (saved[key] === undefined) delete process.env[key];
         else process.env[key] = saved[key];
       }
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('hostAlive is null for a record from another pid namespace: its pid says nothing about this process table', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', pidNamespace: 'pid:[0]' };
+    expect(lib.hostAlive(record, () => null)).toBeNull();
+  });
+
+  it.skipIf(process.platform !== 'linux')('hostAlive is null for a record from another machine, whatever the process table says', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: '0'.repeat(32) };
+    expect(lib.hostAlive(record, () => null)).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('processInfo reads a process this user cannot signal (EPERM) through ps', async () => {
+    const lib = await loadLib();
+    // pid 1 belongs to root: a signal from another user gives EPERM, and ps still reads its parent, start time and command line.
+    expect(lib.processInfo(1)).toEqual({
+      ppid: expect.any(Number),
+      start: expect.stringMatching(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/),
+      args: expect.any(String),
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('processInfo keeps the whole command line when COLUMNS is narrow', async () => {
+    const lib = await loadLib();
+    const saved = process.env.COLUMNS;
+    process.env.COLUMNS = '20';
+    try {
+      expect(lib.processInfo(process.pid)?.args.length).toBeGreaterThan(20);
+    } finally {
+      if (saved === undefined) delete process.env.COLUMNS;
+      else process.env.COLUMNS = saved;
     }
   });
 

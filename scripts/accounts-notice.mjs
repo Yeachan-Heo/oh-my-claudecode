@@ -168,7 +168,7 @@ function writeNotice(accounts, accountsDir, env, session, now) {
 }
 
 // Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless an account-wide bench that lasts as long already stands (a per-model bench does
-// not count: the account is offered for the other models). A bench that ends sooner is replaced. Takes the pool lock, so it runs after the terminal
+// not count: the account is offered for the other models). A bench of another reason that ends sooner is replaced; a bench with the same reason that still stands is left as it is. Takes the pool lock, so it runs after the terminal
 // sequence is printed.
 function benchLimited(accounts, env, notice, session, now) {
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
