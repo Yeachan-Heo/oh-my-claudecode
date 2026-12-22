@@ -6,7 +6,7 @@
 //
 // The bundle holds the user requests, the tool calls with the start of their results, the subagent transcripts of the
 // session (each entry carries `agent`), the git state of the workspace and the files the session wrote. It holds no
-// assistant prose and no reasoning, so the critic judges the work and not the story told about it. Every string goes
+// assistant prose of the main session and no reasoning; Agent and Task results and task notifications can carry subagent prose, which the critic reads as such, so the critic judges the work and not the story told about it. Every string goes
 // through mask() (scripts/provider/lib/redact.cjs) before it is written. Long text is stored as an array of chunks, so
 // no line of the file is longer than about 1200 characters; the critic reads the file with Read, which cuts long lines.
 //
@@ -34,7 +34,7 @@ hardenWindowsExeSearch();
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
-const { verifyPath, credentialPatterns } = require('./provider/lib/advisor-input.cjs');
+const { verifyPath, credentialPatterns, redactPatterns } = require('./provider/lib/advisor-input.cjs');
 const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
 
 // Limits of the bundle in characters (the total stays under 120 000 characters).
@@ -58,6 +58,7 @@ export const LIMITS = Object.freeze({
   notificationChars: 4000,
   notificationsTotal: 8000,
   focusChars: 2000,
+  traceMinChars: 20000, // the trace keeps at least this many characters; the workspace and the snapshots take the rest
   totalChars: 120000,
 });
 
@@ -92,9 +93,17 @@ export function chunks(text) {
   return out;
 }
 
+// The secret rules of the bundle: mask() (redact.cjs), then redactPatterns (advisor-input.cjs). A grep line starts with
+// `file:line:`, which hides the line start from the NAME=value rule, so that rule also reads the text after each such prefix.
+const GREP_PREFIX_LINE = /^([^:\n]+?[:-]\d+[:-])(.*)$/gm;
+function secretsOut(text) {
+  const masked = redactPatterns(mask(String(text ?? '')));
+  return masked.replace(GREP_PREFIX_LINE, (all, prefix, rest) => prefix + redactPatterns(rest));
+}
+
 // Masked text cut to max characters; the number of cut characters is reported.
 function capped(text, max) {
-  const masked = mask(text ?? '');
+  const masked = secretsOut(text ?? '');
   if (masked.length <= max) return { text: masked, truncatedChars: 0 };
   return { text: masked.slice(0, max), truncatedChars: masked.length - max };
 }
@@ -214,7 +223,11 @@ function isCredentialAuditPath(raw, cwd, options = {}) {
   const refusal = auditPathRefusal(raw, cwd, options);
   if (!refusal) return false;
   if (/credential pattern|key file|component \.git/.test(refusal)) return true;
-  if (auditAncestorRefusal(canonicalPathOf(isAbsolute(raw) ? raw : resolve(cwd, raw))) || auditAncestorRefusal(raw)) return true;
+  // Ancestors are checked only above the audited repository: a path inside it is judged by its components below the root
+  // (auditPathRefusal), so a session in <repo>/.claude/worktrees/x is not refused for every command it runs.
+  const full = canonicalPathOf(isAbsolute(raw) ? raw : resolve(cwd, raw));
+  const anchor = canonicalPathOf(resolve(options.anchorRoot ?? cwd));
+  if (!isInsideDirectory(anchor, full, anchor) && auditAncestorRefusal(full)) return true;
   const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
   if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
   return credentialPatternMatch(raw);
@@ -229,20 +242,23 @@ function diffOf(cwd, excludeDirs = []) {
   const hasHead = gitOut(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
   const passes = hasHead ? [['HEAD']] : [['--cached'], []];
   const patches = [];
+  let failed = false;
   for (const baseArgs of passes) {
     const listed = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--name-only', '--no-renames', '-z']);
-    if (listed === null) continue;
+    if (listed === null) { failed = true; continue; }
     const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root, { allowPlans: true, excludeDirs, anchorRoot: root }));
     if (paths.length === 0) continue;
-    const patch = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--', ...paths]);
-    if (patch) patches.push(patch);
+    // The external diff and textconv drivers of the user's git config are not run: the patch is git's own text.
+    const patch = gitOut(root, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', ...baseArgs, '--', ...paths]);
+    if (patch === null) failed = true;
+    else patches.push(patch);
   }
-  return patches.join('');
+  return { text: patches.join(''), failed };
 }
 
 // Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
 // audit directory never consume this budget. Capped by file count and total characters, masked like every other text.
-function untrackedOf(cwd, excludeDirs = [], anchorRoot = null) {
+function untrackedOf(cwd, excludeDirs = [], anchorRoot = null, budget = LIMITS.untrackedChars) {
   const listed = gitOut(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
   if (listed === null) return { files: [], droppedFiles: 0 };
   const files = [];
@@ -252,14 +268,14 @@ function untrackedOf(cwd, excludeDirs = [], anchorRoot = null) {
     if (!rel) continue;
     if (excludeDirs.length > 0 && excludeDirs.some((dir) => isInsideDirectory(cwd, rel, dir))) continue;
     if (auditPathRefusal(rel, cwd, { allowPlans: true, excludeDirs, anchorRoot })) continue;
-    if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
+    if (files.length >= LIMITS.untrackedFiles || used >= budget) {
       droppedFiles += 1;
       continue;
     }
     let info;
     try { info = lstatSync(join(cwd, rel)); } catch { continue; }
     if (!info.isFile()) continue;
-    const remaining = Math.min(LIMITS.untrackedFileChars, LIMITS.untrackedChars - used);
+    const remaining = Math.min(LIMITS.untrackedFileChars, budget - used);
     const maxBytes = Math.min(info.size, remaining * 4);
     let raw;
     try { raw = readPrefix(join(cwd, rel), maxBytes); } catch { continue; }
@@ -287,20 +303,22 @@ function artifactCandidate(cwd, target, anchorRoot) {
   return { full, rel: parts.join('/') };
 }
 
+// The SHAs of commits the session made: the `[branch sha] subject` lines printed by its git commit calls. Other output (git
+// log, git show) names old commits and is not read. A commit call that prints no SHA (-q) falls back to HEAD.
 function commitShaMentions(entries) {
-  const shas = new Set();
+  const commitCalls = new Set();
   let mentionsCommit = false;
   for (const entry of entries) {
-    if (entry.kind !== 'tool_use' && entry.kind !== 'tool_result') continue;
     if (entry.kind === 'tool_use' && entry.tool === 'Bash' && typeof entry.target === 'string'
       && /\bgit\b[\s\S]*\bcommit\b/.test(entry.target)) {
       mentionsCommit = true;
+      if (entry.toolUseId) commitCalls.add(entry.toolUseId);
     }
-    for (const value of [entry.text, entry.target]) {
-      if (typeof value !== 'string' || value === '') continue;
-      for (const match of value.matchAll(/\[[^\]\n]*\b([0-9a-f]{7,40})\]\s/g)) shas.add(match[1]);
-      for (const match of value.matchAll(/\bcommit\s+([0-9a-f]{7,40})\b/gi)) shas.add(match[1]);
-    }
+  }
+  const shas = new Set();
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_result' || !commitCalls.has(entry.toolUseId) || typeof entry.text !== 'string') continue;
+    for (const match of entry.text.matchAll(/\[[^\]\n]*\b([0-9a-f]{7,40})\]\s/g)) shas.add(match[1]);
   }
   return { shas: [...shas], mentionsCommit };
 }
@@ -337,7 +355,7 @@ function committedArtifactCandidates(cwd, entries, anchorRoot) {
   return candidates;
 }
 
-function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
+function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = [], budget = LIMITS.artifactSnapshotChars) {
   const anchorRoot = repositoryRootOf(cwd);
   const seen = new Set();
   const candidates = [];
@@ -364,13 +382,13 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   const snapshots = [];
   let used = 0;
   for (const candidate of candidates) {
-    if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
+    if (snapshots.length >= LIMITS.artifactSnapshots || used >= budget) break;
     if (captured.has(candidate.rel)) continue;
     if (auditPathRefusal(candidate.rel, anchorRoot, { allowPlans: true, excludeDirs, anchorRoot })) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }
     if (!info.isFile()) continue;
-    const remaining = Math.min(LIMITS.artifactSnapshotFileChars, LIMITS.artifactSnapshotChars - used);
+    const remaining = Math.min(LIMITS.artifactSnapshotFileChars, budget - used);
     const maxBytes = Math.min(info.size, remaining * 4);
     let raw;
     try { raw = readPrefix(candidate.full, maxBytes); } catch { continue; }
@@ -388,68 +406,93 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
 
 // Git state of the workspace: `git status --porcelain`, `git diff HEAD` and the contents of untracked files, all limited.
 // Outside git: { kind: 'not_git' }.
-export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
+export function workspaceOf(cwd, { excludeDirs = [], budget = LIMITS.totalChars } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const anchorRoot = repositoryRootOf(cwd);
-  const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
-  const diff = capped(diffOf(cwd, excludeDirs), LIMITS.diffChars);
-  const untracked = untrackedOf(anchorRoot, excludeDirs, anchorRoot);
+  const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', Math.min(LIMITS.statusChars, budget));
+  const patch = diffOf(cwd, excludeDirs);
+  const diff = capped(patch.text, Math.min(LIMITS.diffChars, Math.max(0, budget - status.text.length)));
+  const untracked = untrackedOf(anchorRoot, excludeDirs, anchorRoot, Math.min(LIMITS.untrackedChars, Math.max(0, budget - status.text.length - diff.text.length)));
   return {
     kind: 'git',
     status: chunks(status.text),
     statusTruncatedChars: status.truncatedChars,
     diff: chunks(diff.text),
     diffTruncatedChars: diff.truncatedChars,
+    ...(patch.failed ? { diffFailed: true } : {}),
     untracked: untracked.files,
     ...(untracked.droppedFiles ? { untrackedDroppedFiles: untracked.droppedFiles } : {}),
   };
 }
 
-// The user requests of the main session: text the user typed. Subagent entries, and meta text (isMeta, the compact summary
-// written by the assistant), are not requests of the user.
-function requestsOf(entries) {
-  const requests = [];
+// Entries of one kind, newest first, within a count and a character budget; the kept rows come back in time order. With
+// keepFirst the first entry of the session is kept before the newest ones, so the opening request stays in view.
+function newestWithinBudget(items, { maxEntries = Infinity, maxChars, perEntry, keepFirst = false }) {
+  const byTime = items.map((_, i) => i).sort((a, b) => {
+    const ta = items[a].ts ?? '';
+    const tb = items[b].ts ?? '';
+    return ta < tb ? -1 : ta > tb ? 1 : a - b;
+  });
+  const newestFirst = byTime.slice().reverse();
+  const order = keepFirst && byTime.length > 0 ? [byTime[0], ...newestFirst.slice(0, -1)] : newestFirst;
+  const kept = new Map();
   let used = 0;
   let dropped = 0;
-  for (const entry of entries) {
-    if (entry.kind !== 'user' || entry.agent) continue;
-    const first = capped(entry.text, LIMITS.requestChars);
+  for (const i of order) {
+    const first = capped(items[i].text, perEntry);
     let text = first.text;
     let cut = first.truncatedChars;
     if (!text.trim()) continue;
-    const room = LIMITS.requestsTotal - used;
-    if (room <= 0) { dropped += 1; continue; }
+    const room = maxChars - used;
+    if (kept.size >= maxEntries || room <= 0) { dropped += 1; continue; }
     if (text.length > room) { cut += text.length - room; text = text.slice(0, room); }
     used += text.length;
-    requests.push({ ts: entry.ts, text: chunks(text), ...(cut ? { truncatedChars: cut } : {}) });
+    kept.set(i, { text, cut });
   }
-  return { requests, dropped };
+  const rows = byTime.filter((i) => kept.has(i)).map((i) => ({ item: items[i], ...kept.get(i) }));
+  return { rows, dropped };
+}
+
+// Git state of the workspace in characters, as the bundle holds it (the budget of the other sections is counted from it).
+function workspaceChars(workspace) {
+  if (workspace.kind !== 'git') return 0;
+  return workspace.status.join('').length + workspace.diff.join('').length
+    + workspace.untracked.reduce((sum, f) => sum + f.path.join('').length + f.content.join('').length, 0);
+}
+
+// The user requests of the main session: text the user typed. Subagent entries, and meta text (isMeta, the compact summary
+// written by the assistant), are not requests of the user. The opening request is kept; the newest others fill the budget.
+function requestsOf(entries) {
+  const requests = entries.filter((entry) => entry.kind === 'user' && !entry.agent && typeof entry.text === 'string' && entry.text.trim() !== '');
+  const { rows, dropped } = newestWithinBudget(requests, { maxChars: LIMITS.requestsTotal, perEntry: LIMITS.requestChars, keepFirst: true });
+  return {
+    requests: rows.map(({ item, text, cut }) => ({ ts: item.ts, text: chunks(text), ...(cut ? { truncatedChars: cut } : {}) })),
+    dropped,
+  };
 }
 
 // Native background-task notifications are evidence, not user-authored requests; they get their own capped rows.
 function taskNotificationsOf(entries) {
-  const notifications = [];
-  let used = 0;
-  let dropped = 0;
-  for (const entry of entries) {
-    if (entry.kind !== 'notification') continue;
-    if (notifications.length >= LIMITS.notificationEntries) { dropped += 1; continue; }
-    const first = capped(entry.text, LIMITS.notificationChars);
-    let text = first.text;
-    let cut = first.truncatedChars;
-    if (!text.trim()) continue;
-    const room = LIMITS.notificationsTotal - used;
-    if (room <= 0) { dropped += 1; continue; }
-    if (text.length > room) { cut += text.length - room; text = text.slice(0, room); }
-    used += text.length;
-    notifications.push({
-      ts: entry.ts,
-      ...(entry.agent ? { agent: entry.agent } : {}),
+  const notes = entries.filter((entry) => entry.kind === 'notification' && typeof entry.text === 'string' && entry.text.trim() !== '');
+  const { rows, dropped } = newestWithinBudget(notes, { maxEntries: LIMITS.notificationEntries, maxChars: LIMITS.notificationsTotal, perEntry: LIMITS.notificationChars });
+  return {
+    notifications: rows.map(({ item, text, cut }) => ({
+      ts: item.ts,
+      ...(item.agent ? { agent: item.agent } : {}),
       text: chunks(text),
       ...(cut ? { truncatedChars: cut } : {}),
-    });
-  }
-  return { notifications, dropped };
+    })),
+    dropped,
+  };
+}
+
+// Whether the result of a tool call is withheld. A Bash target is a command: each of its words is checked as a path, so
+// `cat .env | head` withholds its output. Other targets (a file path, a grep path or pattern) are checked as one path.
+function withheldTarget(entry, cwd, anchorRoot) {
+  if (cwd === null || typeof entry.target !== 'string' || entry.target === '') return false;
+  const options = { allowPlans: true, anchorRoot };
+  if (entry.tool !== 'Bash') return isCredentialAuditPath(entry.target, cwd, options);
+  return entry.target.split(/[\s|;&<>()'"`=]+/).some((word) => word !== '' && isCredentialAuditPath(word, cwd, options));
 }
 
 // Tool calls in time order, each with the result that answers it; compaction markers are kept as their own entries.
@@ -463,14 +506,21 @@ function traceCandidates(entries, { cwd = null, anchorRoot = null } = {}) {
     if (entry.kind === 'compaction') candidates.push({ ts: entry.ts, kind: 'compaction', tool: null, agent: entry.agent, target: null, result: null });
     if (entry.kind !== 'tool_use') continue;
     const answer = results.get(entry.toolUseId);
-    const withheld = cwd !== null && typeof entry.target === 'string' && entry.target !== ''
-      && isCredentialAuditPath(entry.target, cwd, { allowPlans: true, anchorRoot });
+    const withheld = withheldTarget(entry, cwd, anchorRoot);
     candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer && !withheld ? answer.text : null, resultWithheld: withheld });
   }
   return candidates
     .map((candidate, index) => ({ candidate, index }))
     .sort((a, b) => ((a.candidate.ts ?? '') < (b.candidate.ts ?? '') ? -1 : (a.candidate.ts ?? '') > (b.candidate.ts ?? '') ? 1 : a.index - b.index))
     .map((item) => item.candidate);
+}
+
+// The start and the end of a long result, with the characters cut between them: a test run reports its failures at the end.
+function excerptOf(masked) {
+  if (masked.length <= LIMITS.toolResultChars) return masked;
+  const head = Math.floor(LIMITS.toolResultChars / 3);
+  const tail = LIMITS.toolResultChars - head;
+  return `${masked.slice(0, head)}\n[... ${masked.length - LIMITS.toolResultChars} characters cut ...]\n${masked.slice(masked.length - tail)}`;
 }
 
 // The newest trace entries that fit both the entry count and the character budget; the rest is counted as dropped.
@@ -480,8 +530,8 @@ function traceOf(candidates, budget) {
   for (let i = candidates.length - 1; i >= 0 && kept.length < LIMITS.traceEntries; i -= 1) {
     const c = candidates[i];
     const target = c.target ? capped(c.target, LIMITS.targetChars).text : null;
-    const masked = c.result === null ? null : mask(c.result);
-    const excerpt = masked ? masked.slice(0, LIMITS.toolResultChars) : '';
+    const masked = c.result === null ? null : secretsOut(c.result);
+    const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;
     used += cost;
@@ -513,20 +563,20 @@ function artifactPathsOf(entries) {
 export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus = '', token = controlToken(), excludeDirs = [] }) {
   const focusText = capped(focus, LIMITS.focusChars).text;
   const { requests, dropped: droppedRequests } = requestsOf(entries);
-  const workspace = workspaceOf(cwd, { excludeDirs });
-  const artifactPaths = artifactPathsOf(entries);
-  const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace, excludeDirs);
   const { notifications: taskNotifications, dropped: droppedTaskNotifications } = taskNotificationsOf(entries);
-  const fixedChars = focusText.length
-    + requests.reduce((sum, r) => sum + r.text.join('').length, 0)
-    + taskNotifications.reduce((sum, n) => sum + n.text.join('').length, 0)
-    + (workspace.kind === 'git'
-      ? workspace.status.join('').length + workspace.diff.join('').length
-        + workspace.untracked.reduce((sum, f) => sum + f.path.join('').length + f.content.join('').length, 0)
-      : 0)
-    + artifactPaths.reduce((sum, p) => sum + p.length, 0)
-    + artifactSnapshots.reduce((sum, s) => sum + s.path.join('').length + s.content.join('').length, 0);
-  const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, LIMITS.totalChars - fixedChars));
+  const artifactPaths = artifactPathsOf(entries);
+  // The trace keeps at least LIMITS.traceMinChars. The workspace takes what the other sections leave, the artifact snapshots
+  // take what the workspace leaves, and the trace gets the rest (up to traceChars).
+  const length = (texts) => texts.reduce((sum, t) => sum + t.length, 0);
+  let room = Math.max(0, LIMITS.totalChars - LIMITS.traceMinChars - focusText.length
+    - length(requests.map((r) => r.text.join('')))
+    - length(taskNotifications.map((n) => n.text.join('')))
+    - length(artifactPaths));
+  const workspace = workspaceOf(cwd, { excludeDirs, budget: room });
+  room -= workspaceChars(workspace);
+  const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace, excludeDirs, Math.min(LIMITS.artifactSnapshotChars, room));
+  room -= length(artifactSnapshots.map((s) => s.path.join('') + s.content.join('')));
+  const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, room));
   const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries, { cwd, anchorRoot: repositoryRootOf(cwd) }), traceBudget);
   const body = {
     schema: 'omc.session-audit.bundle/1',

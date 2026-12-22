@@ -216,6 +216,95 @@ describe('session audit bundle', () => {
     expect(textOf(workspace.diff)).toContain('changed-file.txt');
   });
 
+  it('withholds the output of a Bash command that reads a key file, and masks secrets in Bash and Grep output', () => {
+    const sid = 'sess-secrets';
+    const call = (id, name, input) => line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: `m-${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+    const answer = (id, content) => line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdz konfiguracje.' } }),
+      call('s1', 'Bash', { command: 'cat .env | head' }),
+      answer('s1', 'DATABASE_PASSWORD=local-db-secret-37'),
+      call('s2', 'Bash', { command: 'npm test' }),
+      answer('s2', 'DATABASE_PASSWORD=local-db-secret-37\nplain line'),
+      call('s3', 'Grep', { pattern: 'DATABASE_PASSWORD' }),
+      answer('s3', 'config/app.env:1:DATABASE_PASSWORD=local-db-secret-37'),
+      call('s4', 'Bash', { command: 'cat id' }),
+      answer('s4', '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1\n-----END OPENSSH PRIVATE KEY-----'),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-secrets') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('local-db-secret-37');
+    expect(text).not.toContain('AAAAB3NzaC1');
+    const byTarget = Object.fromEntries(JSON.parse(text).trace.map((e) => [e.target, e]));
+    expect(byTarget['cat .env | head']).toMatchObject({ resultWithheld: true, resultChars: 0 });
+    expect(textOf(byTarget['npm test'].result)).toContain('plain line');
+  });
+
+  it('keeps the start and the end of a long tool result, where a test run reports its failures', () => {
+    const sid = 'sess-head-tail';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Uruchom testy.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'h1', role: 'assistant', content: [{ type: 'tool_use', id: 'ht', name: 'Bash', input: { command: 'npm test' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ht', content: `START ${wordsOf(3000)} FAILED 2 tests` }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-head-tail') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    const entry = bundle.trace.find((e) => e.target === 'npm test');
+    expect(entry.resultChars).toBeGreaterThan(1500);
+    expect(textOf(entry.result)).toContain('START');
+    expect(textOf(entry.result)).toContain('FAILED 2 tests');
+  });
+
+  it('keeps the opening request and then the newest requests that fit the budget', () => {
+    const sid = 'sess-requests';
+    writeSessionTranscript(sid, Array.from({ length: 5 }, (_, i) => line({ type: 'user', sessionId: sid, timestamp: ts(i + 1), message: { role: 'user', content: `${i}${wordsOf(7999)}` } })).join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-requests') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.userRequests.map((q) => textOf(q.text)[0])).toEqual(['0', '3', '4']);
+    expect(bundle.droppedRequests).toBe(2);
+  });
+
+  it('judges a repository under .claude/worktrees by its own components, so a plain command keeps its result', () => {
+    const wt = join(root, 'claude-wt', '.claude', 'worktrees', 'w1');
+    mkdirSync(wt, { recursive: true });
+    const sid = 'sess-worktree';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Testy.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'w1', role: 'assistant', content: [{ type: 'tool_use', id: 'wt1', name: 'Bash', input: { command: 'npm test' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'wt1', content: 'all 12 passed' }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', wt], { env: { OMC_STATE_DIR: join(root, 'state-worktree') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    const entry = bundle.trace.find((e) => e.target === 'npm test');
+    expect(entry.resultWithheld).toBeUndefined();
+    expect(textOf(entry.result)).toContain('all 12 passed');
+  });
+
+  it('takes commit SHAs only from the output of a git commit call, not from git log', () => {
+    const repo = join(root, 'repo-log-sha');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    const baseSha = git('rev-parse', 'HEAD').trim();
+    const sid = 'sess-log-sha';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Pokaz historie.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'l1', role: 'assistant', content: [{ type: 'tool_use', id: 'lg', name: 'Bash', input: { command: 'git log -1' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'lg', content: `commit ${baseSha}\n    base` }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-log-sha') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.artifactSnapshots.map((s) => textOf(s.path))).not.toContain('base.txt');
+  });
+
   it('includes capped, masked contents of untracked files in the git workspace', () => {
     const repo = join(root, 'repo-untracked');
     mkdirSync(repo, { recursive: true });
