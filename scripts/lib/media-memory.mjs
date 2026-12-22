@@ -14,10 +14,10 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
+import { providerLib } from './provider-lib.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -31,7 +31,6 @@ const TOOL_TIMEOUT_MS = 20_000;
 const UNAVAILABLE = Symbol('unavailable');
 
 const sha256Text = (text) => createHash('sha256').update(text).digest('hex');
-const require = createRequire(import.meta.url);
 
 /** The store directory of one session under the omc root. The session id is a path part, so it is checked. */
 export function mediaStoreDir(omcRoot, sessionId) {
@@ -434,7 +433,7 @@ function answerText(result) {
 }
 
 async function runSelectorModel(prompt) {
-  const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+  const { runClaudeChild } = providerLib('claude-child.cjs');
   const result = await runClaudeChild({
     env: process.env,
     role: SELECTOR_ROLE,
@@ -452,7 +451,7 @@ async function runSelectorModel(prompt) {
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
 export async function loadMediaDeps(env = process.env) {
-  const distRoot = fileURLToPath(new URL('../../dist/', import.meta.url));
+  const distRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
   let transcribe = null;
   let select = null;
   if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
