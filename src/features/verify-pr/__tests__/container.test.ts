@@ -129,6 +129,16 @@ describe('verify-pr container', () => {
     expect(scanArtifacts(roundDir)).toEqual(['report.md']);
   });
 
+  it('keeps git object ids in the report head and in mutations.json, and still flags a real secret beside them', () => {
+    const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+    const firstLine = `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${sha}\``;
+    writeFileSync(join(roundDir, 'report.md'), `${firstLine}\n`);
+    writeFileSync(join(roundDir, 'mutations.json'), JSON.stringify({ coverageClaim: 'per-commit', productionCommits: [sha], rows: [{ commit: sha, mutation: 'm1', caught: true }] }));
+    expect(scanArtifacts(roundDir)).toEqual([]);
+    writeFileSync(join(roundDir, 'report.md'), `${firstLine}\ntoken sk-ant-abcdef1234567890XYZ leaked\n`);
+    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+  });
+
   it('passes clean artifacts', () => {
     writeFileSync(join(roundDir, 'report.md'), 'no secrets here\n');
     expect(scanArtifacts(roundDir)).toEqual([]);

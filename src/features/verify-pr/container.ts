@@ -211,7 +211,8 @@ export function scanArtifacts(roundDir: string): string[] {
     const text = STRUCTURED_FILES.has(name)
       ? structuredStrings(raw)
       : raw.split('\n').filter((line) => !isGateNonceLine(line, nonceHash)).join('\n');
-    if (maskSecrets(text) !== text) flagged.push(name);
+    // Git object ids are kept: a 40 or 64 hex id is not a secret, and the report's verified head and mutations.json carry them.
+    if (maskSecrets(text, { keepGitHashes: true }) !== text) flagged.push(name);
   }
   return flagged.sort();
 }
