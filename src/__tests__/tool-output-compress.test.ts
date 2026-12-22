@@ -125,6 +125,29 @@ describe('compressToolOutput: log results', () => {
   });
 });
 
+describe('compressToolOutput: time stamps are not search hits', () => {
+  const pad = '.'.repeat(50);
+  const formats: Array<[string, (i: number) => string]> = [
+    ['ISO 8601', (i) => `2026-12-22T10:23:45Z step ${i} ${pad}`],
+    ['ISO with milliseconds', (i) => `2026-12-22 10:23:45,123 step ${i} ${pad}`],
+    ['syslog or journalctl', (i) => `Dec 22 10:23:45 host app[${i}]: step ${i} ${pad}`],
+    ['bracketed clock', (i) => `[10:23:45] step ${i} ${pad}`],
+    ['bare clock', (i) => `12:34:56 step ${i} ${pad}`],
+  ];
+
+  it.each(formats)('keeps the error and summary lines of a log with %s time stamps', (_name, line) => {
+    const lines = Array.from({ length: 200 }, (_, i) => line(i));
+    lines[100] = lines[100].replace('step 100', 'ERROR connection refused on port 5432');
+    lines.push('Tests: 1 failed, 199 passed');
+    const result = compressToolOutput({ toolName: 'Bash', text: lines.join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('log');
+    expect(result!.text).toContain('ERROR connection refused on port 5432');
+    expect(result!.text).toContain('Tests: 1 failed, 199 passed');
+  });
+});
+
 describe('compressToolOutput: search results', () => {
   it('keeps at most 15 files and 5 hits per file, adds the count of the rest', () => {
     const text = readFixture('grep-300.txt');
@@ -144,6 +167,18 @@ describe('compressToolOutput: search results', () => {
     for (const line of hits) expect(inputLines.has(line), `not an input line: ${line}`).toBe(true);
     // 300 hits, 75 kept: 225 omitted, and every one of the 40 files has omitted hits.
     expect(result!.text.split('\n')).toContain('[+225 more matches in 40 files]');
+  });
+
+  it('keeps the error and summary lines that are not hits, and counts the other lines left out', () => {
+    const hits = Array.from({ length: 100 }, (_, i) => `src/file${i % 10}.ts:${i}:match ${'.'.repeat(60)}`);
+    const lines = [...hits.slice(0, 50), 'ERROR: 2 problems in lint', 'grep: dist: Permission denied', ...hits.slice(50), 'Found 12 errors in 3 files'];
+    const result = compressToolOutput({ toolName: 'Grep', text: lines.join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('search');
+    expect(result!.text).toContain('ERROR: 2 problems in lint');
+    expect(result!.text).toContain('Found 12 errors in 3 files');
+    expect(result!.text).toContain('[... 1 lines omitted]');
   });
 
   it('returns null for a Read result, whatever its text', () => {

@@ -38,7 +38,10 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-r
 const SPINNER_ONLY = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*$/;
 const ERROR_LINE = /error|fail|warn|panic|exception|Traceback/i;
 const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
-const HIT_LINE = /^([^\s:][^:]*):\d+:/;
+// A hit is `path:line:` whose path has no space and looks like a path: a slash, an extension, or a bare name such as
+// `Makefile`. A time stamp (`2026-12-22 10:23:45`, `Dec 22 10:23:45`, `[10:23:45]`, `12:34:56`) is not a path.
+const HIT_LINE = /^([^\s:]+):\d+:/;
+const PATH_LIKE = /[\\/]|\.[A-Za-z][A-Za-z0-9]*$|^[A-Za-z_][\w.-]*$/;
 const COMMIT_LINE = /^commit [0-9a-f]{7,40}\b/;
 const DIFF_HEADER = /^(diff --git |index |--- |\+\+\+ |@@ )/;
 const DIFF_CHANGE = /^[+-]/;
@@ -165,8 +168,14 @@ function detectKind(lines) {
   const first = nonEmpty[0];
   const diffLines = nonEmpty.filter((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line)).length;
   if (DIFF_HEADER.test(first) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
-  const hits = nonEmpty.filter((line) => HIT_LINE.test(line)).length;
+  const hits = nonEmpty.filter((line) => hitPath(line) !== null).length;
   return hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
+}
+
+// The path of a hit line, or null when the line is not a `path:line:` hit.
+function hitPath(line) {
+  const match = HIT_LINE.exec(line);
+  return match && PATH_LIKE.test(match[1]) ? match[1] : null;
 }
 
 function cutLog(lines) {
@@ -178,16 +187,21 @@ function cutLog(lines) {
   return withOmissions(lines, keep);
 }
 
-// Search results: the first 15 files in input order, 5 hits each. Lines that are not `path:line:` hits are left out.
+// Search results: the first 15 files in input order, 5 hits each. An error or summary line that is not a hit is kept; any
+// other line that is not a hit is left out and counted in the marker.
 function cutSearch(lines) {
   const kept = [];
   const hitsByFile = new Map();
   const omittedFiles = new Set();
   let omitted = 0;
+  let otherOmitted = 0;
   for (const line of lines) {
-    const match = HIT_LINE.exec(line);
-    if (!match) continue;
-    const file = match[1];
+    const file = hitPath(line);
+    if (file === null) {
+      if (ERROR_LINE.test(line) || SUMMARY_LINE.test(line)) kept.push(line);
+      else otherOmitted++;
+      continue;
+    }
     if (!hitsByFile.has(file)) {
       if (hitsByFile.size >= MAX_FILES) {
         omittedFiles.add(file);
@@ -206,6 +220,7 @@ function cutSearch(lines) {
     kept.push(line);
   }
   if (omitted > 0) kept.push(`[+${omitted} more matches in ${omittedFiles.size} files]`);
+  if (otherOmitted > 0) kept.push(`[... ${otherOmitted} lines omitted]`);
   return kept;
 }
 
