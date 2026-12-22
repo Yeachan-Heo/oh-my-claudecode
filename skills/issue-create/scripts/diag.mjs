@@ -14,6 +14,7 @@
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { sanitizeCrashText } from '../../../scripts/lib/crash-sanitize.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { privatePathMask } from '../../../scripts/lib/jev-private-paths.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { arch, homedir, platform, release } from 'node:os';
@@ -136,12 +137,20 @@ export function excerpt(text, around) {
   return clean.text;
 }
 
-// A text the sanitizer would change, or refuse, or a text holding a secret the masks would hide.
+// A text the sanitizer would change, or refuse, or a text holding a secret or a private path of OMC_JEV_COMPACT_PRIVATE_PATHS.
+// The secret and private path masks read the text as written: a fragment may hide them from the sanitizer, as in a GitHub link.
 function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
-  return clean.refused || clean.text !== masked || maskSecrets(text) !== text || FULL_HEX_DIGEST.test(text);
+  const privateMask = privatePathMask(process.env);
+  return (
+    clean.refused ||
+    clean.text !== masked ||
+    maskSecrets(text) !== text ||
+    FULL_HEX_DIGEST.test(text) ||
+    (privateMask !== undefined && privateMask(text) !== text)
+  );
 }
 
 // The first line at which the draft, read up to that line, is no longer clean: the line that completes a fragment no single line holds.

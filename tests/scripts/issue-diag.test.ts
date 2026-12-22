@@ -221,6 +221,24 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(problems[1]).toContain('https://db.internal.example/x');
   });
 
+  it('reports a private path that a GitHub link or a ~/.claude path would hide from the sanitizer', async () => {
+    const { lintDraft } = await loadDiag();
+    const link = `${FULL_DRAFT}Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/acme-client/app.md#L10\n`;
+    const config = `${FULL_DRAFT}Config: ~/.claude/settings.json and ~/.omc/state\n`;
+    const saved = process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+    try {
+      delete process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+      expect(lintDraft(link)).toEqual([]);
+      expect(lintDraft(config)).toEqual([]);
+      process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = 'acme-client,~/.claude/settings.json';
+      expect(lintDraft(link).some((p) => p.startsWith('unredacted: line 11: ')), 'link').toBe(true);
+      expect(lintDraft(config).some((p) => p.startsWith('unredacted: line 11: ')), 'config').toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+      else process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = saved;
+    }
+  });
+
   it('reports a private path next to an allowed GitHub link, and names the path', async () => {
     const { lintDraft } = await loadDiag();
     const problems = lintDraft(`${FULL_DRAFT}Duplicate https://github.com/a/b/issues/1 at /srv/private/app.log\n`);
