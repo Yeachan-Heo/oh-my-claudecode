@@ -41,10 +41,18 @@ function sourceKindOf(name) {
   return null;
 }
 
-function listFiles(project, outRoot) {
+function listFiles(project, outRoot, unreadable) {
   const files = [];
   const visit = (dir, depth) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (dir === project) throw error; // an unreadable --project stops the run
+      unreadable.push({ file: relative(project, dir).split(sep).join('/'), reason: `cannot list directory (${error.code ?? 'unknown error'})` });
+      return;
+    }
+    for (const entry of entries) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         // A nested directory with its own .git is another checkout, not source of this project.
@@ -355,7 +363,7 @@ function countLeaves(node) {
 function collect(project, outRoot) {
   const candidates = [];
   const unreadable = [];
-  for (const full of listFiles(project, outRoot)) {
+  for (const full of listFiles(project, outRoot, unreadable)) {
     const file = relative(project, full).split(sep).join('/');
     if (statSync(full).size > MAX_FILE_BYTES) {
       unreadable.push({ file, reason: 'larger than 2 MB' });

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
@@ -108,6 +108,22 @@ describe('extract-tokens script', () => {
     expect(tokens.color.primary.$value).toBe('#222222');
     expect(tokens.color.primary.omc.file).toBe('tailwind.config.js');
     expect(conflicts).not.toContain('color.primary');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a directory it cannot list and reads the rest', () => {
+    const project = fixture('locked-dir', {
+      'styles.css': ':root{--color-primary:#3355ee}\n',
+      'pgdata/PG_VERSION': '16\n',
+    });
+    const locked = join(project, 'pgdata');
+    chmodSync(locked, 0o000);
+    try {
+      const { tokens, conflicts } = runExtract(project);
+      expect(tokens.color.primary.$value).toBe('#3355ee');
+      expect(conflicts).toContain('`pgdata`: cannot list directory (EACCES)');
+    } finally {
+      chmodSync(locked, 0o755);
+    }
   });
 
   it('lists a source over 2 MB as unreadable and reports the count', () => {
