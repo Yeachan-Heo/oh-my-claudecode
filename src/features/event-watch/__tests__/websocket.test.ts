@@ -199,6 +199,10 @@ describe('event-watch websocket subscriptions', () => {
       { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit, WebSocketCtor: TestWebSocket },
     );
     await vi.waitFor(() => expect(readFileSync(seenFile, 'utf8').split('\n').filter((line) => line.startsWith('{'))).toHaveLength(2), { timeout: 15_000 });
+    // Both adapters have started. Wait for the first report, then let the second adapter exit before judging
+    // the window: a repeated frame must not reach emit a second time.
+    await vi.waitFor(() => expect(events).toHaveLength(1), { timeout: 15_000 });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
     subscription.close();
     expect(events).toHaveLength(1);
   });

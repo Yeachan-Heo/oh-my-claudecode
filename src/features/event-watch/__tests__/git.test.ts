@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NotifyLike, WatchNotifyData } from '../emit.js';
 import { readGitSnapshot } from '../git.js';
-import { claimEventId } from '../register.js';
+import { claimEventId, recordEventDelivered } from '../register.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from '../loop.js';
 import type { WatchEventName } from '../types.js';
 
@@ -69,7 +69,7 @@ describe('event-watch git observer', () => {
     await first.tick(15_000);
     expect(calls).toHaveLength(1);
     expect(calls[0].event).toBe('git-commit');
-    expect(calls[0].data.eventId).toBe(`git:${repo}:${git(['rev-parse', 'HEAD'])}`);
+    expect(calls[0].data.eventId).toBe(`git:${repo}:${git(['rev-parse', 'HEAD'])}:1`);
     expect(calls[0].data.contextSummary).toContain(git(['rev-parse', '--short', 'HEAD']));
     expect(calls[0].data.contextSummary).toContain('feature one');
     await first.close();
@@ -162,7 +162,9 @@ describe('event-watch git observer', () => {
 
     commit('feature one');
     const first = git(['rev-parse', 'HEAD']);
-    expect(claimEventId(`git:${repo}:${first}:1`)).toBe(true);
+    // Already delivered: the id is recorded as delivered, so the observer moves on past this commit.
+    expect(claimEventId(`git:${repo}:${first}:1`)).toBe('claimed');
+    recordEventDelivered(`git:${repo}:${first}:1`);
     await watcher.tick(15_000);
     expect(calls).toEqual([]);
 
