@@ -55,7 +55,7 @@ function repositoryMap(root: string, limit: number): string {
   const listed = execFileSync('git', ['ls-files'], {
     cwd: root,
     encoding: 'utf-8',
-    maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
     windowsHide: true,
   })
     .split('\n')
