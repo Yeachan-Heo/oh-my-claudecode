@@ -99,8 +99,8 @@ the process starts in (the editor's workspace, for most editors), not from each 
 `omc acp agent --graph <file>` runs the graph descriptor in `<file>` once per prompt. The prompt is the goal
 of the run, and the response is the output the run recorded for its terminal verification node
 (`terminal_verification_node_id`). The output is read from the run journal under `.omc/graph-runs` of the session
-directory. An agent node's recorded output is cut to 2000 characters, and its agent nodes run in the directory of
-the process. A failed run is an error of the prompt. `session/cancel` and `session/close` stop a running graph
+directory. An agent node's recorded output is cut to 2000 characters, and its agent and command nodes run in the working
+directory of the session. A failed run is an error of the prompt. `session/cancel` and `session/close` stop a running graph
 prompt before its next node starts: a node already running finishes, and the prompt ends as `cancelled`.
 A graph session has no Claude conversation: `session/set_model`, `session/set_mode`,
 `session/set_config_option`, `session/load`, `session/list`, `session/resume` and `session/fork` do not apply to it

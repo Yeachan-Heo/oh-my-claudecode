@@ -91,6 +91,7 @@ describe('graph mode of the ACP agent (E26b-07 step 7)', () => {
     expect(sdkPrompts).toHaveLength(1);
     expect(sdkPrompts[0]).toContain('Goal: hi');
     expect(runDirs(cwd)).toHaveLength(1);
+    expect(sdkOptions[0]).toMatchObject({ cwd });
     await agent.close();
   });
 

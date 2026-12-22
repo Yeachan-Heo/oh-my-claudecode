@@ -36,7 +36,7 @@ export async function runGraphPrompt(options: GraphPromptOptions): Promise<strin
   const runsRoot = join(options.cwd, ...DEFAULT_RUNS_ROOT_SEGMENTS);
   const result = await runGraph(sealed, {
     runsRoot,
-    executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
+    executors: [new CommandNodeExecutor(options.cwd), new AgentNodeExecutor(undefined, options.cwd)],
     prompter: denyApprovals,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
