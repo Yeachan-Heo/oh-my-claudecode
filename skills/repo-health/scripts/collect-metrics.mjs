@@ -81,12 +81,13 @@ function repositoryRoot(directory) {
 }
 
 // Splits a repository reference into its host (null when it has none) and owner/repo path. Accepts a URL, the scp form
-// `[user@]host:owner/repo`, `HOST/OWNER/REPO` and `OWNER/REPO`. User information, a `.git` suffix and trailing slashes
-// are dropped. Returns null when the value is not a repository reference.
+// `[user@]host:owner/repo`, `HOST/OWNER/REPO` and `OWNER/REPO`. A URL keeps its port in the host. User information, a
+// `.git` suffix and trailing slashes are dropped. Returns null when the value is not a repository reference.
 function parseRepoRef(value) {
-  const match = typeof value === 'string'
-    ? value.match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/@:]*@)?(?:([^/:]+)[/:])?([^/:]+)\/([^/]+?)(?:\.git)?\/*$/i)
-    : null;
+  if (typeof value !== 'string') return null;
+  const url = value.match(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/*$/i);
+  if (url) return { host: url[1], path: `${url[2]}/${url[3]}` };
+  const match = value.match(/^(?:[^/@:]*@)?(?:([^/:]+)[/:])?([^/:]+)\/([^/]+?)(?:\.git)?\/*$/i);
   return match ? { host: match[1] ?? null, path: `${match[2]}/${match[3]}` } : null;
 }
 
@@ -114,10 +115,9 @@ function ghTarget() {
   return viewRepo(host ? `${host}/${ref.path}` : ref.path) ?? `${host ?? 'github.com'}/${ref.path}`;
 }
 
-// The series identity follows the repository gh queries: GH_REPO overrides the local checkout. The target is lowercased
-// here, once for both the gh answer and the fallback: GitHub names are case-insensitive, and gh reports the canonical case.
+// The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
 function seriesIdentity(directory) {
-  const target = ghTarget()?.toLowerCase();
+  const target = ghTarget();
   if (target) return { key: `gh:${target}`, name: target.replace(/[^a-zA-Z0-9_-]+/g, '_') };
   const root = repositoryRoot(directory);
   return { key: root, name: basename(root) };

@@ -204,6 +204,8 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let githubDir: string;
   let enterpriseDir: string;
   let failDir: string;
+  let canonicalDir: string;
+  let portDir: string;
 
   beforeAll(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-repo-health-')));
@@ -216,6 +218,8 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     githubDir = join(root, 'gh-github');
     enterpriseDir = join(root, 'gh-enterprise');
     failDir = join(root, 'gh-fail');
+    canonicalDir = join(root, 'gh-canonical');
+    portDir = join(root, 'gh-port');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
       open: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
@@ -234,6 +238,8 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.one/alpha/one' });
     writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://github.com/alpha/one' });
     writeFakeGh(enterpriseDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.corp/alpha/one' });
+    writeFakeGh(canonicalDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://github.com/Alpha/One' });
+    writeFakeGh(portDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.corp:8443/o/r' });
   });
 
   afterAll(() => {
@@ -537,7 +543,6 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       'https://github.com/alpha/one',
       'https://github.com/alpha/one.git/',
       'github.com/alpha/one',
-      'github.com/Alpha/One',
       'git@github.com:alpha/one.git',
     ];
     // Without a gh answer, every form takes the fallback and must reach the same key as OWNER/REPO.
@@ -548,7 +553,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     }
     // githubDir answers https://github.com/alpha/one for any target, so a renamed name that gh resolves to the same
     // repository must join the same series too.
-    for (const form of [...forms, 'alpha/old']) {
+    for (const form of [...forms, 'github.com/Alpha/One', 'alpha/old']) {
       const result = run(form, githubDir);
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout, form).toBe(plain.stdout);
@@ -558,6 +563,35 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(other.stdout).not.toBe(plain.stdout);
     expect(other.stdout).toContain('ghe_one_alpha_one-');
     expect(readRows(plain.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keys a gh answer in the letter case gh reports, as origin/dev does', () => {
+    const stateDir = join(root, 'gh-canonical-state');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${canonicalDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const directory = seriesDirectory('gh:github.com/Alpha/One', 'github.com_Alpha_One');
+    expect(result.stdout).toContain(`${directory}/metrics-timeseries.csv`);
+    expect(directory).not.toBe(seriesDirectory('gh:github.com/alpha/one', 'github.com_alpha_one'));
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keeps the port of a URL GH_REPO in the series key, with or without a gh answer', () => {
+    const stateDir = join(root, 'gh-port-state');
+    const run = (dir: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'https://ghe.corp:8443/o/r', OMC_STATE_DIR: stateDir, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const fallback = run(okDir);
+    const answered = run(portDir);
+    expect(fallback.status, fallback.stderr).toBe(0);
+    expect(answered.status, answered.stderr).toBe(0);
+    const directory = seriesDirectory('gh:ghe.corp:8443/o/r', 'ghe_corp_8443_o_r');
+    expect(fallback.stdout).toContain(`${directory}/metrics-timeseries.csv`);
+    expect(answered.stdout.trim()).toBe(fallback.stdout.trim());
+    expect(readRows(fallback.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('resolves shared helpers from hooks/lib in a standalone install', () => {
