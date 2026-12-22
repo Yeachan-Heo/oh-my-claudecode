@@ -4,24 +4,30 @@
 // only if the pointer is still the same verdict that was delivered. Publication and consumption take the same file lock,
 // so a newer audit published while SessionStart is still building its context is never overwritten or consumed by an
 // older claim. A start from any other source never calls this function.
-// A pointer is shown only when its verdict is one of the audit words, its verdictPath lies under <state root>/audits and it was
-// published within AUDIT_POINTER_MAX_AGE_MS: one pointer serves the whole state root, so an old unconsumed verdict would otherwise
-// reach a later /clear of another session.
+// A pointer is shown only when its sessionId is a session id, its verdict is one of the audit words, its verdictPath is the
+// verdict file of that session (<state root>/audits/<sessionId>/verdict.md) and it was published no later than now and within
+// AUDIT_POINTER_MAX_AGE_MS: one pointer serves the whole state root, so an old unconsumed verdict would otherwise reach a later
+// /clear of another session.
 import { readFileSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { join } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 
 // The verdict words of the audit profile (advisor-verdict.cjs, profile `audit`).
 const AUDIT_VERDICTS = new Set(['OKAY', 'ITERATE', 'REJECT', 'INSUFFICIENT_EVIDENCE']);
 const AUDIT_POINTER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// The same session id rule as session-audit-bundle.mjs.
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 const pointerIdentity = (latest) => JSON.stringify([latest.sessionId ?? null, latest.verdictPath ?? null, latest.verdict ?? null]);
 
-// True when the path is a file below the audits directory.
-function isUnderAudits(auditsDir, path) {
-  if (!isAbsolute(path)) return false;
-  const rel = relative(auditsDir, path);
-  return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
+// True when the pointer names a verdict of its own session and was published in the last AUDIT_POINTER_MAX_AGE_MS.
+function isCurrentPointer(auditsDir, latest, now = Date.now()) {
+  if (typeof latest.sessionId !== 'string' || !SESSION_ID.test(latest.sessionId)) return false;
+  if (typeof latest.verdict !== 'string' || !AUDIT_VERDICTS.has(latest.verdict)) return false;
+  if (latest.verdictPath !== join(auditsDir, latest.sessionId, 'verdict.md')) return false;
+  if (typeof latest.publishedAt !== 'string') return false;
+  const published = Date.parse(latest.publishedAt);
+  return Number.isFinite(published) && published <= now && now - published <= AUDIT_POINTER_MAX_AGE_MS;
 }
 
 // Returns { text, commit } for the unconsumed verdict, or null when there is no unconsumed verdict. commit() marks the
@@ -34,11 +40,7 @@ export function prepareAuditPointer(omcRoot) {
     let latest;
     try { latest = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
     if (!latest || typeof latest !== 'object' || latest.consumed !== false) return null;
-    if (typeof latest.verdictPath !== 'string' || typeof latest.verdict !== 'string') return null;
-    if (!AUDIT_VERDICTS.has(latest.verdict) || !isUnderAudits(auditsDir, latest.verdictPath)) return null;
-    if (typeof latest.publishedAt !== 'string') return null;
-    const published = Date.parse(latest.publishedAt);
-    if (!Number.isFinite(published) || Date.now() - published > AUDIT_POINTER_MAX_AGE_MS) return null;
+    if (!isCurrentPointer(auditsDir, latest)) return null;
     return latest;
   });
   const latest = read.acquired || read.callbackRan ? read.value : null;

@@ -138,6 +138,27 @@ describe('session audit pointer after /clear', () => {
     expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
   });
 
+  it('does not show a pointer whose verdict path belongs to another session', () => {
+    writeLatest(false, { verdictPath: join(auditsRoot, 'sess-other', 'verdict.md') });
+    const context = startSession('clear');
+    expect(context).not.toContain('[SESSION AUDIT]');
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
+  });
+
+  it('does not show a pointer whose session id is not a session id', () => {
+    writeLatest(false, { sessionId: '../escape', verdictPath: join(auditsRoot, '../escape', 'verdict.md') });
+    const context = startSession('clear');
+    expect(context).not.toContain('[SESSION AUDIT]');
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
+  });
+
+  it('does not show a pointer published in the future', () => {
+    writeLatest(false, { publishedAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() });
+    const context = startSession('clear');
+    expect(context).not.toContain('[SESSION AUDIT]');
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
+  });
+
   it('does not show the pointer on a startup start and leaves consumed unchanged', () => {
     writeLatest(false);
     const context = startSession('startup');

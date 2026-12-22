@@ -7,7 +7,7 @@
 // The bundle holds the user requests, the tool calls with the start of their results, the subagent transcripts of the
 // session (each entry carries `agent`), the git state of the workspace and the files the session wrote. It holds no
 // assistant prose of the main session and no reasoning; Agent and Task results and task notifications can carry subagent prose, which the critic reads as such, so the critic judges the work and not the story told about it. Every string goes
-// through mask() (scripts/provider/lib/redact.cjs) before it is written. Long text is stored as an array of chunks, so
+// through secretsOut or pathOut (below) before it is written. Long text is stored as an array of chunks, so
 // no line of the file is longer than about 1200 characters; the critic reads the file with Read, which cuts long lines.
 //
 // The script always writes the bundle to a file. stdout gets one JSON line with the path, the hash, the control token
@@ -26,14 +26,14 @@ import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { maskSecrets } from './lib/jev-mask.mjs';
+import { maskHighConfidenceSecrets, maskSecrets } from './lib/jev-mask.mjs';
 import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
 import { judgeAnswer } from './session-audit-verdict.mjs';
 
 hardenWindowsExeSearch();
 
 const require = createRequire(import.meta.url);
-const { mask } = require('./provider/lib/redact.cjs');
+const { mask, maskSpecific } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
 const { verifyPath, credentialPatterns, redactPatterns } = require('./provider/lib/advisor-input.cjs');
 const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
@@ -94,18 +94,39 @@ export function chunks(text) {
   return out;
 }
 
-// The secret rules of the bundle, in order: mask() (redact.cjs), maskSecrets (jev-mask.mjs: URL passwords, `_authToken=` and
-// other name=value secrets; git SHAs stay), then redactPatterns (advisor-input.cjs). A grep line starts with `file:line:`, which
-// hides the line start from the NAME=value rule, so that rule also reads the text after each such prefix.
+// Git commit SHAs (40 or 64 hex characters) are evidence, not secrets. mask() and redactPatterns() cut every run of 40 or more
+// word characters, which a SHA is too, so they read only the text between SHAs; maskSecrets keeps the SHAs itself (keepGitHashes).
+const GIT_SHA = /(?<![A-Za-z0-9_=-])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![A-Za-z0-9_=-])/g;
+function maskBetweenShas(text, maskPart) {
+  let out = '';
+  let last = 0;
+  for (const sha of text.matchAll(GIT_SHA)) {
+    out += maskPart(text.slice(last, sha.index)) + sha[0];
+    last = sha.index + sha[0].length;
+  }
+  return out + maskPart(text.slice(last));
+}
+
+// The secret rules of the bundle, in order: maskSecrets (jev-mask.mjs: URL passwords, Authorization schemes Basic, token and
+// Digest, `_authToken=` and other name=value secrets), then mask() and redactPatterns() (redact.cjs, advisor-input.cjs). A grep
+// line starts with `file:line:`, which hides the line start from the NAME=value rule, so that rule also reads the text after each
+// such prefix.
+const maskWithRules = (part) => redactPatterns(mask(part));
 const GREP_PREFIX_LINE = /^([^:\n]+?[:-]\d+[:-])(.*)$/gm;
 function secretsOut(text) {
-  const masked = redactPatterns(maskSecrets(mask(String(text ?? '')), { keepGitHashes: true }));
-  return masked.replace(GREP_PREFIX_LINE, (all, prefix, rest) => prefix + redactPatterns(rest));
+  const masked = maskBetweenShas(maskSecrets(String(text ?? ''), { keepGitHashes: true }), maskWithRules);
+  return masked.replace(GREP_PREFIX_LINE, (all, prefix, rest) => prefix + maskBetweenShas(rest, redactPatterns));
+}
+
+// Path fields (file targets, status lines, untracked and snapshot paths): the credential shapes only. The long-string rules of
+// maskSecrets and mask() would mangle a long file name, and a path holds no secret value that the shapes miss.
+function pathOut(text) {
+  return maskSpecific(maskHighConfidenceSecrets(String(text ?? '')));
 }
 
 // Masked text cut to max characters; the number of cut characters is reported.
-function capped(text, max) {
-  const masked = secretsOut(text ?? '');
+function capped(text, max, masker = secretsOut) {
+  const masked = masker(text ?? '');
   if (masked.length <= max) return { text: masked, truncatedChars: 0 };
   return { text: masked.slice(0, max), truncatedChars: masked.length - max };
 }
@@ -281,7 +302,7 @@ function untrackedOf(cwd, excludeDirs = [], anchorRoot = null, budget = LIMITS.u
     const maxBytes = Math.min(info.size, remaining * 4);
     let raw;
     try { raw = readPrefix(join(cwd, rel), maxBytes); } catch { continue; }
-    const path = capped(rel, LIMITS.targetChars);
+    const path = capped(rel, LIMITS.targetChars, pathOut);
     const content = capped(raw, remaining);
     const entry = { path: chunks(path.text), content: chunks(content.text) };
     if (path.truncatedChars) entry.pathTruncatedChars = path.truncatedChars;
@@ -394,7 +415,7 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = [], budget =
     const maxBytes = Math.min(info.size, remaining * 4);
     let raw;
     try { raw = readPrefix(candidate.full, maxBytes); } catch { continue; }
-    const path = capped(candidate.rel, LIMITS.targetChars);
+    const path = capped(candidate.rel, LIMITS.targetChars, pathOut);
     const content = capped(raw, remaining);
     const snapshot = { path: chunks(path.text), content: chunks(content.text) };
     if (path.truncatedChars) snapshot.pathTruncatedChars = path.truncatedChars;
@@ -411,7 +432,7 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = [], budget =
 export function workspaceOf(cwd, { excludeDirs = [], budget = LIMITS.totalChars } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const anchorRoot = repositoryRootOf(cwd);
-  const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', Math.min(LIMITS.statusChars, budget));
+  const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', Math.min(LIMITS.statusChars, budget), pathOut);
   const patch = diffOf(cwd, excludeDirs);
   const diff = capped(patch.text, Math.min(LIMITS.diffChars, Math.max(0, budget - status.text.length)));
   const untracked = untrackedOf(anchorRoot, excludeDirs, anchorRoot, Math.min(LIMITS.untrackedChars, Math.max(0, budget - status.text.length - diff.text.length)));
@@ -490,11 +511,14 @@ function taskNotificationsOf(entries) {
 
 // Whether the result of a tool call is withheld. A Bash target is a command: each of its words is checked as a path, so
 // `cat .env | head` withholds its output. Other targets (a file path, a grep path or pattern) are checked as one path.
+// A pathspec exclusion (`:(exclude)x`, `:!x`, `:^x`) or an `--exclude` option names a path without reading it, so the word is
+// not checked as a read of that path.
+const EXCLUSION_ARGUMENT = /(?::\((?:[a-z]+,)*exclude\)|:[!^]|--exclude(?:=|\s+))[^\s'"]*/g;
 function withheldTarget(entry, cwd, anchorRoot) {
   if (cwd === null || typeof entry.target !== 'string' || entry.target === '') return false;
   const options = { allowPlans: true, anchorRoot };
   if (entry.tool !== 'Bash') return isCredentialAuditPath(entry.target, cwd, options);
-  return entry.target.split(/[\s|;&<>()'"`=]+/).some((word) => word !== '' && isCredentialAuditPath(word, cwd, options));
+  return entry.target.replace(EXCLUSION_ARGUMENT, ' ').split(/[\s|;&<>()'"`=]+/).some((word) => word !== '' && isCredentialAuditPath(word, cwd, options));
 }
 
 // Tool calls in time order, each with the result that answers it; compaction markers are kept as their own entries.
@@ -531,7 +555,7 @@ function traceOf(candidates, budget) {
   let used = 0;
   for (let i = candidates.length - 1; i >= 0 && kept.length < LIMITS.traceEntries; i -= 1) {
     const c = candidates[i];
-    const target = c.target ? capped(c.target, LIMITS.targetChars).text : null;
+    const target = c.target ? capped(c.target, LIMITS.targetChars, c.tool === 'Bash' ? secretsOut : pathOut).text : null;
     const masked = c.result === null ? null : secretsOut(c.result);
     const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
@@ -552,7 +576,7 @@ function artifactPathsOf(entries) {
   const paths = [];
   for (const entry of entries) {
     if (entry.kind !== 'tool_use' || !WRITE_TOOLS.has(entry.tool) || !entry.target) continue;
-    const path = capped(entry.target, LIMITS.targetChars).text;
+    const path = capped(entry.target, LIMITS.targetChars, pathOut).text;
     if (seen.has(path)) continue;
     seen.add(path);
     paths.push(path);

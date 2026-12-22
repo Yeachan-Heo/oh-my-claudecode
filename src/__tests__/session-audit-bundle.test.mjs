@@ -658,6 +658,94 @@ describe('session audit bundle', () => {
     expect(text).toContain('db.internal');
   });
 
+  it('masks Basic, token and Digest Authorization headers in commands and tool results, and keeps git SHAs', () => {
+    const sid = 'sess-auth-schemes';
+    const sha40 = 'a38abd09233ae92827b6ccb0c740af00649fbf25';
+    const sha64 = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdz zapis.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [
+        { type: 'tool_use', id: 'h1', name: 'Bash', input: { command: 'curl -H "Authorization: Basic dXNlcjpCYXNpY1NlY3JldDk4MTI=" https://x.example' } },
+        { type: 'tool_use', id: 'h2', name: 'Bash', input: { command: `curl -H 'Authorization: Digest username="maciej", response="digestResp7731"' https://y.example` } },
+        { type: 'tool_use', id: 'h3', name: 'Bash', input: { command: 'git log -1' } },
+      ] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'h1', content: 'Authorization: token shortTok5518' },
+        { type: 'tool_result', tool_use_id: 'h2', content: 'Authorization: Basic cmVzdWx0UGFzczQ0MjE=' },
+        { type: 'tool_result', tool_use_id: 'h3', content: `commit ${sha40}\ntree ${sha64}` },
+      ] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-auth-schemes') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    for (const secret of ['dXNlcjpCYXNpY1NlY3JldDk4MTI', 'digestResp7731', 'shortTok5518', 'cmVzdWx0UGFzczQ0MjE']) expect(text).not.toContain(secret);
+    expect(text).toContain(sha40);
+    expect(text).toContain(sha64);
+  });
+
+  it('masks DB_PASSWORD assignments in the tracked diff and in an untracked file', () => {
+    const repo = join(root, 'repo-db-password');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'app-config.txt'), 'host=db.internal\n');
+    git('add', 'app-config.txt');
+    git('commit', '-q', '-m', 'init');
+    writeFileSync(join(repo, 'app-config.txt'), 'host=db.internal\nDB_PASSWORD=trackedDbSecret3317\n');
+    writeFileSync(join(repo, 'notes-db.txt'), 'DB_PASSWORD=untrackedDbSecret8842\n');
+    const sid = 'sess-db-password';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zmien ustawienia bazy.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-db-password') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('trackedDbSecret3317');
+    expect(text).not.toContain('untrackedDbSecret8842');
+    expect(text).toContain('DB_PASSWORD');
+    expect(text).toContain('notes-db.txt');
+  });
+
+  it('keeps a long directory name in the workspace paths: path fields take no long-string rule', () => {
+    const repo = join(root, 'repo-long-path');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+    git('add', 'app.js');
+    git('commit', '-q', '-m', 'init');
+    const dir = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0';
+    mkdirSync(join(repo, dir), { recursive: true });
+    writeFileSync(join(repo, dir, 'notes.txt'), 'ok\n');
+    const sid = 'sess-long-path';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Dodaj notatki.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-long-path') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).toContain(`${dir}/notes.txt`);
+  });
+
+  it('does not withhold the result of a git command whose pathspec excludes .git, and still withholds a read of .git', () => {
+    const sid = 'sess-exclude-git';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdz repo.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [
+        { type: 'tool_use', id: 'x1', name: 'Bash', input: { command: "git diff --stat -- . ':(exclude).git'" } },
+        { type: 'tool_use', id: 'x2', name: 'Bash', input: { command: 'cat .git/config' } },
+      ] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'x1', content: 'app.js | 1 +' },
+        { type: 'tool_result', tool_use_id: 'x2', content: '[core]\n\trepositoryformatversion = 0' },
+      ] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-exclude-git') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.trace).toHaveLength(2);
+    expect(bundle.trace[0].resultWithheld).toBeUndefined();
+    expect(textOf(bundle.trace[0].result)).toContain('app.js | 1 +');
+    expect(bundle.trace[1].resultWithheld).toBe(true);
+    expect(JSON.stringify(bundle.trace)).not.toContain('repositoryformatversion');
+  });
+
   it('marks the workspace diff as failed when git cannot produce it', () => {
     const repo = join(root, 'repo-diff-failed');
     mkdirSync(repo, { recursive: true });
