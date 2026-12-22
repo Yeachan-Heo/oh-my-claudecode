@@ -97,6 +97,12 @@ describe('workflow registry — aliases and classification', () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
+  it('describes moonshot speed mode as running the target itself', () => {
+    const moonshot = getEntry('moonshot', 'skill');
+    expect(moonshot?.notes).toContain('speed mode runs the target itself');
+    expect(moonshot?.notes).not.toContain('never runs measurements');
+  });
+
   it('resolves every merge/alias entry to a keep target without broken chains', () => {
     const aliases = WORKFLOW_ENTRIES.filter((e) => e.decision === 'merge' || e.decision === 'alias-deprecate');
     expect(aliases.length).toBeGreaterThan(0);
