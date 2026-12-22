@@ -104,8 +104,8 @@ function runSessionStart(root: string, source: string, extraEnv: Record<string, 
     timeout: 15000,
   });
   expect(result.status).toBe(0);
-  // A run with nothing to say prints no line at all.
-  const output = (result.stdout.trim() ? JSON.parse(result.stdout) : {}) as { hookSpecificOutput?: { additionalContext?: string } };
+  // Every run prints one JSON line, even when it has nothing to add: an empty stdout fails the parse here.
+  const output = JSON.parse(result.stdout) as { hookSpecificOutput?: { additionalContext?: string } };
   return output.hookSpecificOutput?.additionalContext ?? '';
 }
 
