@@ -494,10 +494,11 @@ describe('edit_file reply and write guards', () => {
     // old.txt changes during the write of c.ts: after the check before the first write, and before the deletion.
     const realReplace = await actualAtomicReplace();
     vi.mocked(atomicReplaceUserFileSync).mockImplementationOnce((path, content, snapshot) => {
-      realReplace(path, content, snapshot);
+      const result = realReplace(path, content, snapshot);
       writeFileSync(file('old.txt'), '1\nchanged\n');
       const later = new Date(Date.now() + 60_000);
       utimesSync(file('old.txt'), later, later);
+      return result;
     });
     const result = await edit(
       `[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[old.txt#${snapshotTag('1\n')}]\nREM`,
@@ -515,10 +516,11 @@ describe('edit_file reply and write guards', () => {
     // old.txt changes during the write of c.ts: after the check before the first write, and before the rename.
     const realReplace = await actualAtomicReplace();
     vi.mocked(atomicReplaceUserFileSync).mockImplementationOnce((path, content, snapshot) => {
-      realReplace(path, content, snapshot);
+      const result = realReplace(path, content, snapshot);
       writeFileSync(file('old.txt'), '1\nchanged\n');
       const later = new Date(Date.now() + 60_000);
       utimesSync(file('old.txt'), later, later);
+      return result;
     });
     const result = await edit(
       `[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[old.txt#${snapshotTag('1\n')}]\nMV moved.txt`,
