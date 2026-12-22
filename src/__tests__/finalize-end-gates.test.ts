@@ -65,9 +65,27 @@ describe('completion claim', () => {
     expect(claimsCompletion('still working on the parser')).toBe(false);
   });
 
-  it('does not count a negated English claim', () => {
-    expect(claimsCompletion('The parser is not done yet.')).toBe(false);
-    expect(claimsCompletion('It is not fixed.')).toBe(false);
+  it('does not count a negated or deferred English claim in the finalize gate', () => {
+    expect(claimsCompletion('The parser is not done yet.', { finalize: true })).toBe(false);
+    expect(claimsCompletion('It is not fixed.', { finalize: true })).toBe(false);
+    expect(claimsCompletion("It wasn't really fixed.", { finalize: true })).toBe(false);
+    expect(claimsCompletion('Fixed in the follow-up.', { finalize: true })).toBe(false);
+  });
+
+  it('counts the claims the finalize exclusions used to drop', () => {
+    for (const message of [
+      'Fixed in next.config.js.',
+      'Fixed in the next commit (abc1234).',
+      'I have not only fixed the bug but also added tests.',
+      "The tests that weren't passing are fixed.",
+    ]) {
+      expect(claimsCompletion(message, { finalize: true })).toBe(true);
+    }
+  });
+
+  it('keeps the drift guard behaviour as on dev: negated and deferred words are still claims', () => {
+    expect(claimsCompletion('It is not fixed.')).toBe(true);
+    expect(claimsCompletion('Fixed in the follow-up.')).toBe(true);
   });
 });
 
@@ -139,18 +157,23 @@ describe('finalize end gate', () => {
     expect(out.reason).toContain('unit');
   });
 
-  it('an ultragoal stop in a session without a session directory blocks and creates the gate file', () => {
+  it('an ultragoal stop in a session without a session directory blocks; the block is counted only when the caller counts it', () => {
     const { repo, omcRoot } = makeProject();
+    const gateFile = join(omcRoot, 'state', 'sessions', 'ultragoal-only', 'finalize-gate.json');
     const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 'ultragoal-only', data: CLAIM, reentry: false, ultragoalActive: true });
     expect(out).toMatchObject({ decision: 'block' });
-    expect(existsSync(join(omcRoot, 'state', 'sessions', 'ultragoal-only', 'finalize-gate.json'))).toBe(true);
+    expect(existsSync(gateFile)).toBe(false);
+    out.count();
+    expect(existsSync(gateFile)).toBe(true);
   });
 
-  it('a completion claim phrased as a question does not block', () => {
+  it('a question alone does not block, and a claim before a question still blocks', () => {
     const { repo, omcRoot } = makeProject();
     requireFinalize(omcRoot, 's10');
-    const data = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
-    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data, reentry: false })).toBeNull();
+    const question = { last_assistant_message: 'Should I continue with the lexer?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
+    const claim = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: claim, reentry: false })).toMatchObject({ decision: 'block' });
   });
 
   it('a negated claim does not block', () => {
@@ -171,7 +194,9 @@ describe('finalize end gate', () => {
     const { repo, omcRoot } = makeProject();
     requireFinalize(omcRoot, 's6');
     for (let i = 0; i < 3; i++) {
-      expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false }).decision).toBe('block');
+      const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false });
+      expect(out.decision).toBe('block');
+      out.count();
     }
     const released = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false });
     expect(released.decision).toBeUndefined();
