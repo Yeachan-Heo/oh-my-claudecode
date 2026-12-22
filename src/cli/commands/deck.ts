@@ -10,6 +10,7 @@ import {
   clearDeckEntry,
   consumeDeckEntry,
   deckEnabled,
+  deckEntryPath,
   deckMatchText,
   isDeckEntry,
   readDeckEntry,
@@ -63,7 +64,8 @@ function safeRegistry(): RegistryEntry[] {
 }
 
 function coordinatorActionFor(entry: DeckEntry, registry: RegistryEntry[]): CoordinatorAction | null {
-  if (!registry.some((row) => row.sessionId === entry.session_id)) return null;
+  // A session added with register_session has no gates: the coordinator lists no request or question for it, so the reply goes to the cmux surface.
+  if (!registry.some((row) => row.sessionId === entry.session_id && !row.registered)) return null;
   if (entry.kind === 'question') return 'submit_answer';
   if (entry.kind === 'permission') return 'decide_permission';
   return null;
@@ -124,8 +126,8 @@ function readAgents(env: NodeJS.ProcessEnv): HostAgent[] | null {
 /**
  * What the host shows for the session, from its row of `claude agents --json` (agent view: "Read session state").
  * An interactive session has `status`. `waiting` names what it waits for in `waitingFor`: `permission prompt` for a
- * permission, `input needed` for a question. `busy` and `idle` mean it waits for nothing. A background session has `state`
- * and no `status`; its waiting value is not verified here, so it does not match.
+ * permission, `input needed` for a question. `busy` and `idle` mean it waits for nothing. A session with no `status` has no live process: its waiting value is not
+ * verified here, so it does not match.
  * - 'match': the host waits for this kind of action.
  * - 'stale': the host is busy or idle and waits for nothing: the entry is removed.
  * - 'mismatch': the host waits for another kind, shows a value this command does not know, or has no `status`: the entry
@@ -227,6 +229,12 @@ async function checkAndSend(
     return { result: { exitCode: EXIT_ERROR, message: `cmux read-screen failed: ${errorText(error)}` }, finish: 'keep' };
   }
   if (!screenShowsAction(entry, screen)) return kept('the surface does not show this pending action: nothing was sent');
+
+  // An entry written at the session's path while the screen was read is a newer action the operator has not seen: no key is sent.
+  const entryPath = deckEntryPath(session);
+  if (entryPath !== null && existsSync(entryPath)) {
+    return kept(`a newer pending action of session ${session} appeared while the screen was read: nothing was sent`);
+  }
 
   try {
     await cmuxSendSurfaceKey(surface, options.key, workspace);

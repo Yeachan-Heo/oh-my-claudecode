@@ -17,14 +17,14 @@ the coordinator tools, see the next section.
 
 ## Coordinator sessions
 
-A session that the session coordinator started or registered has a row with a `coordinator` field in
-`omc deck status --json`:
+A session that the session coordinator started has a row with a `coordinator` field in `omc deck status --json`:
 
 - `submit_answer` for a question;
 - `decide_permission` for a permission prompt.
 
 Answer those through the coordinator tools. `omc deck reply` does not answer a coordinator session through its surface
 for these kinds, and refuses them before its checks (exit code 2, nothing sent, the entry kept), so the two answer paths do not compete for the same prompt.
+A session added with `register_session` has no gates, so the coordinator lists no request or question for it: its `coordinator` field is `null`, and `omc deck reply` answers it through its surface.
 
 ## Hooks and entries
 
@@ -50,7 +50,7 @@ Notification hooks are registered as `async`, so a permission dialog does not wa
 
 ## Reply checks
 
-`omc deck reply` runs these checks in this order. Before check 1, a permission or question of a registered coordinator session is refused. Between checks 4 and 5, a question entry marked `answered_at` is refused while the host still waits. A refusal exits with code 2 and sends no key. A missing `cmux` binary
+`omc deck reply` runs these checks in this order. Before check 1, a permission or question of a coordinator session is refused, except a session added with `register_session`. Between checks 4 and 5, a question entry marked `answered_at` is refused while the host still waits. A refusal exits with code 2 and sends no key. A missing `cmux` binary
 exits with code 1.
 
 1. The `--id` matches the current entry of the session. A stale id is refused.
@@ -58,12 +58,13 @@ exits with code 1.
 3. The host process of the entry is alive.
 4. `claude agents --json` shows the session waiting for this kind of action. An interactive session has `status`
    `waiting` with `waitingFor` `permission prompt` (a permission) or `input needed` (a question). A busy or idle session has
-   `status` `busy` or `idle`. A background session has `state` and no `status`: its waiting value is not verified, so the reply is refused. When the host shows no such wait at all, the entry is removed and the command is refused. When the host
+   `status` `busy` or `idle`. A session with no `status` has no live process: its waiting value is not verified, so the reply is refused. When the host shows no such wait at all, the entry is removed and the command is refused. When the host
    waits for another kind, or with a text of another shape, the command is refused and the entry stays.
 5. `cmuxCaptureSurface` reads the screen of the surface and checks that it shows this session's action: the idle prompt
    for `idle` (`paneLooksReady`); the first line of the question for `question`, compared after secret masking and
    whitespace normalisation; the tool name for `permission`, searched in the last 12 non-empty lines of the screen.
-   Only then does `cmuxSendSurfaceKey` send the key. `shift+tab` is sent as one key event. A second reply with the same
+   Only then does `cmuxSendSurfaceKey` send the key. Right before the send, an entry written at the session's path while the
+   screen was read refuses the reply: the newer entry stays and no key is sent. `shift+tab` is sent as one key event. A second reply with the same
    id finds no entry and sends nothing.
 
 The screen checks for a permission and a question are verified only against test fakes; they have not been checked on a live

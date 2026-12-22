@@ -213,6 +213,15 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  it('refuses a background row with no status, with exit 2, no send-key and the entry kept', async () => {
+    writeEntry();
+    setAgents([{ sessionId: SESSION, kind: 'background', state: 'blocked' }]);
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(sendCalls()).toEqual([]);
+    expect(existsSync(entryFile())).toBe(true);
+  });
+
   it('removes a permission entry when the interactive row is busy, and sends nothing', async () => {
     writeEntry();
     setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'busy' }]);
@@ -301,6 +310,23 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toHaveLength(1);
   });
 
+  it('refuses a reply and keeps the newer entry when a new action is written while the screen is read', async () => {
+    writeEntry();
+    const newer = { id: 'evt-43', kind: 'permission', session_id: SESSION, tool_name: 'Bash', question: null, cmux: { CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE }, host_pid: ALIVE_PID, created_at: '2026-12-18T10:05:00.000Z' };
+    // The fake cmux writes the newer entry at the session's own path during read-screen, as a hook does while the reply checks run.
+    writeFileSync(join(binDir, 'cmux'), `#!/bin/sh
+echo "$*" >> "$FAKE_CMUX_LOG"
+if [ "$1" = read-screen ]; then printf '%s' '${JSON.stringify(newer)}' > '${entryFile()}'; printf '%s' "$FAKE_CMUX_SCREEN"; fi
+exit 0
+`);
+    chmodSync(join(binDir, 'cmux'), 0o755);
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(result.message).toContain('newer pending action');
+    expect(sendCalls()).toEqual([]);
+    expect(JSON.parse(readFileSync(entryFile(), 'utf8')).id).toBe('evt-43');
+  });
+
   it('keeps a question entry marked answered after a key, and refuses a second key while the host still waits', async () => {
     writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?' });
     setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
@@ -331,6 +357,16 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(result.message).toContain('coordinator session');
     expect(cmuxCalls()).toEqual([]);
     expect(existsSync(entryFile())).toBe(true);
+  });
+
+  it('sends a permission of a session added with register_session, since the coordinator has no gate for it', async () => {
+    mkdirSync(join(root, 'omc', 'state', 'coordinator'), { recursive: true });
+    writeFileSync(join(root, 'omc', 'state', 'coordinator', 'sessions.json'), JSON.stringify({ version: 1, sessions: [{ key: 'k1', sessionId: SESSION, registered: true }] }));
+    writeEntry();
+    expect(deckStatus()[0].coordinator).toBeNull();
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
   it('refuses an unknown key with exit 2 and no cmux call', async () => {
