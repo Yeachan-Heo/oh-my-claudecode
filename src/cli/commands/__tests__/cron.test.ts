@@ -346,6 +346,25 @@ describe('omc cron run', () => {
     }
   });
 
+  it('delivers a slack job through its Slack bot, which shares the OMC_SLACK switch, and passes only that bot', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['slack'] });
+    process.env.OMC_SLACK_BOT_TOKEN = 'xoxb-test';
+    process.env.OMC_SLACK_BOT_CHANNEL = 'C0123';
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'slack-bot', success: true }],
+      anySuccess: true,
+    });
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect([...platforms]).toEqual(['slack-bot']);
+    } finally {
+      delete process.env.OMC_SLACK_BOT_TOKEN;
+      delete process.env.OMC_SLACK_BOT_CHANNEL;
+    }
+  });
+
   it('a run is delivered only when every platform of the job confirms it; the failing one is named and the output saved', async () => {
     registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
     dispatchNotifications.mockResolvedValueOnce({
