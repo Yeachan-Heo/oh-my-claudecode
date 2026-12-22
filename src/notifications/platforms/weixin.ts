@@ -240,7 +240,9 @@ export function createWeixinAdapter(
             throw new Error(`getupdates ret ${body.ret} errcode ${body.errcode} ${body.errmsg ?? ""}`.trim());
           }
           failures = 0;
-          // Saved after the batch is delivered: a crash mid-batch repeats the batch rather than losing it.
+          // The cursor moves once the whole batch has been handed to onMessage, so a crash before that repeats the batch.
+          // A route may hold a handed-over text before it injects it (the reply listener's batcher), so a crash or restart
+          // in that window loses the text; the cursor does not wait for the injection.
           let changed = false;
           for (const message of body.msgs ?? []) {
             if (deliver(message, state, onMessage)) changed = true;
