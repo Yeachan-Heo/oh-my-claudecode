@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
@@ -26,11 +26,14 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-event-watch-cli-'));
   repo = join(root, 'repo');
   mkdirSync(repo);
+  execFileSync('git', ['init', '-q', repo]);
   previous = {
     OMC_HOME: process.env.OMC_HOME,
     OMC_EVENT_WATCH: process.env.OMC_EVENT_WATCH,
+    OMC_TELEGRAM: process.env.OMC_TELEGRAM,
   };
   process.env.OMC_HOME = join(root, 'omc-home');
+  process.env.OMC_TELEGRAM = '1';
   delete process.env.OMC_EVENT_WATCH;
 });
 
@@ -84,5 +87,65 @@ describe('omc event-watch command', () => {
   it('status exits 0 when no daemon has been started', async () => {
     process.env.OMC_EVENT_WATCH = '1';
     expect(await runEventWatch('status', baseOptions())).toBe(0);
+  });
+
+  it('refuses to start, before detaching, when no notification platform switch is set', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    delete process.env.OMC_TELEGRAM;
+    const spawnFn = vi.fn(() => process.pid);
+    expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(existsSync(eventWatchDaemonFile())).toBe(false);
+  });
+
+  it('refuses to start, before detaching, when a --git path is not a repository', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const plain = join(root, 'plain');
+    mkdirSync(plain);
+    const spawnFn = vi.fn(() => process.pid);
+    expect(await runEventWatch('start', baseOptions({ git: [plain] }), { spawn: spawnFn })).toBe(1);
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('refuses to start, before detaching, when gh is not logged in', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const spawnFn = vi.fn(() => process.pid);
+    const checkGh = (): string => 'gh is not logged in: run gh auth login (--gh needs it)';
+    expect(await runEventWatch('start', baseOptions({ gh: 'owner/app' }), { spawn: spawnFn, checkGh })).toBe(1);
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('hands the detached child exactly the options it was started with', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const options = baseOptions({ interval: '30', staleMin: '5', gh: 'owner/app', ghStatus: true });
+    expect(await runEventWatch('start', options, { spawn: spawnFn, checkGh: () => undefined })).toBe(0);
+    expect(spawnFn.mock.calls[0][0]).toEqual([
+      process.argv[1] ?? '',
+      'event-watch',
+      '--foreground',
+      '--git',
+      resolve(repo),
+      '--interval',
+      '30',
+      '--stale-min',
+      '5',
+      '--gh',
+      'owner/app',
+      '--gh-status',
+    ]);
+  });
+
+  it('ignores a daemon record whose start identity no longer matches the live pid', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+    writeFileSync(
+      eventWatchDaemonFile(),
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), processStartIdentity: 'reused-pid' }),
+    );
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    rmSync(eventWatchDaemonFile(), { force: true });
   });
 });

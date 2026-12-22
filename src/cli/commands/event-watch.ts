@@ -1,8 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { Command } from 'commander';
 import { readGitStates } from '../../features/event-watch/git.js';
 import {
   type SpawnFn,
+  eventWatchLogFile,
   runForeground,
   runningDaemon,
   startBackground,
@@ -11,6 +13,7 @@ import {
 import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
 import type { WatchOptions } from '../../features/event-watch/loop.js';
+import { anyPlatformActivated } from '../../notifications/config.js';
 
 export interface EventWatchOptions {
   git: string[];
@@ -24,6 +27,8 @@ export interface EventWatchOptions {
 
 export interface EventWatchDeps {
   spawn?: SpawnFn;
+  /** Returns why gh cannot poll, or undefined when it can. Defaults to `gh auth status`. */
+  checkGh?: () => string | undefined;
 }
 
 const ACTIONS = ['start', 'stop', 'status'] as const;
@@ -63,12 +68,17 @@ function optionArgs(options: EventWatchOptions): string[] {
   return args;
 }
 
-function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
+/** The numeric and owner/repo options. The config file is read only by the actions that run the watcher. */
+function flagProblem(options: EventWatchOptions): string | undefined {
   const seconds = Number(options.interval);
   if (!Number.isInteger(seconds) || seconds < 1) return '--interval must be a whole number of seconds, at least 1';
   const minutes = Number(options.staleMin);
   if (!Number.isFinite(minutes) || minutes <= 0) return '--stale-min must be a positive number of minutes';
   if (options.gh !== undefined && !GH_SLUG.test(options.gh)) return '--gh must be owner/repo';
+  return undefined;
+}
+
+function watchOptions(options: EventWatchOptions): WatchOptions | string {
   let config: ReturnType<typeof readEventWatchConfig>;
   try {
     config = readEventWatchConfig();
@@ -77,14 +87,39 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
   }
   return {
     gitRepos: options.git.length > 0 ? options.git : [process.cwd()],
-    intervalMs: seconds * 1000,
-    staleMs: minutes * 60_000,
+    intervalMs: Number(options.interval) * 1000,
+    staleMs: Number(options.staleMin) * 60_000,
     keywords: config.tmuxKeywords,
     subscriptions: config.subscriptions,
     github: options.gh,
     githubStatus: options.ghStatus === true,
     deployCheckout: options.deployDrift,
   };
+}
+
+function isGitRepository(path: string): boolean {
+  return spawnSync('git', ['-C', path, 'rev-parse', '--git-dir'], { stdio: 'ignore' }).status === 0;
+}
+
+/** gh must be installed and logged in; `gh auth status` exits 0 only then. */
+function checkGh(): string | undefined {
+  const result = spawnSync('gh', ['auth', 'status'], { stdio: 'ignore' });
+  if (result.error !== undefined) return 'gh is not installed or not on PATH (--gh needs the gh CLI)';
+  return result.status === 0 ? undefined : 'gh is not logged in: run gh auth login (--gh needs it)';
+}
+
+/** What stops a run before any process is detached. */
+function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: EventWatchDeps): string | undefined {
+  const notRepo = watch.gitRepos.find((repo) => !isGitRepository(repo));
+  if (notRepo !== undefined) return `${notRepo} is not a git repository; pass --git <path> to a repository`;
+  if (options.gh !== undefined) {
+    const ghProblem = (deps.checkGh ?? checkGh)();
+    if (ghProblem !== undefined) return ghProblem;
+  }
+  if (!anyPlatformActivated()) {
+    return 'no notification platform is enabled: set OMC_TELEGRAM=1, OMC_DISCORD=1, OMC_SLACK=1, OMC_FEISHU=1 or OMC_WEBHOOK=1';
+  }
+  return undefined;
 }
 
 /** Runs one `omc event-watch` action and returns the process exit code. */
@@ -101,9 +136,9 @@ export async function runEventWatch(
     console.error(`unknown action "${action}": use start, stop or status`);
     return 1;
   }
-  const watch = parseWatchOptions(options);
-  if (typeof watch === 'string') {
-    console.error(watch);
+  const flags = flagProblem(options);
+  if (flags !== undefined) {
+    console.error(flags);
     return 1;
   }
 
@@ -114,14 +149,31 @@ export async function runEventWatch(
   if (action === 'status') {
     const running = runningDaemon();
     console.log(running !== null ? `event-watch running (pid ${running.pid})` : 'event-watch is not running');
+    console.log(`  log: ${eventWatchLogFile()}`);
     for (const repo of readGitStates(gitStateFile())) {
       console.log(`  ${repo.repo}: branch ${repo.branch}, ${repo.dirtyFiles} changed files`);
     }
     return 0;
   }
+
+  const watch = watchOptions(options);
+  if (typeof watch === 'string') {
+    console.error(watch);
+    return 1;
+  }
+  const problem = runProblem(options, watch, deps);
+  if (problem !== undefined) {
+    console.error(problem);
+    return 1;
+  }
+
   if (action === 'start' && options.foreground !== true) {
     const started = startBackground([process.argv[1] ?? '', 'event-watch', '--foreground', ...optionArgs(options)], deps.spawn);
-    console.log(started.status === 'started' ? `event-watch started (pid ${started.pid})` : `event-watch is already running (pid ${started.pid})`);
+    console.log(
+      started.status === 'started'
+        ? `event-watch started (pid ${started.pid}); log: ${eventWatchLogFile()}`
+        : `event-watch is already running (pid ${started.pid})`,
+    );
     return 0;
   }
   return runForeground(watch);

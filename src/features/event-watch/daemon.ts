@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile } from './paths.js';
 import { FatalWatchError } from './types.js';
@@ -11,19 +13,27 @@ const FOREGROUND_POLL_MS = 1000;
 export interface DaemonRecord {
   pid: number;
   startedAt: string;
+  /** Start identity of the pid (getProcessStartIdentitySync); absent where the platform has none. */
+  processStartIdentity?: string;
 }
 
 /** Starts a detached child from argv and returns its pid. */
 export type SpawnFn = (argv: string[]) => number;
+
+/** The detached daemon's stdout and stderr. */
+export function eventWatchLogFile(): string {
+  return getGlobalOmcStatePath('event-watch', 'event-watch.log');
+}
 
 function readDaemonRecord(): DaemonRecord | null {
   const file = eventWatchDaemonFile();
   if (!existsSync(file)) return null;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<DaemonRecord>;
-    return typeof parsed.pid === 'number' && typeof parsed.startedAt === 'string'
-      ? { pid: parsed.pid, startedAt: parsed.startedAt }
-      : null;
+    if (typeof parsed.pid !== 'number' || typeof parsed.startedAt !== 'string') return null;
+    const record: DaemonRecord = { pid: parsed.pid, startedAt: parsed.startedAt };
+    if (typeof parsed.processStartIdentity === 'string') record.processStartIdentity = parsed.processStartIdentity;
+    return record;
   } catch {
     return null;
   }
@@ -32,6 +42,16 @@ function readDaemonRecord(): DaemonRecord | null {
 function writeDaemonRecord(record: DaemonRecord): void {
   mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
   atomicWriteFileSync(eventWatchDaemonFile(), `${JSON.stringify(record, null, 2)}\n`);
+}
+
+/** The record for a pid, with its start identity so a reused pid is never taken for the daemon. */
+function recordFor(pid: number): DaemonRecord {
+  const identity = getProcessStartIdentitySync(pid);
+  return {
+    pid,
+    startedAt: new Date().toISOString(),
+    ...(identity === null ? {} : { processStartIdentity: identity }),
+  };
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -43,17 +63,34 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** The record of a live daemon, or null. A record whose process is gone is ignored. */
+/** A record names the daemon only while its pid is alive and still has the recorded start identity. */
+function isDaemonAlive(record: DaemonRecord): boolean {
+  if (!isProcessAlive(record.pid)) return false;
+  return record.processStartIdentity === undefined || getProcessStartIdentitySync(record.pid) === record.processStartIdentity;
+}
+
+/** The record of a live daemon, or null. A record whose process is gone or was replaced by another one is ignored. */
 export function runningDaemon(): DaemonRecord | null {
   const record = readDaemonRecord();
-  return record !== null && isProcessAlive(record.pid) ? record : null;
+  return record !== null && isDaemonAlive(record) ? record : null;
 }
 
 const defaultSpawn: SpawnFn = (argv) => {
-  const child = spawn(process.execPath, argv, { detached: true, stdio: 'ignore', env: process.env, windowsHide: true });
-  child.unref();
-  if (child.pid === undefined) throw new Error('could not start the event-watch process');
-  return child.pid;
+  mkdirSync(dirname(eventWatchLogFile()), { recursive: true });
+  const log = openSync(eventWatchLogFile(), 'a');
+  try {
+    const child = spawn(process.execPath, argv, {
+      detached: true,
+      stdio: ['ignore', log, log],
+      env: process.env,
+      windowsHide: true,
+    });
+    child.unref();
+    if (child.pid === undefined) throw new Error('could not start the event-watch process');
+    return child.pid;
+  } finally {
+    closeSync(log);
+  }
 };
 
 /** Starts the watcher in the background unless a live daemon exists. */
@@ -61,7 +98,7 @@ export function startBackground(argv: string[], spawnFn: SpawnFn = defaultSpawn)
   const running = runningDaemon();
   if (running !== null) return { status: 'already-running', pid: running.pid };
   const pid = spawnFn(argv);
-  writeDaemonRecord({ pid, startedAt: new Date().toISOString() });
+  writeDaemonRecord(recordFor(pid));
   return { status: 'started', pid };
 }
 
@@ -69,7 +106,7 @@ export function startBackground(argv: string[], spawnFn: SpawnFn = defaultSpawn)
 export function stopBackground(): 'stopped' | 'not-running' {
   const record = readDaemonRecord();
   if (record === null) return 'not-running';
-  const alive = isProcessAlive(record.pid);
+  const alive = isDaemonAlive(record);
   if (alive) process.kill(record.pid, 'SIGTERM');
   rmSync(eventWatchDaemonFile(), { force: true });
   return alive ? 'stopped' : 'not-running';
@@ -85,7 +122,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     console.error('event-watch is already running');
     return 1;
   }
-  writeDaemonRecord({ pid: process.pid, startedAt: new Date().toISOString() });
+  writeDaemonRecord(recordFor(process.pid));
   const watcher = createWatcher(options, deps);
   try {
     await watcher.tick();
