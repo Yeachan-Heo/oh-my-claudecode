@@ -63,6 +63,7 @@ const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['100::', 64], // discard
   ['2001::', 32], // Teredo, embeds an IPv4 address
   ['2001:db8::', 32], // documentation
+  ['3fff::', 20], // documentation, RFC 9637
   ['2002::', 16], // 6to4
   ['fc00::', 7], // unique local
   ['fe80::', 10], // link-local

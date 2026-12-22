@@ -256,9 +256,13 @@ async function addToClaudeProjectScope(name: string, config: SmitheryServerConfi
     if (windowsCommandLine !== undefined) {
       // On Windows claude is an npm .cmd shim, which execFile cannot start directly, so cmd.exe runs it as the other launchers do.
       const comspec = process.env.COMSPEC || 'cmd.exe';
-      await execFileAsync(comspec, ['/d', '/s', '/c', windowsCommandLine], { timeout: timeoutMs, windowsVerbatimArguments: true });
+      await execFileAsync(comspec, ['/d', '/s', '/c', windowsCommandLine], {
+        timeout: timeoutMs,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
     } else {
-      await execFileAsync('claude', args, { timeout: timeoutMs });
+      await execFileAsync('claude', args, { timeout: timeoutMs, windowsHide: true });
     }
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };

@@ -608,6 +608,8 @@ export async function searchSmitheryRegistry(
           const failure = error instanceof SmitheryRegistryError
             ? error
             : new SmitheryRegistryError(error instanceof Error ? error.message : String(error), 0);
+          // An authorization or rate-limit refusal means the rest of the search would fail the same way: stop it.
+          if (failure.status === 401 || failure.status === 429) throw failure;
           failures.push(failure);
           options?.onDetailError?.(
             safeMetadataValue(getEntryIdentityKey(entry) ?? entry.id) ?? 'unknown server',
