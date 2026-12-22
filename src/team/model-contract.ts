@@ -1,4 +1,5 @@
 import { spawnSync } from 'child_process';
+import { realpathSync } from 'fs';
 import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
@@ -79,8 +80,30 @@ function windowsPathExtensions(): Set<string> {
 const UNTRUSTED_PATH_PATTERNS: RegExp[] = [
   /^\/tmp(\/|$)/,
   /^\/var\/tmp(\/|$)/,
+  /^\/private\/tmp(\/|$)/,
+  /^\/private\/var\/tmp(\/|$)/,
   /^\/dev\/shm(\/|$)/,
 ];
+
+/** True when the binary, or the file it links to, sits in an untrusted directory. */
+function isUntrustedBinaryLocation(binaryPath: string): boolean {
+  let realPath = binaryPath;
+  try {
+    realPath = realpathSync(binaryPath);
+  } catch {
+    // Not on disk (fixture or Windows path): judge the given path alone.
+  }
+  return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
+}
+
+/**
+ * Opt-in (OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1): refuse a persisted launch descriptor, and a resolved worker
+ * binary passed to buildWorkerArgv, whose binary sits in an untrusted location. Off by default, so such a
+ * descriptor resumes with the binary it names.
+ */
+function isWorkerDescriptorTrustCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK === '1';
+}
 
 function getTrustedPrefixes(): string[] {
   const trusted = [
@@ -168,7 +191,7 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to relative path`);
   }
 
-  if (UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(resolvedPath))) {
+  if (isUntrustedBinaryLocation(resolvedPath)) {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
@@ -384,6 +407,7 @@ function resolveBinaryPath(binary: string): string {
   validateBinaryRef(binary);
   if (isAbsolute(binary)) return binary;
 
+  let resolvedPath: string | undefined;
   try {
     const resolver = process.platform === 'win32' ? 'where' : 'which';
     // On Windows, use $PATH: prefix to exclude cwd from search (security: #4728)
@@ -396,12 +420,21 @@ function resolveBinaryPath(binary: string): string {
       .map((line) => line.trim())
       .filter(Boolean) ?? [];
 
-    const firstPath = lines[0];
+    // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
+    const firstPath = process.platform === 'win32'
+      ? lines.find(line => windowsPathExtensions().has(win32Path.extname(line).toLowerCase())) ?? lines[0]
+      : lines[0];
     const isResolvedAbsolute = !!firstPath && (isAbsolute(firstPath) || win32Path.isAbsolute(firstPath));
-    return isResolvedAbsolute ? firstPath : binary;
+    resolvedPath = isResolvedAbsolute ? firstPath : undefined;
   } catch {
     return binary;
   }
+
+  if (!resolvedPath) return binary;
+  if (isUntrustedBinaryLocation(resolvedPath)) {
+    throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
+  }
+  return resolvedPath;
 }
 
 export function isCliAvailable(agentType: CliAgentType): boolean {
@@ -454,6 +487,9 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
+        if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
+          throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
+        }
         return config.resolvedBinaryPath;
       })()
     : isBuiltinAgentType(agentType)
@@ -475,6 +511,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
+  }
   const provider = descriptor.provider as CliAgentType;
   getContract(provider);
   // A custom provider's launch is bound to the entry it was built from: resuming after the
@@ -487,6 +526,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
       );
     }
     providerConfigSha256 = descriptor.provider_config_sha256;
+  }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   const args = descriptor.provider === 'cursor'
     ? [
@@ -685,6 +727,12 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'OMC_ACCOUNTS_GUARD',
 ] as const;
 
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
@@ -700,6 +748,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
   }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
@@ -759,7 +811,7 @@ export function resolveClaudeWorkerModel(
   }
 
   // Only needed for non-standard providers
-  if (!isBedrock() && !isVertexAI()) {
+  if (!isBedrock(env) && !isVertexAI(env)) {
     return undefined;
   }
 
