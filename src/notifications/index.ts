@@ -118,6 +118,7 @@ import type {
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
@@ -132,6 +133,14 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import {
+  presenceGateEnabled,
+  presenceProfileForState,
+  presenceProfilesConfigured,
+  presenceSkipEvents,
+  readPresence,
+  type PresenceReading,
+} from "../lib/presence.js";
 
 /**
  * High-level notification function.
@@ -158,7 +167,16 @@ export async function notify(
   }
 
   try {
-    const config = getNotificationConfig(data.profileName);
+    // Presence is read at most once per call, and only when a switch needs it.
+    let presenceReading: Promise<PresenceReading> | undefined;
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
+
+    let profileName = data.profileName;
+    if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
+      profileName = presenceProfileForState((await currentPresence()).state);
+    }
+
+    const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
@@ -179,6 +197,17 @@ export async function notify(
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
+    }
+
+    // Presence gate: while the user is at the terminal, skip the listed events.
+    if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
+      const reading = await currentPresence();
+      if (reading.state === "active") {
+        console.warn(
+          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
+        );
+        return null;
+      }
     }
 
     // Get tmux pane ID
@@ -302,10 +331,17 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
-    const result = data.platforms === undefined
-      ? await dispatchNotifications(config, event, payload, platformMessages)
-      : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session,
+    // narrowed to data.platforms when the caller names them (an empty list sends nothing)
+    const enabledPlatforms = getEnabledPlatforms(config, event);
+    const activePlatforms = new Set(
+      data.platforms === undefined
+        ? enabledPlatforms
+        : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
+    );
+    const result = await dispatchNotifications(
+      config, event, payload, platformMessages, activePlatforms,
+    );
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.
