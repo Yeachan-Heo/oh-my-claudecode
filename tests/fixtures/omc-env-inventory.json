@@ -438,6 +438,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_TARGETS",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_WAITS",
       "class": "public"
     },
