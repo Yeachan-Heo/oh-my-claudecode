@@ -14,11 +14,7 @@
  * - `ts`     - the TypeScript hook side (src/hooks/jev/points.ts and the senders
  *              that call recordJudgment);
  * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
- *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs;
- * - `hook`   - a hooks-host module, which cannot
- *              import Node and reads its question shapes here (score criteria as
- *              an ordered list, the endpoint's {question, compare, focus} form
- *              for named questions).
+ *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs.
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
