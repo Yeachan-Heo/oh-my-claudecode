@@ -359,6 +359,15 @@ describe('deliveryTargets', () => {
     ]);
   });
 
+  it('gives one unread target per stage, however many pushes or merges a substitution hides', () => {
+    expect(deliveryTargets('git $(echo) push origin main; git $(echo) push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+    expect(deliveryTargets('gh pr $(echo) merge 7; gh pr $(echo) merge 8', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
   it('reads the directory of a push after a quoted program path that holds a substitution', () => {
     expect(deliveryTargets('"$(git rev-parse --show-toplevel)/scripts/check.sh" && git push origin main', '/here')).toEqual([
       { stage: 'push', dir: '/here', targetUncertain: false },
@@ -370,6 +379,11 @@ describe('deliveryTargets', () => {
     ['a brace in unquoted text, which bash may expand into cd /other', '{cd,/other}"$(true)"; git push origin main'],
     ['a brace in unquoted text after a quoted substitution', '{cd,/other/}"$(true)" && git push origin main'],
     ['"$@" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "$@$(true)/"; git push origin main'],
+    ['"${@}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${@}$(true)/"; git push origin main'],
+    ['"${@:1}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${@:1}$(true)/"; git push origin main'],
+    ['"${x:-$@}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${x:-$@}$(true)/"; git push origin main'],
+    ['"${a[@]}" in a quoted command word, which bash splits into cd /other', 'a=(cd /other); "${a[@]}$(true)/"; git push origin main'],
+    ['"$" and "@" split by a backslash-newline in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "$\\\n@$(true)/"; git push origin main'],
     ['an unquoted command word that holds a substitution', '$(which node) scripts/build.mjs && git push origin main'],
     ['an unquoted command word that holds a substitution, in a list', '$(which node) x.mjs && git push origin main'],
     ['a command word that holds a substitution, after a status', 'git status; $(which node) x.mjs; git push'],

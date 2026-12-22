@@ -1285,12 +1285,18 @@ function commandWordIsSubstituted(tokens, words) {
 // An unquoted substitution is not a program path: its expansion may split into the words of a cd. Neither is a brace in unquoted text (`{cd,/other}`) or
 // "$@" and "${a[@]}" in double quotes: bash splits each of them into several words.
 function isProgramPath(parts) {
-  const plain = parts.every((part) => (part.kind === 'lit' ? !part.text.includes('{') : part.kind === 'double' && !splitsWords(part.parts)));
+  const plain = !splitsWords(parts) && parts.every((part) => (part.kind === 'lit' ? !part.text.includes('{') : part.kind === 'double' && !splitsWords(part.parts)));
   return plain && hasLiteralSlash(parts);
 }
-// True when a double-quoted part holds $@ or ${...[@]}: bash expands each element to a word of its own.
+// True when parts hold $@ or a ${...} with @ in it (${@}, ${@:1}, ${x:-$@}, ${a[@]}): bash expands each element to a word of its own. A literal part holds
+// the text as written, so a backslash-newline continuation between a $ and an @ is removed first, as bash removes it.
 function splitsWords(parts) {
-  return parts.some((part) => part.kind === 'param' && (part.text === '$@' || (part.text.startsWith('${') && part.text.includes('[@]'))));
+  return parts.some((part) => {
+    if (part.kind === 'lit') return /\$(?:@|\{[^}]*@)/.test(part.text.replace(/\\\n/g, ''));
+    if (part.kind !== 'param') return false;
+    const text = part.text.replace(/\\\n/g, '');
+    return text === '$@' || (text.startsWith('${') && text.includes('@'));
+  });
 }
 // True when the literal text of parts, also inside double quotes, holds a /.
 function hasLiteralSlash(parts) {
@@ -1495,18 +1501,19 @@ export function deliveryTargets(command, cwd) {
       }
     }
     // The second reading counts the pushes and merges of the command. A count that differs from the found ones (in either direction) means a push or
-    // merge that cannot be placed: one unread target, which the delivery check refuses.
+    // merge that cannot be placed. A push or merge that a substitution hides from the first reading has its directory unread (a substitution can hold
+    // -C DIR or a cd), whatever the counts are. Both mark an unread target of the same stage, and each stage gets at most one of them.
     activeBudget = freshBudget();
     const read = parsedDeliveryStages(command);
+    const unreadStages = new Set();
     for (const stage of ['push', 'merge']) {
       const known = found.filter((target) => target.stage === stage).length;
-      if (read.filter((s) => s === stage).length !== known) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
+      if (read.filter((s) => s === stage).length !== known) unreadStages.add(stage);
     }
-    // A push or merge that a substitution hides from the first reading: its directory is not read (a substitution can hold -C DIR or a cd), so it is an
-    // unread target whatever the counts are.
     for (const marker of read) {
-      if (marker.startsWith('hidden-')) found.push({ stage: marker.slice('hidden-'.length), dir: cwd, targetUncertain: true, unread: true });
+      if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
+    for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
     return found;
   } finally {
     activeBudget = previousBudget;
