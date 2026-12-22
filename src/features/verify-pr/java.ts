@@ -8,7 +8,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { ContainerRuntime } from '../../team/container-launch.js';
 import { runtimeCall } from './container.js';
@@ -92,7 +92,7 @@ export function m2RepoDir(roundDir: string, arm: JavaArm): string {
 export function stripPomRepositories(xml: string): string {
   return xml
     .replace(/<(pluginRepositories|repositories)>[\s\S]*?<\/\1>/g, '')
-    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(/<extensions>\s*<extension[\s/>][\s\S]*?<\/extensions>/g, ''));
+    .replace(/<build>[\s\S]*?<\/build>/g, (block) => block.replace(/<extensions>(?:\s|<!--[\s\S]*?-->)*<extension[\s/>][\s\S]*?<\/extensions>/g, ''));
 }
 
 /** Settings the seed and the battery get: one mirror for every repository, and no credentials. */
@@ -146,13 +146,15 @@ function hostUser(): string {
 function rootlessRuntime(runtime: ContainerRuntime): boolean | undefined {
   if (runtime === 'docker') {
     const info = runtimeCall(runtime, ['info', '--format', '{{json .SecurityOptions}}']);
-    if (info.status !== 0) return undefined;
-    try {
-      const options = JSON.parse(info.stdout) as unknown;
-      return Array.isArray(options) && options.some((option) => String(option).includes('rootless'));
-    } catch {
-      return undefined;
+    if (info.status === 0) {
+      try {
+        const options = JSON.parse(info.stdout) as unknown;
+        return Array.isArray(options) && options.some((option) => String(option).includes('rootless'));
+      } catch {
+        return undefined;
+      }
     }
+    // A podman-docker shim answers docker's info with podman's fields: SecurityOptions fails there, so ask the podman field.
   }
   const info = runtimeCall(runtime, ['info', '--format', '{{.Host.Security.Rootless}}']);
   if (info.status !== 0) return undefined;
@@ -177,6 +179,20 @@ function sanitizeTree(dir: string): void {
       if (stripped !== text) writeFileSync(path, stripped);
     }
   }
+}
+
+/**
+ * The copied-out seed must be a real directory on the host. A link the seed container left at that path is unlinked (only
+ * the link: its target is never read or written) and the seed fails.
+ */
+function requireCopiedDirectory(dir: string): void {
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (stat === undefined) throw new Error('seeded repository was not copied out');
+  if (stat.isSymbolicLink()) {
+    unlinkSync(dir);
+    throw new Error('seeded repository was a symbolic link, not a directory: the link is removed, seed again');
+  }
+  if (!stat.isDirectory()) throw new Error('seeded repository is not a directory');
 }
 
 /** Removes the symbolic links of a copied-out tree: a link the seed container wrote must not be followed on the host. */
@@ -275,7 +291,7 @@ export function seedArm(options: SeedOptions): SeedMarker {
   } finally {
     runtimeCall(runtime, ['rm', '-f', name]);
   }
-  if (!existsSync(m2)) throw new Error('seeded repository was not copied out');
+  requireCopiedDirectory(m2);
   removeSymlinks(m2);
   const marker: SeedMarker = {
     schema: 1,
@@ -297,7 +313,11 @@ export function seedArm(options: SeedOptions): SeedMarker {
 }
 
 function readSeedMarker(roundDir: string, arm: JavaArm, context: PrepareContext): SeedMarker {
-  const path = join(m2RepoDir(roundDir, arm), SEED_MARKER);
+  const dir = m2RepoDir(roundDir, arm);
+  // A link here would send the marker read, and the battery mount, to its target: only a real directory is a seed.
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (dirStat !== undefined && !dirStat.isDirectory()) throw new JavaRefusal(1, `the ${arm} seed is not a directory: seed again`);
+  const path = join(dir, SEED_MARKER);
   if (!existsSync(path)) throw new JavaRefusal(1, `no seed for ${arm}: run java seed first`);
   const marker = JSON.parse(readFileSync(path, 'utf8')) as SeedMarker;
   if (marker.sha !== armSha(context, arm)) {

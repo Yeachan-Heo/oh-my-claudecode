@@ -175,6 +175,8 @@ describe('verify-pr java commands through the command parser', () => {
     ).toBe(0);
     const creates = dockerCalls().filter((call) => call.args[0] === 'create');
     expect(creates[creates.length - 1].args).toContain(`${join(roundDir, 'm2repo-row-dep-head')}:/m2:rw`);
+    const battery = creates[creates.length - 1].args;
+    expect(battery[battery.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
     const execs = dockerCalls().filter((call) => call.args[0] === 'exec');
     expect(execs[execs.length - 1].args.slice(-2)).toEqual(['test', '-q']);
   });

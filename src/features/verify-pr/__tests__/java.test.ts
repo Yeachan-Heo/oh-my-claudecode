@@ -17,7 +17,11 @@ const path = require('path');
 const dir = __dirname;
 const args = process.argv.slice(2);
 const input = args[0] === 'exec' && args.includes('-i') ? fs.readFileSync(0, 'utf8') : null;
-fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ bin: path.basename(process.argv[1]), args, input, envKeys: Object.keys(process.env).sort() }) + '\n');
+fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ bin: path.basename(process.argv[1]), args, input, envKeys: Object.keys(process.env).sort() }) + '\\n');
+if (args[0] === 'cp' && args[1].endsWith(':/omc-m2') && process.env.FAKE_DOCKER_COPY_OUT_LINK) {
+  fs.symlinkSync(process.env.FAKE_DOCKER_COPY_OUT_LINK, args[2]);
+  process.exit(0);
+}
 if (args[0] === 'cp' && !args[1].startsWith('/')) {
   fs.mkdirSync(args[2], { recursive: true });
   fs.writeFileSync(path.join(args[2], 'artifact.jar'), 'jar');
@@ -25,8 +29,9 @@ if (args[0] === 'cp' && !args[1].startsWith('/')) {
   process.exit(0);
 }
 if (args[0] === 'info') {
-  if (process.env.FAKE_DOCKER_INFO === undefined) process.exit(1);
-  process.stdout.write(process.env.FAKE_DOCKER_INFO + '\n');
+  const securityOptions = args.includes('{{json .SecurityOptions}}');
+  if (process.env.FAKE_DOCKER_INFO === undefined || (securityOptions && process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS)) process.exit(1);
+  process.stdout.write(process.env.FAKE_DOCKER_INFO + '\\n');
   process.exit(0);
 }
 if (args[0] === 'exec') process.exit(args.includes('mvn') ? Number(process.env.FAKE_DOCKER_EXEC_EXIT || 0) : 0);
@@ -474,5 +479,60 @@ describe('verify-pr java profile', () => {
     expect(readFileSync(victim, 'utf8')).toBe('keep me\n');
     expect(lstatSync(marker).isSymbolicLink()).toBe(false);
     expect(JSON.parse(readFileSync(marker, 'utf8')).sha).toBe(headSha);
+  });
+
+  it('refuses a copied-out seed that is a symbolic link and leaves the linked directory untouched', () => {
+    const victim = join(root, 'victim');
+    mkdirSync(victim);
+    writeFileSync(join(victim, 'keep.txt'), 'keep me\n');
+    symlinkSync('keep.txt', join(victim, 'inner'));
+    const previous = process.env.FAKE_DOCKER_COPY_OUT_LINK;
+    process.env.FAKE_DOCKER_COPY_OUT_LINK = victim;
+    try {
+      expect(() => seedHead()).toThrow(/symbolic link/);
+    } finally {
+      if (previous === undefined) delete process.env.FAKE_DOCKER_COPY_OUT_LINK;
+      else process.env.FAKE_DOCKER_COPY_OUT_LINK = previous;
+    }
+    expect(readFileSync(join(victim, 'keep.txt'), 'utf8')).toBe('keep me\n');
+    expect(lstatSync(join(victim, 'inner')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(victim, 'seed.json'))).toBe(false);
+    expect(lexists(m2RepoDir(roundDir, 'head'))).toBe(false);
+  });
+
+  it('refuses a battery whose seed directory is a symbolic link, before any container starts', () => {
+    seedHead();
+    const m2 = m2RepoDir(roundDir, 'head');
+    const victim = join(root, 'victim-battery');
+    mkdirSync(victim);
+    writeFileSync(join(victim, 'seed.json'), readFileSync(join(m2, 'seed.json'), 'utf8'));
+    rmSync(m2, { recursive: true, force: true });
+    symlinkSync(victim, m2);
+    const refusal = refusalOf(() => runBattery({ roundDir, context, arm: 'head', runtime: 'docker', image: JAVA_IMAGE, timeoutSec: 60, mavenArgs: ['test'] }));
+    expect(refusal.exitCode).toBe(1);
+    expect(dockerArgs('create')).toHaveLength(1);
+  });
+
+  it('strips build extensions that start with a comment and keeps the plugin extensions flag', () => {
+    const pom = '<project><build><extensions><!-- wagon --><extension><artifactId>wagon</artifactId></extension></extensions>'
+      + '<plugins><plugin><extensions>true</extensions></plugin></plugins></build></project>';
+    const stripped = stripPomRepositories(pom);
+    expect(stripped).not.toContain('wagon');
+    expect(stripped).toContain('<extensions>true</extensions>');
+  });
+
+  it('reads rootless from the podman field when docker answers no SecurityOptions (a podman-docker shim)', () => {
+    const previous = process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS;
+    process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS = '1';
+    try {
+      const { result, create, copy, name, bin } = batteryWith('docker', 'true');
+      expect(result.exitCode).toBe(0);
+      expect(bin).toBe('docker');
+      expect(create).not.toContain('--user');
+      expect(copy).toEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+    } finally {
+      if (previous === undefined) delete process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS;
+      else process.env.FAKE_DOCKER_NO_SECURITY_OPTIONS = previous;
+    }
   });
 });
