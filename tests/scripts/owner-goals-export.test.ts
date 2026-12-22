@@ -161,6 +161,41 @@ describe('owner-goals export: owner prompts', () => {
     expect(summary).toMatchObject({ owner_prompts: 2, excluded_agent_written: 1 });
   });
 
+  it('keeps an owner prompt that follows a system reminder and drops the desktop app records', () => {
+    const prompt = `Please check the nightly report store against the cached copies and list every file that differs. ${'Keep the paths stable. '.repeat(3)}`;
+    writeTranscript('reminder', [
+      { type: 'user', ts: at(300), text: `<system-reminder>Hook output for this turn.</system-reminder>\n${prompt}` },
+      { type: 'user', ts: at(280), text: '<scheduled-task name="nightly">Check the store.</scheduled-task>' },
+      { type: 'user', ts: at(260), text: '<side-sessions-event>Done in another session.</side-sessions-event>' },
+      { type: 'user', ts: at(240), text: '<ci-monitor-event>Build finished.</ci-monitor-event>' },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 1 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Please check the nightly report store');
+    expect(owner).not.toContain('scheduled-task');
+  });
+
+  it('keeps the owner prompts of a Codex session that mixes response items and user_message events', () => {
+    const older = `Please compare the two report folders and tell me which files exist only in the cache copy. ${'Keep the originals. '.repeat(4)}`;
+    const newer = `Please now move the cache copies into the store and keep a link at every old path. ${'Delete nothing. '.repeat(4)}`;
+    writeRecords(join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-7.jsonl'), [
+      { timestamp: at(500), type: 'session_meta', payload: { id: 'c-7', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } },
+      { timestamp: at(400), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: older }] } },
+      { timestamp: at(300), type: 'event_msg', payload: { type: 'user_message', message: newer } },
+      { timestamp: at(300), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: newer }] } },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 2 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Please compare the two report folders');
+    expect(owner.split('Please now move the cache copies').length - 1).toBe(1);
+  });
+
   it('keeps a long owner prompt that an agent quotes only after it was typed', () => {
     const prompt = `Please review the migration plan for the report store and say which steps are risky before we move the cached files. ${'Keep the old paths as links until the owner confirms the switch. '.repeat(3)}`;
     writeTranscript('quote', [
@@ -173,7 +208,7 @@ describe('owner-goals export: owner prompts', () => {
     expect(summary).toMatchObject({ owner_prompts: 1, excluded_agent_written: 0 });
   });
 
-  it('excludes a long owner prompt that an agent quotes later in a tool input, a subagent transcript, a Codex call or just before the window', () => {
+  it('excludes a long owner prompt that an agent wrote earlier in a tool input, a subagent transcript, a Codex call or just before the window', () => {
     const DAY_MINUTES = 1440;
     const prompts = {
       tool: `Please audit the cache folder layout for the report store and list every path that still points at the old location. ${'Keep the links working. '.repeat(6)}`,
@@ -192,7 +227,7 @@ describe('owner-goals export: owner prompts', () => {
     });
     writeRecords(join(claudeDir, 'projects', 'app', 'main.jsonl'), [
       record({ type: 'user', ts: at(300), text: prompts.tool }),
-      assistant(at(200), [{ type: 'tool_use', id: 't-1', name: 'Bash', input: { command: `echo ${prompts.tool}` } }]),
+      assistant(at(500), [{ type: 'tool_use', id: 't-1', name: 'Bash', input: { command: `echo ${prompts.tool}` } }]),
       record({ type: 'user', ts: at(DAY_MINUTES * 25), text: prompts.window }),
       // Before the 31-day window, but inside the 9 provenance days before it.
       assistant(at(DAY_MINUTES * 33), [{ type: 'text', text: `Earlier I wrote: ${prompts.window}` }]),
@@ -202,12 +237,12 @@ describe('owner-goals export: owner prompts', () => {
       record({ type: 'user', ts: at(400), text: prompts.subagent }),
     ]);
     writeRecords(join(claudeDir, 'projects', 'app', 'main', 'subagents', 'agent-1.jsonl'), [
-      assistant(at(250), [{ type: 'text', text: `Summary: ${prompts.subagent}` }]),
+      assistant(at(500), [{ type: 'text', text: `Summary: ${prompts.subagent}` }]),
     ]);
     writeRecords(join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-6.jsonl'), [
       { timestamp: at(300), type: 'session_meta', payload: { id: 'c-6', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } },
       { timestamp: at(300), type: 'event_msg', payload: { type: 'user_message', message: prompts.codex } },
-      { timestamp: at(200), type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: prompts.codex }) } },
+      { timestamp: at(400), type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: prompts.codex }) } },
     ]);
 
     const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
