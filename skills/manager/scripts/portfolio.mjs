@@ -12,13 +12,19 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { wallToInstant } from './window.mjs';
 
 export const PORTFOLIO_SCHEMA_VERSION = 1;
 const INVENTORY_PAGE_SIZE = 100;
-const OMC_ULTRAGOAL = join('.omc', 'ultragoal');
+// Names of the ultragoal layout: src/ultragoal/artifacts.ts (ULTRAGOAL_GOALS, ULTRAGOAL_LEDGER, ULTRAGOAL_PLANS_SUBDIR)
+// and src/features/boulder-state/inventory.ts (ULTRAGOAL_ARCHIVE_DIR).
+const ULTRAGOAL_DIR = 'ultragoal';
+const PLANS_SUBDIR = 'plans';
+const ARCHIVE_SUBDIR = 'plans-archive';
+const GOALS_NAME = 'goals.json';
 const LEDGER_NAME = 'ledger.jsonl';
 
 export class InventoryUnavailableError extends Error {
@@ -71,6 +77,7 @@ async function loadListPlanInventory() {
 /**
  * Plan counts of one root, read from the plugin's plan inventory page by page.
  * `unreadable` counts plans whose files could not be read; they are not counted as pending or in progress.
+ * An ultragoal plan is in progress when one of its goals was started (goal_started in its ledger), not only when a goal is complete.
  */
 export async function loadPlanCounts(root) {
   const listPlanInventory = await loadListPlanInventory();
@@ -82,7 +89,7 @@ export async function loadPlanCounts(root) {
       counts.total += 1;
       if (plan.status === 'complete') counts.complete += 1;
       else if (plan.status === 'unreadable') counts.unreadable += 1;
-      else if (plan.checked > 0) counts.inProgress += 1;
+      else if (plan.checked > 0 || (plan.kind === 'ultragoal' && (await hasStartedGoal(root, plan.path)))) counts.inProgress += 1;
       else counts.pending += 1;
     }
     if (!page.truncated || page.candidates.length === 0) return counts;
@@ -90,12 +97,35 @@ export async function loadPlanCounts(root) {
   }
 }
 
-async function omcState(fs, root) {
+/**
+ * The state root of a repository as the inventory resolves it (OMC_STATE_DIR, workspace marker or git root), and whether it exists.
+ */
+async function stateRootOf(fs, root) {
+  const omcRoot = await resolveOmcStateRoot(root);
   try {
-    return (await fs.stat(join(root, '.omc'))).isDirectory() ? 'present' : 'missing';
+    return { omcRoot, state: (await fs.stat(omcRoot)).isDirectory() ? 'present' : 'missing' };
   } catch (error) {
-    return error?.code === 'ENOENT' ? 'missing' : 'unreadable';
+    return { omcRoot, state: error?.code === 'ENOENT' ? 'missing' : 'unreadable' };
   }
+}
+
+/** An ultragoal plan with a started goal in its ledger. The inventory counts only completed goals, so this is the only sign of a goal in progress, failed or blocked. */
+async function hasStartedGoal(root, planPath) {
+  const resolved = resolve(root, planPath);
+  const dir = planPath.endsWith(GOALS_NAME) ? dirname(resolved) : resolved;
+  let text;
+  try {
+    text = await readFile(join(dir, LEDGER_NAME), 'utf8');
+  } catch {
+    return false;
+  }
+  return text.split('\n').some((line) => {
+    try {
+      return JSON.parse(line)?.event === 'goal_started';
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function readdirOrEmpty(fs, path, root, gaps) {
@@ -107,12 +137,14 @@ async function readdirOrEmpty(fs, path, root, gaps) {
   }
 }
 
-/** Ledger events of every active plan of one root (and the legacy single-plan ledger) inside [startMs, endMs). */
-async function readLedgerEvents(fs, root, startMs, endMs, gaps) {
-  const ledgers = [{ plan: null, path: join(root, OMC_ULTRAGOAL, LEDGER_NAME) }];
-  const planIds = await readdirOrEmpty(fs, join(root, OMC_ULTRAGOAL, 'plans'), root, gaps);
-  for (const plan of planIds) {
-    ledgers.push({ plan, path: join(root, OMC_ULTRAGOAL, 'plans', plan, LEDGER_NAME) });
+/** Ledger events inside [startMs, endMs) of every plan of one state root, active or archived, and of the legacy ledger. */
+async function readLedgerEvents(fs, root, omcRoot, startMs, endMs, gaps) {
+  const ultragoal = join(omcRoot, ULTRAGOAL_DIR);
+  const ledgers = [{ plan: null, archived: false, path: join(ultragoal, LEDGER_NAME) }];
+  for (const [subdir, archived] of [[PLANS_SUBDIR, false], [ARCHIVE_SUBDIR, true]]) {
+    for (const plan of await readdirOrEmpty(fs, join(ultragoal, subdir), root, gaps)) {
+      ledgers.push({ plan, archived, path: join(ultragoal, subdir, plan, LEDGER_NAME) });
+    }
   }
   const events = [];
   for (const ledger of ledgers) {
@@ -141,6 +173,7 @@ async function readLedgerEvents(fs, root, startMs, endMs, gaps) {
       if (ms >= startMs && ms < endMs) {
         events.push({
           plan: ledger.plan,
+          archived: ledger.archived,
           ts: entry.ts,
           event: entry.event ?? null,
           goalId: entry.goalId ?? null,
@@ -171,7 +204,7 @@ export async function readPortfolio({ roots, window, fs = defaultFs, inventory =
     coverageGaps: [],
   };
   for (const root of roots) {
-    const state = await omcState(fs, root);
+    const { omcRoot, state } = await stateRootOf(fs, root);
     if (state === 'missing') {
       portfolio.coverageGaps.push({ root, reason: 'no_omc_dir' });
       continue;
@@ -190,7 +223,7 @@ export async function readPortfolio({ roots, window, fs = defaultFs, inventory =
     }
     const { total, complete, inProgress, pending, unreadable = 0 } = counts;
     if (unreadable > 0) portfolio.coverageGaps.push({ root, reason: 'plans_unreadable', count: unreadable });
-    const events = await readLedgerEvents(fs, root, startMs, endMs, portfolio.coverageGaps);
+    const events = await readLedgerEvents(fs, root, omcRoot, startMs, endMs, portfolio.coverageGaps);
     portfolio.roots.push({ root, total, complete, inProgress, pending, windowEvents: events.length, events });
   }
   return portfolio;
