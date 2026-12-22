@@ -492,8 +492,9 @@ describe('omc session grade', () => {
     const graders = writeGraders('g.json', PASSING_GRADERS);
     expect(await sessionGradeCommand(SESSION, { graders, workingDirectory: repoRoot }, newLogger())).toBe(0);
 
-    // A row added later and the file aged again: the new content is graded, the stored run does not answer.
-    writeFileSync(transcriptPath(), readFileSync(transcriptPath(), 'utf-8') + JSON.stringify(assistantContent(T3, [text('more')])) + '\n');
+    // A row added later and the file aged again: the new content is graded, the stored run does not answer. The final
+    // answer keeps the word the regex grader looks for, so the grader passes on the new content too.
+    writeFileSync(transcriptPath(), readFileSync(transcriptPath(), 'utf-8') + JSON.stringify(assistantContent(T3, [text('done again')])) + '\n');
     ageFile(transcriptPath(), HOUR_MS);
     const logger = newLogger();
 
