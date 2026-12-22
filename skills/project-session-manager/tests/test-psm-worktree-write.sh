@@ -395,17 +395,48 @@ make_context_fixture() {
     echo "$repo"
 }
 
-# Runs the bash block of SKILL.md that follows <!-- MARKER --> for project demo, PR 1 and the
-# feature name in $BLOCK_FEATURE_NAME, with the given HOME. The gh in PATH prints pr.json, or fails
-# when CTX_GH_FAIL is set. Sets BLOCK_RC to its exit status and BLOCK_OUT to its output.
+REPO_SLUG="example/demo"
+
+# Prints the bash block of SKILL.md that follows <!-- MARKER --> with its 3-space list indent removed.
+extract_skill_block() {
+    awk -v marker="$1" '
+        $0 ~ ("^ *<!-- " marker " -->$") { armed = 1; next }
+        armed && /^ *```bash$/ { inside = 1; armed = 0; next }
+        inside && /^ *```$/ { exit }
+        inside { sub(/^   /, ""); print }
+    ' "${SCRIPT_DIR}/../SKILL.md" | sed "s|<skill directory>|${SCRIPT_DIR}/..|"
+}
+
+# Writes a tmux stub into $1 that reports Claude's prompt at once and appends each send-keys call to $2.
+make_tmux_stub() {
+    local bin_dir="$1" log="$2"
+    mkdir -p "$bin_dir"
+    {
+        echo '#!/usr/bin/env bash'
+        echo 'case "$1" in'
+        echo '    capture-pane) echo ">" ;;'
+        echo "    send-keys) echo \"send-keys \$*\" >> \"${log}\" ;;"
+        echo 'esac'
+        echo 'exit 0'
+    } > "${bin_dir}/tmux"
+    chmod +x "${bin_dir}/tmux"
+}
+
+# Runs the bash block of SKILL.md that follows <!-- MARKER --> for project demo, PR 1, issue 1 and the
+# feature name in $BLOCK_FEATURE_NAME, with the given HOME. pr.json and issue.json hold $CTX_TITLE,
+# $CTX_AUTHOR and $CTX_HEAD. The gh in PATH answers only "<pr|issue> view 1 --repo $REPO_SLUG --json
+# <fields>" and prints just those fields; it fails when CTX_GH_FAIL is set. A tmux in
+# $BLOCK_PATH_PREFIX is put first in PATH when that is set. Sets BLOCK_RC and BLOCK_OUT.
 run_skill_block() {
     local marker="$1" case_dir="$2" home="$3" repo="$4"
-    local skill_md="${SCRIPT_DIR}/../SKILL.md"
     local script="${case_dir}/skill-block.sh"
     local gh_bin="${case_dir}/gh-bin"
     jq -n --arg title "${CTX_TITLE-Fixture}" --arg author "${CTX_AUTHOR-fixture}" --arg head "${CTX_HEAD-pr}" \
         '{number: 1, title: $title, author: {login: $author}, headRefName: $head, baseRefName: "main", url: "https://github.com/example/demo/pull/1"}' \
         > "${case_dir}/pr.json"
+    jq -n --arg title "${CTX_TITLE-Fixture}" \
+        '{number: 1, title: $title, body: "", labels: [], url: "https://github.com/example/demo/issues/1"}' \
+        > "${case_dir}/issue.json"
     mkdir -p "$gh_bin"
     {
         echo '#!/usr/bin/env bash'
@@ -413,24 +444,32 @@ run_skill_block() {
             echo 'echo "stub: gh refused" >&2'
             echo 'exit 1'
         else
-            echo "cat \"${case_dir}/pr.json\""
+            cat <<STUB
+if [[ "\$3" != 1 || "\$4" != --repo || "\$5" != "${REPO_SLUG}" || "\$6" != --json || -z "\$7" ]]; then
+    echo "stub: unexpected gh arguments: \$*" >&2
+    exit 1
+fi
+case "\$1 \$2" in
+    "pr view") src="${case_dir}/pr.json" ;;
+    "issue view") src="${case_dir}/issue.json" ;;
+    *) echo "stub: unexpected gh call: \$*" >&2; exit 1 ;;
+esac
+jq -c --arg fields "\$7" 'with_entries(select(.key as \$k | ((\$fields | split(",")) | any(. == \$k))))' "\$src"
+STUB
         fi
     } > "${gh_bin}/gh"
     chmod +x "${gh_bin}/gh"
     {
         echo "project_alias=demo"
         echo "project=demo"
+        echo "repo=\"${REPO_SLUG}\""
         echo "pr_number=1"
+        echo "issue_number=1"
         echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
-        awk -v marker="$marker" '
-            $0 ~ ("^ *<!-- " marker " -->$") { armed = 1; next }
-            armed && /^ *```bash$/ { inside = 1; armed = 0; next }
-            inside && /^ *```$/ { exit }
-            inside { sub(/^   /, ""); print }
-        ' "$skill_md" | sed "s|<skill directory>|${SCRIPT_DIR}/..|"
+        extract_skill_block "$marker"
         echo 'exit "$rc"'
     } > "$script"
     BLOCK_RC=0
@@ -585,6 +624,88 @@ assert_contains "feature with dot-dot: block names the name" "invalid feature na
 assert_equals "feature with dot-dot: no feature branch is created" "0" "$(git -C "$repo" branch --list 'feature/*' | wc -l | tr -d ' ')"
 
 echo ""
+echo "=== fix block: hostile issue title is data; a gh error and an empty title stop before any worktree ==="
+
+case_dir="$(new_case "fix-hostile")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+hostile_title='Evil $(touch PWN-fix) `touch PWN-fix` "quoted" \ back'
+CTX_TITLE="$hostile_title" run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+meta="${home}/.psm/worktrees/demo/issue-1/.psm-session.json"
+assert_equals "hostile issue title: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "hostile issue title: no command ran" "0" "$(find "$case_dir" -name 'PWN-*' | wc -l | tr -d ' ')"
+assert_equals "hostile issue title: branch name is a-z0-9 and dashes" "1" "$(git -C "$repo" for-each-ref --format='%(refname:short)' 'refs/heads/fix/1-*' | grep -cE '^fix/1-[a-z0-9-]+$')"
+assert_equals "hostile issue title is stored verbatim" "$hostile_title" "$(jq -r '.github.issue_title' "$meta")"
+
+case_dir="$(new_case "fix-gh-fails")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+CTX_GH_FAIL=1 run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fix gh fails: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "fix gh fails: block names the failure" "gh issue view failed" "$BLOCK_OUT"
+assert_equals "fix gh fails: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/issue-1")"
+
+case_dir="$(new_case "fix-empty-title")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+CTX_TITLE="" run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fix empty title: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "fix empty title: block names the empty field" "empty issue field" "$BLOCK_OUT"
+assert_equals "fix empty title: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/issue-1")"
+
+echo ""
+echo "=== send blocks: the prompt names the number and the metadata file, never PR or issue text ==="
+
+case_dir="$(new_case "send-review")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+CTX_TITLE='Evil $(touch PWN-send) "quoted"' CTX_AUTHOR=mallory-hostile CTX_HEAD=hostile/branch run_context_block "$case_dir" "$home" "$repo"
+assert_equals "send review: context block prepares the worktree" "0" "$BLOCK_RC"
+BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-review-send "$case_dir" "$home" "$repo"
+log="$(cat "${case_dir}/tmux.log")"
+assert_equals "send review: block succeeds" "0" "$BLOCK_RC"
+assert_contains "send review: prompt names the PR number and the metadata file" "Review PR #1. Read .psm-session.json" "$log"
+assert_contains "send review: Enter is sent as its own key" "send-keys -t psm_demo_pr-1 Enter" "$log"
+assert_equals "send review: no title, author, branch or URL reaches the pane" "0" "$(printf '%s\n' "$log" | grep -cE 'PWN|mallory|hostile|https://' || true)"
+
+case_dir="$(new_case "send-fix")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+CTX_TITLE='Evil $(touch PWN-send) "quoted"' run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "send fix: fix block prepares the worktree" "0" "$BLOCK_RC"
+BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" CTX_TITLE='Evil $(touch PWN-send) "quoted"' run_skill_block psm-fix-send "$case_dir" "$home" "$repo"
+log="$(cat "${case_dir}/tmux.log")"
+assert_equals "send fix: block succeeds" "0" "$BLOCK_RC"
+assert_contains "send fix: prompt names the issue number and the metadata file" "Fix issue #1. Read .psm-session.json" "$log"
+assert_equals "send fix: no title, branch or URL reaches the pane" "0" "$(printf '%s\n' "$log" | grep -cE 'PWN|Evil|fix/|https://' || true)"
+
+case_dir="$(new_case "send-feature")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+BLOCK_FEATURE_NAME="auth/oauth" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+log="$(cat "${case_dir}/tmux.log")"
+assert_equals "send feature: block succeeds without the feature block" "0" "$BLOCK_RC"
+assert_contains "send feature: branch is computed in the send block" "Branch: feature/auth/oauth." "$log"
+
+case_dir="$(new_case "send-feature-dotdot")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+BLOCK_FEATURE_NAME="auth/../x" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+assert_equals "send feature with dot-dot: block stops with 1" "1" "$BLOCK_RC"
+assert_equals "send feature with dot-dot: nothing is sent to tmux" "0" "$(cat "${case_dir}/tmux.log" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo ""
+echo "=== send blocks name no title, author, URL or PR branch variable ==="
+
+for marker in psm-review-send psm-fix-send psm-feature-send; do
+    leak="$(extract_skill_block "$marker" | grep -nE 'title|author|_url|head_branch|base_branch' || true)"
+    assert_equals "$marker names no title, author, URL or PR branch" "" "$leak"
+done
+
 echo "Results: ${PASS} passed, ${FAIL} failed"
 
 if (( FAIL > 0 )); then

@@ -293,23 +293,28 @@ Parse `{{ARGUMENTS}}` to determine:
    tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
-8. **Launch Claude Code** (unless --no-claude):
+8. **Launch Claude Code and deliver the task** (unless --no-claude). One block, run under `bash`. It reads only `project_alias` and `pr_number` from the command, never a value from an earlier block. The prompt carries the number and a pointer to `.psm-session.json`; no PR text, URL or branch goes into the pane. `psm_launch_claude` starts `claude` (plain by default, or with `--dangerously-skip-permissions` when `PSM_SKIP_PERMISSIONS=1`) and sends the prompt only after Claude shows its `>` REPL prompt, so the trust dialog is never answered (issue #5149). If the prompt does not appear, nothing is sent and the function prints recovery steps. Any non-zero code stops the review here.
+   <!-- psm-review-send -->
    ```bash
-   # Launches as plain `claude` by default (secure against prompt injection).
-   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed
-   # (see issue #5149 for security implications).
-   claude_cmd="claude"
-   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
-   tmux send-keys -t "psm_${project_alias}_pr-$pr_number" "$claude_cmd" Enter
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/tmux.sh"
 
-   # Deliver the task only once Claude shows its `>` REPL prompt. Never answer
-   # the directory-trust dialog for the user (issue #5149); if it is showing,
-   # tell the user to answer it in the session first.
-   # Use -l (literal) so special characters are not misinterpreted by tmux. Send Enter as its
-   # own key: with -l, tmux would type the word Enter into Claude.
-   tmux send-keys -t "psm_${project_alias}_pr-$pr_number" -l \
-     "Review PR #$pr_number: \"$pr_title\" by @$pr_author ($head_branch → $base_branch). URL: $pr_url."
-   tmux send-keys -t "psm_${project_alias}_pr-$pr_number" Enter
+   psm_send_review_prompt() {
+     if [[ ! "$pr_number" =~ ^[0-9]+$ ]]; then
+       echo "error|invalid PR number: $pr_number"
+       return 1
+     fi
+     local worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
+     if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
+       echo "error|missing $worktree_path/.psm-session.json"
+       return 1
+     fi
+     psm_launch_claude "psm_${project_alias}_pr-$pr_number" \
+       "Review PR #$pr_number. Read .psm-session.json in the worktree root for the task context, then begin."
+   }
+
+   psm_send_review_prompt
+   rc=$?
    ```
 
 9. **Output session info**:
@@ -336,6 +341,7 @@ Parse `{{ARGUMENTS}}` to determine:
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
    source "$PSM_SKILL_DIR/lib/config.sh"
+   source "$PSM_SKILL_DIR/lib/worktree.sh"
 
    psm_fix_branch() {
      local issue_json
@@ -362,27 +368,55 @@ Parse `{{ARGUMENTS}}` to determine:
      cd "$local_path" || return 1
      git fetch origin main || return 1
      # -b creates the branch in the new worktree and leaves the local checkout alone.
-     git worktree add -b "$branch_name" "$worktree_path" origin/main
+     git worktree add -b "$branch_name" "$worktree_path" origin/main || return 1
+     # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
+     psm_write_worktree_file "$worktree_path" .psm-session.json \
+       jq -n \
+         --arg id "$project_alias:issue-$issue_number" \
+         --arg project "$project_alias" \
+         --arg ref "issue-$issue_number" \
+         --arg branch "$branch_name" \
+         --arg base "main" \
+         --arg created_at "$(date -Iseconds)" \
+         --arg tmux_session "psm_${project_alias}_issue-$issue_number" \
+         --arg worktree_path "$worktree_path" \
+         --arg source_repo "$local_path" \
+         --arg issue_number "$issue_number" \
+         --arg issue_title "$issue_title" \
+         --arg issue_url "$issue_url" \
+         '{id: $id, type: "fix", project: $project, ref: $ref, branch: $branch, base: $base, created_at: $created_at, tmux_session: $tmux_session, worktree_path: $worktree_path, source_repo: $source_repo, github: {issue_number: ($issue_number | tonumber), issue_title: $issue_title, issue_url: $issue_url}, state: "active"}' \
+       || { echo "error|could not write .psm-session.json; delete $worktree_path by hand"; return 1; }
    }
 
    psm_fix_branch
    rc=$?
    ```
 
-3. **Create session metadata** (similar to review, type="fix")
+3. **Session metadata**: step 2 has already written `.psm-session.json` (type `fix`, with the issue fields). Do not write it again.
 
-4. **Update registry, create tmux, launch claude**:
-   Same as review, but pass issue context as the initial task prompt:
+4. **Create the tmux session and launch Claude** (one block, run under `bash`). It reads only `project_alias` and `issue_number` from the command. The prompt carries the number and a pointer to `.psm-session.json`; no issue text, URL or branch goes into the pane. `psm_launch_claude` sends the prompt only after Claude shows its `>` REPL prompt (never answer the trust dialog). Any non-zero code stops the fix here.
+   <!-- psm-fix-send -->
    ```bash
-   # Launches as plain `claude` by default (secure against prompt injection).
-   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed.
-   claude_cmd="claude"
-   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
-   tmux send-keys -t "psm_${project_alias}_issue-$issue_number" "$claude_cmd" Enter
-   # Once Claude shows its `>` REPL prompt (never answer the trust dialog), deliver the task:
-   tmux send-keys -t "psm_${project_alias}_issue-$issue_number" -l \
-     "Fix issue #$issue_number: \"$issue_title\". URL: $issue_url. Branch: $branch_name."
-   tmux send-keys -t "psm_${project_alias}_issue-$issue_number" Enter
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/tmux.sh"
+
+   psm_send_fix_prompt() {
+     if [[ ! "$issue_number" =~ ^[0-9]+$ ]]; then
+       echo "error|invalid issue number: $issue_number"
+       return 1
+     fi
+     local worktree_path="$HOME/.psm/worktrees/$project_alias/issue-$issue_number"
+     if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
+       echo "error|missing $worktree_path/.psm-session.json"
+       return 1
+     fi
+     tmux new-session -d -s "psm_${project_alias}_issue-$issue_number" -c "$worktree_path" || return 1
+     psm_launch_claude "psm_${project_alias}_issue-$issue_number" \
+       "Fix issue #$issue_number. Read .psm-session.json in the worktree root for the task context, then begin."
+   }
+
+   psm_send_fix_prompt
+   rc=$?
    ```
 
 ### Subcommand: `feature <project> <name>`
@@ -417,16 +451,26 @@ Parse `{{ARGUMENTS}}` to determine:
    rc=$?
    ```
 
-3. **Create session, tmux, launch claude** with feature context as initial prompt:
+3. **Create the tmux session and launch Claude** (one block, run under `bash`). It computes `branch_name` itself from `feature_name` and reads nothing from step 2. The name is validated again before use. Any non-zero code stops here.
+   <!-- psm-feature-send -->
    ```bash
-   # Launches as plain `claude` by default (secure against prompt injection).
-   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed.
-   claude_cmd="claude"
-   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
-   tmux send-keys -t "psm_${project_alias}_feat-$feature_name" "$claude_cmd" Enter
-   tmux send-keys -t "psm_${project_alias}_feat-$feature_name" -l \
-     "Implement feature \"$feature_name\" for project $project. Branch: $branch_name."
-   tmux send-keys -t "psm_${project_alias}_feat-$feature_name" Enter
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/tmux.sh"
+
+   psm_send_feature_prompt() {
+     if [[ ! "$feature_name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || "$feature_name" == *..* ]]; then
+       echo "error|invalid feature name: $feature_name"
+       return 1
+     fi
+     local branch_name="feature/$feature_name"
+     local worktree_path="$HOME/.psm/worktrees/$project_alias/feat-$feature_name"
+     tmux new-session -d -s "psm_${project_alias}_feat-$feature_name" -c "$worktree_path" || return 1
+     psm_launch_claude "psm_${project_alias}_feat-$feature_name" \
+       "Implement feature \"$feature_name\" for project $project. Branch: $branch_name."
+   }
+
+   psm_send_feature_prompt
+   rc=$?
    ```
 
 ### Subcommand: `list [project]`
