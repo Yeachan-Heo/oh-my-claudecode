@@ -33,7 +33,6 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
-import { setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -2324,10 +2323,8 @@ async function main() {
 
     let data = {};
     try { data = JSON.parse(input); } catch {}
-    await setJevHookContext(data);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
-    setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
@@ -2522,10 +2519,10 @@ async function main() {
     }
 
 
-    const taskSizeNotes = [];
-    const taskSizeNoteCommits = [];
-    const commitTaskSizeNotes = () => {
-      for (const commit of taskSizeNoteCommits) commit();
+    const hookNotes = [];
+    const hookNoteCommits = [];
+    const commitHookNotes = () => {
+      for (const commit of hookNoteCommits) commit();
     };
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
@@ -2546,8 +2543,8 @@ async function main() {
       }
       const workContextNotes = workContextNoteFor(seenPaths, workContext);
       if (workContextNotes.text) {
-        taskSizeNotes.push(workContextNotes.text);
-        taskSizeNoteCommits.push(workContextNotes.commit);
+        hookNotes.push(workContextNotes.text);
+        hookNoteCommits.push(workContextNotes.commit);
       }
     }
 
@@ -2556,7 +2553,7 @@ async function main() {
     const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
     if (ralphGated) {
       resolved = ralphGated.matches;
-      taskSizeNotes.push(`${ralphGated.note}\n\n`);
+      hookNotes.push(`${ralphGated.note}\n\n`);
     }
 
     // Import flow tracer once (best-effort)
@@ -2635,12 +2632,12 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      const notes = [listNotes.text, ...hookNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
-      commitTaskSizeNotes();
+      commitHookNotes();
       return;
     }
 
@@ -2680,9 +2677,9 @@ async function main() {
       }
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
-          taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
+          hookNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
-        commitTaskSizeNotes();
+        commitHookNotes();
         return;
       }
     }
@@ -2694,7 +2691,7 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+    const additionalContextParts = [listNotes.text, ...hookNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -2706,7 +2703,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
-      commitTaskSizeNotes();
+      commitHookNotes();
       return;
     }
 
@@ -2717,7 +2714,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
-      commitTaskSizeNotes();
+      commitHookNotes();
       return;
     }
   } catch (error) {
