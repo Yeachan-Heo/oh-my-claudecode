@@ -89,6 +89,7 @@ describe('isGuardEnabled and minTimeoutSeconds', () => {
     expect(isGuardEnabled({ ...ON, TYPESAFE_API_KEY: '' })).toBe(false);
     expect(isGuardEnabled({ ...ON, OMC_JEV: 'off' })).toBe(false);
     expect(isGuardEnabled({ ...ON, OMC_JEV: 'model-routing' })).toBe(false); // shadow: no decision is applied
+    expect(isGuardEnabled({ ...ON, OMC_JEV: 'delegation:active' })).toBe(false); // another active point does not switch the guard on
   });
 
   it('reads the minimum timeout, falling back to 60', () => {

@@ -63,6 +63,16 @@ describe('the notice of a breaker opened by no-response failures, with OMC_JEV_B
     expect(claimOutageNotice(settings, 'session-b', breaker, now)).toBe(outageMessage(breaker));
   });
 
+  it('starts a new outage when the next opening comes more than 15 minutes after the previous breaker closed', () => {
+    const settings = settingsWith(true);
+    noResponseBurst(settings, T0);
+    // The first breaker closes at T0 + 2 s + 1 min; a gap of 15 minutes or more after that is a new outage.
+    const at = T0 + 20 * MINUTE;
+    noResponseBurst(settings, at);
+    const now = at + 2000;
+    expect(readBreaker(settings, now)).toMatchObject({ reason: 'no-response', since: now, until: now + MINUTE });
+  });
+
   it('keeps the reason of an open http-429 breaker that a no-response failure extends', () => {
     const settings = settingsWith(true);
     recordFailure(settings, { reason: 'http-429', opens: true, seconds: 60 }, T0);
