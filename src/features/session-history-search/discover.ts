@@ -12,7 +12,12 @@ export const ASSIGNMENT_FAMILY = '(assignment)';
 // Distinct commands per discover run that are asked of rtk: the heaviest ones by result bytes.
 export const CLASSIFY_LIMIT = 500;
 // Exit codes of `rtk rewrite` that mean the command is rewritable (see scripts/lib/rtk-rewrite.mjs).
-const REWRITABLE_CODES: ReadonlySet<number | null> = new Set([0, 3]);
+const REWRITABLE_CODES: ReadonlySet<number> = new Set([0, 3]);
+// Exit codes of `rtk rewrite` the hook understands: 1 means no equivalent, 2 a deny rule. Any other code is no answer.
+const RTK_ANSWER_CODES: ReadonlySet<number> = new Set([0, 1, 2, 3]);
+const SECRET_PLACEHOLDER = '{{omc-secret:';
+// A trivial command: rtk answers it with exit code 1 when it runs, and gives no answer (null) when it is not on PATH.
+const PROBE_COMMAND = 'true';
 const RTK_COMMAND = /^\s*rtk(\s|$)/;
 const FAMILY_LIMIT = 10;
 
@@ -73,8 +78,8 @@ function familyOf(words: string[]): string {
 }
 
 // Whether rtk rewrites each of the CLASSIFY_LIMIT heaviest distinct commands, keyed by command text. Commands that already start with
-// rtk are not asked. A command whose answer failed (rtk timed out or crashed) is kept with the value null, not as false. Null overall
-// when rtk gives no answer for the first command asked (rtk is not on PATH).
+// rtk are not asked. A command whose answer failed (rtk timed out or crashed, or exited with a code the hook does not know) is kept
+// with the value null, not as false. Null overall when rtk cannot run at all, which a trivial probe command tells apart from one failed answer.
 export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resultBytes: number }>): Map<string, boolean | null> | null {
   const weight = new Map<string, number>();
   for (const call of calls) weight.set(call.command, (weight.get(call.command) ?? 0) + call.resultBytes);
@@ -82,13 +87,24 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
     .filter(([command]) => !RTK_COMMAND.test(command))
     .sort(([a, weightA], [b, weightB]) => weightB - weightA || (a < b ? -1 : 1))
     .slice(0, CLASSIFY_LIMIT);
+  if (heaviest.length > 0 && classifyWithRtk(PROBE_COMMAND).code === null) return null;
   const verdicts = new Map<string, boolean | null>();
   for (const [command] of heaviest) {
-    const { code } = classifyWithRtk(command);
-    if (code === null && verdicts.size === 0) return null;
-    verdicts.set(command, code === null ? null : REWRITABLE_CODES.has(code));
+    // The hook never sends a command with a secret placeholder to rtk, so rtk does not rewrite it.
+    if (command.includes(SECRET_PLACEHOLDER)) {
+      verdicts.set(command, false);
+      continue;
+    }
+    const { code, rewritten } = classifyWithRtk(command);
+    verdicts.set(command, code === null || !RTK_ANSWER_CODES.has(code) ? null : isRewrite(command, code, rewritten));
   }
   return verdicts;
+}
+
+// The hook's decision (rewriteBashCommand in scripts/lib/rtk-rewrite.mjs): a rewrite needs exit code 0 or 3 and a printed command that
+// differs from the original. The exit code alone is not enough: code 0 with the same text rewrites nothing.
+function isRewrite(command: string, code: number, rewritten: string | null): boolean {
+  return REWRITABLE_CODES.has(code) && rewritten !== null && rewritten !== command;
 }
 
 export interface FamilyTotal {

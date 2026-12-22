@@ -54,6 +54,21 @@ describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
     expect(verdicts?.get('slow-one')).toBeNull();
   }, 60000);
 
+  it('gives the other commands their answers when the heaviest command has none', () => {
+    // rtk is installed, so one missing answer must not turn every verdict into null.
+    const verdicts = rewritableVerdicts([call('slow-one', 10), call('git status', 5)]);
+    expect(verdicts).not.toBeNull();
+    expect(verdicts?.get('slow-one')).toBeNull();
+    expect(verdicts?.get('git status')).toBe(true);
+  }, 60000);
+
+  it('never sends a command with a secret placeholder to rtk and counts it as not rewritable', () => {
+    const command = 'curl -H {{omc-secret:TOKEN}} https://example.test';
+    const verdicts = rewritableVerdicts([call(command, 4000), call('echo hi', 5)]);
+    expect(verdicts?.get(command)).toBe(false);
+    expect(rtkLog()).not.toContain(command);
+  });
+
   it('marks a command rtk rewrites as rewritable and one it does not as not', () => {
     const verdicts = rewritableVerdicts([call('git status', 4000), call('echo hi', 5)]);
     expect(verdicts?.get('git status')).toBe(true);
