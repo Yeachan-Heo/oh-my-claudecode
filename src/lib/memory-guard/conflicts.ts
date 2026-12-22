@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../worktree-paths.js';
-import { assertNotBlacklisted } from './blacklist.js';
+import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
@@ -110,8 +110,9 @@ export function openConflicts(root: string, memoryRoot: string = resolveProjectM
 // Allowlist: a pair of texts that may coexist, by the sha256 of each text
 // ============================================================================
 
+/** One allowlist for the worktrees of a repository, next to the blacklist: a pair allowed from a linked worktree holds for the main one. */
 function allowlistPath(root: string): string {
-  return join(getOmcRoot(root), 'memory', 'conflict-allowlist.json');
+  return join(getOmcRoot(blacklistRootOf(root)), 'memory', 'conflict-allowlist.json');
 }
 
 function readAllowlist(root: string): AllowEntry[] {

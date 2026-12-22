@@ -141,7 +141,8 @@ export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
     tags: page.frontmatter.tags,
     category: page.frontmatter.category,
   }));
-  const allowed = allowedPairHashes(omcRoot);
+  // The allowlist of the repository, as conflicts.ts keeps it (shared by the worktrees), so a pair allowed from any worktree holds here.
+  const allowed = allowedPairHashes(core ? core.paths.getOmcRoot(core.blacklist.blacklistRootOf(root)) : omcRoot);
   for (const text of texts) {
     // The file name is not written text, so it is not the title of the write.
     const judgement = verdict.judgeWrite(
