@@ -2,7 +2,9 @@
  * Administrator configuration of the external memory provider, named by OMC_MEMORY_EXTERNAL_CONFIG (an absolute path,
  * empty means off). It is read once per process. Any invalid part makes the whole configuration unavailable, so a
  * half-valid file never searches or deletes anything. The credential is never in this file: tokenEnv names the
- * environment variable that holds it.
+ * environment variable that holds it, and that name must start with OMC_. The file itself must lie outside the project:
+ * project settings can point OMC_MEMORY_EXTERNAL_CONFIG at a file inside the repository, so it is refused after its path
+ * is resolved (symlinks and /proc/self/cwd included).
  *
  * Source of the safeguards (bounded file, closed dialect, canonical repository root, endpoint rules): qwen-code
  * (Apache-2.0), docs/design/direct-external-context-auto-recall.md and external-context-mem0-auto-recall.md.
@@ -12,10 +14,13 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, parse as parsePath, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
+import { resolveToWorktreeRoot } from '../worktree-paths.js';
 
 const MAX_FILE_BYTES = 64 * 1024;
 
-const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
+// Project settings can set any variable, so the credential must be an OMC_ name: never GITHUB_TOKEN or
+// ANTHROPIC_API_KEY. The same rule as the judge key (JUDGE_KEY_NAME in judge.ts).
+const tokenName = z.string().regex(/^OMC_[A-Z0-9_]+$/);
 const fieldName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/);
 // One static path: no query, no escapes, no traversal, no repeated slash.
 const staticPath = z.string().min(1).max(128)
@@ -50,7 +55,7 @@ const configSchema = z.object({
     // Informational only: no code path branches on it. The wire format comes from the dialect file.
     type: z.enum(['mem0', 'http']),
     baseUrl: z.string().min(1).max(512),
-    tokenEnv: envName,
+    tokenEnv: tokenName,
     dialectPath: z.string().min(1).max(4096),
   }).strict(),
   scope: z.object({ userId: z.string().min(1).max(256) }).strict(),
@@ -104,12 +109,27 @@ function repositoryRootOf(raw: string): string {
   return real;
 }
 
-/** The configuration named by the environment, or null when it is off or invalid. */
-export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env): ProviderConfig | null {
-  const file = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
-  if (file === '') return null;
+/**
+ * The real path of the configuration file. Refused when it lies inside the project, which is the directory whose
+ * settings may have named it.
+ */
+function configFileOutsideProject(file: string, projectRoot: string | undefined): string {
+  if (!isAbsolute(file)) throw new Error('path must be absolute');
+  const real = realpathSync(file);
+  const project = realpathSync(projectRoot ?? resolveToWorktreeRoot(process.cwd()));
+  if (isInsideRepository(project, real)) throw new Error('configuration must not lie inside the project');
+  return real;
+}
+
+/**
+ * The configuration named by the environment, or null when it is off or invalid. projectRoot is the project whose
+ * settings may name the file; the default is the worktree root of the working directory.
+ */
+export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ProviderConfig | null {
+  const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
+  if (named === '') return null;
   try {
-    const parsed = configSchema.parse(JSON.parse(readBounded(file)));
+    const parsed = configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
     const baseUrl = originOf(parsed.provider.baseUrl);
     if (baseUrl === null) return null;
     const dialect = dialectSchema.parse(JSON.parse(readBounded(parsed.provider.dialectPath)));

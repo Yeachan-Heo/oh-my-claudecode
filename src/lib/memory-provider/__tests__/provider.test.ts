@@ -3,7 +3,7 @@
  * untrusted envelope. No real service is contacted.
  */
 
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -70,6 +70,34 @@ describe('administrator configuration', () => {
     const v6 = rawConfig({ provider: { type: 'http', baseUrl: 'http://[::1]:8080', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } });
     expect(loadProviderConfig(v4)).not.toBeNull();
     expect(loadProviderConfig(v6)).not.toBeNull();
+  });
+
+  it('names only OMC_ variables as the token, so project settings cannot send another tool token', async () => {
+    service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
+    for (const tokenEnv of ['GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'omc_lower']) {
+      const env = writeProviderFiles(dir, service.origin, { provider: { tokenEnv } });
+      expect(loadProviderConfig({ ...env, GITHUB_TOKEN: 'gh-secret', ANTHROPIC_API_KEY: 'api-secret' })).toBeNull();
+    }
+    expect(service.requests).toHaveLength(0);
+    const accepted = writeProviderFiles(dir, service.origin, { provider: { tokenEnv: 'OMC_MEMORY_SERVICE_TOKEN' } });
+    expect(loadProviderConfig(accepted)?.tokenEnv).toBe('OMC_MEMORY_SERVICE_TOKEN');
+  });
+
+  it('refuses a configuration that lies inside the project, also when a symlink outside names it', () => {
+    const project = join(dir, 'project');
+    const env = writeProviderFiles(project, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).toBeNull();
+    symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+  });
+
+  it('accepts a configuration outside the project, and a link inside the project that leads outside', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env = writeProviderFiles(dir, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).not.toBeNull();
+    symlinkSync(join(dir, 'external-memory.json'), join(project, 'mem.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(project, 'mem.json') }, project)).not.toBeNull();
   });
 
   it('rejects a dialect outside its closed grammar', () => {
