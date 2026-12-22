@@ -418,7 +418,7 @@ describe('read profile for roles without Write and Edit', () => {
     }
   });
 
-  it('codex read role without an account switches no server off by name when the passthrough names CODEX_HOME', () => {
+  it('codex read role without an account switches no server off by name, and keeps web search and subagents off, when the passthrough names CODEX_HOME', () => {
     const leaderHome = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-leader-'));
     const home = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-default-'));
     const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-state-'));
@@ -427,8 +427,10 @@ describe('read profile for roles without Write and Edit', () => {
       mkdirSync(join(home, '.codex'));
       writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.default]\ncommand = "d"\n');
       withEnv({ ...GUARDED_ENV, CODEX_HOME: leaderHome, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_X, CODEX_HOME', HOME: home, USERPROFILE: home }, () => {
-        const args = buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic', stateRoot });
-        expect(args.join(' ')).not.toContain('enabled=false');
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic', stateRoot })).toEqual([
+          '-s', 'workspace-write', '-a', 'never', '--add-dir', stateRoot,
+          '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+        ]);
       });
       expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
         'read role MCP servers stay on: OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account',
@@ -624,27 +626,59 @@ describe('probe profile', () => {
 
   it('codex: a configured approval policy keeps the host mode without a bypass flag', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "on-request"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: accountCliHome(join(root, 'codex')),
+    });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
   });
 
   it('codex: a top-level profile selects a table with a policy, so it counts as configured', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'profile = "review"\n[profiles.review]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: accountCliHome(join(root, 'codex')),
+    });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
   });
 
   it('codex: no configuration keeps the provider bypass', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\n[profiles.review]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: accountCliHome(join(root, 'codex')),
+    });
     expect(permission.mode).toBe('bypass');
   });
 
   it('codex: a config line outside the key form gives no bypass and a log line', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'this is not toml\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: accountCliHome(join(root, 'codex')),
+    });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
@@ -652,7 +686,15 @@ describe('probe profile', () => {
 
   it('codex: an array item that starts with [ is not read past, so the later approval key cannot be missed', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'notify = [\n  ["a"],\n]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: accountCliHome(join(root, 'codex')),
+    });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');

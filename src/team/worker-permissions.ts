@@ -16,6 +16,7 @@ import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import {
   CLAUDE_EMPTY_MCP_CONFIG,
+  CODEX_FEATURE_ARGS,
   claudeRestrictArgs,
   codexRestrictArgs,
   restrictedSurfaceEnabled,
@@ -145,9 +146,14 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
     let restricted: ReturnType<typeof codexRestrictArgs> | undefined;
     if (readOnly && restrictedSurfaceEnabled(env, true)) {
       const home = codexWorkerHome(env, request.cliHome);
-      // With an unknown home no server is switched off by name: a name may not exist in the home the worker reads.
-      if ('unknown' in home) logPermissionNote(request, `read role MCP servers stay on: ${home.unknown}`);
-      else restricted = codexRestrictArgs({ env: home.env, cwd: request.cwd });
+      if ('unknown' in home) {
+        // With an unknown home no server is switched off by name: a name may not exist in the home the worker reads.
+        // The feature switches do not depend on the home, so web search and the native subagents stay off.
+        logPermissionNote(request, `read role MCP servers stay on: ${home.unknown}`);
+        restricted = { args: [...CODEX_FEATURE_ARGS], skipped: [] };
+      } else {
+        restricted = codexRestrictArgs({ env: home.env, cwd: request.cwd });
+      }
     }
     for (const note of restricted?.skipped ?? []) logPermissionNote(request, note);
     return {

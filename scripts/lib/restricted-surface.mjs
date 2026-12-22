@@ -11,7 +11,7 @@ import { scanCodexMcpServers } from './codex-config-names.mjs';
 
 const RESTRICTED_SURFACE_ENV = 'OMC_RESTRICTED_SURFACE';
 
-const CODEX_FEATURE_ARGS = [
+export const CODEX_FEATURE_ARGS = [
   '-c', 'web_search="disabled"',
   '-c', 'features.multi_agent=false',
   '-c', 'features.multi_agent_v2=false',
