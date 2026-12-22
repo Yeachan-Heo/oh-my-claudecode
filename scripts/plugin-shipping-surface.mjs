@@ -241,6 +241,7 @@ function collectManifestEntrypoints(root) {
 
   if (existsSync(join(root, 'scripts', 'setup-claude-md.sh'))) paths.add('scripts/setup-claude-md.sh');
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
+  if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }

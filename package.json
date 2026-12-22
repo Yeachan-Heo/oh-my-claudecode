@@ -38,6 +38,7 @@
     "commands",
     "hooks",
     "scripts/build-contained-fs.mjs",
+    "scripts/research_runner.py",
     "scripts/postinstall-contained-fs.mjs",
     "scripts/verify-graph-contained-fs.mjs",
     "scripts",

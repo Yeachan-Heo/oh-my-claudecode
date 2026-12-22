@@ -1,7 +1,7 @@
 /**
  * One persistent Python interpreter per research run, for research_exec. The code runs outside the python_repl sandbox
  * with the project root as working directory, and keeps its namespace until the run ends, the time limit kills the
- * process, or the server stops. Protocol: one JSON line per request and per reply (bridge/research_runner.py).
+ * process, or the server stops. Protocol: one JSON line per request and per reply (scripts/research_runner.py).
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
@@ -74,8 +74,8 @@ const runners = new Map<string, Runner>();
 let exitHookInstalled = false;
 
 /**
- * Path of research_runner.py. Same rule as getBridgeScriptPath in python-repl/bridge-manager.ts: the repository copy
- * first, then the copy next to the bundled server (bridge/).
+ * Path of scripts/research_runner.py. The package root is two levels above this module in src/lib and dist/lib, and one
+ * level above the bridge/ bundle, so both places are tried.
  */
 export function getResearchRunnerScriptPath(): string {
   let moduleDir: string;
@@ -85,9 +85,9 @@ export function getResearchRunnerScriptPath(): string {
     // CJS bundle: __dirname is the bridge/ directory itself
     moduleDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
   }
-  const repoCopy = path.join(path.resolve(moduleDir, '..', '..'), 'bridge', 'research_runner.py');
-  if (existsSync(repoCopy)) return repoCopy;
-  return path.join(moduleDir, 'research_runner.py');
+  const packageCopy = path.join(path.resolve(moduleDir, '..', '..'), 'scripts', 'research_runner.py');
+  if (existsSync(packageCopy)) return packageCopy;
+  return path.join(moduleDir, '..', 'scripts', 'research_runner.py');
 }
 
 /** The project's .venv interpreter when it exists, otherwise python3 from PATH. */
