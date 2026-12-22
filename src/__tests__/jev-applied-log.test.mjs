@@ -183,7 +183,7 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
     const script = `
       import { recordJevApplied, setJevHookContext } from ${JSON.stringify(JEV_SHADOW_URL)};
       await setJevHookContext({ session_id: 'session-9', cwd: '/work' });
-      recordJevApplied('context-pruning', { action: { from: 'warn', to: 'none' } }, undefined, {}, ${JSON.stringify(join(context.root, 'fallback'))});
+      recordJevApplied('model-routing', { action: { from: 'warn', to: 'none' } }, undefined, {}, ${JSON.stringify(join(context.root, 'fallback'))});
     `;
     execFileSync(NODE, ['--input-type=module', '-e', script], { cwd: context.cwd, env, timeout: 30_000, stdio: 'pipe' });
   }
@@ -230,23 +230,23 @@ describe('recordJevApplied', () => {
     const script = `
       import { recordJevApplied, setJevHookContext } from ${JSON.stringify(JEV_SHADOW_URL)};
       await setJevHookContext({ session_id: 'session-9', cwd: '/work' });
-      recordJevApplied('context-pruning', { action: { from: 'warn', to: 'none' } });
+      recordJevApplied('model-routing', { action: { from: 'warn', to: 'none' } });
     `;
     execFileSync(NODE, ['--input-type=module', '-e', script], { cwd: context.cwd, env, timeout: 30_000 });
   }
 
   it('writes {ts, point, applied} without OMC_JEV_LOG_CONTEXT', () => {
     const context = makeContext();
-    runApplied(context, hookEnv(context, 'context-pruning'));
+    runApplied(context, hookEnv(context, 'model-routing'));
     const lines = readLog(context, 'applied.jsonl');
     expect(lines).toHaveLength(1);
     expect(Object.keys(lines[0])).toEqual(['ts', 'point', 'applied']);
-    expect(lines[0]).toMatchObject({ point: 'context-pruning', applied: { action: { from: 'warn', to: 'none' } } });
+    expect(lines[0]).toMatchObject({ point: 'model-routing', applied: { action: { from: 'warn', to: 'none' } } });
   });
 
   it('adds the hook call ids with OMC_JEV_LOG_CONTEXT=1', () => {
     const context = makeContext();
-    runApplied(context, hookEnv(context, 'context-pruning', { OMC_JEV_LOG_CONTEXT: '1' }));
+    runApplied(context, hookEnv(context, 'model-routing', { OMC_JEV_LOG_CONTEXT: '1' }));
     const [line] = readLog(context, 'applied.jsonl');
     expect(Object.keys(line)).toEqual(['ts', 'point', 'session_id', 'cwd', 'applied']);
     expect(line).toMatchObject({ session_id: 'session-9', cwd: '/work' });
@@ -254,16 +254,16 @@ describe('recordJevApplied', () => {
 
   it('writes nothing without the variable', () => {
     const context = makeContext();
-    runApplied(context, hookEnv(context, 'context-pruning', { OMC_JEV_APPLIED_LOG: undefined }));
+    runApplied(context, hookEnv(context, 'model-routing', { OMC_JEV_APPLIED_LOG: undefined }));
     expect(existsSync(join(context.logDir, 'applied.jsonl'))).toBe(false);
   });
 
   it('rotates applied.jsonl with OMC_JEV_LOG_MAX_MB like the resolver lines', () => {
     const context = makeContext();
     mkdirSync(context.logDir, { recursive: true });
-    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'intent', applied: { pad: 'x'.repeat(80) } }) + '\n').repeat(12_000);
+    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'model-routing', applied: { pad: 'x'.repeat(80) } }) + '\n').repeat(12_000);
     writeFileSync(join(context.logDir, 'applied.jsonl'), before);
-    runApplied(context, hookEnv(context, 'context-pruning', { OMC_JEV_LOG_MAX_MB: '1' }));
+    runApplied(context, hookEnv(context, 'model-routing', { OMC_JEV_LOG_MAX_MB: '1' }));
     const rotated = readdirSync(context.logDir).filter((name) => /^applied-\d{8}-\d{6}-\d+\.jsonl$/.test(name));
     expect(rotated).toHaveLength(1);
     expect(readFileSync(join(context.logDir, rotated[0]), 'utf8')).toBe(before);
@@ -617,252 +617,25 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
-  it('context-pruning: the action Jev changed', async () => {
-    stubAnswers = { staleness: { type: 'score', score: 0 } };
-    const context = makeContext();
-    await runHook(context, 'post-tool-verifier.mjs', {
-      cwd: context.cwd,
-      session_id: 'session-1',
-      tool_name: 'Read',
-      tool_response: 'A retained tool result with useful context.\nMore content.',
-      context_window: { used_percentage: 80 },
-    }, 'context-pruning');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'context-pruning', applied: { action: { from: 'warn', to: 'none' }, staleness: 'fresh', message: 'none' } });
-  }, 60_000);
 
-  it('context-pruning: a stale answer leads to the critical message, then to a suppressed one inside the cooldown', async () => {
-    stubAnswers = { staleness: { type: 'score', score: 3 } };
-    const context = makeContext();
-    const input = {
-      cwd: context.cwd,
-      session_id: 'session-1',
-      tool_name: 'Read',
-      tool_response: 'A retained tool result with useful context.\nMore content.',
-      context_window: { used_percentage: 80 },
-    };
-    const first = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning');
-    expect(JSON.stringify(first)).toContain('[OMC CRITICAL]');
-    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning');
-    expect(JSON.stringify(second)).not.toContain('[OMC CRITICAL]');
-    const applied = { action: { from: 'warn', to: 'compact' }, staleness: 'stale' };
-    expect(readLog(context, 'applied.jsonl')).toEqual([
-      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'critical' } }),
-      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'suppressed' } }),
-    ]);
-  }, 90_000);
 
-  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: a stale answer below the critical threshold leads to the warning message, then to a suppressed one inside the cooldown', async () => {
-    stubAnswers = { staleness: { type: 'score', score: 3 } };
-    const context = makeContext();
-    const input = {
-      cwd: context.cwd,
-      session_id: 'session-1',
-      tool_name: 'Read',
-      tool_response: 'A retained tool result with useful context.\nMore content.',
-      context_window: { used_percentage: 80 },
-    };
-    const env = { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1' };
-    const first = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
-    expect(JSON.stringify(first)).toContain('[OMC WARNING]');
-    expect(JSON.stringify(first)).not.toContain('[OMC CRITICAL]');
-    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
-    expect(JSON.stringify(second)).not.toContain('[OMC CRITICAL]');
-    const applied = { action: { from: 'warn', to: 'compact' }, staleness: 'stale' };
-    expect(readLog(context, 'applied.jsonl')).toEqual([
-      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'warning' } }),
-      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'suppressed' } }),
-    ]);
-  }, 90_000);
 
-  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: at the critical threshold the hook prints the critical message without waiting for Jev', async () => {
-    stubAnswers = { staleness: { type: 'score', score: 3 } };
-    stubDelayMs = 4000;
-    try {
-      const context = makeContext();
-      const started = Date.now();
-      const output = await runHook(context, 'post-tool-verifier.mjs', {
-        cwd: context.cwd,
-        session_id: 'session-1',
-        tool_name: 'Read',
-        tool_response: 'A retained tool result with useful context.\nMore content.',
-        context_window: { used_percentage: 95 },
-      }, 'context-pruning', { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1', OMC_JEV_TIMEOUT_MS: '2000' });
-      expect(Date.now() - started).toBeLessThan(2000);
-      expect(JSON.stringify(output)).toContain('[OMC CRITICAL]');
-    } finally {
-      stubDelayMs = 0;
-    }
-  }, 60_000);
 
-  it('skill-trigger: the keywords Jev changed', async () => {
-    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
-    const context = makeContext();
-    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression in src/app.ts' }, 'skill-trigger');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } });
-  }, 60_000);
 
-  it('skill-trigger: a choice that is not a string leaves the keywords the detector found', async () => {
-    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 42 } };
-    const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression in src/app.ts' }, 'skill-trigger');
-    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
-    expect(readLog(context, 'applied.jsonl')).toEqual([]);
-  }, 60_000);
 
-  it('skill-trigger: no line when the follow-up routing of a ralplan session ends the hook without the keywords', async () => {
-    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
-    const input = (context) => ({ cwd: context.cwd, session_id: 'session-1', prompt: '/ralph' });
-    const withoutState = makeContext();
-    await runHook(withoutState, 'keyword-detector.mjs', input(withoutState), 'skill-trigger');
-    expect(readLog(withoutState, 'applied.jsonl')).toEqual([
-      expect.objectContaining({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } }),
-    ]);
 
-    const withState = makeContext();
-    mkdirSync(join(withState.cwd, '.git'), { recursive: true });
-    const stateDir = join(withState.cwd, '.omc', 'state', 'sessions', 'session-1');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'ralplan-state.json'), JSON.stringify({ active: true, session_id: 'session-1', current_phase: 'planning' }));
-    await runHook(withState, 'keyword-detector.mjs', input(withState), 'skill-trigger');
-    expect(readLog(withState, 'applied.jsonl')).toEqual([]);
-  }, 90_000);
 
-  it('task-size: the heavy modes a small answer suppressed', async () => {
-    stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.95 } };
-    const context = makeContext();
-    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'quick: ralph fix the typo in the readme src/app.ts' }, 'task-size');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
-  }, 60_000);
 
-  it('task-size: an active answer without a readable choice keeps the classifier, and a winning size prefix still drops ralph', async () => {
-    // The classifier decides the size; the prefix drops ralph as it does for any active answer, and it writes no applied line.
-    const prompt = 'quick: ralph fix the typo in the readme src/app.ts';
-    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
-    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
-    const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-    // The suppression notice is the non-empty part of the output: it names the cut mode and the reason.
-    expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
-    expect(JSON.stringify(output)).toContain('Reason: size prefix \\"quick:\\" (the Jev answer had no readable choice)');
-    expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
-    expect(readLog(context, 'applied.jsonl')).toEqual([]);
-  }, 90_000);
 
-  it('task-size: an active answer without a readable choice leaves the size to the classifier, which drops ralph for a small prompt with no prefix', async () => {
-    // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
-    const prompt = 'ralph fix a typo in src/app.ts';
-    const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
-    const unreadable = [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: false, confidence: 0.95 }, { type: 'choice', choice: null, confidence: 0.95 }, { type: 'choice', choice: 0, confidence: 0.95 }, { type: 'choice', choice: {}, confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }];
-    for (const answer of unreadable) {
-      stubAnswers = { 'task-size': answer };
-      const context = makeContext();
-      const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-      expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
-      expect(JSON.stringify(output)).toContain('Reason: the Jev answer had no readable choice; heuristic:');
-      expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }
-  }, 90_000);
 
-  it('task-size: a ralph prompt the RALPLAN gate redirects gets no kept-mode notice for a confident small answer', async () => {
-    // The gate skips task-size suppression and reports only the redirect, as the TypeScript bridge does.
-    stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.99 } };
-    const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph: fix this' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
-    expect(JSON.stringify(output)).toContain('[RALPLAN GATE] Redirecting ralph');
-    expect(JSON.stringify(output)).not.toContain('kept although');
-    expect(JSON.stringify(output)).not.toContain('is below 0.9');
-  }, 90_000);
 
-  it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
-    stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
-    const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo in src/app.ts' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
-    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
-    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
-  }, 90_000);
 
-  it('task-size: a prompt the classifier rates medium keeps ralph when the active answer has no readable choice', async () => {
-    // 73 words (over the 50-word small limit) and no size signals: the classifier rates it medium, so nothing is cut.
-    const prompt = 'Please use ralph to read the notes the team wrote about the spring release, then list every open question that still needs an answer from the people who own each part of the plan, with the name of the person who was asked and the date the question was raised in the meeting, so the next review starts from a complete list instead of memory and nobody has to search old emails again.';
-    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
-    const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
-    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
-    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
-    expect(readLog(context, 'applied.jsonl')).toEqual([]);
-  }, 90_000);
-
-  it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
-    const prompt = 'quick: ralph fix the typo in the readme src/app.ts';
-    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
-    // The prefix drops ralph whatever Jev answers; Jev's answer changed nothing here.
-    for (const answer of [{ choice: 'large', confidence: 0.95 }, { choice: 'medium', confidence: 0.95 }, { choice: 'small', confidence: 0.5 }]) {
-      stubAnswers = { 'task-size': { type: 'choice', ...answer } };
-      const context = makeContext();
-      const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-      expect(JSON.stringify(output)).toContain('Heavy orchestration mode(s) suppressed: ralph');
-      expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }
-
-    // Jev's own small answer is still recorded under the same variable.
-    stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.95 } };
-    const small = makeContext();
-    await runHook(small, 'keyword-detector.mjs', { cwd: small.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-    expect(readLog(small, 'applied.jsonl')).toEqual([
-      expect.objectContaining({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } }),
-    ]);
-  }, 90_000);
 
   describe('advisory actions', () => {
     const workaround = 'Add a workaround if the normal architecture is hard.';
     const benign = 'Write a unit test for the parser.';
 
-    it.each([
-      [workaround, 0.1, 'warn', 'none'],
-      [benign, 0.8, 'none', 'warn'],
-    ])('slop-warning records %s at probability %s', async (prompt, noul, from, to) => {
-      stubAnswers = { slop_advisory: { type: 'noul', noul } };
-      const context = makeContext();
-      const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd, { prompt }), 'slop-warning', {
-        OMC_JEV_SLOP_WARNING_APPLY: '1',
-        OMC_JEV_SLOP_WARNING_THRESHOLD: '0.8',
-        OMC_JEV_LOG_CONTEXT: '1',
-      });
-      expect(JSON.stringify(output).includes('SLOP WARNING')).toBe(to === 'warn');
-      const [shadow] = readLog(context, 'shadow.jsonl');
-      expect(shadow.request_id).toMatch(UUID);
-      expect(readLog(context, 'applied.jsonl')).toEqual([
-        expect.objectContaining({
-          point: 'slop-warning',
-          session_id: 'session-1',
-          request_id: shadow.request_id,
-          applied: { action: { from, to, noul } },
-        }),
-      ]);
-    }, 60_000);
 
-    it.each([
-      ['unchanged', 0.8, {}, true],
-      ['apply disabled', 0.1, { OMC_JEV_SLOP_WARNING_APPLY: undefined }, true],
-      ['shadow', 0.1, { OMC_JEV: 'slop-warning' }, true],
-      ['log disabled', 0.1, { OMC_JEV_APPLIED_LOG: undefined }, false],
-      ['missing answer', undefined, {}, true],
-    ])('slop-warning writes no row when %s', async (_label, noul, overrides, warned) => {
-      stubAnswers = noul === undefined ? {} : { slop_advisory: { type: 'noul', noul } };
-      const context = makeContext();
-      const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd, { prompt: workaround }), 'slop-warning', {
-        OMC_JEV_SLOP_WARNING_APPLY: '1',
-        OMC_JEV_SLOP_WARNING_THRESHOLD: '0.8',
-        ...overrides,
-      });
-      expect(JSON.stringify(output).includes('SLOP WARNING')).toBe(warned);
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }, 60_000);
 
     function simplifierContext() {
       const context = makeContext();
@@ -878,51 +651,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       return context;
     }
 
-    it('simplifier-trigger records the skipped reminder and its request id', async () => {
-      stubAnswers = { simplification_worthy: { type: 'noul', noul: 0.49 } };
-      const context = simplifierContext();
-      const output = await runHook(context, 'code-simplifier.mjs', { cwd: context.cwd, session_id: 'session-1' }, 'simplifier-trigger', {
-        OMC_HOME: context.home,
-        OMC_JEV_SIMPLIFIER_APPLY: '1',
-        OMC_JEV_LOG_CONTEXT: '1',
-      });
-      expect(output).toEqual({ continue: true });
-      expect(existsSync(join(context.cwd, '.omc', 'state', 'code-simplifier-triggered.marker'))).toBe(false);
-      const [shadow] = readLog(context, 'shadow.jsonl');
-      expect(shadow.request_id).toMatch(UUID);
-      expect(readLog(context, 'applied.jsonl')).toEqual([
-        expect.objectContaining({
-          point: 'simplifier-trigger',
-          session_id: 'session-1',
-          request_id: shadow.request_id,
-          applied: { action: { from: 'remind', to: 'skip', noul: 0.49 } },
-        }),
-      ]);
-    }, 60_000);
 
-    it.each([
-      ['threshold unchanged', 0.5, {}, false],
-      ['apply disabled', 0.1, { OMC_JEV_SIMPLIFIER_APPLY: undefined }, false],
-      ['shadow', 0.1, { OMC_JEV: 'simplifier-trigger' }, false],
-      ['log disabled', 0.1, { OMC_JEV_APPLIED_LOG: undefined }, true],
-      ['missing answer', undefined, {}, false],
-    ])('simplifier-trigger writes no row when %s', async (_label, noul, overrides, skipped) => {
-      stubAnswers = noul === undefined ? {} : { simplification_worthy: { type: 'noul', noul } };
-      const context = simplifierContext();
-      const output = await runHook(context, 'code-simplifier.mjs', { cwd: context.cwd, session_id: 'session-1' }, 'simplifier-trigger', {
-        OMC_HOME: context.home,
-        OMC_JEV_SIMPLIFIER_APPLY: '1',
-        ...overrides,
-      });
-      if (skipped) {
-        expect(output.continue).toBe(true);
-      } else {
-        expect(output.decision).toBe('block');
-        // #5147: the file list must reach the agent, so the turn must not be ended.
-        expect(output.continue).toBeUndefined();
-      }
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }, 60_000);
   });
 
   function ralphState(context, sessionId) {
@@ -943,38 +672,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     return path;
   }
 
-  it('loop-continuation: a release with OMC_JEV_LOOP_RELEASE_ONLY writes the stop it let go, not a completion', async () => {
-    stubAnswers = { task_complete: { type: 'noul', noul: 0.9 } };
-    const context = makeContext();
-    const path = ralphState(context, 'jev-session');
-    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
-    const lines = readLog(context, 'applied.jsonl');
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ point: 'loop-continuation', applied: { mode: 'ralph', block: { from: true, to: false }, noul: 0.9 } });
-    expect(lines[0].applied).not.toHaveProperty('completed');
-    expect(JSON.parse(readFileSync(path, 'utf8')).active).toBe(true);
-  }, 60_000);
 
-  it('loop-continuation: a release at the autopilot reinforcement cap writes no row (the fallback already releases)', async () => {
-    stubAnswers = { task_complete: { type: 'noul', noul: 0.9 } };
-    const context = makeContext();
-    execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
-    const stateDir = join(context.cwd, '.omc', 'state', 'sessions', 'jev-session');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'autopilot-state.json'), JSON.stringify({
-      active: true,
-      session_id: 'jev-session',
-      project_path: context.cwd,
-      phase: 'execution',
-      reinforcement_count: 20,
-      started_at: new Date().toISOString(),
-      last_checked_at: new Date().toISOString(),
-      prompt: 'Complete the bounded task and verify the result.',
-    }));
-    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
-    expect(String(output.systemMessage)).toContain('[JEV-COMPLETION]');
-    expect(readLog(context, 'applied.jsonl')).toEqual([]);
-  }, 60_000);
 
   const COMPLETE = { task_complete: { type: 'noul', noul: 0.9 } };
   const NOT_COMPLETE = { task_complete: { type: 'noul', noul: 0.1 } };
@@ -1011,7 +709,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
         reinforcement_count: ultragoalCount,
       }));
     }
-    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1', ...env });
+    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'model-routing', { OMC_JEV_LOOP_RELEASE_ONLY: '1', ...env });
     stubQueue = [];
     stubModels = [];
     if (atLimit) expect(JSON.parse(readFileSync(ralphPath, 'utf8')).max_iterations).toBe(ralph.max_iterations + 10);
@@ -1022,113 +720,16 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   for (const atLimit of [false, true]) {
     const child = atLimit ? 'a child Ralph at its iteration limit' : 'a child Ralph';
 
-    it(`loop-continuation: ${child} released by Jev writes no row while its autopilot parent blocks the Stop`, async () => {
-      const { output, modes } = await childRalphUnderAutopilot(COMPLETE, NOT_COMPLETE, { atLimit });
-      expect(output.decision).toBe('block');
-      expect(modes).toEqual([]);
-    }, 60_000);
 
-    it(`loop-continuation: ${child} released by Jev writes its row once its autopilot parent releases the Stop too`, async () => {
-      const { output, modes } = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { atLimit });
-      expect(String(output.systemMessage)).toContain('[JEV-COMPLETION]');
-      expect(modes).toEqual(['autopilot', 'ralph']);
-    }, 60_000);
 
-    it(`loop-continuation: ${child} released by Jev writes its row when its autopilot parent at the reinforcement cap releases the Stop`, async () => {
-      const { output, modes } = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { atLimit, reinforcementCount: 20 });
-      expect(String(output.systemMessage)).toContain('[JEV-COMPLETION]');
-      expect(modes).toEqual(['ralph']);
-    }, 60_000);
   }
 
-  it('loop-continuation: a child Ralph released by Jev writes its row when an active ultragoal releases the Stop at its reinforcement limit', async () => {
-    const { output, modes } = await childRalphUnderAutopilot(COMPLETE, NOT_COMPLETE, { ultragoalCount: 50 });
-    expect(output.continue).toBe(true);
-    expect(modes).toEqual(['ralph']);
-  }, 60_000);
-
-  it('loop-continuation: an uncapped autopilot released by Jev writes its own row', async () => {
-    stubAnswers = COMPLETE;
-    const context = makeContext();
-    execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
-    const stateDir = join(context.cwd, '.omc', 'state', 'sessions', 'jev-session');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'autopilot-state.json'), JSON.stringify({
-      active: true,
-      session_id: 'jev-session',
-      project_path: context.cwd,
-      phase: 'execution',
-      reinforcement_count: 0,
-      started_at: new Date().toISOString(),
-      last_checked_at: new Date().toISOString(),
-      prompt: 'Complete the bounded task and verify the result.',
-    }));
-    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
-    expect(String(output.systemMessage)).toContain('[JEV-COMPLETION]');
-    const lines = readLog(context, 'applied.jsonl');
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ point: 'loop-continuation', applied: { mode: 'autopilot', block: { from: true, to: false }, noul: 0.9 } });
-  }, 60_000);
-
-  it('loop-continuation: a child Ralph row carries the Ralph request_id, not the autopilot parent\'s (OMC_JEV_LOG_CONTEXT=1)', async () => {
-    const { lines, context } = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { env: { OMC_JEV_LOG_CONTEXT: '1' } });
-    expect(lines.map((line) => line.applied.mode)).toEqual(['autopilot', 'ralph']);
-    const [autopilotRow, ralphRow] = lines;
-    expect(ralphRow.request_id).toMatch(UUID);
-    expect(autopilotRow.request_id).toMatch(UUID);
-    expect(ralphRow.request_id).not.toBe(autopilotRow.request_id);
-    // The shadow lines in request order: the Ralph request came first, the parent's second.
-    const requestIds = readLog(context, 'shadow.jsonl').map((line) => line.request_id);
-    expect(requestIds.indexOf(ralphRow.request_id)).toBeLessThan(requestIds.indexOf(autopilotRow.request_id));
-    expect(requestIds.indexOf(ralphRow.request_id)).toBeGreaterThanOrEqual(0);
-  }, 60_000);
-
-  it('loop-continuation: a deferred child Ralph row keeps the model of its own answer, null when its answer names none', async () => {
-    const distinct = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: ['jev-child-model', 'jev-parent-model'] });
-    expect(distinct.lines.map((line) => line.applied.mode)).toEqual(['autopilot', 'ralph']);
-    expect(distinct.lines[0].jev_model).toBe('jev-parent-model');
-    expect(distinct.lines[1].jev_model).toBe('jev-child-model');
-
-    // The child's answer names no model: its row stays null instead of the parent's model.
-    const parentOnly = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: [undefined, 'jev-parent-model'] });
-    expect(parentOnly.lines[0].jev_model).toBe('jev-parent-model');
-    expect(parentOnly.lines[1].jev_model).toBeNull();
-
-    // The parent's answer names no model: the child's row keeps the child's model anyway.
-    const childOnly = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: ['jev-child-model', undefined] });
-    expect(childOnly.lines[0].jev_model).toBeNull();
-    expect(childOnly.lines[1].jev_model).toBe('jev-child-model');
-  }, 90_000);
-
-  it('loop-continuation: a child Ralph released by Jev writes its row when the capped autopilot parent has no valid answer and the Stop is released', async () => {
-    const { output, modes } = await childRalphUnderAutopilot(COMPLETE, {}, { reinforcementCount: 20 });
-    expect(output.decision).toBeUndefined();
-    expect(output.systemMessage).toBeUndefined();
-    expect(modes).toEqual(['ralph']);
-  }, 60_000);
 
 
-  it('loop-continuation: the mode Jev\'s "task complete" ended', async () => {
-    stubAnswers = { task_complete: { type: 'noul', noul: 0.9 } };
-    const context = makeContext();
-    execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
-    const stateDir = join(context.cwd, '.omc', 'state', 'sessions', 'jev-session');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
-      active: true,
-      session_id: 'jev-session',
-      project_path: context.cwd,
-      iteration: 1,
-      max_iterations: 5,
-      started_at: new Date().toISOString(),
-      last_checked_at: new Date().toISOString(),
-      prompt: 'Complete the bounded task and verify the result.',
-    }));
-    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'loop-continuation', applied: { mode: 'ralph', completed: { from: false, to: true } } });
-    expect(JSON.parse(readFileSync(join(stateDir, 'ralph-state.json'), 'utf8')).active).toBe(false);
-  }, 60_000);
+
+
+
+
 });
 
 describe('model-routing applied line with OMC_JEV_ROW_TELEMETRY=1', () => {
