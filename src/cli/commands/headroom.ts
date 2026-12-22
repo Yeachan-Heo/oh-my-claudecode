@@ -17,6 +17,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmS
 import { connect } from 'net';
 import { delimiter, dirname, join } from 'path';
 import { Command } from 'commander';
+import { isBedrock, isVertexAI } from '../../config/models.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 export const HEADROOM_DEFAULT_PORT = 8787;
@@ -25,8 +27,8 @@ const HEALTH_TIMEOUT_MS = 10_000;
 const HEALTH_POLL_MS = 200;
 const HEADROOM_MODES = ['cache', 'token'] as const;
 export type HeadroomMode = (typeof HEADROOM_MODES)[number];
-/** Text that a provider launcher shim carries; its `claude` starts a provider session. */
-const PROVIDER_SHIM_MARKER = 'provider-launch';
+/** Header of a provider launcher shim (`shimBody` in scripts/provider/lib/settings.cjs); its `claude` starts a provider session. */
+const PROVIDER_SHIM_MARKER = 'Generated provider shim';
 /** The proxy is verified by its command line, which Windows does not offer here: start and --headroom refuse. */
 const PLATFORM_LIMIT_MESSAGE = 'the proxy runs on Linux and macOS only; Windows cannot verify its process.';
 
@@ -306,12 +308,56 @@ export type HeadroomLaunchResolution =
   | { ok: true; env: Record<string, string>; notice: string }
   | { ok: false; message: string };
 
+/** The env block of a settings file; an absent file has none. Throws when the file is unreadable or not JSON. */
+function readSettingsEnv(file: string): NodeJS.ProcessEnv {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
+  }
+  const block: unknown = (JSON.parse(text) as { env?: unknown }).env;
+  if (typeof block !== 'object' || block === null) return {};
+  return Object.fromEntries(
+    Object.entries(block).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
+}
+
+/**
+ * Claude Code reads its settings files as well as the process environment, so a settings file whose
+ * env block sets ANTHROPIC_BASE_URL or selects Bedrock or Vertex routes the session away from the proxy.
+ * Returns the refusal for the first such file, or null. A file that cannot be read is a refusal too,
+ * because its contents cannot be checked.
+ */
+function settingsRoutingRefusal(files: string[]): string | null {
+  for (const file of files) {
+    let env: NodeJS.ProcessEnv;
+    try {
+      env = readSettingsEnv(file);
+    } catch {
+      return `--headroom cannot read ${file}; fix or remove it before using --headroom.`;
+    }
+    if (env.ANTHROPIC_BASE_URL) {
+      return `--headroom cannot be combined with ANTHROPIC_BASE_URL set in ${file}; remove it first.`;
+    }
+    if (isBedrock(env) || isVertexAI(env)) {
+      return `--headroom cannot be combined with Bedrock or Vertex set in ${file}.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Decide whether `omc --headroom` may start, and which variables route the session through the
- * proxy. Refusals are one sentence each. The proxy port comes from the running proxy's pidfile, and
- * the proxy must be verified and answer GET /health.
+ * proxy. Refusals are one sentence each. The user and project settings files are checked too;
+ * projectDir is the project the session starts in. The proxy port comes from the running proxy's
+ * pidfile, and the proxy must be verified and answer GET /health.
  */
-export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<HeadroomLaunchResolution> {
+export async function resolveHeadroomLaunch(
+  env: NodeJS.ProcessEnv,
+  projectDir: string = process.cwd(),
+): Promise<HeadroomLaunchResolution> {
   if (env.OMC_HEADROOM !== '1') {
     return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
   }
@@ -321,6 +367,15 @@ export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<Hea
   if (env.ANTHROPIC_BASE_URL) {
     return { ok: false, message: '--headroom cannot be combined with ANTHROPIC_BASE_URL; unset it first.' };
   }
+  if (isBedrock(env) || isVertexAI(env)) {
+    return { ok: false, message: '--headroom cannot be combined with Bedrock or Vertex; the proxy serves the Anthropic API only.' };
+  }
+  const settingsRefusal = settingsRoutingRefusal([
+    join(getClaudeConfigDir(), 'settings.json'),
+    join(projectDir, '.claude', 'settings.json'),
+    join(projectDir, '.claude', 'settings.local.json'),
+  ]);
+  if (settingsRefusal !== null) return { ok: false, message: settingsRefusal };
   if (!env.ANTHROPIC_API_KEY) {
     return {
       ok: false,

@@ -754,6 +754,7 @@ module.exports = {
   ACCOUNT_ENV_KEYS,
   sweepCopies,
   shimDir,
+  shimBody,
   installShims,
   resolveClaudeBinary,
   workerArgs,
