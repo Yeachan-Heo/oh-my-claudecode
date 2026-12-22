@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
 import { checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
-import { startContainer, execInContainer, scanArtifacts, removeContainer } from '../../features/verify-pr/container.js';
+import { startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
 import { publishRound } from '../../features/verify-pr/publish.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
@@ -107,19 +107,19 @@ export function verifyPrCommand(program: Command): Command {
 
   group
     .command('exec <dir> <command...>')
-    .description('Run one command of the PR in the container; its output goes to a log in the round')
+    .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round')
     .option('--timeout <seconds>', 'time limit for the command', '600')
     .action(guarded((dir: string, command: string[], options: { timeout: string }) => {
-      const result = execInContainer({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
+      const result = execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));
 
   group
     .command('stop <dir>')
-    .description('Remove the round container')
+    .description('Remove the round container; a vm or host round has none')
     .action(guarded((dir: string) => {
-      removeContainer(dir);
+      stopRound(dir);
       return 0;
     }));
 

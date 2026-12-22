@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Command } from 'commander';
 import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
 import { checkRound } from '../check.js';
-import { execInContainer, removeContainer, scanArtifacts, startContainer } from '../container.js';
+import { execInRound, stopRound, scanArtifacts, startContainer } from '../container.js';
 import { prepareRound } from '../prepare.js';
 import { publishRound } from '../publish.js';
 import { readLedger } from '../../verification-ledger/ledger.js';
@@ -72,8 +72,8 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(context.executionApproval.mode).toBe('container');
 
     startContainer({ context, runtime: 'docker', uid: 1000, gid: 1000 });
-    const head = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
-    const base = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const head = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const base = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(head.exitCode).toBe(1);
     expect(base.exitCode).toBe(0);
 
@@ -100,7 +100,7 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
 
     const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8')) as { name: string };
-    removeContainer(roundDir);
+    stopRound(roundDir);
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
     expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
   });

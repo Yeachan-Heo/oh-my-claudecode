@@ -141,7 +141,7 @@ export function startContainer(options: {
     writeFileSync(join(context.roundDir, 'boundary.json'), `${JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' })}\n`);
     return gate;
   } catch (error) {
-    // The gate is not written yet, so removeContainer could not find this container: remove it here.
+    // The gate is not written yet, so stopRound could not find this container: remove it here.
     runtimeCall(runtime, ['rm', '-f', name]);
     throw error;
   }
@@ -217,13 +217,13 @@ function execOnHost(options: { roundDir: string; timeoutSec: number; argv: reado
  * Runs one command for the round, with its numbered exec log: in the started container for a container round, on this
  * machine in the PR clone for a host or vm round.
  */
-export function execInContainer(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+export function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
   if (options.argv.length === 0) throw new Error('exec needs a command');
   return isContainerRound(options.roundDir) ? execInGate(options) : execOnHost(options);
 }
 
 /** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
-export function removeContainer(roundDir: string): void {
+export function stopRound(roundDir: string): void {
   if (!isContainerRound(roundDir)) return;
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
