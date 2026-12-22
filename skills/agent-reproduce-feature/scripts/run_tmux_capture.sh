@@ -64,6 +64,9 @@ trap cleanup EXIT
     OPENAI_API_KEY OPENAI_BASE_URL GEMINI_API_KEY GOOGLE_API_KEY; do
     if [[ -n "${!name+x}" ]]; then
       printf 'export %s=%q\n' "${name}" "${!name}"
+    else
+      # The tmux server may have started with a value the caller no longer has; the pane must not inherit it.
+      printf 'unset %s\n' "${name}"
     fi
   done
 ) > "${pane_env_file}"

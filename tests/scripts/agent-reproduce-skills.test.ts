@@ -564,6 +564,7 @@ truncated = llm_dump._decode(big)["text"]
 sse = llm_dump._decode(b'data: {"api_key": "opaque-sse-key"}' + bytes([10, 10]))["text"]
 print(json.dumps({
     "form": form,
+    "formCode": llm_dump._decode(b"grant_type=authorization_code&code=opaque-code-value&note=sk-ant-api03-OPAQUEFORMVALUE")["text"],
     "truncated_secret_kept": "opaque-client-secret-xyz" in truncated,
     "truncated_max_tokens_kept": '"max_tokens": 1024' in truncated,
     "sse": sse,
@@ -591,6 +592,9 @@ describe("redaction of non-JSON bodies and free text", () => {
     expect(form).not.toContain("1//0gSECRETVALUE");
     expect(form).not.toContain("abcd1234");
     expect(form).toContain("grant_type=refresh_token");
+    expect(String(probe.formCode)).not.toContain("opaque-code-value");
+    expect(String(probe.formCode)).not.toContain("OPAQUEFORMVALUE");
+    expect(String(probe.formCode)).toContain("grant_type=authorization_code");
     expect(String(probe.sse)).not.toContain("opaque-sse-key");
     expect(probe.truncated_secret_kept).toBe(false);
     expect(probe.truncated_max_tokens_kept).toBe(true);
@@ -1301,9 +1305,235 @@ describe("llm_dump.py schema property names", () => {
   });
 });
 
+// llm_dump's response and error hooks, one flow each, with credentials in the headers and the URL.
+const HOOK_PROBE = `import json
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+
+class Obj:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+def flow(url, response, error=None):
+    request = Obj(
+        method="POST",
+        pretty_url=url,
+        headers={
+            "authorization": "Bearer SECRETBEARER0123456789abcdef",
+            "x-api-key": "sk-ant-SECRETHEADER123456789",
+            "cookie": "session=SECRETCOOKIE",
+            "content-type": "application/json",
+        },
+        content=json.dumps({"model": "claude-test", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+    )
+    return Obj(request=request, response=response, error=error)
+
+
+answer = Obj(
+    status_code=200,
+    headers={"content-type": "application/json", "set-cookie": "sid=SECRETSETCOOKIE"},
+    content=b'{"ok": true}',
+)
+llm_dump.response(flow("https://api.example.test/v1/messages?key=AIzaSECRETURLKEY0123456789abcd&page=2", answer))
+llm_dump.error(flow("https://api.example.test/v1/messages?page=3", None, Obj(msg="connection reset")))
+`;
+
+describe("llm_dump.py capture records", () => {
+  it("writes response and error records without credentials, and the file owner-only", () => {
+    const probe = join(work, "hook-probe.py");
+    writeFileSync(probe, HOOK_PROBE, "utf-8");
+    const out = join(work, "hook-capture", "http.jsonl");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub(), REPRO_CAPTURE_OUT: out } });
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(out, "utf-8");
+    for (const secret of ["SECRETBEARER", "SECRETHEADER", "SECRETCOOKIE", "SECRETSETCOOKIE", "SECRETURLKEY"]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    const [responseLine, errorLine] = text.trim().split("\n").map((line) => JSON.parse(line));
+    expect(responseLine.response.status_code).toBe(200);
+    expect(responseLine.request.headers.authorization).toBe("[REDACTED]");
+    expect(responseLine.request.url).toContain("page=2");
+    expect(errorLine.response).toBeNull();
+    expect(errorLine.error).toBe("connection reset");
+  });
+});
+
+// Text rules of capture_state.py and llm_dump.py: a PKCS#8 key, a password in a URL and a credential-named array.
+const RULES_PROBE = `import json
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import capture_state
+import llm_dump
+
+pem = "-----BEGIN PRIVATE KEY-----" + chr(10) + "OPAQUEPKCS8BODY" + chr(10) + "-----END PRIVATE KEY-----"
+print(json.dumps({
+    "pemState": capture_state.redact_text(pem),
+    "pemLlm": llm_dump._redact_text(pem),
+    "url": capture_state.redact_text("db = postgres://app:opaque-db-pass@db.local/x"),
+    "quotedArray": capture_state.redact_text('{"api_keys": ["opaque-key-a", "opaque-key-b"]}'),
+    "plainArray": capture_state.redact_text('{"tags": ["alpha", "beta"]}'),
+}))
+`;
+
+describe("capture_state.py and llm_dump.py text rules", () => {
+  it("redacts a PKCS#8 private key, a password in a URL and every element of a credential-named array", () => {
+    const probe = join(work, "rules-probe.py");
+    writeFileSync(probe, RULES_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    const out = JSON.parse(result.stdout) as Record<string, string>;
+    expect(out.pemState).not.toContain("OPAQUEPKCS8BODY");
+    expect(out.pemLlm).not.toContain("OPAQUEPKCS8BODY");
+    expect(out.url).not.toContain("opaque-db-pass");
+    expect(out.url).toContain("app:<redacted>@db.local");
+    expect(out.quotedArray).not.toContain("opaque-key-a");
+    expect(out.quotedArray).not.toContain("opaque-key-b");
+    expect(out.plainArray).toContain('["alpha", "beta"]');
+  });
+});
+
+describe("capture_state.py sensitive directories and diff fences", () => {
+  it("keeps the text of files under paste-cache, tool-results and the other sensitive directories, and of a token with no known prefix, out of the snapshot", () => {
+    const root = join(work, "sensitive-root");
+    const dirs = ["paste-cache", "tool-results", "uploads", "file-history", "shell-snapshots", "credentials"];
+    for (const dir of dirs) {
+      mkdirSync(join(root, dir), { recursive: true });
+      writeFileSync(join(root, dir, "item.txt"), `opaque-${dir}-secret\n`, "utf-8");
+    }
+    const out = join(work, "sensitive-snapshot");
+    const result = run("python3", [CAPTURE_STATE, "snapshot", out, "--agent", "claude-code", "--root", root]);
+    expect(result.status, result.stderr).toBe(0);
+    const manifest = readFileSync(join(out, "state-manifest.json"), "utf-8");
+    for (const dir of dirs) {
+      expect(manifest).toContain(`${dir}/item.txt`);
+      expect(manifest).not.toContain(`opaque-${dir}-secret`);
+    }
+    expect(JSON.stringify(JSON.parse(manifest))).toContain('"text_status":"sensitive_path"');
+  });
+
+  it("fences a file's text with a fence longer than any backtick run in it, so the text cannot close the block early", () => {
+    const rootBefore = join(work, "fence-root-before");
+    const rootAfter = join(work, "fence-root-after");
+    mkdirSync(rootBefore, { recursive: true });
+    mkdirSync(rootAfter, { recursive: true });
+    writeFileSync(join(rootAfter, "notes.md"), "before\n```\nOPAQUE-AFTER-FENCE\n", "utf-8");
+    const before = join(work, "fence-before");
+    const after = join(work, "fence-after");
+    const diffDir = join(work, "fence-diff");
+    const snapBefore = run("python3", [CAPTURE_STATE, "snapshot", before, "--agent", "codex", "--root", rootBefore]);
+    expect(snapBefore.status, snapBefore.stderr).toBe(0);
+    const snapAfter = run("python3", [CAPTURE_STATE, "snapshot", after, "--agent", "codex", "--root", rootAfter]);
+    expect(snapAfter.status, snapAfter.stderr).toBe(0);
+    const diff = run("python3", [CAPTURE_STATE, "diff", before, after, "--out-dir", diffDir]);
+    expect(diff.status, diff.stderr).toBe(0);
+    const diffMarkdown = readFileSync(join(diffDir, "state-diff.md"), "utf-8");
+    expect(diffMarkdown).toMatch(/^````$/m);
+    expect(diffMarkdown).toContain("OPAQUE-AFTER-FENCE");
+  });
+});
+
+// Comparisons added to normalize_trace.py and compare_traces.py: settings, tool definitions, other body formats and digests.
+describe("normalize_trace.py and compare_traces.py comparisons", () => {
+  const settingCases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+    ["reasoning", { reasoning: { effort: "low" } }, { reasoning: { effort: "high" } }],
+    ["thinking", { thinking: { type: "enabled", budget_tokens: 1024 } }, { thinking: { type: "enabled", budget_tokens: 2048 } }],
+    ["max_output_tokens", { max_output_tokens: 1024 }, { max_output_tokens: 2048 }],
+    ["stop_sequences", { stop_sequences: ["END"] }, { stop_sequences: ["STOP"] }],
+    ["text", { text: { format: { type: "json_object" } } }, { text: { format: { type: "text" } } }],
+    ["output_config", { output_config: { effort: "low" } }, { output_config: { effort: "high" } }],
+  ];
+  for (const [key, refSettings, candSettings] of settingCases) {
+    it(`reports a different ${key} as a body_values difference`, () => {
+      const body = (settings: Record<string, unknown>) => ({ model: "gpt-test", stream: true, input: "hi", ...settings });
+      const ref = normalizedFile(requestTrace(`setting-${key}-ref.jsonl`, { json: body(refSettings) }, "https://x/v1/responses"));
+      const cand = normalizedFile(requestTrace(`setting-${key}-cand.jsonl`, { json: body(candSettings) }, "https://x/v1/responses"));
+      const result = run("python3", [COMPARE, ref, cand]);
+      expect(result.status, result.stdout).toBe(1);
+      expect(result.stdout).toContain("body_values");
+    });
+  }
+
+  it("reports a different tool format as a difference of the tool definition", () => {
+    const tool = (grammar: string) => ({ type: "custom", name: "apply_patch", format: { type: "grammar", syntax: "lark", definition: grammar } });
+    const body = (grammar: string) => ({ model: "gpt-test", stream: true, input: "hi", tools: [tool(grammar)] });
+    const ref = normalizedFile(requestTrace("tool-format-ref.jsonl", { json: body("A") }, "https://x/v1/responses"));
+    const cand = normalizedFile(requestTrace("tool-format-cand.jsonl", { json: body("B") }, "https://x/v1/responses"));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("extra_hash");
+  });
+
+  it("reads a Gemini body's contents and function declarations, so a different conversation is a content_hash difference", () => {
+    const url = "https://x/v1beta/models/gemini:generateContent";
+    const gemini = (text: string) => ({
+      contents: [{ role: "user", parts: [{ text }] }],
+      tools: [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } }, required: ["path"] } }] }],
+    });
+    const ref = normalizedFile(requestTrace("gemini-ref.jsonl", { json: gemini("list the files") }, url));
+    const cand = normalizedFile(requestTrace("gemini-cand.jsonl", { json: gemini("delete the files") }, url));
+    const trace = JSON.parse(readFileSync(ref, "utf-8"));
+    expect(trace.requests[0].messages.map((message: { role: string }) => message.role)).toEqual(["user"]);
+    expect(trace.requests[0].tools.map((tool: { name: string }) => tool.name)).toEqual(["read_file"]);
+    expect(trace.requests[0].tools[0].required).toEqual(["path"]);
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("content_hash");
+  });
+});
+
+describe("normalize_trace.py bodies that are not compared as text", () => {
+  function bodyTrace(file: string, body: object): string {
+    const path = join(work, file);
+    writeFileSync(path, JSON.stringify({ request: { method: "POST", url: "https://x/v1/messages", headers: {}, body }, response: { status_code: 200 } }) + "\n", "utf-8");
+    return normalizedFile(path);
+  }
+
+  it("gives two bodies that are not UTF-8 different digests when their base64 differs", () => {
+    const ref = bodyTrace("b64-ref.jsonl", { kind: "base64", base64: "AAEC", truncated: false });
+    const cand = bodyTrace("b64-cand.jsonl", { kind: "base64", base64: "AAED", truncated: false });
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("body_text");
+  });
+
+  it("reports two bodies that differ only past the capture limit, when the capture kept the digest of the whole body", () => {
+    const cut = (sha256: string) => ({ kind: "text", text: '{"model":"m","messages":[{"role":"user","content":"alpha', truncated: true, sha256, length: 600000 });
+    const ref = bodyTrace("cut-digest-ref.jsonl", cut("a".repeat(64)));
+    const same = bodyTrace("cut-digest-same.jsonl", cut("a".repeat(64)));
+    const other = bodyTrace("cut-digest-other.jsonl", cut("b".repeat(64)));
+    expect(run("python3", [COMPARE, ref, same]).status).toBe(0);
+    const result = run("python3", [COMPARE, ref, other]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("body_text");
+  });
+});
+
+describe("compare_traces.py with a side that has no requests", () => {
+  it("exits 2 and compares nothing when either trace has no requests", () => {
+    const ref = normalizedFile(requestTrace("empty-side-ref.jsonl", { json: { model: "m", messages: [{ role: "user", content: "hi" }] } }));
+    const empty = join(work, "empty-side.json");
+    writeFileSync(empty, JSON.stringify({ source: "empty", request_count: 0, requests: [] }), "utf-8");
+    const oneSide = run("python3", [COMPARE, ref, empty]);
+    expect(oneSide.status).toBe(2);
+    expect(oneSide.stderr).toContain("no requests");
+    expect(oneSide.stdout).not.toContain("No normalized trace differences found.");
+    expect(run("python3", [COMPARE, empty, empty]).status).toBe(2);
+  });
+});
+
 describe("run_tmux_capture.sh umask and pane environment", () => {
   // The tmux server inherits the umask of the process that starts it, so the script's owner-only umask must not reach it.
-  function tmuxUmaskRun(name: string, extraEnv: Record<string, string>) {
+  function tmuxUmaskRun(name: string, extraEnv: Record<string, string>, removeEnv: string[] = []) {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of removeEnv) delete childEnv[key];
     const binDir = join(work, `${name}-bin`);
     mkdirSync(binDir, { recursive: true });
     const fake = join(binDir, "tmux");
@@ -1313,7 +1543,7 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
     const result = spawnSync("bash", ["-c", 'umask 022; exec bash "$0" "$@"', TMUX_CAPTURE, join(work, name), "echo", "hi"], {
       encoding: "utf-8",
       env: {
-        ...process.env,
+        ...childEnv,
         PATH: `${binDir}:${process.env.PATH ?? ""}`,
         TMUX_LOG: log,
         REPRO_TMUX_SETTLE_SECONDS: "0",
@@ -1348,6 +1578,13 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
     expect(env).toContain("export CLAUDE_CONFIG_DIR=/work/claude-config");
     expect(env).toContain("export OPENAI_API_KEY=sk-pane-test-key");
     expect(env).toContain("export PATH=");
+  });
+
+  it("unsets a provider or proxy variable the caller does not have, so a tmux server started earlier cannot pass it into the pane", () => {
+    const { result, env } = tmuxUmaskRun("tmux-unset", {}, ["HTTPS_PROXY"]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(env).toContain("unset HTTPS_PROXY");
+    expect(env).not.toContain("export HTTPS_PROXY=");
   });
 });
 

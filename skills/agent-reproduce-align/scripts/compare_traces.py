@@ -183,7 +183,7 @@ def compare_request(idx: int, left: dict[str, Any], right: dict[str, Any]) -> li
         diffs.append(f"{prefix}.tools_extra_in_right: {extra}")
 
     for name in sorted(set(left_tools) & set(right_tools)):
-        for key in ("type", "description_hash", "required", "properties", "schema"):
+        for key in ("type", "description_hash", "required", "properties", "schema", "extra_hash"):
             if left_tools[name].get(key) != right_tools[name].get(key):
                 diffs.append(
                     f"{prefix}.tool[{name}].{key}: "
@@ -203,6 +203,11 @@ def main() -> int:
         right = load(args.right)
     except (OSError, json.JSONDecodeError) as exc:
         print(f"Failed to load normalized trace: {exc}", file=sys.stderr)
+        return 2
+
+    if not left.get("requests") or not right.get("requests"):
+        # An empty side is a capture that missed its traffic, so the two sides cannot be called the same.
+        print("compare_traces: a trace has no requests, so nothing was compared.", file=sys.stderr)
         return 2
 
     diffs: list[str] = []

@@ -63,6 +63,7 @@ SENSITIVE_PATH_PARTS = {
     "credentials",
     "docker",
     "env",
+    "file-history",
     "gcloud",
     "gh",
     "gnupg",
@@ -78,6 +79,7 @@ SENSITIVE_PATH_PARTS = {
     "netrc",
     "npmrc",
     "oauth",
+    "paste-cache",
     "pgp",
     "private_key",
     "pypirc",
@@ -86,11 +88,14 @@ SENSITIVE_PATH_PARTS = {
     "secrets",
     "session",
     "sessions",
+    "shell-snapshots",
     "ssh",
     "token",
     "tokens",
+    "tool-results",
     "transcript",
     "transcripts",
+    "uploads",
 }
 
 # `token` followed by a plural `s`, `count` or `limit` is a setting, not a credential: maxTokens, MAX_THINKING_TOKENS,
@@ -118,6 +123,11 @@ QUOTED_KEY_BARE_VALUE_RE = re.compile(
 UNQUOTED_KEY_BARE_VALUE_RE = re.compile(
     rf"(?i)(\b(?:{SENSITIVE_KEY_PATTERN})\b)(\s*[=:]\s*)([^\"'\s,}}]+)"
 )
+# A credential-named key whose value is an array: every element is a credential, so the whole array is replaced.
+QUOTED_KEY_ARRAY_RE = re.compile(rf"(?i)([\"'])({SENSITIVE_KEY_PATTERN})\1(\s*:\s*)\[[^\]]*\]")
+UNQUOTED_KEY_ARRAY_RE = re.compile(rf"(?i)(\b(?:{SENSITIVE_KEY_PATTERN})\b)(\s*[=:]\s*)\[[^\]]*\]")
+# A password in a URL, as in postgres://user:password@host.
+URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s/?#:@]+:)[^\s/?#@]+(?=@)")
 BEARER_RE = re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]+")
 OPENAI_STYLE_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
 GITHUB_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{20,}\b")
@@ -126,8 +136,8 @@ AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
 GENERIC_AUTH_RE = re.compile(r"(?i)\b(?:token|basic)\s+[a-z0-9._~+/=-]{8,}")
 PEM_KEY_RE = re.compile(
-    r"-----BEGIN\s+\w+(?:\s+\w+)*\s+PRIVATE\s+KEY-----.*?"
-    r"-----END\s+\w+(?:\s+\w+)*\s+PRIVATE\s+KEY-----",
+    r"-----BEGIN\s+(?:\w+\s+)*PRIVATE\s+KEY-----.*?"
+    r"-----END\s+(?:\w+\s+)*PRIVATE\s+KEY-----",
     re.DOTALL,
 )
 
@@ -197,6 +207,7 @@ def looks_like_text_path(path: Path) -> bool:
 def redact_text(text: str) -> str:
     home = str(Path.home())
     text = re.sub(re.escape(home) + r"(?=[/\s\"',;]|$)", "~", text)
+    text = URL_PASSWORD_RE.sub(r"\1<redacted>", text)
     text = BEARER_RE.sub("Bearer <redacted>", text)
     text = OPENAI_STYLE_KEY_RE.sub("sk-<redacted>", text)
     text = GITHUB_TOKEN_RE.sub("gh_<redacted>", text)
@@ -216,6 +227,8 @@ def redact_text(text: str) -> str:
             f"{match.group(3)}{match.group(4)}<redacted>{match.group(4)}"
         )
 
+    text = QUOTED_KEY_ARRAY_RE.sub(r"\1\2\1\3\1<redacted>\1", text)
+    text = UNQUOTED_KEY_ARRAY_RE.sub(r"\1\2<redacted>", text)
     text = QUOTED_KEY_QUOTED_VALUE_RE.sub(
         replace_quoted_key_quoted_value,
         text,
@@ -507,6 +520,12 @@ def metadata_line(entry: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def code_fence(lines: list[str]) -> str:
+    # Longer than any run of backticks in the content, so the content cannot close the block early.
+    longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def markdown_for_diff(diff: dict[str, Any]) -> str:
     summary = diff["summary"]
     lines = [
@@ -527,11 +546,12 @@ def markdown_for_diff(diff: dict[str, Any]) -> str:
         for item in diff["added"]:
             lines.append(f"- `{item['path']}` ({metadata_line(item['entry'])})")
             if item["redacted_text"]:
-                lines.extend(["", "```"])
+                fence = code_fence(item["redacted_text"])
+                lines.extend(["", fence])
                 lines.extend(item["redacted_text"])
                 if item["redacted_text_truncated"]:
                     lines.append("... <content truncated>")
-                lines.extend(["```", ""])
+                lines.extend([fence, ""])
         lines.append("")
 
     if diff["removed"]:
@@ -539,11 +559,12 @@ def markdown_for_diff(diff: dict[str, Any]) -> str:
         for item in diff["removed"]:
             lines.append(f"- `{item['path']}` ({metadata_line(item['entry'])})")
             if item["redacted_text"]:
-                lines.extend(["", "```"])
+                fence = code_fence(item["redacted_text"])
+                lines.extend(["", fence])
                 lines.extend(item["redacted_text"])
                 if item["redacted_text_truncated"]:
                     lines.append("... <content truncated>")
-                lines.extend(["```", ""])
+                lines.extend([fence, ""])
         lines.append("")
 
     if diff["modified"]:
@@ -555,11 +576,12 @@ def markdown_for_diff(diff: dict[str, Any]) -> str:
             lines.append(f"- before: {metadata_line(item['before'])}")
             lines.append(f"- after: {metadata_line(item['after'])}")
             if item["text_diff"]:
-                lines.extend(["", "```diff"])
+                fence = code_fence(item["text_diff"])
+                lines.extend(["", fence + "diff"])
                 lines.extend(item["text_diff"])
                 if item["text_diff_truncated"]:
                     lines.append("... <diff truncated>")
-                lines.append("```")
+                lines.append(fence)
             else:
                 before_status = item["before"].get("text_status")
                 after_status = item["after"].get("text_status")
