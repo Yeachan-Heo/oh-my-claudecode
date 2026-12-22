@@ -181,6 +181,14 @@ describe("omc voice latest and say", () => {
     expect(existsSync(join(home, "state", "voice-latest.json"))).toBe(false);
   });
 
+  it("speaks the speech text of a directive with its voice, cut to voice.maxLength", async () => {
+    await runVoice(["say", `[[tts:voice=alloy]]Cześć. ${"słowo ".repeat(400)}`]);
+    const [text, options] = vi.mocked(speak).mock.calls[0];
+    expect(text).not.toContain("[[tts");
+    expect(text.length).toBeLessThanOrEqual(1500);
+    expect(options).toMatchObject({ voice: "alloy" });
+  });
+
   it("leaves the stored last reply unchanged when text is said", async () => {
     rememberReply("Ostatnia odpowiedź.");
     await runVoice(["say", "Cześć"]);
