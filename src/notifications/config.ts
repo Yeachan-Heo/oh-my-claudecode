@@ -620,14 +620,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
 
   // Priority 2: Environment variables (zero-config)
   const envConfig = buildConfigFromEnv();
-  if (envConfig) return envConfig;
+  // A chat adapter switch alone adds no platform block (its settings are read by the adapter), so it must not hide
+  // a legacy stopHookCallbacks migration that has one.
+  const envHasPlatformBlock = envConfig !== null && Object.keys(envConfig).some((key) => key !== "enabled");
 
   // Priority 3: Legacy stopHookCallbacks migration
-  if (raw) {
-    return migrateStopHookCallbacks(raw);
-  }
-
-  return null;
+  const migrated = raw ? migrateStopHookCallbacks(raw) : null;
+  if (envConfig && (envHasPlatformBlock || !migrated)) return envConfig;
+  return migrated;
 }
 
 /**
