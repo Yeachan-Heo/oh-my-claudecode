@@ -1356,7 +1356,19 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 // the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
 const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
 
-async function agentYieldMessage(toolName, data, rawResponse, directory) {
+// Every string and key of a value, masked with the stored secret literals. The masking is per string, before the value is written as JSON,
+// so a quote or a backslash in a secret does not hide it.
+function maskStoredSecretsIn(value, literals) {
+  if (literals.length === 0) return value;
+  if (typeof value === 'string') return maskSecretLiterals(value, literals);
+  if (Array.isArray(value)) return value.map(item => maskStoredSecretsIn(item, literals));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [maskSecretLiterals(key, literals), maskStoredSecretsIn(item, literals)]));
+  }
+  return value;
+}
+
+async function agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals) {
   if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
   const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
   if (!agentId) return undefined;
@@ -1366,8 +1378,10 @@ async function agentYieldMessage(toolName, data, rawResponse, directory) {
     const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
     const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
     if (structured === undefined) return undefined;
-    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
-    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    // Masked before the cut, as the rest of the context is: the stored secrets first, then the credential patterns with
+    // OMC_REDACT_TOOL_OUTPUT=1. A token cut in half would not be masked.
+    const masked = maskStoredSecretsIn(structured, secretLiterals);
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
     const value = truncated
@@ -1583,7 +1597,7 @@ async function main() {
       await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
-    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
     // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
     // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
     const needMessageBudget = contextText

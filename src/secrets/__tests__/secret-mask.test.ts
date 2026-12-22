@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { maskSecretLiterals, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { YIELD_RECORD_SCHEMA, yieldRecordFile } from '../../../scripts/lib/agent-yield.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 // A stored value never reaches the model: the PostToolUse hook replaces it, and its base64, hex and URL-encoded forms, in the
 // output of a tool. The hook process is the real script; the store is in a temporary OMC_HOME.
@@ -97,6 +99,19 @@ describe('PostToolUse with secrets stored', () => {
     const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
     expect(context).toContain('[REDACTED]');
     expect(context).not.toContain('sk-mask-va');
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a stored value in the structured result of an agent, and keeps the rest of the result', async () => {
+    const file = yieldRecordFile(await resolveOmcStateRoot(home), 'sess-yield', 'agent-yield-1');
+    if (file === undefined) throw new Error('the yield record path is not safe');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ schema: YIELD_RECORD_SCHEMA, session_id: 'sess-yield', agent_id: 'agent-yield-1', declaration: null, terminal: { data: { token: VALUE, note: 'kept' } }, sections: {}, items: {}, schema_failures: 0, schema_overridden: false }));
+    const out = postHook({ agentId: 'agent-yield-1' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield' }, { OMC_AGENT_YIELD: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-1');
+    expect(context).toContain('[REDACTED]');
+    expect(context).toContain('kept');
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 
