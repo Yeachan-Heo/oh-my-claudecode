@@ -59,27 +59,29 @@ function userRunsBdPrime(settingsPaths) {
   });
 }
 
-// npm installs bd on Windows as an extensionless shim and a bd.cmd. As in resolveCliBinaryPath (src/team/model-contract.ts),
-// the launchable PATHEXT candidate is chosen. A .cmd shim runs through the shell; its arguments are constants.
-function bdLaunch() {
-  if (process.platform !== 'win32') return { file: 'bd', shell: false };
-  const found = spawnSync('where', ['$PATH:bd'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+// npm installs bd and npm itself on Windows as an extensionless shim and a .cmd launcher, and go is go.exe. As in resolveCliBinaryPath
+// (src/team/model-contract.ts), the launchable PATHEXT candidate of the tool is chosen. A .cmd launcher runs through the shell; the
+// arguments of every call are constants.
+function toolLaunch(name) {
+  if (process.platform !== 'win32') return { file: name, shell: false };
+  const found = spawnSync('where', [`$PATH:${name}`], { encoding: 'utf8', timeout: 5000, windowsHide: true });
   const path = (found.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => /\.(cmd|exe)$/i.test(line));
-  if (!path) return { file: 'bd', shell: false };
+  if (!path) return { file: name, shell: false };
   return /\.cmd$/i.test(path) ? { file: `"${path}"`, shell: true } : { file: path, shell: false };
 }
 
-function spawnBd(args, options) {
-  const bd = bdLaunch();
-  return spawnSync(bd.file, args, { ...options, shell: bd.shell, windowsHide: true });
+// The one spawn of npm, go and bd: each is launched as toolLaunch resolves it.
+function spawnTool(name, args, options) {
+  const launch = toolLaunch(name);
+  return spawnSync(launch.file, args, { ...options, shell: launch.shell, windowsHide: true });
 }
 
 function bdAvailable(cwd) {
-  return spawnBd(['--version'], { cwd, stdio: 'ignore', timeout: 5000 }).status === 0;
+  return spawnTool('bd', ['--version'], { cwd, stdio: 'ignore', timeout: 5000 }).status === 0;
 }
 
 function runBdPrime(cwd) {
-  const result = spawnBd(['prime', '--hook-json'], {
+  const result = spawnTool('bd', ['prime', '--hook-json'], {
     cwd,
     encoding: 'utf8',
     timeout: BD_PRIME_TIMEOUT_MS,
@@ -110,7 +112,7 @@ function ensureGoBinOnPath(envFile) {
 // PATH, which the install child inherits, so bdAvailable and runBdPrime find the new bd. go runs in the temporary directory,
 // so the go.mod of the project is not read.
 function addGoBinToPath() {
-  const result = spawnSync('go', ['env', 'GOBIN', 'GOPATH'], { cwd: tmpdir(), encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const result = spawnTool('go', ['env', 'GOBIN', 'GOPATH'], { cwd: tmpdir(), encoding: 'utf8', timeout: 5000 });
   if (result.status !== 0) return;
   const [gobin = '', gopath = ''] = result.stdout.split(/\r?\n/).map((line) => line.trim());
   const dir = gobin || (gopath ? join(gopath.split(delimiter)[0], 'bin') : '');
@@ -178,21 +180,20 @@ function installBeads(cwd, omcRoot) {
   try {
     scratch = mkdtempSync(join(tmpdir(), 'omc-beads-install-'));
     if (bdAvailable(cwd)) return;
-    const npm = spawnSync('npm', ['install', '-g', '@beads/bd'], { cwd: scratch, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
+    const npm = spawnTool('npm', ['install', '-g', '@beads/bd'], { cwd: scratch, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS });
     note(`npm install -g @beads/bd: exit ${npm.status}`);
-    if (npm.status !== 0 && spawnSync('go', ['version'], { cwd: scratch, stdio: 'ignore', windowsHide: true }).status === 0) {
-      const go = spawnSync('go', ['install', 'github.com/steveyegge/beads/cmd/bd@latest'], {
+    if (npm.status !== 0 && spawnTool('go', ['version'], { cwd: scratch, stdio: 'ignore' }).status === 0) {
+      const go = spawnTool('go', ['install', 'github.com/steveyegge/beads/cmd/bd@latest'], {
         cwd: scratch,
         stdio: 'ignore',
         timeout: INSTALL_TIMEOUT_MS,
-        windowsHide: true,
         env: { ...process.env, CGO_ENABLED: '1', GOFLAGS: '-tags=gms_pure_go' },
       });
       note(`go install github.com/steveyegge/beads/cmd/bd@latest: exit ${go.status}`);
       addGoBinToPath();
     }
     if (bdAvailable(cwd) && !existsSync(join(cwd, '.beads'))) {
-      const init = spawnBd(['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS });
+      const init = spawnTool('bd', ['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS });
       note(`bd init --quiet: exit ${init.status}`);
     }
   } catch {
