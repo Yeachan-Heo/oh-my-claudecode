@@ -9,7 +9,7 @@ import {
   writeSync,
 } from "fs";
 import { isAbsolute, join, normalize, win32 } from "path";
-import { directoryOperations, type DirectoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
+import { directoryOperations, type ContainedStats, type DirectoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
 import { openOrCreateDirectoryAt, openExistingDirectoryAt } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 
@@ -223,6 +223,35 @@ export function withContainedOperations<T>(runDir: RunDirHandle, operation: (ope
       sync: () => { checkActive(); operations.sync(); },
     });
   } finally { active = false; closeSync(fd); }
+}
+
+const ROLLBACK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Removes the orphaned rollback link `atomicWriteFileSync` leaves beside `fileName` when a publication is killed
+ * between making that link (`<fileName>.rollback.<uuid>`) and its rename. Such a link gives the file's inode
+ * nlink 2, which `assertPrivateRegularFile` refuses. Only a link named by that pattern in this directory whose
+ * inode is the file's own is removed; a foreign hard link under any other name is kept and still refused.
+ */
+export function removeOrphanedRollbackLinks(operations: DirectoryOperations, fileName: string): void {
+  const prefix = `${fileName}.rollback.`;
+  const names = operations
+    .readDir()
+    .filter((name) => name.startsWith(prefix) && ROLLBACK_UUID_PATTERN.test(name.slice(prefix.length)));
+  if (names.length === 0) return;
+  let file: ContainedStats;
+  try {
+    file = operations.lstat(fileName);
+  } catch (error) {
+    // No file yet: nothing can be orphaned.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!file.isFile()) return;
+  for (const name of names) {
+    const link = operations.lstat(name);
+    if (link.dev === file.dev && link.ino === file.ino) operations.unlink(name);
+  }
 }
 
 export function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string {
