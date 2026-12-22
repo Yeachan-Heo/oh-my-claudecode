@@ -139,6 +139,17 @@ describe('extract-tokens script', () => {
     expect(stdout).toContain('unreadable: 1');
   });
 
+  it('skips a DTCG alias in tokens.json, so the literal value from CSS wins', () => {
+    const project = fixture('alias', {
+      'styles.css': ':root{--color-primary:#3355ee}\n',
+      'tokens.json': JSON.stringify({ color: { primary: { $value: '{color.blue-500}', $type: 'color' }, 'blue-500': { $value: '#0055ff' } } }),
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+    expect(tokens.color.primary.omc).toMatchObject({ source: 'css-variable' });
+    expect(conflicts).not.toContain('color.primary');
+  });
+
   it('reads colors and spacing only from code, never from a comment or a string', () => {
     const project = fixture('comments-strings', {
       'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",

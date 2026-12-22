@@ -232,12 +232,15 @@ function tailwindCandidates(text) {
   return found;
 }
 
+// A DTCG alias such as "{color.blue-500}" names another token; it is not a literal value.
+const DTCG_ALIAS = /^\{[^{}]+\}$/;
+
 function tokenJsonCandidates(text) {
   const found = [];
   const visit = (node, segments) => {
     if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
     if (typeof node.$value === 'string') {
-      if (segments.length > 0) {
+      if (segments.length > 0 && !DTCG_ALIAS.test(node.$value)) {
         found.push({ segments, value: node.$value, type: typeof node.$type === 'string' ? node.$type : undefined });
       }
       return;
