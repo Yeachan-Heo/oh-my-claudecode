@@ -196,6 +196,17 @@ describe('document_read on docx files', () => {
     expect(result.text).toContain('Line 0 ');
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
   });
+
+  it('writes the whole rows of a table too long for the cap, from its first row on', async () => {
+    const rows = Array.from({ length: 2000 }, (_, index) => [`Row ${index + 1}`, 'abcdefgh', 'abcdefgh', 'abcdefgh', 'abcdefgh']);
+    const path = writeFile('tall-table.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(docxTable(rows)) }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Row 1 | abcdefgh | abcdefgh | abcdefgh | abcdefgh |\n| --- | --- | --- | --- | --- |\n| Row 2 | abcdefgh');
+    expect(result.text).toContain(CUT_NOTE_TEXT);
+    expect(result.text).not.toContain('Row 2000');
+    expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
+  });
 });
 
 describe('document_read on xlsx files', () => {
@@ -266,7 +277,7 @@ describe('document_read on xlsx files', () => {
     expect(result.text).toContain('| 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 |');
   });
 
-  it('stops a sheet whose padded table is wider than the output cap, and says so', async () => {
+  it('keeps the sheet name when no row of a sheet fits the output cap, and says so', async () => {
     // Each row holds one value in column XFD, so every row is padded to 16384 cells.
     const rowsXml = Array.from({ length: 200 }, (_, r) => `<row r="${r + 1}"><c r="XFD${r + 1}"><v>1</v></c></row>`).join('');
     const workbook = `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`;
@@ -285,7 +296,36 @@ describe('document_read on xlsx files', () => {
     const result = await readTool(path);
     expect(result.isError).toBe(false);
     expect(result.text).toContain(CUT_NOTE_TEXT);
-    expect(result.text).not.toContain('## Data');
+    expect(result.text).toContain('## Data');
+    expect(result.text).not.toContain('|');
+    expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
+  });
+
+  it('keeps the rows of a sheet before a row too wide for the cap, and the sheet name', async () => {
+    // The second row holds a value in column XFD: a table with it is padded to 16384 cells, which does not fit.
+    const rowsXml =
+      '<row r="1"><c r="A1" t="inlineStr"><is><t>first</t></is></c></row>' +
+      '<row r="2"><c r="XFD2" t="inlineStr"><is><t>last</t></is></c></row>';
+    const path = writeFile('wide-after.xlsx', buildZip(oneSheetEntries(rowsXml)));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('## Data\n\n| first |\n| --- |');
+    expect(result.text).toContain(CUT_NOTE_TEXT);
+    expect(result.text).not.toContain('last');
+  });
+
+  it('writes the first rows of a sheet of 2000 rows whole, up to the cap', async () => {
+    const rowsXml = Array.from({ length: 2000 }, (_, index) => {
+      const n = index + 1;
+      const cells = ['A', 'B', 'C', 'D', 'E'].map((col) => `<c r="${col}${n}" t="inlineStr"><is><t>r${n}</t></is></c>`);
+      return `<row r="${n}">${cells.join('')}</row>`;
+    }).join('');
+    const path = writeFile('tall.xlsx', buildZip(oneSheetEntries(rowsXml)));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('## Data\n\n| r1 | r1 | r1 | r1 | r1 |\n| --- | --- | --- | --- | --- |\n| r2 | r2 | r2 | r2 | r2 |');
+    expect(result.text).toContain(CUT_NOTE_TEXT);
+    expect(result.text).not.toContain('r2000');
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
   });
 });
@@ -436,6 +476,17 @@ describe('document_read on tabs, breaks and content controls', () => {
     expect(result.text).toContain('Line one\nLine two');
   });
 
+  it('reads the Fallback of an alternate content whose Choice holds no text, as an emoji does', async () => {
+    const alternate =
+      `<mc:AlternateContent ${MC_NS}><mc:Choice Requires="w16se">` +
+      '<w16se:symEx xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex" w16se:char="1F60A"/>' +
+      '</mc:Choice><mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent>';
+    const path = writeFile('emoji.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(`<w:p><w:r>${alternate}</w:r></w:p>`) }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('\u{1F60A}');
+  });
+
   it('reads a paragraph of a text box once, from the branch that is chosen', async () => {
     const box = `<w:txbxContent>${docxPara('Uwaga')}</w:txbxContent>`;
     const alternate = `<mc:AlternateContent ${MC_NS}><mc:Choice Requires="wps"><w:drawing>${box}</w:drawing></mc:Choice><mc:Fallback><w:pict>${box}</w:pict></mc:Fallback></mc:AlternateContent>`;
@@ -516,6 +567,64 @@ describe('document_read on dates and control characters', () => {
     expect(result.text).toContain('| 2025-01-01 |');
   });
 
+  it('counts serial 60 as 1900-02-29, which did not exist, and serials 59 and 61 as their days', async () => {
+    const styles = `${XML_HEAD}<styleSheet ${SS_NS}><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>`;
+    const row = '<row r="1"><c r="A1" s="1"><v>59</v></c><c r="B1" s="1"><v>60</v></c><c r="C1" s="1"><v>61</v></c></row>';
+    const path = writeFile('leap.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 1900-02-28 | 1900-02-29 | 1900-03-01 |');
+  });
+
+  it('writes a time that a CJK built-in format shows as a time, not as a date', async () => {
+    const styles = `${XML_HEAD}<styleSheet ${SS_NS}><cellXfs count="1"><xf numFmtId="32"/></cellXfs></styleSheet>`;
+    const row = '<row r="1"><c r="A1" s="0"><v>0.75</v></c></row>';
+    const path = writeFile('cjk-time.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 18:00:00 |');
+    expect(result.text).not.toContain('1899');
+  });
+
+  it('reads the number formats of the style sheet, not those of its conditional formats', async () => {
+    const styles =
+      `${XML_HEAD}<styleSheet ${SS_NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts>` +
+      '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs>' +
+      '<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></dxf></dxfs></styleSheet>';
+    const row = '<row r="1"><c r="A1" s="1"><v>45658</v></c></row>';
+    const path = writeFile('dxf.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 45658 |');
+    expect(result.text).not.toContain('2025-01-01');
+  });
+
+  it('ignores a number format code of more than 255 characters, which shows no date', async () => {
+    const code = `yyyy-mm-dd${'_'.repeat(250)}`;
+    const styles =
+      `${XML_HEAD}<styleSheet ${SS_NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="${code}"/></numFmts>` +
+      '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>';
+    const row = '<row r="1"><c r="A1" s="1"><v>45658</v></c></row>';
+    const path = writeFile('long-code.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 45658 |');
+  });
+
+  it('reads the shape of a number format once, however many cell styles use it', async () => {
+    // 255 brackets are a code of no date, which is still scanned: read once, not once per cell style.
+    const styles =
+      `${XML_HEAD}<styleSheet ${SS_NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="${'['.repeat(255)}"/></numFmts>` +
+      `<cellXfs count="200000">${'<xf numFmtId="164"/>'.repeat(200_000)}</cellXfs></styleSheet>`;
+    const row = '<row r="1"><c r="A1" s="1"><v>45658</v></c></row>';
+    const path = writeFile('many-xfs.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const started = performance.now();
+    const result = await readTool(path);
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 45658 |');
+  });
+
   it('removes the control characters that a numeric reference names', async () => {
     const path = writeFile(
       'control.docx',
@@ -532,6 +641,19 @@ describe('document_read on dates and control characters', () => {
 describe('document_read on malformed parts and the output cap', () => {
   it('refuses a part of markup characters at its first one, within the time limit', async () => {
     const path = writeFile('angles.docx', buildZip([{ name: 'word/document.xml', data: '<'.repeat(1_000_000) }]));
+    const started = performance.now();
+    const result = await readTool(path);
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Malformed XML in word/document.xml');
+  });
+
+  it.each([
+    ['comment', '<!-- >', 'unclosed-comment.docx'],
+    ['CDATA section', '<![CDATA[>', 'unclosed-cdata.docx'],
+    ['processing instruction', '<?/>', 'unclosed-pi.docx'],
+  ])('refuses a part with an unclosed %s at its first one, within the time limit', async (_kind, markup, file) => {
+    const path = writeFile(file, buildZip([{ name: 'word/document.xml', data: markup.repeat(200_000) }]));
     const started = performance.now();
     const result = await readTool(path);
     expect(performance.now() - started).toBeLessThan(5_000);
@@ -594,7 +716,7 @@ describe('document_read on malformed parts and the output cap', () => {
     const result = await readTool(path);
     expect(result.isError).toBe(false);
     expect(result.text).toContain(CUT_NOTE_TEXT);
-    expect(result.text).not.toContain('## Data');
+    expect(result.text).toContain('## Data');
     expect(result.text).not.toContain('y'.repeat(1000));
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
   });
