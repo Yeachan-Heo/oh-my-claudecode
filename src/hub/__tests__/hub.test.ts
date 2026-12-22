@@ -458,12 +458,15 @@ describe('hub mutations', () => {
     expect(coordinatorEnvOf({ OMC_HUB: '1', OMC_HUB_SECRET: SECRET, PATH: '/usr/bin' })).toEqual({ OMC_HUB: '1', PATH: '/usr/bin' });
   });
 
-  it('never hands the hub secret to the host starter the default coordinator runs', async () => {
+  it.skipIf(process.platform === 'win32')('never hands the hub secret to the host starter the default coordinator runs', async () => {
+    // The shebang is the absolute node path: the starter runs with an environment without PATH, where `env node` may not find node.
+    // A shebang line cannot hold a space, so the path must have none.
+    if (/\s/.test(process.execPath)) throw new Error(`process.execPath has a space, the starter shebang cannot use it: ${process.execPath}`);
     const dir = mkdtempSync(join(tmpdir(), 'hub-starter-'));
     try {
       const seen = join(dir, 'env-keys.json');
       const starter = join(dir, 'claude');
-      writeFileSync(starter, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(Object.keys(process.env)));\nprocess.stdout.write('[]');\n`);
+      writeFileSync(starter, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(Object.keys(process.env)));\nprocess.stdout.write('[]');\n`);
       chmodSync(starter, 0o755);
       const server = createHubServer({ env: { OMC_HUB: '1', OMC_HUB_SECRET: SECRET, OMC_JEV_SESSION_STARTER: starter }, secret: SECRET });
       servers.push(server);
