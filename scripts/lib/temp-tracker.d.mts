@@ -43,7 +43,7 @@ export declare function recordTempFile(options: {
   projectDir?: string;
   category?: string;
   now?: Date;
-}): { ok: true; added: boolean; path: string } | { ok: false; rule: string };
+}): { ok: true; added: boolean; refreshed: boolean; path: string } | { ok: false; rule: string };
 
 export declare function trackTempFile(options: {
   stateDir: string;

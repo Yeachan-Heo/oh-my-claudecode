@@ -52,6 +52,9 @@ function listedPaths(output: string): string[] {
     .map((line) => line.trim());
 }
 
+// os.tmpdir() reads TEMP and TMP on Windows, so they point at the test root as well.
+const savedTempVars: Record<string, string | undefined> = {};
+
 beforeEach(() => {
   base = mkdtempSync(join(realpathSync(tmpdir()), 'omc-tmp-deep-'));
   tmp = join(base, 'tmp');
@@ -65,11 +68,19 @@ beforeEach(() => {
   stateDir = join(project, '.omc', 'state');
   savedTmpdir = process.env.TMPDIR;
   process.env.TMPDIR = tmp;
+  for (const name of ['TEMP', 'TMP']) {
+    savedTempVars[name] = process.env[name];
+    process.env[name] = tmp;
+  }
 });
 
 afterEach(() => {
   if (savedTmpdir === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = savedTmpdir;
+  for (const name of ['TEMP', 'TMP']) {
+    if (savedTempVars[name] === undefined) delete process.env[name];
+    else process.env[name] = savedTempVars[name];
+  }
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -163,6 +174,37 @@ describe('omc tmp deep', () => {
     expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${big} inode changed`);
   });
 
+  it('lists what was not deleted and exits 1 when part of the list is removed', () => {
+    const stale = makeDir('omc-jev-stale', 48);
+    const big = join(tmp, 'tmp_big.bin');
+    writeFileSync(big, '');
+    truncateSync(big, LARGE_BYTES);
+    runTmpCommand('track', { cwd: project, filePath: big, category: 'temp' });
+    // The replacement is created while the old file still exists, so it cannot reuse the old inode number.
+    const replacement = join(tmp, 'tmp_big.new');
+    writeFileSync(replacement, '');
+    truncateSync(replacement, LARGE_BYTES);
+    renameSync(replacement, big);
+
+    const done = runTmpCommand('deep', { cwd: project, yes: true });
+
+    expect(done.exitCode).toBe(1);
+    expect(existsSync(stale)).toBe(false);
+    expect(done.output).toContain(`Deleted 1 item(s):\n  ${stale}\nNot deleted; see temp-cleanup.log:\n  ${big}`);
+  });
+
+  it.skipIf(process.platform === 'win32')('writes control characters in a listed path as escapes', () => {
+    const esc = String.fromCharCode(27);
+    const backslash = String.fromCharCode(92);
+    makeDir(`omc-jev-${esc}[2J`, 48);
+
+    const result = runTmpCommand('deep', { cwd: project });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain(`omc-jev-${backslash}x1b[2J`);
+    expect(result.output).not.toContain(esc);
+  });
+
   it('keeps a tracked file that shrank below 500 MB after it was listed', () => {
     const big = join(tmp, 'tmp_shrunk.bin');
     writeFileSync(big, '');
@@ -226,6 +268,35 @@ describe('omc tmp track', () => {
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain('outside-temp-root');
     expect(listTempTracked(stateDir)).toEqual([]);
+  });
+
+  it('replaces the category of a tracked path that is tracked again', () => {
+    const file = join(tmp, 'notes.md');
+    writeFileSync(file, 'x');
+    runTmpCommand('track', { cwd: project, filePath: file, category: 'temp' });
+
+    const again = runTmpCommand('track', { cwd: project, filePath: file, category: 'test' });
+
+    expect(again.exitCode).toBe(0);
+    expect(again.output).toMatch(/^Updated /);
+    expect(listTempTracked(stateDir)).toMatchObject([{ path: file, category: 'test' }]);
+  });
+
+  it('refreshes the inode of a tracked path whose file was recreated', () => {
+    const file = join(tmp, 'again.tmp');
+    writeFileSync(file, 'x');
+    runTmpCommand('track', { cwd: project, filePath: file, category: 'temp' });
+    const oldInode = listTempTracked(stateDir)[0].inode;
+    // The replacement exists before it is renamed over the file, so it cannot reuse the old inode number.
+    const replacement = join(tmp, 'again.new');
+    writeFileSync(replacement, 'x');
+    renameSync(replacement, file);
+
+    runTmpCommand('track', { cwd: project, filePath: file, category: 'temp' });
+
+    const rows = listTempTracked(stateDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].inode).not.toBe(oldInode);
   });
 
   it('refuses a symlink and an unknown category, each with its rule name', () => {

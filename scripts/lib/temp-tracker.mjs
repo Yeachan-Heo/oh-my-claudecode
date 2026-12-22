@@ -184,7 +184,7 @@ export function writeTempTracked(file, data) {
 
 /**
  * Writes the tracking row for a file a tool call created or `omc tmp track` named.
- * @returns {{ ok: true, added: boolean, path: string } | { ok: false, rule: string }}
+ * @returns {{ ok: true, added: boolean, refreshed: boolean, path: string } | { ok: false, rule: string }}
  */
 export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, category, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return { ok: false, rule: 'bad-session' };
@@ -193,18 +193,30 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
   const { hit } = check;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
-  if (data.entries.some((entry) => entry.path === hit.path)) return { ok: true, added: false, path: hit.path };
-  data.entries.push({
+  const row = {
     path: hit.path,
     inode: hit.inode,
     size: hit.size,
     category: hit.category,
     trackedAt: now.toISOString(),
     sessionId,
-  });
+  };
+  const index = data.entries.findIndex((entry) => entry.path === hit.path);
+  if (index !== -1) {
+    const old = data.entries[index];
+    // The same category and inode mean the row is current. Another category, or an inode that changed because the file was
+    // recreated, replaces the row so that the sweep judges the file as it is now.
+    if (old.category === hit.category && old.inode === hit.inode) {
+      return { ok: true, added: false, refreshed: false, path: hit.path };
+    }
+    data.entries[index] = row;
+    writeTempTracked(file, { endedAt: null, entries: data.entries });
+    return { ok: true, added: false, refreshed: true, path: hit.path };
+  }
+  data.entries.push(row);
   // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
   writeTempTracked(file, { endedAt: null, entries: data.entries });
-  return { ok: true, added: true, path: hit.path };
+  return { ok: true, added: true, refreshed: false, path: hit.path };
 }
 
 /**

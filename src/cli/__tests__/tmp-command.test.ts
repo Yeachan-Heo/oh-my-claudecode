@@ -116,17 +116,28 @@ describe('omc tmp track under a temp root of its own', () => {
   let savedTmpdir: string | undefined;
   let tmp: string;
 
+  const savedTempVars: Record<string, string | undefined> = {};
+
   beforeEach(() => {
     // os.tmpdir() reads TMPDIR on each call, so this makes the temp root a directory of the test.
     tmp = join(root, 'tmproot');
     mkdirSync(tmp);
     savedTmpdir = process.env.TMPDIR;
     process.env.TMPDIR = tmp;
+    // os.tmpdir() reads TEMP and TMP on Windows.
+    for (const name of ['TEMP', 'TMP']) {
+      savedTempVars[name] = process.env[name];
+      process.env[name] = tmp;
+    }
   });
 
   afterEach(() => {
     if (savedTmpdir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = savedTmpdir;
+    for (const name of ['TEMP', 'TMP']) {
+      if (savedTempVars[name] === undefined) delete process.env[name];
+      else process.env[name] = savedTempVars[name];
+    }
   });
 
   it('refuses a file in a claude-* directory under the temp root with the claude-dir rule', () => {
