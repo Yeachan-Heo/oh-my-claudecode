@@ -375,6 +375,39 @@ describe('startAiCommentWatch with a tmux sink', () => {
     expect(deliverToTmuxPane('%9', '# AI! x')).toBe(false);
     expect(sentLines()).toEqual([]);
   });
+
+  it.each(['pwsh', 'pwsh.exe', 'powershell.exe', 'cmd.exe', 'nu', 'xonsh', 'elvish', '-pwsh'])('does not type into a pane that runs %s', (command) => {
+    writeFileSync(join(dir, 'pane-command'), `${command}\n`);
+
+    expect(deliverToTmuxPane('%9', '# AI! x')).toBe(false);
+    expect(sentLines()).toEqual([]);
+  });
+
+  it('does not type into a pane whose command tmux does not name', () => {
+    writeFileSync(join(dir, 'pane-command'), '\n');
+
+    expect(deliverToTmuxPane('%9', '# AI! x')).toBe(false);
+    expect(sentLines()).toEqual([]);
+  });
+
+  it('asks the tmux server it types into, not the one a TMUX variable names', () => {
+    const previousTmux = process.env.TMUX;
+    process.env.TMUX = '/tmp/omc-other-server/default,1,0';
+    // Both calls log the TMUX variable they see: the question about the pane and each typed key.
+    writeFileSync(join(dir, 'bin', 'tmux'), `#!/bin/sh\nif [ "$1" = display-message ]; then echo "display TMUX=\${TMUX-unset}" >> "${tmuxLog}"; echo node; exit 0; fi\necho "send TMUX=\${TMUX-unset} $*" >> "${tmuxLog}"\n`);
+    try {
+      expect(deliverToTmuxPane('%9', '# AI! x')).toBe(true);
+
+      const lines = readFileSync(tmuxLog, 'utf8').trim().split('\n');
+      expect(lines).toContain('display TMUX=unset');
+      const sends = lines.filter((line) => line.startsWith('send '));
+      expect(sends).toHaveLength(2);
+      expect(sends.every((line) => line.startsWith('send TMUX=unset '))).toBe(true);
+    } finally {
+      if (previousTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = previousTmux;
+    }
+  });
 });
 
 describe('startAiCommentWatch when a delivery fails', () => {

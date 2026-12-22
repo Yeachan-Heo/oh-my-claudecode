@@ -2,13 +2,14 @@ import { type SpawnSyncOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { type Dirent, type FSWatcher, type Stats, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { tmuxSpawn } from '../../cli/tmux-utils.js';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
 import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect.js';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
-/** Panes that run one of these are shells: text typed into them runs as commands. */
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'ash']);
+/** Panes that run one of these are shells: text typed into them runs as commands. Lower case, without an .exe suffix. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'ash', 'pwsh', 'powershell', 'cmd', 'nu', 'xonsh', 'elvish']);
 /** A directory that cannot be watched for one of these reasons is skipped, and the watch goes on. */
 const SKIPPED_DIRECTORY_ERRORS = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR']);
 
@@ -229,10 +230,14 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   };
 }
 
-/** Sends one prompt to a tmux pane as typed text followed by Enter. Refused, with a message, when the pane runs a shell. */
+/** Sends one prompt to a tmux pane as typed text followed by Enter. Refused, with a message, when the pane runs a shell or tmux does not name its command. */
 export function deliverToTmuxPane(paneId: string, prompt: string): boolean {
   const command = paneCommand(paneId);
-  if (command !== null && SHELLS.has(command)) {
+  if (command === null) {
+    console.error(`omc watch comments: pane ${paneId} does not say which command it runs; nothing was typed into it.`);
+    return false;
+  }
+  if (SHELLS.has(command)) {
     console.error(`omc watch comments: pane ${paneId} runs ${command}, a shell; nothing was typed into it. Pass --pane of the pane that runs the agent.`);
     return false;
   }
@@ -242,11 +247,16 @@ export function deliverToTmuxPane(paneId: string, prompt: string): boolean {
   ]);
 }
 
-/** The command a tmux pane runs (its pane_current_command), or null when tmux does not say. */
+/**
+ * The command a tmux pane runs (pane_current_command), lower case without a path or .exe suffix, or null when tmux does not say.
+ * It asks the same tmux server the send goes to (stripTmux, as sendReplyInjectionSteps does): a TMUX variable naming another server would
+ * answer for a pane the send never reaches.
+ */
 function paneCommand(paneId: string): string | null {
-  const result = spawnSync('tmux', ['display-message', '-p', '-t', paneId, '#{pane_current_command}'], { encoding: 'utf8', windowsHide: true });
-  if (result.status !== 0) return null;
-  const command = String(result.stdout).trim().replace(/^-/, '');
+  const result = tmuxSpawn(['display-message', '-p', '-t', paneId, '#{pane_current_command}'], { stripTmux: true, timeout: 2000, windowsHide: true });
+  if (result.error || result.status !== 0) return null;
+  const name = String(result.stdout).trim().replace(/^-/, '').split(/[\\/]/).pop() ?? '';
+  const command = name.toLowerCase().replace(/\.exe$/, '');
   return command === '' ? null : command;
 }
 
