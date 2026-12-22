@@ -6,6 +6,8 @@ export interface MediaAttempt {
   status: 'running' | 'succeeded' | 'failed';
   startedAt: number;
   error?: string;
+  message?: string;
+  cancelError?: string | null;
 }
 
 export interface MediaJob {
@@ -23,6 +25,7 @@ export interface MediaJob {
   createdAt: number;
   updatedAt: number;
   finishedAt: number | null;
+  oversized?: { location: string; limitBytes: number } | null;
 }
 
 export const MEDIA_KINDS: readonly MediaKind[];
