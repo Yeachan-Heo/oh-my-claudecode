@@ -15,6 +15,8 @@ import {
 } from '../lib/github-view-cache.js';
 import { runGhProcess } from '../lib/gh-process.js';
 import { readIdentity } from '../github-identity/read-identity.js';
+import { loadGithubProfile } from '../github-identity/profile.js';
+import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -144,6 +146,19 @@ async function resolveRepo(cwd = process.cwd()): Promise<string> {
   return repo;
 }
 
+/**
+ * The repository of a github_view call that names none. With a githubIdentity profile the caller's gh login must not be
+ * used to find it, so the origin remote of the directory names it; readIdentity then checks that its host is the profile's.
+ */
+async function defaultRepo(cwd: string): Promise<string> {
+  if (!loadGithubProfile()) return resolveRepo(cwd);
+  const remote = parseRemoteFromCwd(cwd);
+  if (!remote || remote.owner.includes('/')) {
+    throw new Error('the origin remote of this directory is not an owner/name repository');
+  }
+  return normalizeRepo(`${remote.host}/${remote.owner}/${remote.repo}`);
+}
+
 /** The arrays of a `gh api --paginate` reply: one JSON array per page, written one after the other. */
 function splitJsonArrays(text: string): unknown[] {
   const items: unknown[] = [];
@@ -251,11 +266,9 @@ async function githubView(args: unknown, context?: GithubToolContext): Promise<T
   const cwd = context?.workingDirectory ?? process.cwd();
   let repo: string;
   try {
-    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo(cwd);
+    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await defaultRepo(cwd);
   } catch (error) {
-    return fail(
-      `github_view: gh could not resolve the repository of this directory; pass repo as owner/name. ${message(error)}`,
-    );
+    return fail(`github_view: the repository of this directory is not known; pass repo as owner/name. ${message(error)}`);
   }
   try {
     const identity = readIdentity(repo, cwd);
