@@ -52,19 +52,21 @@ describe('imageMaxPx (OMC_IMAGE_MAX_PX)', () => {
 
 describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)', () => {
   let dir: string;
+  let home: string;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-image-downscale-'));
+    execFileSync('git', ['init', '-q', dir]);
+    home = mkdtempSync(join(tmpdir(), 'omc-image-home-'));
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
 
   function runRead(toolInput: Record<string, unknown>, env: Record<string, string> = {}, options: { cwd?: string; permissionMode?: string } = {}): Record<string, unknown> {
-    const home = join(dir, '.test-home');
     const cwd = options.cwd ?? dir;
-    mkdirSync(home, { recursive: true });
     const stdout = execFileSync(process.execPath, [HOOK_PATH], {
       cwd,
       input: JSON.stringify({ tool_name: 'Read', toolInput, cwd, session_id: 'session-image', permission_mode: options.permissionMode }),
@@ -169,8 +171,8 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
   it('leaves every read alone when the user settings file of CLAUDE_CONFIG_DIR has a Read deny rule', () => {
     const source = writePng('wide-user.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
-    mkdirSync(join(dir, '.test-home', '.claude'), { recursive: true });
-    writeFileSync(join(dir, '.test-home', '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
@@ -178,7 +180,9 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     mkdirSync(join(dir, '.claude'), { recursive: true });
     writeFileSync(join(dir, '.claude', 'settings.local.json'), '{ "permissions": ');
     const source = writePng('wide-json.png', 2400, 1600);
-    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+    const output = runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' });
+    expect(updatedInputOf(output)).toBeUndefined();
+    expect((output.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).not.toBe('deny');
   });
 
   it('reads the rules of the project directory when the working directory is a subdirectory of it', () => {
@@ -192,6 +196,58 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, env, { cwd }))).toBeUndefined();
     rmSync(join(repo, '.claude'), { recursive: true, force: true });
     expect(updatedInputOf(runRead({ file_path: source }, env, { cwd }))).toBeDefined();
+  });
+
+  function wideAt(path: string): string {
+    writeFileSync(path, encodePng({ width: 2400, height: 1600, data: new Uint8Array(2400 * 1600 * 4).fill(180) }));
+    return path;
+  }
+
+  it('leaves the read alone outside a git repository, where the state directory lies in the home directory', () => {
+    const plain = mkdtempSync(join(tmpdir(), 'omc-image-plain-'));
+    try {
+      const source = wideAt(join(plain, 'wide.png'));
+      expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }, { cwd: plain }))).toBeUndefined();
+      expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_STATE_DIR: join(plain, 'state') }, { cwd: plain }))).toBeDefined();
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the read alone in a session started in a subdirectory of a repository, where the state directory lies at its top level', () => {
+    const sub = join(dir, 'sub');
+    mkdirSync(sub);
+    const source = wideAt(join(sub, 'wide.png'));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }, { cwd: sub }))).toBeUndefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_STATE_DIR: join(sub, 'state') }, { cwd: sub }))).toBeDefined();
+  });
+
+  it('reads the Read deny rule of the main checkout in a linked worktree, and substitutes once the rule is removed', () => {
+    const main = join(dir, 'main');
+    const wt = join(dir, 'wt');
+    mkdirSync(main);
+    execFileSync('git', ['init', '-q', main]);
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: main });
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', wt], { cwd: main });
+    mkdirSync(join(main, '.claude'), { recursive: true });
+    writeFileSync(join(main, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
+    const source = wideAt(join(wt, 'wide.png'));
+    const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_STATE_DIR: join(wt, 'state') };
+    expect(updatedInputOf(runRead({ file_path: source }, env, { cwd: wt }))).toBeUndefined();
+    rmSync(join(main, '.claude'), { recursive: true, force: true });
+    expect(updatedInputOf(runRead({ file_path: source }, env, { cwd: wt }))).toBeDefined();
+  });
+
+  it('reads the file that passed the check when the path goes through a link outside the project', () => {
+    if (process.platform === 'win32') return;
+    const project = join(dir, 'project');
+    const outside = join(dir, 'outside');
+    mkdirSync(project);
+    mkdirSync(outside);
+    wideAt(join(dir, 'x.png'));
+    symlinkSync(outside, join(project, 'link'));
+    const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_PROJECT_DIR: project, OMC_STATE_DIR: join(project, 'state') };
+    expect(updatedInputOf(runRead({ file_path: `${project}/link/../x.png` }, env, { cwd: project }))).toBeUndefined();
   });
 
   it('leaves a file outside the project directory alone, and a link inside it to a file outside', () => {
