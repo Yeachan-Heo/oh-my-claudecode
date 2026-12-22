@@ -12,7 +12,7 @@ import { canonical, checkRound, sha256Hex } from '../../features/verify-pr/check
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
 import { startContainer, execInContainer, scanArtifacts, removeContainer } from '../../features/verify-pr/container.js';
 import { publishRound } from '../../features/verify-pr/publish.js';
-import { parseVmConfig } from '../../features/verify-pr/vm/plan.js';
+import { MAX_TIMEOUT_SEC, parseVmConfig } from '../../features/verify-pr/vm/plan.js';
 import { runVmRound } from '../../features/verify-pr/vm/runner.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
@@ -49,7 +49,7 @@ function skillDigest(): string {
 }
 
 interface ExecOptions {
-  timeout: string;
+  timeout?: string;
   execution?: string;
   context?: string;
   script?: string;
@@ -57,21 +57,30 @@ interface ExecOptions {
 }
 
 /** One scenario round in a VM. The boundary written by prepare must equal the host-held approval. */
-async function execVmRound(dir: string, options: ExecOptions): Promise<number> {
+async function execVmRound(dir: string, command: string[], options: ExecOptions): Promise<number> {
+  if (command.length > 0) {
+    throw new Error('--execution vm takes no command: the --script file is run in head and in base');
+  }
   if (!options.context || !options.script || !options.config) {
     throw new Error('--execution vm needs --context, --script and --config');
+  }
+  const timeoutSec = options.timeout === undefined ? undefined : Number(options.timeout);
+  if (timeoutSec !== undefined && (!Number.isSafeInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC)) {
+    throw new Error(`--timeout must be an integer from 1 to ${MAX_TIMEOUT_SEC} seconds`);
   }
   const context = readContext(options.context);
   const boundary = JSON.parse(readFileSync(join(dir, 'boundary.json'), 'utf8')) as unknown;
   if (canonical(boundary) !== canonical(context.executionApproval)) {
     throw new Error('boundary.json does not match the executionApproval in the context');
   }
+  const config = parseVmConfig(readFileSync(options.config, 'utf8'));
   const result = await runVmRound({
     roundDir: dir,
     context,
-    config: parseVmConfig(readFileSync(options.config, 'utf8')),
+    config: timeoutSec === undefined ? config : { ...config, timeoutSec },
     scriptPath: options.script,
   });
+  console.log(`manifest sha256: ${result.manifestSha256}`);
   console.log(`log: ${result.logs.head} exit ${result.headExit}`);
   console.log(`log: ${result.logs.base} exit ${result.baseExit}`);
   return 0;
@@ -139,19 +148,19 @@ export function verifyPrCommand(program: Command): Command {
   group
     .command('exec <dir> [command...]')
     .description('Run one command of the PR in the container, or the scenario in a VM with --execution vm (the VM run exits 0 once both logs are written)')
-    .option('--timeout <seconds>', 'time limit for the command', '600')
+    .option('--timeout <seconds>', 'time limit: per command in a container (default 600), per scenario run in a VM (default from vm.json)')
     .option('--execution <mode>', 'container (default) or vm')
     .option('--context <file>', 'context.json of the vm round (vm only)')
     .option('--script <file>', 'scenario script run in head and base (vm only)')
     .option('--config <file>', 'VM run config JSON (vm only)')
     .action(guarded((dir: string, command: string[] = [], options: ExecOptions) => {
-      if (options.execution === 'vm') return execVmRound(dir, options);
+      if (options.execution === 'vm') return execVmRound(dir, command, options);
       if (options.execution !== undefined && options.execution !== 'container') throw new Error('--execution must be container or vm');
       if (options.context !== undefined || options.script !== undefined || options.config !== undefined) {
         throw new Error('--context, --script and --config are for --execution vm');
       }
       if (command.length === 0) throw new Error('exec needs a command to run in the container');
-      const result = execInContainer({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
+      const result = execInContainer({ roundDir: dir, timeoutSec: Number(options.timeout ?? 600), argv: command });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));

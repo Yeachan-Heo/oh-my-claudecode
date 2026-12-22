@@ -39,6 +39,28 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+describe('verify-pr exec --execution vm arguments', () => {
+  const vmArgs = ['--execution', 'vm', '--context', 'context.json', '--script', 'scenario.sh', '--config', 'vm.json'];
+
+  beforeEach(() => {
+    process.env.OMC_ENABLE_VERIFY_PR = '1';
+  });
+
+  it('refuses a command: the VM runs the --script file in head and base', async () => {
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', root, 'npm', 'test', ...vmArgs], { from: 'node' }))
+      .rejects.toThrow('--execution vm takes no command');
+  });
+
+  it('refuses a --timeout above the guest limit before any file is read', async () => {
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', root, ...vmArgs, '--timeout', '5000'], { from: 'node' }))
+      .rejects.toThrow('--timeout must be an integer from 1 to 3600 seconds');
+  });
+});
+
 describe('verify-pr switch', () => {
   it('refuses every subcommand while OMC_ENABLE_VERIFY_PR is not 1', async () => {
     delete process.env.OMC_ENABLE_VERIFY_PR;
