@@ -129,4 +129,19 @@ describe('omc memory inbox', () => {
     expect(logs.join('\n')).toContain('No inbox candidate cand-ffffffffffff');
     expect(readInbox(project)).toEqual([CANDIDATE]);
   });
+  it('keeps the candidate in the inbox when the directive list is full', async () => {
+    const full = Array.from({ length: 20 }, (_, n) => ({
+      timestamp: Date.now() - n,
+      directive: `high rule ${n}`,
+      context: 'test',
+      source: 'explicit' as const,
+      priority: 'high' as const,
+    }));
+    await saveProjectMemory(project, { ...createMemory(project), userDirectives: full });
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'directive', workingDirectory: project }, logger)).toBe(1);
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+    expect(logs.join('\n')).toContain(CANDIDATE.id);
+  });
 });
