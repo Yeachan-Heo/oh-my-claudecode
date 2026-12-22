@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { cloudflarePagesSettings, createCloudflarePagesProvider } from '../../tools/artifact/cloudflare-pages.js';
-import { publishArtifact } from '../../tools/artifact/core.js';
+import { collectArtifactFiles, publishArtifact } from '../../tools/artifact/core.js';
 import type { SessionTarget } from '../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from './render-html.js';
 import { readSessionFile } from './session.js';
@@ -55,7 +55,8 @@ export function sessionArtifactId(sessionId: string): string {
 
 /**
  * Renders one session to a static page and publishes it through the artifact core. Exit codes: 0 published or
- * recorded locally, 1 refused or failed, 2 not confirmed (nothing was sent).
+ * recorded locally, 1 refused or failed, 2 not confirmed (nothing was sent). Without `--yes` the page is rendered and
+ * checked by the same refusal as the publish, so both paths reach the same outcome.
  */
 export async function publishSession(input: PublishSessionInput): Promise<PublishSessionResult> {
   if (!publishEnabled(input.env)) {
@@ -85,21 +86,22 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   const masked = redactSession(session);
   const destination = await destinationOf(input.env, input.fetchFn);
 
-  if (!input.confirm) {
-    return {
-      exitCode: 2,
-      lines: [
-        `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
-        `Destination: ${destination}.`,
-        'Anyone with the link can open the page. Re-run with --yes to publish.',
-      ],
-    };
-  }
-
   const dir = mkdtempSync(join(tmpdir(), 'omc-publish-'));
   try {
     for (const [name, content] of Object.entries(renderSessionPage(masked.session))) {
       writeFileSync(join(dir, name), content);
+    }
+    // The refusal of the publish runs here too, before the consent: a page that would be refused is refused at once.
+    collectArtifactFiles(dir);
+    if (!input.confirm) {
+      return {
+        exitCode: 2,
+        lines: [
+          `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
+          `Destination: ${destination}.`,
+          'Anyone with the link can open the page. Re-run with --yes to publish.',
+        ],
+      };
     }
     const provider = createCloudflarePagesProvider({ env: input.env, fetchFn: input.fetchFn });
     const message = await publishArtifact(

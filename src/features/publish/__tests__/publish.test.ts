@@ -250,6 +250,38 @@ describe('T1 render: escaped content, masked keys, strict headers', () => {
   });
 });
 
+describe('T2b ordinary code does not block the publish', () => {
+  const texts = ['const key: string = load()', 'tokens: 1200', 'PASS: 12'];
+
+  it('refuses nothing: the consent step and the publish both pass, and the page keeps the code with its values masked', async () => {
+    const consent = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(texts)],
+      confirm: false,
+      env: CLOUD_ENV,
+      fetchFn: refusedFetch(),
+    });
+    expect(consent.exitCode).toBe(2);
+    expect(consent.lines.join('\n')).toContain('3 message(s)');
+
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(texts)],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    const page = (await pageTexts(calls)).join('\n');
+    expect(page).toContain('const key: ****');
+    expect(page).toContain('tokens: ****');
+    expect(page).toContain('PASS: ****');
+  });
+});
+
 describe('T2 local record without Cloudflare credentials', () => {
   it('writes a local receipt and sends nothing', async () => {
     const result = await publishSession({

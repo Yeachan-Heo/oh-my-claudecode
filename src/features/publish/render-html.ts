@@ -44,6 +44,15 @@ function escapeHtml(text: string): string {
 }
 
 /**
+ * Escapes a user text and ends it with a line break, so the closing tag never follows a value on the same line. The
+ * strict scan reads a bare value up to a space or a line break: `<p>tokens: ****</p>` would have the value `****</p>`,
+ * the scan would change the page, and the final check would refuse an ordinary session.
+ */
+function escapedLine(text: string): string {
+  return `${escapeHtml(text)}\n`;
+}
+
+/**
  * Masks every text the page prints (title, roles, messages) on the raw text, with the strict key-shape rules, before
  * anything is escaped for HTML. Escaping first would hide quotes and separators from the scan (`API_KEY=&quot;x&quot;`).
  * The artifact core scans the finished page again and refuses a folder that still holds a credential. `masks` counts
@@ -66,9 +75,9 @@ export function redactSession(session: PublishSession): { session: PublishSessio
 
 /** The files of the static site: the page and its headers, keyed by file name. */
 export function renderSessionPage(session: PublishSession): Record<string, string> {
-  const title = escapeHtml(session.title);
+  const title = escapedLine(session.title);
   const messages = session.messages
-    .map((message) => `<article class="${escapeHtml(message.role)}"><h2>${escapeHtml(message.role)}</h2><p>${escapeHtml(message.text)}</p></article>`)
+    .map((message) => `<article class="${escapeHtml(message.role)}"><h2>${escapedLine(message.role)}</h2><p>${escapedLine(message.text)}</p></article>`)
     .join('\n');
   const html = [
     '<!doctype html>',
