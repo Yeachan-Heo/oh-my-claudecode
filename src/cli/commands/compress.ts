@@ -11,12 +11,14 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync } from 'node:fs';
+import { existsSync, readSync } from 'node:fs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
   findCompressRule,
+  hashText,
   loadCompressRules,
+  parseRulesText,
   readRulesFile,
   ruleFilePaths,
   trustRuleFile,
@@ -214,17 +216,17 @@ export interface CompressCommandOptions {
 }
 
 function pathsFor(options: CompressCommandOptions): RuleFilePaths {
-  return ruleFilePaths({ projectDir: options.cwd ?? process.cwd() });
+  return ruleFilePaths({ stateRoot: getOmcRoot(options.cwd ?? process.cwd()) });
 }
 
 /** `omc compress rules validate`: checks each rules file that exists. Returns 1 when one does not check. */
 export function compressRulesValidateCommand(options: CompressCommandOptions = {}): number {
   const paths = pathsFor(options);
-  const files: Array<[string, 'user' | 'project']> = [[paths.user, 'user'], [paths.project, 'project']];
+  const files: Array<[string | null, 'user' | 'project']> = [[paths.user, 'user'], [paths.project, 'project']];
   let present = 0;
   let failed = false;
   for (const [file, source] of files) {
-    if (!existsSync(file)) continue;
+    if (file === null || !existsSync(file)) continue;
     present++;
     try {
       console.log(`${file}: ${readRulesFile(file, source).length} rule(s) valid`);
@@ -251,16 +253,55 @@ export function compressRulesExplainCommand(command: string, options: CompressCo
   return 0;
 }
 
-/** `omc compress trust`: trusts the project rules file as it is now. Returns 1 when the file is missing or does not check. */
-export function compressTrustCommand(options: CompressCommandOptions = {}): number {
+export interface CompressTrustOptions extends CompressCommandOptions {
+  /** Whether the command runs in a terminal (stdin and stdout). The default checks it; tests set it. */
+  interactive?: boolean;
+  /** Reads the answer to the question. The default reads one line from stdin; tests set it. */
+  answer?: () => string;
+}
+
+// Reads one line from stdin, byte by byte, so that the answer needs no event loop. Returns what was read before the newline.
+function readTerminalLine(): string {
+  const bytes: number[] = [];
+  const byte = Buffer.alloc(1);
+  for (;;) {
+    if (readSync(0, byte, 0, 1, null) !== 1 || byte[0] === 0x0a) break;
+    bytes.push(byte[0]);
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * `omc compress trust`: shows the rules of the project rules file and trusts the file as it is now, after a yes typed in an
+ * interactive terminal. Returns 1 when the file is missing or does not check, when there is no terminal, or when the answer is not yes.
+ */
+export function compressTrustCommand(options: CompressTrustOptions = {}): number {
   const paths = pathsFor(options);
-  if (!existsSync(paths.project)) {
-    console.error(`[omc compress] no project rules file at ${paths.project}`);
+  const project = paths.project;
+  if (project === null || !existsSync(project)) {
+    console.error(`[omc compress] no project rules file at ${project ?? '(no state root)'}`);
+    return 1;
+  }
+  const interactive = options.interactive ?? (process.stdin.isTTY === true && process.stdout.isTTY === true);
+  if (!interactive) {
+    console.error('[omc compress] trust needs an interactive terminal: run omc compress trust in one, read the rules it shows, then type yes');
     return 1;
   }
   try {
-    const { sha256 } = trustRuleFile(paths.project, paths.trust);
-    console.log(`trusted ${paths.project} (sha256 ${sha256})`);
+    const text = readRegularFile(project);
+    parseRulesText(text, { source: 'project', file: project });
+    const sha256 = hashText(text);
+    console.log(`Project rules file ${project} (sha256 ${sha256}):`);
+    // JSON.stringify escapes control characters, so a rule cannot hide text from the reader with terminal escapes.
+    for (const rule of JSON.parse(text).rules) console.log(`  ${JSON.stringify(rule)}`);
+    console.log('These rules change the tool results the model reads in this project. Type yes to trust them:');
+    const answer = (options.answer ?? readTerminalLine)();
+    if (answer.trim() !== 'yes') {
+      console.error('[omc compress] not trusted: the answer was not yes');
+      return 1;
+    }
+    trustRuleFile(project, paths.trust, new Date(), sha256);
+    console.log(`trusted ${project} (sha256 ${sha256})`);
     return 0;
   } catch (error) {
     console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
