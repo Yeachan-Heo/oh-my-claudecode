@@ -47,8 +47,8 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works

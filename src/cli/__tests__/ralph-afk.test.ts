@@ -439,6 +439,43 @@ operable program or batch file.`);
     }
   });
 
+  it('fails the gate on a new unrunnable command that has no baseline entry', () => {
+    writeFileSync(join(dir, 'printer.js'), 'console.log("fast");\nprocess.exit(0);\n', 'utf8');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'fb-fixture',
+      scripts: { fast: 'node printer.js', missing: `"${join(dir, 'missing-command')}"` },
+    }), 'utf8');
+    const prd = (feedbackCommands: string[]) => JSON.stringify({
+      project: 'fb-fixture',
+      branchName: 'main',
+      description: 'fixture',
+      userStories: [],
+      feedbackCommands,
+    });
+
+    // Baseline covers `npm run fast` only; the gate then meets `npm run missing`,
+    // which cannot run and has no baseline entry.
+    writePrd(prd(['npm run fast']));
+    expect(ralphVerify({ session: 'sess-unrunnable-new', writeBaseline: true }, dir)).toBe(0);
+    writePrd(prd(['npm run fast', 'npm run missing']));
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-unrunnable-new' }, dir)).toBe(1);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('NEW failure(s) since baseline');
+      expect(output).toContain('npm run missing: <command cannot run>');
+      expect(output).not.toContain('clean vs baseline');
+
+      logSpy.mockClear();
+      expect(ralphVerify({ session: 'sess-unrunnable-new', json: true }, dir)).toBe(1);
+      const result = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as { newFailures: string[] };
+      expect(result.newFailures).toEqual(['npm run missing: <command cannot run>']);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it('treats a missing baseline as a candidate, not a failure', () => {
     writeFailer('FAIL whatever');
     writePackage('node failer.js');
@@ -553,10 +590,10 @@ operable program or batch file.`);
         timedOutCommands: string[];
       };
       expect(result.baselinePresent).toBe(true);
-      // A killed process has no failure output, so timedOutCommands — not
-      // newFailures — is the JSON consumer's signal here.
+      // A killed process has no failure output; the timeout marker in
+      // newFailures is what reports a command with no baseline entry.
       expect(result.timedOutCommands).toEqual(['npm run slow']);
-      expect(result.newFailures).toEqual([]);
+      expect(result.newFailures).toEqual(['npm run slow: <command timed out>']);
     } finally {
       logSpy.mockRestore();
     }
