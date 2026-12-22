@@ -342,7 +342,7 @@ function openReply(platform: ReplyPlatform, ocPath: string): PolicyFinding {
   return finding(
     'policy/ingress-reply-open',
     ocPath,
-    `reply platform "${platform}" is enabled with no authorized user, so OMC rejects every reply it receives there`,
+    `reply platform "${platform}" is enabled with no authorized user, so OMC ignores every reply on it`,
     `Add an authorized user id for ${platform} to the OMC reply configuration`,
   );
 }
