@@ -70,7 +70,7 @@ const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
 export function toolPruneRecordPath(projectDir) {
   let real;
   try {
-    real = realpathSync(projectDir);
+    real = realpathSync.native(projectDir);
   } catch {
     real = resolve(projectDir);
   }
@@ -207,19 +207,33 @@ function readSettings(projectDir) {
   return { ok: true, settings, deny };
 }
 
-// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+// The deny rules this module added in the project, as the record under the state root lists them. A broken record is refused,
+// because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const path = toolPruneRecordPath(projectDir);
-  if (!existsSync(path)) return { ok: true, tools: [] };
+  const tools = readRecordFile(toolPruneRecordPath(projectDir));
+  if (tools === null) return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return { ok: true, tools };
+}
+
+// The tools that one record file lists: [] when there is no file, null when the file is not a record.
+function readRecordFile(path) {
+  if (!existsSync(path)) return [];
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
-      return { ok: true, tools: state.tools };
-    }
+    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) return state.tools;
   } catch {
-    // Handled below with the same message.
+    // Not valid JSON: the caller refuses.
   }
-  return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return null;
+}
+
+// The candidate names. restore lists the ones that the settings deny when there is no record at all. Such a rule may be the user's
+// own, so restore never removes a rule that the record does not name.
+const isCandidate = (rule) => TOOLPRUNE_CANDIDATES.includes(rule);
+
+// Forgets the record under the state root, once its rules are restored.
+function forgetRecord(projectDir) {
+  rmSync(toolPruneRecordPath(projectDir), { force: true });
 }
 
 /**
@@ -245,14 +259,18 @@ export function applyTools(projectDir, tools) {
   }
 }
 
-/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
+/**
+ * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. With no record at all, it removes
+ * nothing and returns in `unrecorded` the candidate rules that the settings deny: restore cannot tell them from the user's own.
+ */
 export function restoreTools(projectDir) {
   try {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
     if (owned.tools.length === 0) {
-      rmSync(toolPruneRecordPath(projectDir), { force: true });
-      return { ok: true, removed: [] };
+      const settings = readSettings(projectDir);
+      forgetRecord(projectDir);
+      return { ok: true, removed: [], unrecorded: settings.ok ? settings.deny.filter(isCandidate) : [] };
     }
     const current = readSettings(projectDir);
     if (!current.ok) return current;
@@ -262,8 +280,8 @@ export function restoreTools(projectDir) {
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    rmSync(toolPruneRecordPath(projectDir), { force: true });
-    return { ok: true, removed };
+    forgetRecord(projectDir);
+    return { ok: true, removed, unrecorded: [] };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }

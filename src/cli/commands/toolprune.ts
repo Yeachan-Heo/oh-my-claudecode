@@ -84,9 +84,13 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
         console.error(`omc toolprune restore refused: ${result.message}`);
         return 1;
       }
-      console.log(result.removed.length > 0
-        ? `Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`
-        : 'Nothing to restore.');
+      if (result.removed.length > 0) {
+        console.log(`Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`);
+      } else if (result.unrecorded.length > 0) {
+        console.log(`No record of the deny rules apply added, but .claude/settings.local.json denies candidate tool(s): ${result.unrecorded.join(', ')}. Restore does not remove rules it cannot tie to apply; remove them from permissions.deny by hand if apply added them.`);
+      } else {
+        console.log('Nothing to restore.');
+      }
       if (result.removed.length > 0 && mode === 'apply') {
         console.log('OMC_TOOLPRUNE=apply is still set: the next quiet SessionStart writes these rules again. Unset OMC_TOOLPRUNE to keep them off.');
       }

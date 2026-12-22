@@ -158,6 +158,18 @@ describe('omc toolprune', () => {
     }
   });
 
+  it('restore without a record names the candidate rules that settings deny, and removes none', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch', LSP_RENAME] } }));
+
+    expect(await run(['restore'], {})).toBe(0);
+    const printed = logs.join('\n');
+    expect(printed).toContain(`denies candidate tool(s): ${LSP_RENAME}`);
+    expect(printed).not.toContain('Nothing to restore.');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_RENAME]);
+  });
+
   it('prints usage and exits 1 for an unknown subcommand', async () => {
     expect(await run(['explode'], {})).toBe(1);
     expect(errors.join('\n')).toContain('omc toolprune status|propose|apply|restore');
