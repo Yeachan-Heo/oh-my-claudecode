@@ -6,7 +6,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { claudeInvocation } from '../../cli/commands/term.js';
+import { claudeInvocation, type ClaudeInvocation } from '../../platform/claude-invocation.js';
 import {
   DEFAULT_MISSION_BOARD_CONFIG,
   listMissionBoardSessionIds,
@@ -124,7 +124,7 @@ function rowsOf(data: unknown): HostRow[] | null {
 }
 
 /** The host command, launched the way the repo launches claude on this platform (through cmd.exe on Windows). */
-export function hostInvocation(platform: NodeJS.Platform = process.platform): ReturnType<typeof claudeInvocation> {
+export function hostInvocation(platform: NodeJS.Platform = process.platform): ClaudeInvocation {
   return claudeInvocation(['agents', '--json', '--all'], platform);
 }
 
@@ -285,10 +285,11 @@ async function ultragoalItems(cwd: string, location: string): Promise<AttentionI
 }
 
 /**
- * Missions whose state is blocked, each mapped to the session it belongs to. A mission is listed only while the host
- * lists its session: a session that has ended drops out of the queue, since SessionEnd does not remove its state.
+ * Missions whose state is blocked, each mapped to the session it belongs to. While the host answers, a mission is listed
+ * only if the host lists its session: a session that has ended drops out of the queue. While the host does not answer,
+ * the blocked missions stay listed, with a note that the liveness of their session was not checked.
  */
-function missionItems(cwd: string, location: string, hostRows: HostRow[], hasPanel: (sessionId: string) => boolean): AttentionItem[] {
+function missionItems(cwd: string, location: string, host: HostRead, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
   const owners = new Map<string, string>();
   const states: MissionBoardState[] = [];
   for (const sessionId of listMissionBoardSessionIds(cwd)) {
@@ -299,7 +300,7 @@ function missionItems(cwd: string, location: string, hostRows: HostRow[], hasPan
   }
 
   const rows = new Map<string, HostRow>();
-  for (const row of hostRows) {
+  for (const row of host.rows) {
     const sessionId = rowSessionId(row);
     if (sessionId !== null) rows.set(sessionId, row);
   }
@@ -308,8 +309,10 @@ function missionItems(cwd: string, location: string, hostRows: HostRow[], hasPan
   const merged = mergeMissionBoardStates(states, { ...DEFAULT_MISSION_BOARD_CONFIG, maxMissions: Number.MAX_SAFE_INTEGER });
   return merged.missions.flatMap((mission): AttentionItem[] => {
     const sessionId = owners.get(mission.id) ?? null;
-    const row = sessionId === null ? undefined : rows.get(sessionId);
-    if (mission.status !== 'blocked' || sessionId === null || row === undefined) return [];
+    if (mission.status !== 'blocked' || sessionId === null) return [];
+    const row = rows.get(sessionId);
+    const unchecked = host.host !== 'ok';
+    if (!unchecked && row === undefined) return [];
     return [
       {
         source: 'mission',
@@ -319,8 +322,8 @@ function missionItems(cwd: string, location: string, hostRows: HostRow[], hasPan
         session_id: sessionId,
         location,
         started_at: isoOf(mission.updatedAt),
-        summary: mission.name,
-        recommended_action: actionFor(sessionId, row, hasPanel),
+        summary: unchecked ? `${mission.name} (session liveness not checked: host ${host.host})` : mission.name,
+        recommended_action: unchecked || row === undefined ? ANSWER_IN_TERMINAL : actionFor(sessionId, row, hasPanel),
         operator_question: null,
       },
     ];
@@ -365,7 +368,7 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host.rows, hasPanel)]
+  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   return { host: host.host, items };

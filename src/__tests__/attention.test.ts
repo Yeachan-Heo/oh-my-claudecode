@@ -250,14 +250,38 @@ describe('omc attention: OMC sources', () => {
     ]);
   });
 
-  it('drops the missions of a session the host no longer lists, and lists none while the host is down', async () => {
+  it('drops the missions of a session the host no longer lists', async () => {
     hostRows([{ sessionId: 'A', kind: 'interactive', status: 'busy', cwd: repo }]);
     writeMissions('GONE', ['blocked']);
-    expect((await collectAttention({ cwd: repo, env })).items).toEqual([]);
 
-    writeFakeClaude('exit 1');
-    writeMissions('A', ['blocked']);
     expect((await collectAttention({ cwd: repo, env })).items).toEqual([]);
+  });
+
+  it('keeps the blocked missions while the host does not answer, noting that their session was not checked', async () => {
+    writeFakeClaude('exit 1');
+    writeMissions('A', ['blocked', 'running']);
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.host).toBe('unavailable');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      source: 'mission',
+      kind: 'worker-blocked',
+      session_id: 'A',
+      recommended_action: 'answer in the session terminal',
+    });
+    expect(result.items[0].summary).toContain('session liveness not checked: host unavailable');
+  });
+
+  it('answers a blocked mission of an interactive session in its terminal, never by claude attach', async () => {
+    hostRows([{ sessionId: 'I', id: 'i1', kind: 'interactive', status: 'busy', cwd: repo }]);
+    writeMissions('I', ['blocked']);
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ source: 'mission', session_id: 'I', recommended_action: 'answer in the session terminal' });
   });
 
   it('recommends a reply only where the session waits for an answer, and attaches by the short id', async () => {
@@ -362,6 +386,17 @@ describe('omc attention reply: target and consent', () => {
     expect(result.code).toBe(0);
     expect(sendToPane).toHaveBeenCalledTimes(1);
     expect(sendToPane).toHaveBeenCalledWith('%7', 'yes', true);
+  });
+
+  it('sends nothing into a session with an open dialog', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'dialog open', cwd: repo }]);
+
+    const result = await attentionReply('A', 'yes', { env });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('dialog open');
+    expect(sendToPane).not.toHaveBeenCalled();
   });
 
   it('sends nothing into a session that waits for a permission', async () => {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -251,5 +252,28 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
     expect(updated.missions.some((m: Record<string, unknown>) => m.id === `ultrawork-${otherSessionId}`)).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => m.source === 'team')).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => (m.id as string).includes(endingSessionId))).toBe(false);
+  });
+
+  it('removes the mission state file of the ending session and keeps the one of another session', async () => {
+    const endingSessionId = 'pid-session-file-ending';
+    const otherSessionId = 'pid-session-file-other';
+    const endingPath = resolveSessionStatePaths('mission-state', endingSessionId, tmpDir).sessionScoped;
+    const otherPath = resolveSessionStatePaths('mission-state', otherSessionId, tmpDir).sessionScoped;
+    for (const file of [endingPath, otherPath]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date().toISOString(), missions: [] }), 'utf-8');
+    }
+
+    await processSessionEnd({
+      session_id: endingSessionId,
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    });
+
+    expect(fs.existsSync(endingPath)).toBe(false);
+    expect(fs.existsSync(otherPath)).toBe(true);
   });
 });
