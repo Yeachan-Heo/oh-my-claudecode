@@ -12,6 +12,7 @@ import {
   buildProviderArgs,
   buildProviderEnv,
   extractOpenhandsAnswer,
+  openhandsSettingsPath,
   resolveCopilotModel,
   shouldPipePromptViaStdin,
 } from './lib/provider-args.mjs';
@@ -31,6 +32,13 @@ const PROMPT_FILE_PROVIDERS = new Set(['muse', 'grok']);
 const READ_ONLY_FLAG = '--read-only';
 const READ_ONLY_PROVIDERS = ['claude', 'codex', 'gemini'];
 const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
+
+// Providers started without a shell on Windows. A shell spawn joins argv with spaces, unquoted, so cmd.exe would parse
+// the prompt (`&&`, quotes, `%`, newlines). opencode and openhands are native executables there, so they are spawned
+// directly; an npm .cmd shim cannot be started without a shell. Antigravity is spawned the same way.
+const NO_SHELL_PROVIDERS = new Set(['antigravity', 'opencode', 'openhands']);
+// The version probe of opencode and openhands runs without a shell too. The antigravity probe keeps its shell spawn.
+const NO_SHELL_PROBE_PROVIDERS = new Set(['opencode', 'openhands']);
 
 // Antigravity (`agy`) headless print mode has a known upstream non-TTY bug
 // (google-antigravity/antigravity-cli#76) that, beyond the empty-exit-0 case,
@@ -133,11 +141,16 @@ function shellQuote(value) {
 // script(1) runs its command in a new session, so the shell's pid is also its process group id. The shell writes
 // that pid to pidFile before exec-ing blackbox, so a timeout can kill blackbox and its children, not only script.
 function runUnderTerminal(binary, args, pidFile) {
-  const command = `echo $$ > ${shellQuote(pidFile)}; exec ${[binary, ...args].map(shellQuote).join(' ')}`;
+  // util-linux script runs its command through $SHELL, and the command is sh syntax, so script gets SHELL=/bin/sh.
+  // The command then sets the user's SHELL back for blackbox itself.
+  const userShell = process.env.SHELL;
+  const restoreShell = userShell ? `export SHELL=${shellQuote(userShell)}; ` : 'unset SHELL; ';
+  const command = `echo $$ > ${shellQuote(pidFile)}; ${restoreShell}exec ${[binary, ...args].map(shellQuote).join(' ')}`;
+  const env = { ...buildProviderEnv('blackbox'), SHELL: '/bin/sh' };
   if (process.platform === 'darwin') {
-    return { command: 'script', args: ['-q', '/dev/null', 'sh', '-c', command] };
+    return { command: 'script', args: ['-q', '/dev/null', 'sh', '-c', command], env };
   }
-  return { command: 'script', args: ['-qfec', command, '/dev/null'] };
+  return { command: 'script', args: ['-qfec', command, '/dev/null'], env };
 }
 function killProcessGroup(pidFile) {
   let pid;
@@ -156,15 +169,16 @@ function killProcessGroup(pidFile) {
 }
 
 function ensureBinary(provider, binary) {
+  const probeUsesShell = SHOULD_USE_WINDOWS_SHELL && !NO_SHELL_PROBE_PROVIDERS.has(provider);
   const probe = spawnSync(binary, ['--version'], {
     stdio: 'ignore',
     encoding: 'utf8',
     env: buildProviderEnv(provider),
-    shell: SHOULD_USE_WINDOWS_SHELL,
+    shell: probeUsesShell,
     windowsHide: true,
   });
 
-  const isMissingOnWindowsShell = SHOULD_USE_WINDOWS_SHELL
+  const isMissingOnWindowsShell = probeUsesShell
     && probe.status !== 0
     && (() => {
       const whereResult = spawnSync('where', [binary], {
@@ -178,6 +192,9 @@ function ensureBinary(provider, binary) {
   if ((probe.error && probe.error.code === 'ENOENT') || isMissingOnWindowsShell) {
     const verify = `${binary} --version`;
     console.error(`[ask-${binary}] Missing required local CLI binary: ${binary}`);
+    if (SHOULD_USE_WINDOWS_SHELL && NO_SHELL_PROVIDERS.has(provider)) {
+      console.error(`[ask-${binary}] ${provider} is started without a shell on Windows, so it needs ${binary}.exe on PATH; an npm .cmd shim is not started.`);
+    }
     console.error(`[ask-${binary}] Install/configure ${binary} CLI, then verify with: ${verify}`);
     process.exit(1);
   }
@@ -302,16 +319,15 @@ async function main() {
     process.exit(1);
   }
   // openhands waits for input when no model is configured, so refuse before starting it.
-  if (provider === 'openhands' && !process.env.LLM_MODEL && !existsSync(join(homedir(), '.openhands', 'settings.json'))) {
-    console.error('[ask-openhands] openhands needs LLM_MODEL (with LLM_API_KEY) or ~/.openhands/settings.json; without one it waits for input.');
+  const openhandsSettings = openhandsSettingsPath(process.env, homedir());
+  if (provider === 'openhands' && !process.env.LLM_MODEL && !existsSync(openhandsSettings)) {
+    console.error(`[ask-openhands] openhands needs LLM_MODEL (with LLM_API_KEY) or an OpenHands settings file; without one it waits for input. Looked for ${openhandsSettings}.`);
     process.exit(1);
   }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
-  // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
-  // The `-p <prompt>` format is safe as a direct argv value when spawned without
-  // shell preprocessing (agy is a real executable, not a shell function or alias).
-  const useShell = provider === 'antigravity' ? false : SHOULD_USE_WINDOWS_SHELL;
+  // The prompt travels in argv for these providers, so none of them goes through cmd.exe on Windows (NO_SHELL_PROVIDERS).
+  const useShell = SHOULD_USE_WINDOWS_SHELL && !NO_SHELL_PROVIDERS.has(provider);
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
   const pidDir = provider === 'blackbox' ? mkdtempSync(join(tmpdir(), 'omc-ask-pid-')) : null;
   let run;
@@ -331,11 +347,11 @@ async function main() {
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
     const target = provider === 'blackbox'
       ? runUnderTerminal(binary, providerArgs, join(pidDir, 'pid'))
-      : { command: binary, args: providerArgs };
+      : { command: binary, args: providerArgs, env: buildProviderEnv(provider) };
     run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
-      env: buildProviderEnv(provider),
+      env: target.env,
       shell: useShell,
       windowsHide: true,
       // Bound antigravity so an upstream non-TTY hang (#76) fails cleanly instead of
@@ -365,6 +381,11 @@ async function main() {
   const openhandsAnswer = provider === 'openhands' ? extractOpenhandsAnswer(stdout) : undefined;
   const rawOutput = openhandsAnswer ?? [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n\n' : '');
   let exitCode = typeof run.status === 'number' ? run.status : 1;
+  // openhands reports its answer only as a FinishAction event, so exit 0 without one is a failed run, not an empty answer.
+  if (provider === 'openhands' && exitCode === 0 && openhandsAnswer === undefined) {
+    console.error('[ask-openhands] openhands exited 0 without a FinishAction event, so it produced no answer.');
+    exitCode = 1;
+  }
 
   // Antigravity (#76): the headless non-TTY bug surfaces two ways — a clean
   // zero-exit with NO output (output dropped on flush), or an indefinite hang.

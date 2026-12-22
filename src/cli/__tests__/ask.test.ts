@@ -973,6 +973,31 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
+  it('starts opencode and openhands on Windows without a shell, so cmd.exe never parses the prompt', () => {
+    const prompt = 'review a && b, "quoted"\nsecond line';
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-win32-direct-'));
+    try {
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const opencodeCapture = join(wd, 'opencode-calls.json');
+      runAdvisorScriptWithPrelude(preludePath, ['opencode', prompt], wd, { SPAWN_CAPTURE_PATH: opencodeCapture });
+      const openhandsCapture = join(wd, 'openhands-calls.json');
+      runAdvisorScriptWithPrelude(preludePath, ['openhands', prompt], wd, { SPAWN_CAPTURE_PATH: openhandsCapture, LLM_MODEL: 'x' });
+
+      type SpawnCall = { command: string; args: string[]; options: { shell: boolean } };
+      const opencodeCalls = JSON.parse(readFileSync(opencodeCapture, 'utf8')) as SpawnCall[];
+      expect(opencodeCalls[0]).toMatchObject({ command: 'opencode', args: ['--version'], options: { shell: false } });
+      expect(opencodeCalls[opencodeCalls.length - 1]).toMatchObject({ command: 'opencode', args: ['run', prompt], options: { shell: false } });
+      const openhandsCalls = JSON.parse(readFileSync(openhandsCapture, 'utf8')) as SpawnCall[];
+      expect(openhandsCalls[openhandsCalls.length - 1]).toMatchObject({
+        command: 'openhands',
+        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', prompt],
+        options: { shell: false },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('pipes the Windows gemini prompt over stdin to avoid --prompt conflicts and AttachConsole failures', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-gemini-win32-stdin-'));
     try {
@@ -2089,6 +2114,9 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
   const hasScript = spawnSync('script', ['--version']).error === undefined;
 
+  // The FinishAction event is the only answer openhands gives; exit 0 without one is a failed run.
+  const OPENHANDS_FINISH = `printf '%s\\n' '{"action":{"kind":"FinishAction","message":"OPENHANDS_OK"}}'`;
+
   it('accepts the three providers as omc ask providers', () => {
     expect(parseAskArgs(['opencode', 'ping'])).toEqual({ provider: 'opencode', prompt: 'ping' });
     expect(parseAskArgs(['blackbox', 'ping'])).toEqual({ provider: 'blackbox', prompt: 'ping' });
@@ -2169,6 +2197,24 @@ describe('omc ask opencode, blackbox and openhands', () => {
     }
   });
 
+  it('reads the answer from a FinishAction event that spans several lines', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-multiline-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'openhands', [
+        'echo "+--------------+"',
+        `printf '%s\\n' '{' '  "kind": "ActionEvent",' '  "action": {' '    "kind": "FinishAction",' '    "message": "WIELO-7 }"' '  }' '}'`,
+        'echo "Goodbye!"',
+      ]);
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
+
+      expect(result.status, result.stderr).toBe(0);
+      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
+      expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nWIELO-7 }\n```');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('refuses openhands without LLM_MODEL or settings.json and names both before starting it', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-missing-'));
     try {
@@ -2185,13 +2231,13 @@ describe('omc ask opencode, blackbox and openhands', () => {
     }
   });
 
-  it('runs openhands from ~/.openhands/settings.json without --override-with-envs when LLM_MODEL is unset', () => {
+  it('runs openhands from ~/.openhands/agent_settings.json without --override-with-envs when LLM_MODEL is unset', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-settings-'));
     try {
       mkdirSync(join(wd, '.openhands'), { recursive: true });
-      writeFileSync(join(wd, '.openhands', 'settings.json'), '{}', 'utf8');
+      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
       const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENHANDS_OK']);
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
       const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir));
 
       expect(result.status, result.stderr).toBe(0);
@@ -2210,7 +2256,66 @@ describe('omc ask opencode, blackbox and openhands', () => {
       const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir));
 
       expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt', 'ping']);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt=ping']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || !hasScript)('runs blackbox under sh whatever the user SHELL is, and blackbox keeps the user SHELL', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-shell-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const shellPath = join(wd, 'shell.txt');
+      const binDir = writeFakeBinary(wd, 'blackbox', [
+        `printf '%s\\n' "$@" > "${argvPath}"`,
+        `printf '%s' "$SHELL" > "${shellPath}"`,
+        'echo BLACKBOX_OK',
+      ]);
+      // util-linux script runs its command through $SHELL, and a shell that does not exist cannot run it.
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { SHELL: '/nonexistent/fish' }));
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt=ping']);
+      expect(readFileSync(shellPath, 'utf8')).toBe('/nonexistent/fish');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('finds openhands settings in OPENHANDS_PERSISTENCE_DIR, which replaces ~/.openhands', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-persist-'));
+    try {
+      const persistDir = join(wd, 'persist');
+      mkdirSync(persistDir, { recursive: true });
+      mkdirSync(join(wd, '.openhands'), { recursive: true });
+      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
+
+      // ~/.openhands/agent_settings.json is not read once OPENHANDS_PERSISTENCE_DIR is set.
+      const refused = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { OPENHANDS_PERSISTENCE_DIR: persistDir }));
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain(join(persistDir, 'agent_settings.json'));
+      expect(existsSync(argvPath)).toBe(false);
+
+      writeFileSync(join(persistDir, 'agent_settings.json'), '{}', 'utf8');
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { OPENHANDS_PERSISTENCE_DIR: persistDir }));
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).not.toContain('--override-with-envs');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('fails openhands that exits 0 without a FinishAction event', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-nofinish-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'openhands', ['echo "the conversation ended with an error"']);
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('exited 0 without a FinishAction event');
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -2245,7 +2350,7 @@ describe('omc ask opencode, blackbox and openhands', () => {
   it('ignores an invalid OMC_OPENHANDS_TIMEOUT_MS and names it', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-timeout-'));
     try {
-      const binDir = writeFakeBinary(wd, 'openhands', ['echo OPENHANDS_OK']);
+      const binDir = writeFakeBinary(wd, 'openhands', [OPENHANDS_FINISH]);
       const result = runCli(
         ['ask', 'openhands', 'ping'],
         wd,
@@ -2306,8 +2411,8 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv.slice(0, 2)).toEqual(['--yolo', '--prompt']);
-      expect(argv[2].startsWith('---')).toBe(true);
+      expect(argv[0]).toBe('--yolo');
+      expect(argv[1].startsWith('--prompt=---')).toBe(true);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -2317,9 +2422,9 @@ describe('omc ask opencode, blackbox and openhands', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-role-'));
     try {
       mkdirSync(join(wd, '.openhands'), { recursive: true });
-      writeFileSync(join(wd, '.openhands', 'settings.json'), '{}', 'utf8');
+      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
       const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENHANDS_OK']);
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
       const result = runCli(
         ['ask', 'openhands', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
         wd,
