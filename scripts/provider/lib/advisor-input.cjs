@@ -23,6 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
+const { maskSpecific } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -603,6 +604,10 @@ function redactPatterns(text) {
   for (const pattern of SECRET_PATTERNS) s = s.replace(new RegExp(pattern.source, pattern.flags), '[REDACTED]');
   return s;
 }
+// The masking of the webchat package and of its write check: the credential shapes of redact.cjs, then the patterns above.
+function maskSecrets(text) {
+  return redactPatterns(maskSpecific(text));
+}
 
 // The diff set of a task: `git diff <diffBase>` plus untracked files (content with headers). The shared carrier of the
 // stale hash in the advisor script and of the DIFF section in buildInput; returns { ok, text } or { ok: false } with no
@@ -642,4 +647,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };

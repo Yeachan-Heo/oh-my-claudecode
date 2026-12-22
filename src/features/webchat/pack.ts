@@ -3,17 +3,21 @@
  * answer format, the read-only files, the editable files, an optional list of the
  * tracked files and the instructions.
  *
- * Paths are checked by the advisor input builder (verifyPath) and the text is masked
- * by its redactPatterns; both live in a plain CommonJS file in scripts/ and are loaded
- * from the package root, the same way the ask command finds its scripts.
+ * Paths are checked by the advisor input builder (verifyPath). Every piece (each file,
+ * the map, the instructions) is masked on its own by maskSecrets, the masking of
+ * scripts/provider/lib/advisor-input.cjs, before the pieces are joined: a secret pattern
+ * cannot then span two files. The advisor input builder is a plain CommonJS file in scripts/
+ * and is loaded from the package root, the same way the ask command finds its scripts.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { type AdvisorInputLib, loadAdvisorInput } from './advisor-input.js';
-import { WebchatError } from './types.js';
+import { UNSAFE_PATH_CHARS, WebchatError } from './types.js';
 
 const DEFAULT_MAP_BYTES = 8000;
+/** The most bytes one character takes in UTF-8: the bytes read from the listed files are capped at the character cap times this. */
+const MAX_BYTES_PER_CHAR = 4;
 
 export const WEBCHAT_HEADER = [
   'You change the repository below. Answer only with file blocks, in one of these two forms.',
@@ -34,15 +38,26 @@ export interface WebchatPackOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Reads a listed file after the path check; a refused path is a WebchatError. */
-function readListedFile(lib: AdvisorInputLib, root: string, raw: string, env: NodeJS.ProcessEnv): string {
+/** The bytes the listed files may still add to the package. */
+interface ByteBudget {
+  left: number;
+}
+
+/** Reads a listed file after the path check, masked; a refused path is a WebchatError. The size is checked before the read. */
+function readListedFile(lib: AdvisorInputLib, root: string, raw: string, env: NodeJS.ProcessEnv, budget: ByteBudget): string {
   const verdict = lib.verifyPath(raw, root, { env });
   if (verdict.refusal || verdict.real === undefined) {
     throw new WebchatError(`path ${raw} refused (${verdict.refusal ?? 'unknown reason'})`);
   }
+  const stats = statSync(verdict.real);
+  if (!stats.isFile()) throw new WebchatError(`${raw} is not a regular file`);
+  if (stats.size > budget.left) {
+    throw new WebchatError(`${raw} does not fit: the listed files exceed the input cap of ${lib.caps(env).input} characters; remove a file`);
+  }
+  budget.left -= stats.size;
   const content = readFileSync(verdict.real);
   if (content.includes(0)) throw new WebchatError(`${raw} is a binary file`);
-  return content.toString('utf-8');
+  return lib.maskSecrets(content.toString('utf-8'));
 }
 
 function mapBytes(env: NodeJS.ProcessEnv): number {
@@ -50,11 +65,12 @@ function mapBytes(env: NodeJS.ProcessEnv): number {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_MAP_BYTES;
 }
 
-/** The tracked files, one per line, cut before the line that would pass the byte limit. */
+/** The tracked files, one per line, cut before the line that would pass the byte limit. Names with control or direction characters are left out. */
 function repositoryMap(root: string, limit: number): string {
-  const listed = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, windowsHide: true })
-    .split('\n')
-    .filter((line) => line.length > 0);
+  // -z: the names come NUL-separated and unquoted, so a name with a non-ASCII letter is listed as it is.
+  const listed = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, windowsHide: true })
+    .split('\0')
+    .filter((name) => name.length > 0 && !UNSAFE_PATH_CHARS.test(name));
   const lines: string[] = [];
   let used = 0;
   for (const line of listed) {
@@ -73,9 +89,9 @@ function section(title: string, body: string): string {
   return `${title}\n${body.endsWith('\n') || body === '' ? body : `${body}\n`}`;
 }
 
-function fileSections(lib: AdvisorInputLib, root: string, files: string[], env: NodeJS.ProcessEnv): string {
+function fileSections(lib: AdvisorInputLib, root: string, files: string[], env: NodeJS.ProcessEnv, budget: ByteBudget): string {
   return files
-    .map((raw) => `=== file ${raw} ===\n${readListedFile(lib, root, raw, env)}`)
+    .map((raw) => `=== file ${raw} ===\n${readListedFile(lib, root, raw, env, budget)}`)
     .join('\n');
 }
 
@@ -83,19 +99,20 @@ function fileSections(lib: AdvisorInputLib, root: string, files: string[], env: 
 export function buildWebchatPack(options: WebchatPackOptions): string {
   const env = options.env ?? process.env;
   const lib = loadAdvisorInput();
+  const cap = lib.caps(env).input;
+  const budget: ByteBudget = { left: cap * MAX_BYTES_PER_CHAR };
   const parts = [WEBCHAT_HEADER, ''];
   if (options.readFiles.length > 0) {
-    parts.push(section('READ-ONLY FILES (context, do not change):', fileSections(lib, options.root, options.readFiles, env)));
+    parts.push(section('READ-ONLY FILES (context, do not change):', fileSections(lib, options.root, options.readFiles, env, budget)));
   }
   if (options.addFiles.length > 0) {
-    parts.push(section('EDITABLE FILES (you may change these):', fileSections(lib, options.root, options.addFiles, env)));
+    parts.push(section('EDITABLE FILES (you may change these):', fileSections(lib, options.root, options.addFiles, env, budget)));
   }
   if (options.includeMap) {
-    parts.push(section('REPOSITORY FILES (git ls-files):', repositoryMap(options.root, mapBytes(env))));
+    parts.push(section('REPOSITORY FILES (git ls-files):', lib.maskSecrets(repositoryMap(options.root, mapBytes(env)))));
   }
-  parts.push(section('INSTRUCTIONS:', options.instructions.trim() || '(none)'));
-  const text = lib.redactPatterns(parts.join('\n'));
-  const cap = lib.caps(env).input;
+  parts.push(section('INSTRUCTIONS:', lib.maskSecrets(options.instructions.trim() || '(none)')));
+  const text = parts.join('\n');
   if (text.length > cap) {
     throw new WebchatError(`the package is ${text.length} characters, over the input cap of ${cap}; remove a file`);
   }

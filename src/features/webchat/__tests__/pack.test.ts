@@ -1,0 +1,56 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildWebchatPack } from '../pack.js';
+
+const TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'webchat-pack-'));
+  execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('buildWebchatPack', () => {
+  it('masks a token of a known shape in a listed file and in the instructions', () => {
+    writeFileSync(join(root, 'config.ts'), `export const GH = '${TOKEN}';\n`);
+
+    const pack = buildWebchatPack({ root, addFiles: ['config.ts'], readFiles: [], includeMap: false, instructions: `use ${TOKEN}` });
+
+    expect(pack).not.toContain(TOKEN);
+    expect(pack).toContain('ghp_[REDACTED]');
+  });
+
+  it('lists a tracked name with a non-ASCII letter as it is, not C-quoted', () => {
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'zażółć.md'), 'x\n');
+    execFileSync('git', ['add', '--', 'docs/zażółć.md'], { cwd: root, stdio: 'ignore' });
+
+    const pack = buildWebchatPack({ root, addFiles: [], readFiles: [], includeMap: true, instructions: 'look' });
+
+    expect(pack).toContain('docs/zażółć.md');
+    expect(pack).not.toContain('\\305');
+  });
+
+  it('refuses a listed file larger than the input cap before it is read', () => {
+    writeFileSync(join(root, 'big.txt'), 'x'.repeat(500));
+
+    expect(() =>
+      buildWebchatPack({
+        root,
+        addFiles: ['big.txt'],
+        readFiles: [],
+        includeMap: false,
+        instructions: '',
+        env: { ...process.env, OMC_PROVIDER_ADVISOR_CAP_INPUT: '100' },
+      }),
+    ).toThrow(/input cap/);
+  });
+});

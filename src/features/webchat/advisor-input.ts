@@ -16,7 +16,8 @@ export interface AdvisorInputLib {
   verifyPath(raw: string, base: string, options: { env: NodeJS.ProcessEnv }): { real?: string; refusal?: string };
   /** The refusal reason of a path that may be written, or null. rel is relative to the repository root, slash-separated. */
   writeRefusal(raw: string, rel: string, env?: NodeJS.ProcessEnv): string | null;
-  redactPatterns(text: string): string;
+  /** The text with the secrets masked as [REDACTED]: the credential shapes of redact.cjs and the secret patterns of the advisor input. */
+  maskSecrets(text: string): string;
   caps(env: NodeJS.ProcessEnv): { input: number };
 }
 
