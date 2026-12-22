@@ -1,10 +1,11 @@
 /**
  * The sync of the main list of one session with the Azure DevOps work items of the configured projects. Push sends the tasks of the
- * list to the service; a task that is not linked is created, a linked one is moved to its state when the state differs. Pull brings
+ * list to the service; a task that is not linked is created, a linked one is moved to its state when its status changed here since the last sync. Pull brings
  * the work items of a WIQL query into the list; a change on both sides is a conflict that the preference decides.
  */
 import {
   ITEMS_MAX,
+  listTextOf,
   MAIN,
   readList,
   recordListCall,
@@ -64,6 +65,9 @@ const errorText = (error: unknown): string => (error instanceof AdoError || erro
  * Sends the main list of the session. A task with no link is created in the initial state (the pending state of the map); when that is
  * not its state, it is moved there. A linked task is moved when the state the service had at the last sync does not stand for its status.
  * Each write is one request, never retried; a link is saved as soon as its work item exists, so a later failure cannot create it twice.
+ * A linked task is moved only when its status differs from the status its link keeps (the one it had at the last sync), never because the
+ * state of the service differs: a status the list normalized is no change. A task whose text is reworded is another task: links are by
+ * the text, so the work item of the old text stays open.
  */
 export async function pushList(
   connection: AdoConnection,
@@ -104,7 +108,8 @@ export async function pushList(
           continue;
         }
         const work = await client.createTask(project, item.content);
-        file.links[key] = { id: work.id, rev: work.rev, status: item.status, state: initial };
+        // the status the initial state stands for; the state write below stores the task's own status
+        file.links[key] = { id: work.id, rev: work.rev, status: 'pending', state: initial };
         writeLinks(path, file);
         if (target !== initial) {
           const moved = await client.setState(project, work.id, target);
@@ -115,7 +120,7 @@ export async function pushList(
         created += 1;
         continue;
       }
-      if (statusOfState(link.state, connection.stateMap) === item.status) {
+      if (link.status === item.status) {
         unchanged += 1;
         continue;
       }
@@ -144,9 +149,12 @@ export async function pushList(
 const escapeWiql = (value: string): string => value.replace(/'/g, "''");
 const quoteList = (values: string[]): string => values.map((value) => `'${escapeWiql(value)}'`).join(', ');
 
-/** The filters of a pull as one key: an incremental pull is only made with the filters of the sync that set last_sync. */
-const filtersKey = (filters: PullFilters): string =>
-  JSON.stringify([filters.areaPath ?? null, filters.iterationPath ?? null, filters.types, filters.states]);
+/**
+ * The organization, the projects and the filters of a pull as one key: an incremental pull is only made with the query of the sync that set
+ * last_sync, so a change of any of them reads the whole query.
+ */
+const filtersKey = (baseUrl: string, projects: string[], filters: PullFilters): string =>
+  JSON.stringify([baseUrl, projects, filters.areaPath ?? null, filters.iterationPath ?? null, filters.types, filters.states]);
 
 /** The WIQL query of a pull: the projects, the filters, and from `since` (a UTC day) on when it is given. */
 export function buildWiql(projects: string[], since: string | null, filters: PullFilters): string {
@@ -203,7 +211,7 @@ export async function pullList(
   const read = readLinks(path);
   if (!read.ok) return { code: 1, stdout: read.reason };
   const file: LinkFile = read.value;
-  const filterKey = filtersKey(options.filters);
+  const filterKey = filtersKey(connection.baseUrl, projects, options.filters);
   // A pull with other filters than the last sync reads the whole query. With the same filters it reads from the UTC day of the last
   // sync less one day: the margin covers a time zone the service may compare dates in, and a repeated item sends nothing.
   const lastDay = file.last_sync === undefined || file.last_sync_filters !== filterKey ? NaN : Date.parse(file.last_sync);
@@ -232,6 +240,8 @@ export async function pullList(
 
   const verb = (done: string, planned: string): string => (options.dryRun ? planned : done);
   const localUpdated = record?.updated ?? '';
+  const adoWins = (changed: string): boolean =>
+    options.prefer === 'ado' || (options.prefer === 'newer' && Date.parse(changed) > Date.parse(localUpdated));
   const lines: string[] = [];
   let added = 0;
   let updated = 0;
@@ -241,27 +251,44 @@ export async function pullList(
     const status = statusOfState(work.state, connection.stateMap);
     const key = keyById.get(work.id);
     if (key === undefined) {
-      if (work.title === '') {
+      // the text the list keeps for the title: the link is keyed by it, so the push finds the task the list saves, and creates no second one
+      const text = listTextOf(work.title);
+      if (text === '') {
         lines.push(`skipped #${work.id}: no title`);
         continue;
       }
-      const textKey = contentKey(work.title);
+      const textKey = contentKey(text);
       if (file.links[textKey] !== undefined) {
         lines.push(`skipped #${work.id}: "${work.title}" is linked to another work item`);
         continue;
       }
+      const linked = { id: work.id, rev: work.rev, status, state: work.state };
       const at = indexByKey.get(textKey);
-      if (at !== undefined) {
-        next[at].status = status;
-        file.links[textKey] = { id: work.id, rev: work.rev, status, state: work.state };
-        lines.push(`${verb('linked', 'would link')} #${work.id} "${work.title}" to the task of the same text, as ${status}`);
-        updated += 1;
-      } else {
-        next.push({ content: work.title, status });
+      if (at === undefined) {
+        next.push({ content: text, status });
         indexByKey.set(textKey, next.length - 1);
-        file.links[textKey] = { id: work.id, rev: work.rev, status, state: work.state };
+        file.links[textKey] = linked;
         lines.push(`${verb('added', 'would add')} #${work.id} "${work.title}" as ${status}`);
         added += 1;
+        continue;
+      }
+      const local = next[at];
+      if (local.status === status) {
+        file.links[textKey] = linked;
+        lines.push(`${verb('linked', 'would link')} #${work.id} "${work.title}" to the task of the same text, as ${status}`);
+        updated += 1;
+        continue;
+      }
+      conflicts += 1;
+      if (adoWins(work.changed)) {
+        local.status = status;
+        file.links[textKey] = linked;
+        updated += 1;
+        lines.push(`conflict #${work.id} "${work.title}": took the service state ${work.state}`);
+      } else {
+        // the local status is kept and differs from the status of the service, so the next push sends it
+        file.links[textKey] = linked;
+        lines.push(`conflict #${work.id} "${work.title}": kept the local status ${local.status}`);
       }
       continue;
     }
@@ -269,9 +296,12 @@ export async function pullList(
     if (at === undefined) continue;
     const link = file.links[key];
     const local = next[at];
-    const adoChanged = work.rev !== link.rev;
+    // a change of the service is a change of its state: a comment or an assignment moves the revision only, and keeps the local change
+    if (work.state === link.state) {
+      file.links[key] = { ...link, rev: work.rev };
+      continue;
+    }
     const localChanged = local.status !== link.status;
-    if (!adoChanged) continue; // unchanged, or changed only here: the next push sends the local status
     if (!localChanged || local.status === status) {
       if (local.status !== status) {
         local.status = status;
@@ -282,13 +312,13 @@ export async function pullList(
       continue;
     }
     conflicts += 1;
-    const adoWins = options.prefer === 'ado' || (options.prefer === 'newer' && Date.parse(work.changed) > Date.parse(localUpdated));
-    if (adoWins) {
+    if (adoWins(work.changed)) {
       local.status = status;
       file.links[key] = { id: work.id, rev: work.rev, status, state: work.state };
       lines.push(`conflict #${work.id} "${work.title}": took the service state ${work.state}`);
     } else {
-      file.links[key] = { id: work.id, rev: work.rev, status: local.status, state: work.state };
+      // the link keeps the status it had, so the local change stays a change for the next push
+      file.links[key] = { id: work.id, rev: work.rev, status: link.status, state: work.state };
       lines.push(`conflict #${work.id} "${work.title}": kept the local status ${local.status}`);
     }
   }
@@ -311,6 +341,15 @@ export async function pullList(
     }
   }
   if (!options.dryRun) {
+    // The save normalizes the list (at most one task in progress), so a task can be stored with another status than the pull set. That is the
+    // list's own rule, not a change made here: the link keeps the stored status, and the next push sends nothing for it.
+    const planned = new Map<string, string>(next.map((item) => [contentKey(item.content), item.status] as const));
+    for (const item of readList(sessionId, MAIN, env)?.items ?? []) {
+      const key = contentKey(item.content);
+      const link = file.links[key];
+      if (link === undefined || item.status === 'abandoned' || item.status === planned.get(key)) continue;
+      link.status = item.status as LocalStatus;
+    }
     file.last_sync = new Date().toISOString();
     file.last_sync_filters = filterKey;
     writeLinks(path, file);

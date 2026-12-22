@@ -3,12 +3,13 @@
  * change on both sides is a conflict decided by --prefer-newer (default), --prefer-local or --prefer-ado. The service is a fake on the
  * loopback interface; nothing reaches a real endpoint.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as L from '../../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
+import { contentKey } from '../links.js';
 import type { AdoFlags } from '../command.js';
 import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
 
@@ -268,6 +269,8 @@ describe('omc tasks ado pull', () => {
         { content: 'Gamma', status: 'pending' },
         { content: 'Agent task', status: 'pending' },
       ]);
+      // the service changes while the pull waits, so the pull saves the list: the save must keep the agent's task
+      remote.set(2, { id: 2, rev: 3, title: 'Beta', state: 'Active', changed: '2026-12-02T00:00:00Z' });
     };
 
     const result = await pull(sid);
@@ -276,6 +279,85 @@ describe('omc tasks ado pull', () => {
     expect(result.code).toBe(0);
     expect(mainList(sid).map((item) => item.content)).toContain('Agent task');
     expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('completed');
+    expect(mainList(sid).find((item) => item.content === 'Beta')?.status).toBe('in_progress');
+  });
+
+  it('keeps the local change when the service changed only its revision (a comment), not its state', async () => {
+    const sid = session();
+    await pull(sid);
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'completed' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+    remote.set(1, { id: 1, rev: 4, title: 'Alpha', state: 'Active', changed: '2099-01-01T00:00:00Z' });
+
+    const result = await pull(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('completed');
+  });
+
+  it('keeps the status of the link when a conflict is kept local, so the next push still sends the local status', async () => {
+    const sid = session();
+    await pull(sid);
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'completed' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+    remote.set(1, { id: 1, rev: 4, title: 'Alpha', state: 'New', changed: '2099-01-01T00:00:00Z' });
+
+    await pull(sid, { prefer: ['local'] });
+
+    const links = JSON.parse(readFileSync(linksFile(sid), 'utf8')).links;
+    expect(links[contentKey('Alpha')]).toMatchObject({ status: 'in_progress', state: 'New' });
+  });
+
+  it('links a task of the same text on the first pull, and with --prefer-local keeps its local status', async () => {
+    const sid = session();
+    remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2020-01-01T00:00:00Z' }]]);
+    saveList(sid, [{ content: 'Alpha', status: 'completed' }]);
+
+    const result = await pull(sid, { prefer: ['local'] });
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([['Alpha', 'completed']]);
+    expect(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links[contentKey('Alpha')]).toMatchObject({ id: 1, status: 'pending' });
+  });
+
+  it('takes the service status of a task of the same text on the first pull with --prefer-ado', async () => {
+    const sid = session();
+    remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2099-01-01T00:00:00Z' }]]);
+    saveList(sid, [{ content: 'Alpha', status: 'completed' }]);
+
+    const result = await pull(sid, { prefer: ['ado'] });
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([['Alpha', 'pending']]);
+  });
+
+  it('reads from the UTC day before the stored last sync, not from the clock', async () => {
+    const sid = session();
+    const filters = { areaPath: 'Alpha\\Team' };
+    await pull(sid, filters);
+    const file = JSON.parse(readFileSync(linksFile(sid), 'utf8'));
+    writeFileSync(linksFile(sid), JSON.stringify({ ...file, last_sync: '2026-03-01T00:30:00.000Z' }));
+
+    await pull(sid, filters);
+
+    expect(wiqlQueries()[1]).toContain("[System.ChangedDate] >= '2026-02-28'");
+  });
+
+  it('reads the whole query when the projects differ from the last pull', async () => {
+    const sid = session();
+    const filters = { areaPath: 'Alpha\\Team' };
+    await pull(sid, filters);
+
+    await tasksCommand(['ado', 'pull'], { session: sid, cwd: CWD, processEnv: processEnv({ AZURE_DEVOPS_PROJECTS: 'Alpha,Beta' }), ado: filters });
+
+    expect(wiqlQueries()[1]).toContain("[System.TeamProject] IN ('Alpha', 'Beta')");
+    expect(wiqlQueries()[1]).not.toContain('[System.ChangedDate] >=');
   });
 
   it('does not bring back a task whose text the list no longer has', async () => {

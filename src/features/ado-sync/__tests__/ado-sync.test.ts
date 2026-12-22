@@ -37,6 +37,8 @@ let forbidden: Set<number>;
 let failQuery: FakeResponse | null = null;
 /** The token cannot list the projects (403): a 404 of a work item is then not a confirmed deletion. */
 let projectsDenied = false;
+/** The projects the service lists, when the token can list them. */
+let projectNames: string[] = [PROJECT];
 
 function processEnv(): NodeJS.ProcessEnv {
   return {
@@ -75,7 +77,9 @@ const ONE_ITEM = /^\/Alpha\/_apis\/wit\/workitems\/(\d+)$/;
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
     if (request.method === 'GET' && request.path === '/_apis/projects') {
-      return projectsDenied ? { status: 403, json: { message: 'no access' } } : { status: 200, json: { count: 1, value: [{ name: PROJECT }] } };
+      return projectsDenied
+        ? { status: 403, json: { message: 'no access' } }
+        : { status: 200, json: { count: projectNames.length, value: projectNames.map((name) => ({ name })) } };
     }
     if (failQuery && request.method === 'POST' && request.path.endsWith('/wit/wiql')) return failQuery;
     if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
@@ -123,6 +127,7 @@ beforeEach(async () => {
   forbidden = new Set();
   failQuery = null;
   projectsDenied = false;
+  projectNames = [PROJECT];
   server = await startFakeAdo(serviceRoute());
 });
 
@@ -189,6 +194,10 @@ describe('omc tasks ado sync', () => {
 
     expect(singleReads()).toHaveLength(1);
     expect(tenth.stdout).toContain('Reconciled 1 linked work items');
+
+    await sync(sid);
+
+    expect(singleReads()).toHaveLength(1);
   });
 
   it('runs the reconciliation scan at once with --reconcile', async () => {
@@ -211,6 +220,7 @@ describe('omc tasks ado sync', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('deleted #1');
     expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('abandoned');
+    expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).not.toContain('"id": 1');
     expect(writes()).toHaveLength(before);
   });
 
@@ -232,6 +242,74 @@ describe('omc tasks ado sync', () => {
     expect(result.stdout).toContain('host tasks');
     expect(writes()).toHaveLength(before);
     expect(mainList(sid).some((item) => item.id !== undefined)).toBe(true);
+    expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).toContain('"id": 1');
+  });
+
+  it('sends no state write after a pull that keeps one task in progress of two Active work items', async () => {
+    remote.set(2, { id: 2, rev: 3, title: 'Beta', state: 'Active', changed: '2026-12-01T12:00:00Z' });
+    const sid = session();
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Alpha', 'in_progress'],
+      ['Beta', 'pending'],
+    ]);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('sends no state write after a pull that keeps one task in progress of two New work items', async () => {
+    remote = new Map([
+      [1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2026-12-01T10:00:00Z' }],
+      [2, { id: 2, rev: 3, title: 'Beta', state: 'New', changed: '2026-12-01T12:00:00Z' }],
+    ]);
+    const sid = session();
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Alpha', 'in_progress'],
+      ['Beta', 'pending'],
+    ]);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('links a task of the same text to its work item on the first sync, and creates no second work item', async () => {
+    remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'New', changed: '2020-01-01T00:00:00Z' }]]);
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'completed' }]);
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(writes().filter((request) => request.method === 'POST')).toHaveLength(0);
+    expect(writes().map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.State', value: 'Closed' }]]);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([['Alpha', 'completed']]);
+  });
+
+  it('links a title the list cuts to its work item, so a sync creates no second work item', async () => {
+    remote = new Map([[1, { id: 1, rev: 3, title: 'x'.repeat(600), state: 'Active', changed: '2026-12-01T10:00:00Z' }]]);
+    const sid = session();
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => item.content)).toEqual([`${'x'.repeat(499)}…`]);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('keeps the link and the task when the project list does not name the project of the work item, and warns', async () => {
+    const sid = session();
+    await sync(sid);
+    remote.delete(1);
+    projectNames = ['Beta'];
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(result.stdout).toContain('warning #1');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('in_progress');
     expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).toContain('"id": 1');
   });
 
