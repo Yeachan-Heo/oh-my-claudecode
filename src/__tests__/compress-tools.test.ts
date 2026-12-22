@@ -1,12 +1,12 @@
 /**
  * The compress group (OMC_ENABLE_TOOLS=compress): ctx_compress compresses a project file or a text on request and keeps the
  * masked original in the output index, so output_fetch reads it back by the hash; ctx_stats sums the savings log of
- * ctx_compress for the session and for each subagent; OMC_COMPRESS_STATS=off hides ctx_stats.
+ * ctx_compress for the session (or for all sessions when the session is unknown); OMC_COMPRESS_STATS=off hides ctx_stats.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
@@ -24,14 +24,14 @@ vi.mock('../lib/worktree-paths.js', async () => {
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-const SWITCHES = ['OMC_STATE_DIR', 'OMC_SESSION_ID', 'OMC_AGENT_ID', 'OMC_OUTPUT_INDEX', 'OMC_COMPRESS_STATS', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'] as const;
+const SWITCHES = ['OMC_STATE_DIR', 'OMC_SESSION_ID', 'OMC_OUTPUT_INDEX', 'OMC_COMPRESS_STATS', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'] as const;
 const SESSION = 'sess-compress';
 let base = '';
 let outside = '';
 let saved: Record<string, string | undefined> = {};
 
 beforeAll(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-compress-tools-')));
+  base = realpathSync(mkdtempSync(join(homedir(), '.omc-compress-tools-')));
   sandbox.root = join(base, 'project');
   outside = join(base, 'outside');
   mkdirSync(sandbox.root);
@@ -263,7 +263,7 @@ describe('ctx_stats: sums of ctx_compress', () => {
 
   beforeAll(() => {
     // A fresh state root, so the rows of the other tests do not count here.
-    statsBase = mkdtempSync(join(tmpdir(), 'omc-compress-stats-'));
+    statsBase = mkdtempSync(join(homedir(), '.omc-compress-stats-'));
     savedState = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = statsBase;
   });
@@ -279,33 +279,42 @@ describe('ctx_stats: sums of ctx_compress', () => {
     expect(text).toContain('scope=session: compressions=0');
   });
 
-  it('sums the session, and shows the subagent rows apart from the main agent', async () => {
+  it('sums the rows of the session', async () => {
     await withEnv({ OMC_SESSION_ID: 'sess-sum' }, async () => {
       await compress({ content: logWithErrors(3000) });
       await compress({ content: logWithErrors(3001) });
-      // A second writer (another server process) with an agent id.
-      await withEnv({ OMC_AGENT_ID: 'agent-7' }, () => compress({ content: logWithErrors(3002) }));
     });
 
     const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({ scope: 'session' })));
-    expect(text).toContain('scope=session: compressions=3');
-    expect(text).toContain('main: compressions=2');
-    expect(text).toContain('agent agent-7: compressions=1');
+    expect(text).toContain('scope=session: compressions=2');
   });
 
   it('scope all counts the rows of every session, scope session only its own', async () => {
     await withEnv({ OMC_SESSION_ID: 'sess-other' }, () => compress({ content: logWithErrors(3003) }));
 
     const all = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({ scope: 'all' })));
-    expect(all).toContain('scope=all: compressions=4');
+    expect(all).toContain('scope=all: compressions=3');
 
     const own = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({})));
-    expect(own).toContain('scope=session: compressions=3');
+    expect(own).toContain('scope=session: compressions=2');
   });
 
-  it('documents that the session is OMC_SESSION_ID, and that without it every call shares the session unknown', async () => {
+  it('counts every session, and says so, when OMC_SESSION_ID is not set', async () => {
+    const saved = process.env.OMC_SESSION_ID;
+    delete process.env.OMC_SESSION_ID;
+    try {
+      const text = replyText(await stats({ scope: 'session' }));
+      expect(text).toContain('session unknown, so all sessions are counted');
+      expect(text).toContain('compressions=3');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_SESSION_ID;
+      else process.env.OMC_SESSION_ID = saved;
+    }
+  });
+
+  it('writes the session unknown without OMC_SESSION_ID, and documents where the session comes from', async () => {
     expect(ctxStatsTool.description).toContain('OMC_SESSION_ID');
-    expect(ctxStatsTool.description).toContain("'unknown'");
+    expect(ctxStatsTool.description).toContain('all sessions');
 
     const name = writeProjectFile('logs/no-session.log', logWithErrors(3005));
     const saved = process.env.OMC_SESSION_ID;

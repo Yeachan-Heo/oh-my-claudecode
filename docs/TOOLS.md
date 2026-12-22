@@ -966,7 +966,7 @@ ctx_compress(path="logs/app.log")
 
 #### `ctx_stats`
 
-Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The session is `OMC_SESSION_ID`: the savings row and the stored original carry it. Without `OMC_SESSION_ID` every call shares the session `unknown`, so `scope="session"` then sums all such calls. The rows of a subagent are shown apart per agent. `OMC_AGENT_ID` names the agent in those rows; OMC does not set it, so rows have no agent unless the launcher sets it. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
+Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The session is `OMC_SESSION_ID`: the savings row and the stored original carry it. Without `OMC_SESSION_ID` the calls write the session `unknown`, and `scope="session"` counts every session instead; the reply says so. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
 
 ```
 ctx_stats(scope="all")

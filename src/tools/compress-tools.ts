@@ -47,11 +47,11 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 const invalidArguments = (tool: string, error: z.ZodError) =>
   reply(`${tool}: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
 
-// The session of the call: OMC_SESSION_ID, as for the other CLI-side tools. The savings row and the stored original carry it.
-const currentSession = (): string => resolveSessionId({ context: 'cli' }) ?? 'unknown';
+// The session of the call: OMC_SESSION_ID, the source that state_list_active reads too. Undefined when it is not set.
+const sessionOfCall = (): string | undefined => resolveSessionId({ context: 'cli' });
 
-// The subagent that made the call, from OMC_AGENT_ID. Null for the main agent.
-const currentAgent = (): string | null => process.env.OMC_AGENT_ID?.trim() || null;
+// The session name of a call without OMC_SESSION_ID: its savings rows and stored originals carry it.
+const UNKNOWN_SESSION = 'unknown';
 
 // output_fetch is in the output category: OMC_DISABLE_TOOLS=output hides it, and then the reply does not name it.
 const outputFetchOn = (): boolean => !parseDisabledGroups(process.env.OMC_DISABLE_TOOLS).has(TOOL_CATEGORIES.OUTPUT);
@@ -76,8 +76,7 @@ function readProjectFile(path: string): string {
 // Masks the text, cuts it, keeps the masked original in the output index and the state root, and writes the savings row.
 function compressText(label: string, raw: string): Reply {
   const stateRoot = getOmcRoot(validateWorkingDirectory());
-  const session = currentSession();
-  const agent = currentAgent();
+  const session = sessionOfCall() ?? UNKNOWN_SESSION;
 
   // Masking comes first: the reply and the stored original hold only masked text.
   const masked = redactToolResponse('ctx_compress', raw, { budgetMs: REDACT_BUDGET_MS });
@@ -93,7 +92,7 @@ function compressText(label: string, raw: string): Reply {
     return reply('ctx_compress: not compressed: the cut saves less than 20% and 1 KiB, or the text is under 4 KiB. No content returned.');
   }
 
-  const sha = indexOriginal(stateRoot, { session, agent, toolName: 'ctx_compress', text: original });
+  const sha = indexOriginal(stateRoot, { session, agent: null, toolName: 'ctx_compress', text: original });
   if (sha === null) {
     return reply(`ctx_compress: the output index is unavailable (${ftsStoreUnavailableReason() ?? 'write failed'}); output_fetch cannot read the original`, true);
   }
@@ -106,7 +105,7 @@ function compressText(label: string, raw: string): Reply {
     appendSavingsRows(savingsLogPath(stateRoot), [{
       ts: new Date().toISOString(),
       session,
-      agent,
+      agent: null,
       tool: 'ctx_compress',
       kind: result.kind,
       rule: null,
@@ -190,25 +189,22 @@ function summary(label: string, totals: Totals): string {
 
 const ctxStatsTool = {
   name: 'ctx_stats',
-  description: "Sums of ctx_compress: compressions and bytes before and after, for the session (default) or all sessions in the savings log (30 days); subagent rows shown apart. The session is OMC_SESSION_ID; without it all calls share session 'unknown'.",
+  description: 'Sums of ctx_compress: compressions and bytes before and after, for the session (default) or all sessions in the savings log (30 days). The session is OMC_SESSION_ID; without it the reply counts all sessions and says so.',
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: ctxStatsSchema,
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(ctxStatsSchema).safeParse(args ?? {});
     if (!parsed.success) return invalidArguments('ctx_stats', parsed.error);
     const scope = parsed.data.scope ?? 'session';
-    const session = currentSession();
+    // Without OMC_SESSION_ID no session is known, and a sum over one session would be a sum of an arbitrary set: every session is
+    // counted instead, and the reply says so.
+    const session = scope === 'session' ? sessionOfCall() : undefined;
+    const label = scope === 'all' ? 'ctx_stats scope=all'
+      : session === undefined ? 'ctx_stats scope=session (session unknown, so all sessions are counted)'
+        : 'ctx_stats scope=session';
     try {
-      const rows = compressRows(getOmcRoot(validateWorkingDirectory())).filter((row) => scope === 'all' || row.session === session);
-      const main = rows.filter((row) => row.agent === undefined || row.agent === null);
-      const agents = new Map<string, Array<Record<string, unknown>>>();
-      for (const row of rows) {
-        if (typeof row.agent !== 'string') continue;
-        agents.set(row.agent, [...(agents.get(row.agent) ?? []), row]);
-      }
-      const lines = [summary(`ctx_stats scope=${scope}`, totalsOf(rows)), summary('main', totalsOf(main))];
-      for (const agent of [...agents.keys()].sort()) lines.push(summary(`agent ${agent}`, totalsOf(agents.get(agent) ?? [])));
-      return reply(lines.join('\n'));
+      const rows = compressRows(getOmcRoot(validateWorkingDirectory())).filter((row) => session === undefined || row.session === session);
+      return reply(summary(label, totalsOf(rows)));
     } catch (error) {
       return reply(errorText(error), true);
     }
