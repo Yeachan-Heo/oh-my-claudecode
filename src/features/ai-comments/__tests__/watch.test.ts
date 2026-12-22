@@ -108,12 +108,14 @@ describe('startAiCommentWatch with a tmux sink', () => {
   });
 
   it('masks a long line before it is cut, so a token that the cut would split is not sent', async () => {
-    // The line is longer than the clip: only its first and last 200 characters reach the prompt, and the token runs across both cuts.
+    // After masking the line is still longer than the clip, so only its first and last 200 characters reach the prompt. The token starts
+    // within the first 200 characters and runs past the second cut: a token cut before masking would leak its start.
     const token = 'Tk9a7Lp2qR4sWx8vZb3nMc6yHd1fGj5k'.repeat(25);
+    const filler = 'lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(8);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
-      writeFileSync(join(repo, 'client.ts'), `const auth = "Bearer ${token}"; // AI! take the token from the environment\n`);
+      writeFileSync(join(repo, 'client.ts'), `const auth = "Bearer ${token}"; const notes = "${filler}"; // AI! take the token from the environment\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('Tk9a7Lp2');
       expect(prompts[0]).toContain('[REDACTED]');
@@ -129,7 +131,7 @@ describe('startAiCommentWatch with a tmux sink', () => {
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
-      writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n//AI+ rotate the signing key after the release\nMIIEowIBAAKCAQEAabcdef12\n${end}\n# AI! read the key path from the environment\nafter = 1\n`);
+      writeFileSync(join(repo, 'key.yaml'), `# AI! read the key path from the environment\n${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n//AI+ rotate the signing key after the release\nMIIEowIBAAKCAQEAabcdef12\n${end}\nafter = 1\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('MIIEpAIB');
       expect(prompts[0]).not.toContain('rotate the signing key');

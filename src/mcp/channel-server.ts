@@ -100,7 +100,7 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
         try {
           utimesSync(claim, queued.atime, queued.mtime);
         } catch (restoreError) {
-          // The entry goes back anyway. Without its queued mtime its stale bound restarts from the acquisition time.
+          // The entry goes back anyway. Its stale bound counts from the acquisition time only if that time was set; otherwise the mtime is still the queued one.
           console.error(`[omc-channel] ${name} mtime cannot be restored: ${errorText(restoreError)}; it stays in the inbox`);
         }
       }
