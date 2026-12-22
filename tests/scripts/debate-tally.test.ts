@@ -135,8 +135,8 @@ describe('debate-tally verdict script', () => {
         { seat: 'b', provider, verdict: 'REJECT' },
       ]);
       expect(run.status).toBe(4);
-      expect(run.json.seats[1]).toMatchObject({ provider, family: null });
-      expect(run.json.unknownVendor).toEqual([provider]);
+      expect(run.json.seats[1]).toMatchObject({ provider: provider.toLowerCase(), family: null });
+      expect(run.json.unknownVendor).toEqual([provider.toLowerCase()]);
       expect(run.json.vendors).toEqual(['anthropic']);
       expect(run.json.status).toBe('unverified_panel');
     },
