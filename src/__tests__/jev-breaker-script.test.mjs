@@ -49,7 +49,7 @@ afterAll(async () => {
   for (const fn of cleanups.reverse()) await fn();
 });
 
-const QUESTIONS = { slop_advisory: { type: 'noul', criteria: { yes: 'advisory', no: 'plain' } } };
+const QUESTIONS = { advisory: { type: 'noul', criteria: { yes: 'advisory', no: 'plain' } } };
 const ENDPOINT = 'http://127.0.0.1:9/v1/systemone';
 let caseDir = '';
 let caseCount = 0;
@@ -85,7 +85,7 @@ function request(point = 'model-routing') {
 }
 
 function okResponse() {
-  return { ok: true, status: 200, json: async () => ({ answers: { slop_advisory: { type: 'noul', noul: false, confidence: 0.9 } } }) };
+  return { ok: true, status: 200, json: async () => ({ answers: { advisory: { type: 'noul', noul: false, confidence: 0.9 } } }) };
 }
 
 /** A failed response whose body must never be read: the breaker classifies by status and headers only. */
@@ -738,7 +738,7 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(first.breaker.until).toBeGreaterThanOrEqual(before + 120_000);
     expect(first.breaker.until).toBeLessThanOrEqual(Date.now() + 120_000);
     for (let i = 0; i < 5; i += 1) {
-      const held = await resolveRequest(request(i % 2 ? 'model-routing' : 'model-routing'), env, fetchFn);
+      const held = await resolveRequest(request('model-routing'), env, fetchFn);
       expect(held).toMatchObject({ mode: 'circuit-open', answer: null, answers: null, breaker: { reason: 'http-429' } });
     }
     expect(calls).toHaveLength(1);
@@ -1014,7 +1014,7 @@ async function startStub(respond) {
       setTimeout(() => {
         res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
         res.end(status === 200
-          ? JSON.stringify({ answers: { slop_advisory: { type: 'noul', noul: false, confidence: 0.9 } } })
+          ? JSON.stringify({ answers: { advisory: { type: 'noul', noul: false, confidence: 0.9 } } })
           : replyBody ?? JSON.stringify({ error: 'stub ' + status }));
       }, delayMs);
     });
