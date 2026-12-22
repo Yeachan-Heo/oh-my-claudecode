@@ -152,6 +152,62 @@ Write concise release notes.`);
     expect(existsSync(join(projectDir, '.omc', 'state'))).toBe(false);
   });
 
+  it('marks only skill descriptors emitted within the context budget', () => {
+    const pluginRoot = makeTempDir('skill-injector-budget-plugin-');
+    const projectDir = makeTempDir('skill-injector-budget-');
+    const scriptsDir = join(pluginRoot, 'scripts');
+    const libDir = join(scriptsDir, 'lib');
+    mkdirSync(libDir, { recursive: true });
+    mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
+    writeFileSync(join(scriptsDir, 'skill-injector.mjs'), readFileSync(SCRIPT_PATH));
+    for (const file of ['stdin.mjs', 'context-text-loader.mjs']) {
+      writeFileSync(join(libDir, file), readFileSync(join(PACKAGE_ROOT, 'scripts', 'lib', file)));
+    }
+    const longTrigger = `budget-trigger-${'x'.repeat(850)}`;
+    const skills = Array.from({ length: 5 }, (_, index) => ({
+      path: join(projectDir, '.omc', 'skills', `budget-${index}.md`),
+      name: `Budget ${index}`,
+      content: `Long body ${index}`,
+      description: `Summary ${'y'.repeat(240)}`,
+      summary: `Summary ${'y'.repeat(240)}`,
+      score: 10,
+      scope: 'project',
+      triggers: [longTrigger],
+    }));
+    const marksFile = join(projectDir, 'marks.json');
+    writeFileSync(
+      join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'),
+      `const fs = require('fs');\nconst SKILLS = ${JSON.stringify(skills)};\nmodule.exports = { matchSkillsForInjection() { return SKILLS; }, markSkillsInjected(sessionId, paths, directory) { fs.writeFileSync(${JSON.stringify(marksFile)}, JSON.stringify({ sessionId, paths, directory })); } };\n`,
+    );
+    const raw = execFileSync(NODE, [join(scriptsDir, 'skill-injector.mjs')], {
+      cwd: projectDir,
+      encoding: 'utf-8',
+      input: JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        cwd: projectDir,
+        session_id: 'budget-session',
+        prompt: `Please apply ${longTrigger}.`,
+      }),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_HOME: makeTempDir('skill-injector-budget-home-'),
+      },
+      timeout: 15000,
+    });
+    const output = JSON.parse(raw.trim()) as { hookSpecificOutput?: { additionalContext: string } };
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+    const emitted = [...context.matchAll(/^### Budget (\d+) /gm)].map((match) => Number(match[1]));
+    expect(emitted.length).toBeGreaterThan(0);
+    expect(emitted.length).toBeLessThan(5);
+    expect(existsSync(marksFile)).toBe(true);
+    const marks = JSON.parse(readFileSync(marksFile, 'utf8')) as { paths: string[] };
+    const expected = emitted.map((index) => join(projectDir, '.omc', 'skills', `budget-${index}.md`)).sort();
+    expect(marks.paths.slice().sort()).toEqual(expected);
+  });
+
   it('injects a BOM-prefixed learned skill through the bridge bundle via the standalone Worker path', () => {
     const projectDir = makeTempDir('skill-injector-worker-project-');
     const pluginRoot = makeTempDir('skill-injector-worker-plugin-');
