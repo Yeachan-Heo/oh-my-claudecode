@@ -19,7 +19,6 @@ import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../li
 import {
   embedTexts,
   isRejectedInput,
-  pauseEmbedEndpoint,
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
@@ -663,15 +662,21 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
       return vector ? [{ sha, vector }] : [];
     });
     const refused = batch.flatMap(([sha], index) => (vectors[index] === null ? [sha] : []));
-    const dim = accepted[0].vector.length;
-    const storedDim = metaValue(db, 'embed_dim');
-    if (storedDim !== null && Number(storedDim) !== dim) return;
+    const dim = accepted[0]?.vector.length;
+    if (dim !== undefined) {
+      const storedDim = metaValue(db, 'embed_dim');
+      if (storedDim !== null && Number(storedDim) !== dim) return;
+    }
     db.transaction(() => {
-      for (const { sha, vector } of accepted) insert.run(sha, config.model, dim, encodeVector(vector));
+      if (dim !== undefined) {
+        for (const { sha, vector } of accepted) insert.run(sha, config.model, dim, encodeVector(vector));
+      }
       for (const sha of refused) reject.run(sha, config.model);
     })();
-    setMeta(db, 'embed_model', config.model);
-    setMeta(db, 'embed_dim', String(dim));
+    if (dim !== undefined) {
+      setMeta(db, 'embed_model', config.model);
+      setMeta(db, 'embed_dim', String(dim));
+    }
     if (refused.length > 0) {
       warnOnce('embed-refused', `[omc] embedding endpoint refused ${refused.length} text(s); they stay out of vector search`);
     }
@@ -679,9 +684,9 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
 }
 
 /**
- * One vector per text, or null for a text the endpoint refused on its own. A batch refused as a whole is
- * retried one text at a time, so one bad text cannot stop the texts after it. When every text is refused,
- * the request itself is the problem: the endpoint is paused and the refusal is thrown.
+ * One vector per text, or null for a text the endpoint refused as input (see isRejectedInput). A batch refused
+ * as a whole is retried one text at a time, so one bad text cannot stop the texts after it. A refusal never
+ * pauses the endpoint: the caller records the null text as rejected, and it is not sent again for that model.
  */
 async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<number[] | null>> {
   try {
@@ -697,10 +702,6 @@ async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<n
       if (!isRejectedInput(error)) throw error;
       vectors.push(null);
     }
-  }
-  if (vectors.every(vector => vector === null)) {
-    pauseEmbedEndpoint(config);
-    throw new Error('embedding endpoint refused every text of the batch');
   }
   return vectors;
 }

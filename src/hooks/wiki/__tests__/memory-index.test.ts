@@ -786,6 +786,23 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(refusedRequests).toBe(refusedSoFar);
   });
 
+  it('records a text the endpoint refuses alone as rejected, without pausing the endpoint', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Refused page', content: `${REFUSED_TEXT} Gradual notes.`, workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+    expect(result.content[0].text).not.toContain('vector_paused');
+    const refusedSoFar = refusedRequests;
+    expect(refusedSoFar).toBeGreaterThan(0);
+
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(refusedRequests).toBe(refusedSoFar);
+  });
+
   it('sends at most 6000 characters of each text to the endpoint', async () => {
     await wikiAddIndexTool.handler({ title: 'Long runbook', content: 'rollout '.repeat(5000), workingDirectory: root });
 
