@@ -270,7 +270,8 @@ export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
       cwd: workDir,
       sessionsFile: join(input.chatDir, SESSIONS_FILE),
       claudeCommand: options.claudeCommand,
-      // The persona has no tools: it answers from the prompt and the channel memory, never from the files of the host.
+      // The persona has no tools and reads no settings file of the host (see headless-runner.ts): it answers from the
+      // prompt and the channel memory, never from the files of the host.
       allowedTools: [],
       appendSystemPrompt: input.context === "" ? undefined : neutralizeMentions(input.context),
       // Attachments and the automatic memory are off: an @ reaches the run as text and not as a file (see
