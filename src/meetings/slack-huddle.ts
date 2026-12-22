@@ -7,7 +7,19 @@
  * client, and a page that differs fails with the name of the missing control.
  */
 
-import { awaitToggle, setToggle, type PageDriver, type Toggle } from './browser.js';
+import {
+  JOIN_CONFIRM_TIMEOUT_MS,
+  JOIN_SETTLE_POLLS,
+  PAGE_READY_TIMEOUT_MS,
+  POLL_MS,
+  pollUntil,
+  readToggle,
+  setToggle,
+  sleep,
+  waitForControl,
+  type PageDriver,
+  type Toggle,
+} from './browser.js';
 
 export interface SlackHuddleSelectors {
   login: string;
@@ -29,16 +41,43 @@ export type HuddleResult =
 
 export async function joinSlackHuddle(driver: PageDriver, url: string): Promise<HuddleResult> {
   await driver.goto(url);
+  // The client draws the huddle page after it loads: wait for the login form or for the microphone control.
+  await pollUntil(
+    async () => (await driver.exists(SLACK_HUDDLE_SELECTORS.login)) || (await driver.exists(SLACK_HUDDLE_SELECTORS.mic.selector)),
+    PAGE_READY_TIMEOUT_MS,
+  );
   if (await driver.exists(SLACK_HUDDLE_SELECTORS.login)) {
     return { status: 'manual', manualAction: 'slack-login-required' };
   }
   await setToggle(driver, 'microphone', SLACK_HUDDLE_SELECTORS.mic, false);
-  if (!(await driver.exists(SLACK_HUDDLE_SELECTORS.join))) throw new Error('slack huddle join button not found');
+  if (!(await waitForControl(driver, SLACK_HUDDLE_SELECTORS.join))) throw new Error('slack huddle join button not found');
   await driver.click(SLACK_HUDDLE_SELECTORS.join);
-  if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'slack-admission-required' };
-  // The microphone is read again after the join: a huddle that turns it on is refused, not reported as muted.
-  if ((await awaitToggle(driver, SLACK_HUDDLE_SELECTORS.mic, false)) !== false) {
-    throw new Error('microphone is not muted after joining the huddle');
+  return confirmHuddleJoin(driver);
+}
+
+/**
+ * Polls after the click, as confirmJoin does for the guest flow. The huddle counts as joined once the join button has
+ * stayed off the page for JOIN_SETTLE_POLLS polls with no admission text. The microphone is read on every poll of that
+ * window: a huddle that turns it on is muted again, and a microphone that stays on is an error. So the result is never
+ * muted: true while the microphone is on. Throws when the join button is still on the page at the timeout.
+ */
+async function confirmHuddleJoin(driver: PageDriver): Promise<HuddleResult> {
+  const { mic, join } = SLACK_HUDDLE_SELECTORS;
+  const deadline = Date.now() + JOIN_CONFIRM_TIMEOUT_MS;
+  let gone = 0;
+  for (;;) {
+    if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'slack-admission-required' };
+    const micOn = await readToggle(driver, mic);
+    if (micOn === null) throw new Error('microphone state is not readable after joining the huddle');
+    if (micOn) await setToggle(driver, 'microphone', mic, false);
+    // A hidden button left in the page does not count as on the page.
+    if (await driver.visible(join)) {
+      gone = 0;
+      if (Date.now() >= deadline) throw new Error('slack huddle join not confirmed: the join button is still on the page');
+    } else {
+      gone += 1;
+      if (gone >= JOIN_SETTLE_POLLS) return { status: 'joined', muted: true };
+    }
+    await sleep(POLL_MS);
   }
-  return { status: 'joined', muted: true };
 }

@@ -1,47 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { GUEST_SELECTORS, joinAsGuest } from '../guest-join.js';
-import { FakePage } from './fake-page.js';
+import { FakeElement, FakePage, runFlow, useFakeClock } from './fake-page.js';
+
+useFakeClock();
 
 const TEAMS = GUEST_SELECTORS.teams;
 const ZOOM = GUEST_SELECTORS.zoom;
 const LOBBY = 'Someone in the meeting should let you in soon.';
 
-/** Shows the pre-join text for the first three text reads after the click, then the lobby text, as a slow page does. */
-class LaggingLobbyPage extends FakePage {
-  private readsAfterClick = 0;
-
-  override async click(selector: string): Promise<void> {
-    await super.click(selector);
-    if (selector === TEAMS.join) delete this.elements[TEAMS.join];
-  }
-
-  override async text(): Promise<string> {
-    if (!this.clicks.includes(TEAMS.join)) return super.text();
-    this.readsAfterClick += 1;
-    return this.readsAfterClick <= 3 ? super.text() : LOBBY;
-  }
-}
-
-/** Shows a transitional page (no button, no lobby text) for the first 4 seconds after the click, then the lobby text. */
-class SlowLobbyPage extends FakePage {
-  private clickedAt = 0;
-
-  override async click(selector: string): Promise<void> {
-    await super.click(selector);
-    if (selector === TEAMS.join) {
-      delete this.elements[TEAMS.join];
-      this.clickedAt = Date.now();
-    }
-  }
-
-  override async text(): Promise<string> {
-    if (this.clickedAt === 0) return super.text();
-    return Date.now() - this.clickedAt >= 4_000 ? LOBBY : 'Connecting...';
-  }
-}
-
 /** A pre-join form: name field, camera on, microphone on, join button. */
-function teamsForm(extra: Record<string, { pressed?: boolean; value?: string; onClick?: (p: FakePage) => void }> = {}) {
+function teamsForm(extra: Record<string, FakeElement> = {}): Record<string, FakeElement> {
   return {
     [TEAMS.name]: { value: '' },
     [TEAMS.camera.selector]: { pressed: true },
@@ -49,6 +17,11 @@ function teamsForm(extra: Record<string, { pressed?: boolean; value?: string; on
     [TEAMS.join]: {},
     ...extra,
   };
+}
+
+/** Clicking join takes the button off the page, as the client does when it starts the join. */
+function leaveOnJoin(page: FakePage): void {
+  delete page.elements[TEAMS.join];
 }
 
 describe('joinAsGuest (Teams)', () => {
@@ -64,11 +37,13 @@ describe('joinAsGuest (Teams)', () => {
       }),
       'Join now',
     );
-    const result = await joinAsGuest(page, 'teams', {
-      url: 'https://teams.example/l/meet/1',
-      name: 'Notatnik OMC',
-      mic: 'off',
-    });
+    const result = await runFlow(
+      joinAsGuest(page, 'teams', {
+        url: 'https://teams.example/l/meet/1',
+        name: 'Notatnik OMC',
+        mic: 'off',
+      }),
+    );
 
     expect(result).toEqual({ status: 'joined' });
     expect(page.visited).toEqual(['https://teams.example/l/meet/1']);
@@ -77,22 +52,29 @@ describe('joinAsGuest (Teams)', () => {
     // Microphone off: the mute button is pressed.
     expect(page.elements[TEAMS.mic.selector].pressed).toBe(true);
     expect(page.clicks).toEqual([TEAMS.camera.selector, TEAMS.mic.selector, TEAMS.join]);
-  }, 20_000);
+  });
 
   it('sets the microphone on when the mode asks for it', async () => {
     const page = new FakePage(
       teamsForm({
         [TEAMS.mic.selector]: { pressed: true },
         [TEAMS.join]: {
-          onClick: (p) => {
-            delete p.elements[TEAMS.join];
-          },
+          onClick: leaveOnJoin,
         },
       }),
     );
-    await joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'on' });
+    await runFlow(joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'on' }));
     expect(page.elements[TEAMS.mic.selector].pressed).toBe(false);
-  }, 20_000);
+  });
+
+  it('waits for the form the client draws after the page loads, then fills it and joins', async () => {
+    const page = new FakePage({}, 'Join now');
+    page.later(5, (p) => {
+      Object.assign(p.elements, teamsForm({ [TEAMS.join]: { onClick: leaveOnJoin } }));
+    });
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({ status: 'joined' });
+    expect(page.elements[TEAMS.name].value).toBe('Bot');
+  });
 
   it('returns passcode-required without typing a name or clicking join', async () => {
     const page = new FakePage({
@@ -100,7 +82,7 @@ describe('joinAsGuest (Teams)', () => {
       [TEAMS.name]: { value: '' },
       [TEAMS.join]: {},
     });
-    const result = await joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'off' });
+    const result = await runFlow(joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'off' }));
     expect(result).toEqual({ status: 'manual', manualAction: 'passcode-required' });
     expect(page.elements[TEAMS.name].value).toBe('');
     expect(page.clicks).toEqual([]);
@@ -108,30 +90,84 @@ describe('joinAsGuest (Teams)', () => {
 
   it('returns login-required, verification-required and captcha-required without touching the form', async () => {
     const login = new FakePage({ [TEAMS.login]: {}, [TEAMS.join]: {} });
-    expect(await joinAsGuest(login, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(login, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'login-required',
     });
 
     const verify = new FakePage(teamsForm(), 'Enter the verification code we sent you');
-    expect(await joinAsGuest(verify, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(verify, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'verification-required',
     });
 
     const captcha = new FakePage({ [TEAMS.captcha]: {}, [TEAMS.join]: {} }, 'Verify you are human');
-    expect(await joinAsGuest(captcha, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(captcha, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'captcha-required',
     });
     expect(captcha.clicks).toEqual([]);
   });
 
+  it('returns passcode-required for a passcode field the page shows only after the join click', async () => {
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+            p.elements[TEAMS.passcode] = { value: '' };
+          },
+        },
+      }),
+      'Join now',
+    );
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
+      status: 'manual',
+      manualAction: 'passcode-required',
+    });
+  });
+
+  it('returns captcha-required for a CAPTCHA text the page shows only after the join click', async () => {
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+            p.bodyText = 'Verify you are human to continue';
+          },
+        },
+      }),
+      'Join now',
+    );
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
+      status: 'manual',
+      manualAction: 'captcha-required',
+    });
+  });
+
   it('returns admission-required when the organiser has to let the guest in', async () => {
     const page = new FakePage(
       teamsForm({ [TEAMS.join]: { onClick: (p) => (p.bodyText = 'Someone in the meeting should let you in soon.') } }),
     );
-    expect(await joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
+      status: 'manual',
+      manualAction: 'admission-required',
+    });
+  });
+
+  it('returns admission-required for the wait-for-the-host screen shown after the join click', async () => {
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+            p.bodyText = 'Please wait for the host to start this meeting';
+          },
+        },
+      }),
+      'Join now',
+    );
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'admission-required',
     });
@@ -139,29 +175,55 @@ describe('joinAsGuest (Teams)', () => {
 
   it('fails when the join form is not on the page', async () => {
     const page = new FakePage({}, 'Something else');
-    await expect(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).rejects.toThrow(/join form/);
+    await expect(runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).rejects.toThrow(/join form/);
   });
 
   it('reads the page again after the click, so a lobby that shows a moment later is reported', async () => {
-    const page = new LaggingLobbyPage(teamsForm(), 'Join now');
-    expect(await joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+            p.later(3, (q) => {
+              q.bodyText = LOBBY;
+            });
+          },
+        },
+      }),
+      'Join now',
+    );
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'admission-required',
     });
   });
 
   it('does not report joined while a transitional page shows, and reports the lobby that appears later', async () => {
-    const page = new SlowLobbyPage(teamsForm(), 'Join now');
-    expect(await joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+            p.bodyText = 'Connecting...';
+            // The lobby comes after about five polls, before the six-second settle window closes.
+            p.later(30, (q) => {
+              q.bodyText = LOBBY;
+            });
+          },
+        },
+      }),
+      'Join now',
+    );
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'admission-required',
     });
-  }, 20_000);
+  });
 
   it('throws when the join button stays after the click and no admission shows', async () => {
     const page = new FakePage(teamsForm(), 'Join now');
     await expect(
-      joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off', confirmTimeoutMs: 0 }),
+      runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off', confirmTimeoutMs: 0 })),
     ).rejects.toThrow(/not confirmed/);
   });
 });
@@ -169,9 +231,9 @@ describe('joinAsGuest (Teams)', () => {
 describe('joinAsGuest reads of the page', () => {
   it('fails when a toggle shows no aria-pressed state, and does not click join', async () => {
     const page = new FakePage(teamsForm({ [TEAMS.camera.selector]: {} }), 'Join now');
-    await expect(joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' })).rejects.toThrow(
-      /camera state is not readable/,
-    );
+    await expect(
+      runFlow(joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' })),
+    ).rejects.toThrow(/camera state is not readable/);
     expect(page.clicks).not.toContain(TEAMS.join);
   });
 
@@ -187,7 +249,9 @@ describe('joinAsGuest reads of the page', () => {
       }),
       'Join now',
     );
-    const result = await joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' });
+    const result = await runFlow(
+      joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' }),
+    );
     expect(result).toEqual({ status: 'joined' });
   });
 });
@@ -204,16 +268,16 @@ describe('joinAsGuest (Zoom)', () => {
         },
       },
     });
-    expect(await joinAsGuest(page, 'zoom', { url: 'https://zoom.example/wc/1/join', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(page, 'zoom', { url: 'https://zoom.example/wc/1/join', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'joined',
     });
     expect(page.elements[ZOOM.name].value).toBe('Bot');
 
     const passcode = new FakePage({ [ZOOM.passcode]: { value: '' }, [ZOOM.join]: {} });
-    expect(await joinAsGuest(passcode, 'zoom', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+    expect(await runFlow(joinAsGuest(passcode, 'zoom', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({
       status: 'manual',
       manualAction: 'passcode-required',
     });
     expect(passcode.clicks).toEqual([]);
-  }, 20_000);
+  });
 });

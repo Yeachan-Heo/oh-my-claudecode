@@ -25,11 +25,42 @@ export interface Toggle {
   pressedWhenOn: boolean;
 }
 
+/** How long a join waits for the page to draw its controls. Client-rendered pages draw them after the page loads. */
+export const PAGE_READY_TIMEOUT_MS = 30_000;
+/** Interval between reads while a join waits for the page or for the join to settle. */
+export const POLL_MS = 500;
+/** How long a join waits after the click for the join to settle. */
+export const JOIN_CONFIRM_TIMEOUT_MS = 20_000;
+/**
+ * Polls in a row with the join button gone and no admission or blocking state before the join counts as done. About six
+ * seconds at POLL_MS, so a lobby that shows a few seconds after the click is still read.
+ */
+export const JOIN_SETTLE_POLLS = 12;
 const PRESSED_POLLS = 5;
 const PRESSED_POLL_MS = 200;
 
+/** Resolves after `ms` on the timer. The flows wait through this, so tests drive it with a fake clock. */
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Checks `ready` now and then every POLL_MS until it returns true or `timeoutMs` has passed. Returns whether it became true. */
+export async function pollUntil(ready: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await ready()) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(POLL_MS);
+  }
+}
+
+/** Whether the element shows on the page within PAGE_READY_TIMEOUT_MS. A control the page draws late is waited for. */
+export function waitForControl(driver: PageDriver, selector: string): Promise<boolean> {
+  return pollUntil(() => driver.exists(selector), PAGE_READY_TIMEOUT_MS);
+}
+
 /** One read of a toggle: true when it is on, false when off, null when the page does not say. */
-async function readToggle(driver: PageDriver, toggle: Toggle): Promise<boolean | null> {
+export async function readToggle(driver: PageDriver, toggle: Toggle): Promise<boolean | null> {
   const pressed = await driver.pressed(toggle.selector);
   return pressed === null ? null : pressed === toggle.pressedWhenOn;
 }
@@ -43,7 +74,7 @@ export async function awaitToggle(driver: PageDriver, toggle: Toggle, on: boolea
   for (let poll = 0; poll < PRESSED_POLLS; poll++) {
     state = await readToggle(driver, toggle);
     if (state === on) return state;
-    await new Promise((resolve) => setTimeout(resolve, PRESSED_POLL_MS));
+    await sleep(PRESSED_POLL_MS);
   }
   return state;
 }
@@ -53,7 +84,7 @@ export async function awaitToggle(driver: PageDriver, toggle: Toggle, on: boolea
  * show, or a click that does not change the state is an error: the flow does not go on with the wrong setting.
  */
 export async function setToggle(driver: PageDriver, name: string, toggle: Toggle, on: boolean): Promise<void> {
-  if (!(await driver.exists(toggle.selector))) throw new Error(`${name} control not found`);
+  if (!(await waitForControl(driver, toggle.selector))) throw new Error(`${name} control not found`);
   const before = await readToggle(driver, toggle);
   if (before === null) throw new Error(`${name} state is not readable`);
   if (before === on) return;
