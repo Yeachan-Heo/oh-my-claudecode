@@ -510,6 +510,19 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: false }]);
   });
 
+  it('keeps the veto when a list remark after the REJECT line reads APPROVE with more words', async () => {
+    const form = 'VERDICT: REJECT\n- VERDICT: APPROVE once X is fixed.';
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_VETO_FORM: form }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: false }]);
+    expect(summary?.vetoes).toEqual([{ seat: 'A', persona: 'verifier', reason: 'Unsupported claim in the chair synthesis.' }]);
+  });
+
   it('rejects an unknown persona during preflight', async () => {
     const start = await startCouncilRun({
       cwd: wd,

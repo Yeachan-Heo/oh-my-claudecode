@@ -11,7 +11,7 @@ import { STYLES, debatePrompt, elaboratePrompt, roundTag, seatLabel } from './de
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 import { GOALS, PERSONAS, VETO_ROLES } from './panel.mjs';
 import { FLAG_SCORE, PASS_SCORE, qualityScore } from './quality.mjs';
-import { verdictWordOf } from './verdict.mjs';
+import { isVerdictLine, verdictWordOf } from './verdict.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const QUORUM_MIN = 2;
@@ -199,7 +199,7 @@ const REJECTED = new Set(['invalid-ungrounded', 'blind']);
 
 // The first line of a ratification answer that is not a VERDICT line in any form verdictWordOf reads; it names the reason of a veto.
 function reasonOf(text) {
-  const line = text.split('\n').map((item) => item.trim()).find((item) => item !== '' && verdictWordOf(item) === '');
+  const line = text.split('\n').map((item) => item.trim()).find((item) => item !== '' && !isVerdictLine(item));
   return (line ?? '').slice(0, 300);
 }
 
