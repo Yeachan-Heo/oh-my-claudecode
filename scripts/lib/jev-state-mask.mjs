@@ -6,12 +6,7 @@
  * Two opt-in additions come in as options of maskJevState: the user's own private paths (hidePaths, from
  * jev-private-paths.mjs) and secrets written in prose (prose, from secretProseMask here).
  *
- * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH (COMPACTION_SECRET_PATH)
- * matches the same strings as the expression in hooks/jev-compaction.mjs, but it is not a textual copy any more:
- * its alternatives are written anchor-first for linear time (a hooks module may import only plain files of its
- * plugin, and the test of that module pins its imports). src/__tests__/jev-state-mask.test.mjs checks the two
- * expressions agree, both ways, on a corpus and on random strings, and checks the timing on long digit and dash runs.
- * src/__tests__/jev-state-mask-lexer.test.mjs checks that SECRET_PATH agrees with the previous expression on a corpus.
+ * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH (COMPACTION_SECRET_PATH) is written anchor-first for linear time.
  */
 
 import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
@@ -90,8 +85,7 @@ export const COMPACTION_SECRET_PATH = new RegExp([
   `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 
-// More general secret paths than the compaction module knows, for the state of every point (the compaction
-// module is not changed): a secrets directory (/run/secrets/x, ./secrets/a, src/secrets/b.ts too: code under
+// Secret paths for the state of every point: a secrets directory (/run/secrets/x, ./secrets/a, src/secrets/b.ts too: code under
 // such a directory is cut as well, on purpose), a file named exactly credentials, and a passwords file
 // (passwords, passwords.txt, passwords.kdbx, but not passwords.ts or passwords.test.mjs). A name in code
 // (ctx.credentials, credentials.ts, getCredentials(), secretsManager) is none of these.
