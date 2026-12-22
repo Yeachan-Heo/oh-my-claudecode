@@ -115,6 +115,92 @@ describe('file-lock', () => {
       rmSync(lockPath, { force: true });
     });
 
+    it('should take over a lock whose live PID now has another start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'original-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should keep a lock held by a live PID with the same start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('same-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'same-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should keep a legacy lock without a start identity held by a live PID', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('other-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should keep a lock held by a live PID whose current start identity is unreadable', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'recorded-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).toHaveBeenCalledWith(process.pid);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should record the own start identity in the lock payload', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const handle = acquireFileLockSync(lockPath);
+      expect(handle).not.toBeNull();
+
+      const payload = JSON.parse(readFileSync(lockPath, 'utf-8'));
+      expect(payload.start).toBe(getProcessStartIdentitySync(process.pid) ?? undefined);
+      releaseFileLockSync(handle!);
+    });
+
+    it('should read the own start identity at most once per process', () => {
+      const lockPath = join(testDir, 'test.lock');
+      releaseFileLockSync(acquireFileLockSync(lockPath)!);
+
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync');
+      try {
+        for (let i = 0; i < 3; i++) {
+          const handle = acquireFileLockSync(lockPath);
+          expect(handle).not.toBeNull();
+          releaseFileLockSync(handle!);
+        }
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('should keep a fresh incomplete payload during grace but reap a proven dead PID immediately', () => {
       const lockPath = join(testDir, 'test.lock');
       const opts = { staleLockMs: 0, incompleteGraceMs: 1000 };

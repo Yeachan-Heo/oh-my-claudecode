@@ -3,7 +3,7 @@
  *
  * Uses O_CREAT|O_EXCL (exclusive-create) for atomic lock acquisition.
  * The kernel guarantees at most one process succeeds in creating the file.
- * Includes PID-based stale lock detection and automatic reaping.
+ * Includes PID and start-identity based stale lock detection and automatic reaping.
  *
  * Provides both synchronous and asynchronous variants:
  * - Sync: for notepad (readFileSync-based) and state operations
@@ -63,7 +63,8 @@ const DEFAULT_RETRY_DELAY_MS = 50;
 
 /**
  * Check if an existing lock file is stale.
- * A lock is stale if older than staleLockMs AND the owning PID is dead.
+ * A lock is stale if older than staleLockMs AND its owner is dead: the PID is gone, or the PID is alive
+ * with a different start identity than the one recorded in the lock (the PID was reused).
  */
 function isLiveProcess(pid: number): boolean {
   if (!isProcessAlive(pid)) return false;
@@ -78,6 +79,28 @@ function isLiveProcess(pid: number): boolean {
     }
   }
   return true;
+}
+
+let ownStartIdentity: { pid: number; identity: string | null } | null = null;
+
+/**
+ * Start identity of this process. Read once per process and reused for every lock it writes.
+ */
+function ownProcessStartIdentity(): string | null {
+  if (ownStartIdentity === null || ownStartIdentity.pid !== process.pid) {
+    ownStartIdentity = { pid: process.pid, identity: getProcessStartIdentitySync(process.pid) };
+  }
+  return ownStartIdentity.identity;
+}
+
+/**
+ * True only when a recorded start identity is readable now and differs from the recorded one.
+ * An unknown identity on either side never proves PID reuse.
+ */
+function isReusedPid(pid: number, recordedStart: string | null): boolean {
+  if (recordedStart === null) return false;
+  const current = getProcessStartIdentitySync(pid);
+  return current !== null && current !== recordedStart;
 }
 
 function hasLiveProcessWithToken(token: string): boolean {
@@ -212,16 +235,18 @@ function isLockStale(
 
     // Establish owner death before sampling its related children: a live owner may still publish a child.
     let ownerPid: number | null = null;
+    let ownerStart: string | null = null;
     try {
       const raw = readRegularFile(lockPath);
-      const payload = JSON.parse(raw) as { pid?: number } | null;
+      const payload = JSON.parse(raw) as { pid?: number; start?: unknown } | null;
       if (payload && typeof payload.pid === "number" && payload.pid > 0) ownerPid = payload.pid;
+      if (payload && typeof payload.start === "string" && payload.start.length > 0) ownerStart = payload.start;
     } catch {
       // Incomplete, unreadable, or non-regular payload -- fall through to the grace period.
     }
 
     if (ownerPid !== null) {
-      if (isLiveProcess(ownerPid)) return false;
+      if (isLiveProcess(ownerPid) && !isReusedPid(ownerPid, ownerStart)) return false;
       if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
       return true;
     }
@@ -272,7 +297,8 @@ function tryAcquireSync(
       0o600,
     );
     try {
-      const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      const start = ownProcessStartIdentity();
+      const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now(), ...(start ? { start } : {}) });
       writeSync(fd, payload, null, "utf-8");
     } catch (writeErr) {
       try { closeSync(fd); } catch { /* already closed */ }
