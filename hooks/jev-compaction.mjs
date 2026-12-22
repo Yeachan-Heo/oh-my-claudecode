@@ -9219,7 +9219,7 @@ async function stepSummaryPass($, cfg) {
     }
     if (cells.length === 0) return;
     const started = Date.now();
-    const { reason, texts } = await summarizeCells($, cells, { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS, followup: cfg.notes !== 'off' ? noteFollowup(messages, cfg) : '' });
+    const { reason, texts } = await summarizeCells($, cells, { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS, followup: cfg.notes !== 'off' ? noteFollowup(messages, cfg) : '', helpers: { NOTE_LINE, NOTE_MAX_TOKENS, notePrompt, unfenced } });
     for (const x of cells) if (x.kind === 'step' && cfg.stepSummary === 'active' && texts.has(x.id)) session.stepSummaries.set(x.id, texts.get(x.id));
     for (const [id, { result, source }] of notes) {
       if (!texts.has(id)) continue;

@@ -3,10 +3,9 @@
  * The system prompt and the task line are adapted from packages/coding-agent/src/prompts/system/step-summary.md of oh-my-pi (MIT License,
  * Copyright (c) 2025 Mario Zechner). The idea of the step's input limits (300 characters per field) is from qwen-code's tool-use summary design.
  *
- * The note cells of OMC_JEV_COMPACT_NOTES share the request (compaction-notes.mjs). Imports only that module.
+ * The note cells of OMC_JEV_COMPACT_NOTES share the request. The caller passes the helpers of compaction-notes.mjs as `helpers`,
+ * { NOTE_LINE, NOTE_MAX_TOKENS, notePrompt, unfenced }, so this file imports nothing.
  */
-
-import { NOTE_LINE, NOTE_MAX_TOKENS, notePrompt, unfenced } from './compaction-notes.mjs';
 
 export const STEP_SUMMARY_MODEL = 'haiku';
 // The characters of one field of a step that go to the model: each input field, the start and the end of the result.
@@ -32,7 +31,8 @@ const TIMED_OUT = Symbol('timed-out');
  * The request for a batch: the steps (kind `step`, or no kind) in one fence, one line each, and the note cells (kind `note`) after them. Each cell is
  * { id, kind, tool, inputs: [[name, value]], head, tail } with the text already masked.
  */
-export function stepSummaryPrompt(cells, followup = '') {
+export function stepSummaryPrompt(cells, followup, helpers) {
+  const { unfenced, notePrompt } = helpers;
   const steps = cells.filter((cell) => cell.kind !== 'note');
   const notes = cells.filter((cell) => cell.kind === 'note');
   const parts = [];
@@ -59,14 +59,14 @@ export function cleanStepSummary(line) {
  * The answer read by cell: a note line (`ID="note"`) is the note of the note cell with that id; the other lines are the steps' lines, in order, and their
  * number must be the number of steps. `{ reason, texts }`: `texts` maps each answered cell id to its text, `reason` names a reply with another number of step lines.
  */
-export function parseStepSummaries(text, cells) {
+export function parseStepSummaries(text, cells, helpers) {
   const noteIds = new Set(cells.filter((cell) => cell.kind === 'note').map((cell) => cell.id));
   const steps = cells.filter((cell) => cell.kind !== 'note');
   const texts = new Map();
   const lines = [];
   for (const line of String(text ?? '').split('\n').map((l) => l.trim()).filter(Boolean)) {
     // Only a batch with note cells reads the note lines: a note line for an id that was not sent is no step line, and is dropped.
-    const note = noteIds.size ? NOTE_LINE.exec(line) : null;
+    const note = noteIds.size ? helpers.NOTE_LINE.exec(line) : null;
     if (!note) lines.push(line);
     else if (noteIds.has(note[1])) texts.set(note[1], note[2].trim());
   }
@@ -83,7 +83,7 @@ export function parseStepSummaries(text, cells) {
  * One model request for a batch of steps and notes (`$.model.complete`), answered by `deadline` (a timestamp). Returns `{ reason, texts }`: `texts` maps the id
  * of each answered cell to its text, and `reason` names why no line came (none when the answer was read). Never rejects.
  */
-export async function summarizeCells($, cells, { model, deadline, followup = '' }) {
+export async function summarizeCells($, cells, { model, deadline, followup = '', helpers }) {
   const texts = new Map();
   if (cells.length === 0) return { texts };
   if (typeof $.model?.complete !== 'function') return { reason: 'no_model_api', texts };
@@ -97,12 +97,12 @@ export async function summarizeCells($, cells, { model, deadline, followup = '' 
   });
   try {
     const answer = await Promise.race([
-      Promise.resolve().then(() => $.model.complete({ model, system: STEP_SUMMARY_SYSTEM, prompt: stepSummaryPrompt(cells, followup), maxTokens: STEP_SUMMARY_MAX_TOKENS + NOTE_MAX_TOKENS * notes, timeoutMs })),
+      Promise.resolve().then(() => $.model.complete({ model, system: STEP_SUMMARY_SYSTEM, prompt: stepSummaryPrompt(cells, followup, helpers), maxTokens: STEP_SUMMARY_MAX_TOKENS + helpers.NOTE_MAX_TOKENS * notes, timeoutMs })),
       timed,
     ]);
     if (answer === TIMED_OUT) return { reason: 'model_timeout', texts };
     if (!answer?.isAnswered) return { reason: 'model_unanswered', texts };
-    return parseStepSummaries(answer.text, cells);
+    return parseStepSummaries(answer.text, cells, helpers);
   } catch {
     return { reason: 'model_rejected', texts };
   } finally {
