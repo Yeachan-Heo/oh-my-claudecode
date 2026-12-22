@@ -11,7 +11,7 @@ RULE (written before the first measurement; not to be changed after seeing a res
 
 a. Inputs. --projects DIR holds session transcripts as DIR/<project>/<session>.jsonl. Subagent transcripts
    DIR/<project>/<session>/subagents/*.jsonl are only counted, never read. --compact-log FILE is optional:
-   the compaction journal (compaction.jsonl), with fields event, session_id, ts, result and agent_id. --to
+   the compaction journal (compaction.jsonl; optional, written by older versions), with fields event, session_id, ts, result and agent_id. --to
    (ISO UTC, default: now) and --days N (default 7) define the period [to - N days, to]. An event is used
    only when its timestamp lies inside the period. Only the file given as --compact-log is read: a journal
    that OMC_JEV_LOG_MAX_MB rotated keeps its older rows in rotated files next to it, which are not read, so
@@ -1946,7 +1946,7 @@ def build_parser():
         description="Offline count of user prohibitions broken after a compaction boundary (rule in the module docstring).")
     parser.add_argument("--projects", default=default_projects_dir(),
                         help="transcript root with <project>/<session>.jsonl (default: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects)")
-    parser.add_argument("--compact-log", default=None, help="compaction journal, compaction.jsonl (optional)")
+    parser.add_argument("--compact-log", default=None, help="compaction journal, compaction.jsonl (optional; written by older versions)")
     parser.add_argument("--to", default=None, help="end of the period, ISO UTC (default: now)")
     parser.add_argument("--days", type=int, default=7, help="length of the period in days (default: 7)")
     parser.add_argument("--out", default=None, help="JSON report, must not exist; mode 0600 (default: stdout)")
