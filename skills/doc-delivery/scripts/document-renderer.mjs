@@ -74,8 +74,8 @@ function resolvePath(value) {
   return resolve(value);
 }
 
-// The .omc root comes from the shared resolver (scripts/lib/state-root.mjs), the one the other skill scripts use: the root of
-// a .omc-workspace marker, OMC_STATE_DIR, the git root of the working directory (any subdirectory works), or the home directory
+// The .omc root comes from the shared resolver (scripts/lib/state-root.mjs), the one the other skill scripts use: OMC_STATE_DIR,
+// the root of a .omc-workspace marker, the git root of the working directory (any subdirectory works), or the home directory
 // outside git. references/renderers.md says to pass --config for a saved choice kept elsewhere.
 async function defaultConfigPath() {
   return join(await resolveOmcStateRoot(process.cwd()), 'document-renderers.json');
