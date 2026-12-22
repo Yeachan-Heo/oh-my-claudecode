@@ -39,6 +39,8 @@ describe('api-debug skill', () => {
     expect(line).toContain('(authorization|cookie|x-api-key|api-key|x-auth-token|private-token)');
     expect(line).toContain('(access_token|token|api_key|apikey)=');
     expect(line).toContain(' > request.txt');
+    // The query pattern needs the g flag: one URL can carry several secret parameters.
+    expect(line).toContain("<redacted>/Ig' > request.txt");
   });
 
   it('every Authorization header in the docs reads the token from $API_TOKEN', () => {

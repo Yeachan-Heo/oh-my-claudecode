@@ -60,7 +60,7 @@ curl -sS -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" htt
 Compare what you sent with the documented contract: method, path, query encoding, `Content-Type`, body schema, and required headers. Capture the request with `curl -v` and redact the credential headers and token query parameters in the same pipeline, so the live token never reaches a file:
 
 ```bash
-curl -sS -v -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" https://api.example.test/v1/me 2>&1 | sed -E -e 's/(authorization|cookie|x-api-key|api-key|x-auth-token|private-token): .*/\1: <redacted>/I' -e 's/([?&](access_token|token|api_key|apikey)=)[^& ]*/\1<redacted>/I' > request.txt
+curl -sS -v -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" https://api.example.test/v1/me 2>&1 | sed -E -e 's/(authorization|cookie|x-api-key|api-key|x-auth-token|private-token): .*/\1: <redacted>/I' -e 's/([?&](access_token|token|api_key|apikey)=)[^& ]*/\1<redacted>/Ig' > request.txt
 ```
 
 If the API sends the token in another header or parameter, add its name to the pattern before the run.
