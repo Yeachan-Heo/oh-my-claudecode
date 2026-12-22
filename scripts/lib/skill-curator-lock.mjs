@@ -11,6 +11,7 @@
 import { readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
+import { getClaudeConfigDir } from './config-dir.mjs';
 
 const LOCK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 const PATH_FIELDS = ['file_path', 'filePath', 'path'];
@@ -43,6 +44,22 @@ function readUsage(env) {
   }
 }
 
+/** The skill name of a copy-style compatibility entry at <config>/skills/<name>/SKILL.md, or null. */
+function compatSkillName(path) {
+  if (basename(path) !== 'SKILL.md') return null;
+  const skillDir = dirname(path);
+  const skillsRoot = canonicalPath(join(getClaudeConfigDir(), 'skills'));
+  if (dirname(skillDir) !== skillsRoot) return null;
+  const name = basename(skillDir);
+  return name && name !== 'omc-learned' ? name : null;
+}
+
+/** True when a usage key is the user-scope source the compat writer aliases at <config>/skills/<name>/SKILL.md. */
+function isCompatSource(path, skillName) {
+  const learnedRoot = canonicalPath(join(getClaudeConfigDir(), 'skills', 'omc-learned'));
+  return path === join(learnedRoot, `${skillName}.md`) || path === join(learnedRoot, skillName, 'SKILL.md');
+}
+
 /**
  * Returns the denial text for a write to a locked learned skill, or null when the call may pass.
  * @param {string} toolName
@@ -55,11 +72,16 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
   const raw = PATH_FIELDS.map((field) => toolInput?.[field]).find((value) => typeof value === 'string' && value.trim() !== '');
   if (!raw) return null;
   const target = resolve(cwd || process.cwd(), raw);
-  // The learner exposes a skill through a symlink under ~/.claude/skills, so both the target and each locked key are
-  // compared by their real path.
+  // The learner exposes a skill under ~/.claude/skills as a symlink or a copy. Symlinks compare by real path; a copy
+  // entry is mapped back to a locked usage key by its compatibility skill name.
   const real = canonicalPath(target);
+  const copyName = compatSkillName(real);
   const usage = readUsage(env);
-  const locked = Object.keys(usage).some((key) => usage[key]?.locked === true && canonicalPath(key) === real);
+  const locked = Object.keys(usage).some((key) => {
+    if (usage[key]?.locked !== true) return false;
+    const realKey = canonicalPath(key);
+    return realKey === real || (copyName !== null && isCompatSource(realKey, copyName));
+  });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;
 }

@@ -81,9 +81,16 @@ function validateSessionId(sessionId) {
 
 // Find matching skills via the bridge (RECURSIVE discovery, persistent session cache)
 function findMatchingSkills(prompt, directory, sessionId) {
-  return bridge.matchSkillsForInjection(prompt, directory, sessionId, {
+  const matches = bridge.matchSkillsForInjection(prompt, directory, sessionId, {
     maxResults: MAX_SKILLS_PER_SESSION
   });
+
+  // Mark as injected via bridge
+  if (matches.length > 0) {
+    bridge.markSkillsInjected(sessionId, matches.map(s => s.path), directory);
+  }
+
+  return matches;
 }
 
 function compactText(text, maxChars) {
@@ -142,7 +149,7 @@ function formatSkillDescriptor(skill, sanitize = null) {
   ].filter(Boolean).join('\n'), MAX_LEARNED_SKILL_DESCRIPTOR_CHARS);
 }
 
-// Format skills for injection, returning only the skills whose descriptors fit the context budget.
+// Format skills for injection
 function formatSkillsMessage(skills, sanitize = null) {
   const header = [
     '<mnemosyne>',
@@ -155,7 +162,6 @@ function formatSkillsMessage(skills, sanitize = null) {
   const footer = '\n</mnemosyne>';
   const budget = MAX_LEARNED_SKILLS_CONTEXT_CHARS - header.length - footer.length;
   const descriptors = [];
-  const emitted = [];
   let used = 0;
 
   for (const skill of skills) {
@@ -170,11 +176,10 @@ function formatSkillsMessage(skills, sanitize = null) {
       break;
     }
     descriptors.push(`${separator}${descriptor}`);
-    emitted.push(skill);
     used += separator.length + descriptor.length;
   }
 
-  return { message: `${header}${descriptors.join('')}${footer}`, emitted };
+  return `${header}${descriptors.join('')}${footer}`;
 }
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
@@ -203,11 +208,7 @@ async function learnedSkillsContext(data) {
 
   if (matchingSkills.length === 0) return '';
   const sanitize = await loadContextText();
-  const { message, emitted } = formatSkillsMessage(matchingSkills, sanitize);
-  if (emitted.length > 0) {
-    bridge.markSkillsInjected(sessionId, emitted.map(skill => skill.path), directory);
-  }
-  return message;
+  return formatSkillsMessage(matchingSkills, sanitize);
 }
 
 // Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this
