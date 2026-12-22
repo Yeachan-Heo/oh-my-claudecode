@@ -30,9 +30,9 @@ IMAP is implicit TLS on 993 and SMTP implicit TLS on 465. The password comes fro
 | Command | Purpose |
 |---|---|
 | `himalaya --version` | Must name 3.x; checked once at start |
-| `himalaya envelope list --page-size 100 --has-attachment --json` | One page of envelopes, newest first: `envelopes` (id, from, subject, hasAttachment) and `nextPage` |
+| `himalaya envelope list --page-size 100 --has-attachment --json` | One page of envelopes, newest first: `envelopes` (id, from, subject, hasAttachment) and `nextPage`; exit 3 with `errors` when some entries could not be listed, which the channel logs by id and code |
 | `himalaya envelope list --page-size 100 --has-attachment --page-token <N> --json` | The next page, given by the `nextPage` of the previous one; `null` on the last page |
-| `himalaya message read <id> --raw` | Raw RFC 5322 message: headers, Authentication-Results and body. The flags stay as they are; `--seen` would mark the message |
+| `himalaya message read <id> --raw` | Raw RFC 5322 message: headers, Authentication-Results and body. The flags stay as they are; `--seen` would mark the message. It reads mail content: run it only for the channel, never to look at mail outside it |
 | `himalaya attachment download <id> --dir <dir>` | Save the attachments of one message; inline parts are skipped unless `--inline` is given |
 | `himalaya message send` | Send a raw MIME message read from standard input |
 

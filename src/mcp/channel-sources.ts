@@ -40,9 +40,14 @@ export interface ChannelSourceOptions {
   durable?: boolean;
   /** Events without a sender pass the gate. Use it for sources that only write local data. */
   trusted?: boolean;
+  /**
+   * Directory of the source's state: the singleton lease (`<name>.lease`) and the pending events of a durable source.
+   * Omitted, the lease is state/channel/<name>.lease under the OMC root and the pending events are in state/channel/<name>.
+   */
+  stateDir?: () => string;
 }
 
-export interface RegisteredChannelSource extends Required<ChannelSourceOptions> {
+export interface RegisteredChannelSource extends Required<Omit<ChannelSourceOptions, 'stateDir'>>, Pick<ChannelSourceOptions, 'stateDir'> {
   name: string;
   factory: ChannelSourceFactory;
 }
@@ -66,6 +71,7 @@ export function registerChannelSource(
     singleton: options.singleton ?? false,
     durable: options.durable ?? false,
     trusted: options.trusted ?? false,
+    stateDir: options.stateDir,
   });
 }
 
