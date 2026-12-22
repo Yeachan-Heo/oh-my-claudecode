@@ -95,13 +95,6 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
-import {
-  backupCompareCommand,
-  backupExportCommand,
-  backupReceiptCommand,
-  backupRestoreCommand,
-  backupVerifyCommand,
-} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
