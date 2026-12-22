@@ -996,4 +996,32 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     expect(titles((await byTag(['auth'])).content[0].text)).toEqual(['Login']);
     expect(titles((await byTag(['ärger'])).content[0].text)).toEqual(['Stadt']);
   });
+
+  it('skips a project memory note without text and fills a missing timestamp, so the index still builds', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await wikiAddIndexTool.handler({ title: 'Deploy guide', content: 'Deploy with the blue green switch.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { category: 'build', content: 'use pnpm' },
+        { category: 'build', timestamp: 5 },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const notes = (await searchMemoryWiki(root, 'pnpm', { kinds: ['note'], limit: 5 }))?.matches.map(match => match.doc.id);
+    const pages = (await searchMemoryWiki(root, 'blue', { limit: 5 }))?.matches.map(match => match.doc.title);
+
+    expect(notes).toHaveLength(1);
+    expect(notes?.[0]).toMatch(/^note:/);
+    expect(pages).toEqual(['Deploy guide']);
+    expect(warn.mock.calls.some(call => String(call[0]).includes('project memory note 1 has no text'))).toBe(true);
+  });
 });

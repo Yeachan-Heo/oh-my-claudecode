@@ -358,43 +358,57 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     seenIds.add(id);
     return id;
   };
+  // An entry without a timestamp takes the modification time of the file; one without text is skipped.
+  const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
   memory.customNotes.forEach((note, index) => {
+    if (typeof note.content !== 'string') {
+      warnOnce(`project-memory-note:${index}`, `[omc] project memory note ${index} has no text and is skipped`);
+      return;
+    }
+    const timestamp = typeof note.timestamp === 'number' ? note.timestamp : mtime;
+    const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({
-      key: `note:${note.timestamp}:${index}`,
-      id: publicId('note', note.timestamp, index),
+      key: `note:${timestamp}:${index}`,
+      id: publicId('note', timestamp, index),
       kind: 'note',
       scope: 'project',
-      title: note.category,
+      title: category,
       aliases: [],
-      tags: [note.category],
+      tags: [category],
       content: note.content,
-      category: note.category,
+      category,
       confidence: null,
       origin: note.source === 'learned' ? 'inferred' : 'stated',
       sha256: sha256Hex(JSON.stringify(note)),
       path,
       lineStart: 1,
-      updatedAt: note.timestamp,
+      updatedAt: timestamp,
       expiresAt: null,
     });
   });
   memory.userDirectives.forEach((directive, index) => {
+    if (typeof directive.directive !== 'string') {
+      warnOnce(`project-memory-directive:${index}`, `[omc] project memory directive ${index} has no text and is skipped`);
+      return;
+    }
+    const context = typeof directive.context === 'string' ? directive.context : '';
+    const timestamp = typeof directive.timestamp === 'number' ? directive.timestamp : mtime;
     docs.push({
-      key: `directive:${directive.timestamp}:${index}`,
-      id: publicId('directive', directive.timestamp, index),
+      key: `directive:${timestamp}:${index}`,
+      id: publicId('directive', timestamp, index),
       kind: 'directive',
       scope: 'project',
       title: directive.directive,
       aliases: [],
       tags: [],
-      content: `${directive.directive}\n${directive.context}`,
+      content: `${directive.directive}\n${context}`,
       category: null,
       confidence: null,
       origin: directive.source === 'inferred' ? 'inferred' : 'stated',
       sha256: sha256Hex(JSON.stringify(directive)),
       path,
       lineStart: 1,
-      updatedAt: directive.timestamp,
+      updatedAt: timestamp,
       expiresAt: directive.expiresAt ?? null,
     });
   });
