@@ -26,6 +26,7 @@ import {
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -39,9 +40,17 @@ interface MemoryConflictsArgs {
   workingDirectory?: string;
 }
 
+/**
+ * The project memory root of a call: the one project_memory_* writes to. Notes and directives are read from it, while
+ * wiki pages stay at the wiki root, which resolves a linked worktree to itself.
+ */
+function memoryRootOf(workingDirectory?: string): string {
+  return resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+}
+
 /** The one open conflict partner of an id. Throws when there is none or more than one. */
-function soleOtherSide(root: string, id: string): string {
-  const partners = openConflicts(root)
+function soleOtherSide(root: string, memoryRoot: string, id: string): string {
+  const partners = openConflicts(root, memoryRoot)
     .filter(conflict => conflict.a === id || conflict.b === id)
     .map(conflict => (conflict.a === id ? conflict.b : conflict.a));
   if (partners.length === 0) throw new Error(`no open conflict for ${id}`);
@@ -79,9 +88,10 @@ export const memoryConflictsTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
+      const memoryRoot = memoryRootOf(args.workingDirectory);
 
       if (args.action === 'list') {
-        const open = openConflicts(root);
+        const open = openConflicts(root, memoryRoot);
         if (open.length === 0) {
           return { content: [{ type: 'text' as const, text: 'No open memory conflicts.' }] };
         }
@@ -95,14 +105,14 @@ export const memoryConflictsTool: ToolDefinition<{
           isError: true,
         };
       }
-      const other = args.other ?? soleOtherSide(root, args.id);
+      const other = args.other ?? soleOtherSide(root, memoryRoot, args.id);
       const text = await resolveConflict(root, {
         id: args.id,
         other,
         resolution: args.resolution,
         title: args.title,
         content: args.content,
-      });
+      }, memoryRoot);
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {
       return {
@@ -117,11 +127,11 @@ export const memoryConflictsTool: ToolDefinition<{
 };
 
 /** The stored wiki pages and memory items an entry matches, as ids. */
-async function matchingItems(root: string, entry: BlacklistEntry): Promise<string[]> {
+async function matchingItems(root: string, memoryRoot: string, entry: BlacklistEntry): Promise<string[]> {
   const wiki = readAllPages(root)
     .filter(page => blacklistMatches(entry, `${page.frontmatter.title}\n${wikiBody(page.content)}`))
     .map(page => wikiIdOf(page.filename));
-  const memory = await loadProjectMemory(resolveProjectMemoryRoot(root));
+  const memory = await loadProjectMemory(memoryRoot);
   const items = memory
     ? memoryItemsOf(memory)
       .filter(({ id, item }) => {
@@ -134,11 +144,10 @@ async function matchingItems(root: string, entry: BlacklistEntry): Promise<strin
 }
 
 /** Delete wiki pages (with their history) and remove notes and directives, by id. */
-async function removeItems(root: string, ids: string[]): Promise<void> {
+async function removeItems(root: string, memoryRoot: string, ids: string[]): Promise<void> {
   for (const id of ids.filter(isWikiId)) deletePage(root, wikiFilenameOf(id));
   const memoryIds = ids.filter(id => !isWikiId(id));
   if (memoryIds.length === 0) return;
-  const memoryRoot = resolveProjectMemoryRoot(root);
   await withProjectMemoryLock(memoryRoot, async () => {
     const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
@@ -211,8 +220,9 @@ export const memoryBlacklistTool: ToolDefinition<{
       if (args.sweep) {
         // The entry is stored before the sweep: a failed sweep is reported as such, and the entry stays.
         try {
-          const ids = await matchingItems(root, entry);
-          await removeItems(root, ids);
+          const memoryRoot = memoryRootOf(args.workingDirectory);
+          const ids = await matchingItems(root, memoryRoot, entry);
+          await removeItems(root, memoryRoot, ids);
           text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
         } catch (error) {
           return {

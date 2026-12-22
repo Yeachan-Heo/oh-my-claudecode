@@ -45,7 +45,7 @@ export async function judgeMemoryWrite(
   exclude?: string,
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
-  assertNotBlacklisted(root, [input.title, input.text]);
+  assertNotBlacklisted(root, [input.title, input.text, ...input.tags, ...(input.aliases ?? []), ...(input.sources ?? [])]);
   const candidates = (await gatherCandidates(root, input, memory, exclude))
     .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
   const judgement = judgeWrite(input, candidates);

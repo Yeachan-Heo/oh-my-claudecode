@@ -1,19 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { guardLine, settleChangedMemoryItems } from '../guard.js';
 import { judgeWrite } from '../verdict.js';
 import { addBlacklistEntry } from '../blacklist.js';
 import { markConflict } from '../items.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
+import { projectMemoryAddDirectiveTool, projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { memoryBlacklistTool, memoryConflictsTool } from '../../../tools/memory-guard-tools.js';
 import { resolveProjectMemoryRoot } from '../../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { deletePage, readPage } from '../../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { clearWorktreeCache, validateWorkingDirectory } from '../../worktree-paths.js';
+import { clearWorktreeCache, getWorktreeProjectMemoryPath, validateWorkingDirectory } from '../../worktree-paths.js';
 import type { CustomNote, ProjectMemory } from '../../../hooks/project-memory/types.js';
 
 const THURSDAY = 'Deploy runs every week on thursday at noon in production.';
@@ -146,6 +147,47 @@ describe('write settlement under newest_wins', () => {
     expect(next.userDirectives.map(item => item.timestamp)).toEqual([1]);
     expect(next.userDirectives[0].conflicted).toBe(true);
     expect(next.customNotes[0].conflicted).toBe(true);
+  });
+});
+
+describe('newest_wins through the write tools', () => {
+  let root = '';
+  let stop = () => {};
+  beforeEach(() => {
+    ({ root, stop } = startGuard('newest_wins'));
+    const path = getWorktreeProjectMemoryPath(root);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root, customNotes: [], userDirectives: [] }));
+  });
+  afterEach(() => stop());
+
+  const saved = () => JSON.parse(readFileSync(getWorktreeProjectMemoryPath(root), 'utf-8'));
+  /** Writes come a few milliseconds apart, so item ids (timestamps) differ. */
+  const tick = () => new Promise(done => setTimeout(done, 5));
+
+  it('project_memory_add_note removes the older note of a conflicting pair', async () => {
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: THURSDAY, workingDirectory: root });
+    await tick();
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: FRIDAY, workingDirectory: root });
+
+    expect(saved().customNotes.map((item: { content: string }) => item.content)).toEqual([FRIDAY]);
+  });
+
+  it('project_memory_add_directive removes the older directive of a conflicting pair', async () => {
+    await projectMemoryAddDirectiveTool.handler({ directive: THURSDAY, workingDirectory: root });
+    await tick();
+    await projectMemoryAddDirectiveTool.handler({ directive: FRIDAY, workingDirectory: root });
+
+    expect(saved().userDirectives.map((item: { directive: string }) => item.directive)).toEqual([FRIDAY]);
+  });
+
+  it('wiki_add removes the conflicting note of project memory and keeps the new page', async () => {
+    await projectMemoryAddNoteTool.handler({ category: 'reference', content: THURSDAY, workingDirectory: root });
+    const result = await wikiAddTool.handler({ title: 'Deploy plan', content: FRIDAY, workingDirectory: root });
+
+    expect(result.isError).toBeUndefined();
+    expect(saved().customNotes).toEqual([]);
+    expect(readPage(root, 'deploy-plan.md')?.frontmatter.lifecycle).toBeUndefined();
   });
 });
 

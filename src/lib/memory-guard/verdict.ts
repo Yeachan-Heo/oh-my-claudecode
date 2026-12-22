@@ -18,6 +18,9 @@ export interface WriteInput {
   text: string;
   tags: string[];
   category?: string | null;
+  /** Aliases and sources of a wiki page: checked by the blacklist, not compared by the verdict. */
+  aliases?: string[];
+  sources?: string[];
 }
 
 /** A stored memory item the new write is compared with. `id` is the public id: wiki:<slug>, note:<timestamp>, directive:<timestamp>. */

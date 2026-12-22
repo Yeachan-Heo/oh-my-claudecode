@@ -154,6 +154,8 @@ export const wikiIngestTool: ToolDefinition<{
         text: args.content,
         tags: args.tags,
         category: args.category,
+        aliases: args.aliases,
+        sources: args.sources,
       }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
@@ -519,6 +521,7 @@ export const wikiAddTool: ToolDefinition<{
         text: args.content,
         tags: args.tags || [],
         category: args.category || 'reference',
+        aliases: args.aliases,
       });
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {

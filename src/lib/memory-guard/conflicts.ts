@@ -4,7 +4,7 @@
  *
  * A conflict is open while one of its two sides lists the other in conflict_with.
  * Wiki pages keep the flags in their frontmatter; notes and directives keep them in the
- * project memory file.
+ * project memory file, which lives at memoryRoot (the root the project_memory_* tools write to).
  */
 
 import { createHash } from 'crypto';
@@ -66,9 +66,9 @@ function sameConflict(conflict: OpenConflict, id: string, other: string): boolea
   return conflict.a === a && conflict.b === b;
 }
 
-/** The project memory file as it is on disk, or null when there is none or it does not parse. */
-function readMemorySync(root: string): ProjectMemory | null {
-  const path = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
+/** The project memory file at memoryRoot as it is on disk, or null when there is none or it does not parse. */
+function readMemorySync(memoryRoot: string): ProjectMemory | null {
+  const path = getWorktreeProjectMemoryPath(memoryRoot);
   if (!existsSync(path)) return null;
   try {
     return JSON.parse(readFileSync(path, 'utf-8')) as ProjectMemory;
@@ -77,8 +77,11 @@ function readMemorySync(root: string): ProjectMemory | null {
   }
 }
 
-/** The open conflicts of a project: each pair once, from either side's flags. */
-export function openConflicts(root: string): OpenConflict[] {
+/**
+ * The open conflicts of a project: each pair once, from either side's flags. Wiki pages are read from root,
+ * notes and directives from memoryRoot.
+ */
+export function openConflicts(root: string, memoryRoot: string = resolveProjectMemoryRoot(root)): OpenConflict[] {
   const pairs = new Map<string, OpenConflict>();
   const add = (id: string, others: readonly string[] | undefined): void => {
     for (const other of others ?? []) {
@@ -93,7 +96,7 @@ export function openConflicts(root: string): OpenConflict[] {
     live.add(wikiIdOf(page.filename));
     if (page.frontmatter.conflicted) add(wikiIdOf(page.filename), page.frontmatter.conflict_with);
   }
-  const memory = readMemorySync(root);
+  const memory = readMemorySync(memoryRoot);
   if (memory) {
     for (const { id, item } of memoryItemsOf(memory)) {
       live.add(id);
@@ -150,12 +153,12 @@ function allowPair(root: string, textA: string, textB: string): void {
 // ============================================================================
 
 /** The text an id stands for: a wiki page's body, or a note's or directive's text. Null when the item is gone. */
-function textOf(root: string, id: string): string | null {
+function textOf(root: string, memoryRoot: string, id: string): string | null {
   if (isWikiId(id)) {
     const page = readPage(root, wikiFilenameOf(id));
     return page && isActivePage(page) ? wikiBody(page.content) : null;
   }
-  const memory = readMemorySync(root);
+  const memory = readMemorySync(memoryRoot);
   const item = memory ? findMemoryItem(memory, id) : null;
   return item ? candidateOf(id, item).text : null;
 }
@@ -178,23 +181,26 @@ function unflagWikiPage(root: string, filename: string, other: string): void {
   });
 }
 
-async function updateMemory(root: string, change: (memory: ProjectMemory) => void): Promise<void> {
-  const memoryRoot = resolveProjectMemoryRoot(root);
+/**
+ * Change the project memory at memoryRoot under its lock. A memory that does not pass validation (loadProjectMemory)
+ * is an error: the resolution is not reported as done.
+ */
+async function updateMemory(memoryRoot: string, change: (memory: ProjectMemory) => void): Promise<void> {
   await withProjectMemoryLock(memoryRoot, async () => {
     const memory = await loadProjectMemory(memoryRoot);
-    if (!memory) return;
+    if (!memory) throw new Error('project memory could not be loaded (it fails validation); nothing in it was changed');
     change(memory);
     await saveProjectMemory(memoryRoot, memory);
   });
 }
 
-async function clearFlags(root: string, id: string, other: string): Promise<void> {
+async function clearFlags(root: string, memoryRoot: string, id: string, other: string): Promise<void> {
   if (isWikiId(id)) unflagWikiPage(root, wikiFilenameOf(id), other);
-  else await updateMemory(root, memory => unmarkConflict(memory, id, other));
+  else await updateMemory(memoryRoot, memory => unmarkConflict(memory, id, other));
 }
 
 /** Remove a note or directive, or withdraw a wiki page (nothing is deleted from a wiki page). */
-async function withdrawSide(root: string, id: string): Promise<void> {
+async function withdrawSide(root: string, memoryRoot: string, id: string): Promise<void> {
   if (isWikiId(id)) {
     runWikiLifecycle(root, {
       action: 'withdraw',
@@ -204,14 +210,14 @@ async function withdrawSide(root: string, id: string): Promise<void> {
       reason: 'memory conflict contracted',
     });
   } else {
-    await updateMemory(root, memory => removeMemoryItem(memory, id));
+    await updateMemory(memoryRoot, memory => removeMemoryItem(memory, id));
   }
 }
 
 /** The kept side replaces the other: a wiki page is superseded, a note or directive is removed. */
-async function replaceSide(root: string, kept: string, replaced: string): Promise<void> {
+async function replaceSide(root: string, memoryRoot: string, kept: string, replaced: string): Promise<void> {
   if (!isWikiId(replaced)) {
-    await updateMemory(root, memory => removeMemoryItem(memory, replaced));
+    await updateMemory(memoryRoot, memory => removeMemoryItem(memory, replaced));
   } else if (isWikiId(kept)) {
     runWikiLifecycle(root, {
       action: 'supersede',
@@ -236,36 +242,41 @@ async function replaceSide(root: string, kept: string, replaced: string): Promis
  * Resolve one open conflict. Each step takes one lock, so the steps are not one transaction:
  * a failure in a later step leaves the earlier ones applied, and the receipts show them.
  * Throws when the pair is not in conflict or the resolution is missing what it needs.
+ * Notes and directives are read and changed in memoryRoot; wiki pages in root.
  */
-export async function resolveConflict(root: string, input: ResolveConflictInput): Promise<string> {
+export async function resolveConflict(
+  root: string,
+  input: ResolveConflictInput,
+  memoryRoot: string = resolveProjectMemoryRoot(root),
+): Promise<string> {
   const { id, other, resolution } = input;
-  if (textOf(root, id) === null || textOf(root, other) === null) {
+  if (textOf(root, memoryRoot, id) === null || textOf(root, memoryRoot, other) === null) {
     throw new Error(`${id} or ${other} is gone or not active; nothing was changed`);
   }
-  if (!openConflicts(root).some(conflict => sameConflict(conflict, id, other))) {
+  if (!openConflicts(root, memoryRoot).some(conflict => sameConflict(conflict, id, other))) {
     throw new Error(`no open conflict between ${id} and ${other}`);
   }
   switch (resolution) {
     case 'allow': {
-      const textA = textOf(root, id);
-      const textB = textOf(root, other);
+      const textA = textOf(root, memoryRoot, id);
+      const textB = textOf(root, memoryRoot, other);
       if (textA === null || textB === null) throw new Error('both sides must exist to allow a conflict');
       allowPair(root, textA, textB);
-      await clearFlags(root, id, other);
-      await clearFlags(root, other, id);
+      await clearFlags(root, memoryRoot, id, other);
+      await clearFlags(root, memoryRoot, other, id);
       return `Allowed ${id} and ${other} to coexist for these texts.`;
     }
     case 'confirm': {
-      await replaceSide(root, id, other);
-      await clearFlags(root, id, other);
-      await clearFlags(root, other, id);
+      await replaceSide(root, memoryRoot, id, other);
+      await clearFlags(root, memoryRoot, id, other);
+      await clearFlags(root, memoryRoot, other, id);
       return `Confirmed ${id}; ${other} is replaced.`;
     }
     case 'contract': {
-      await withdrawSide(root, id);
+      await withdrawSide(root, memoryRoot, id);
       // A withdrawn wiki page keeps its flags otherwise, and the open list would still show the pair.
-      if (isWikiId(id)) await clearFlags(root, id, other);
-      await clearFlags(root, other, id);
+      if (isWikiId(id)) await clearFlags(root, memoryRoot, id, other);
+      await clearFlags(root, memoryRoot, other, id);
       return `Contracted ${id}; ${other} is kept.`;
     }
     case 'revise': {
@@ -284,15 +295,15 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
         });
       } else {
         const content = input.content;
-        await updateMemory(root, memory => {
+        await updateMemory(memoryRoot, memory => {
           const entry = memoryItemsOf(memory).find(candidate => candidate.id === id);
           if (!entry) throw new Error(`${id} is gone; nothing was revised`);
           if ('directive' in entry.item) entry.item.directive = content;
           else entry.item.content = content;
         });
       }
-      await clearFlags(root, id, other);
-      await clearFlags(root, other, id);
+      await clearFlags(root, memoryRoot, id, other);
+      await clearFlags(root, memoryRoot, other, id);
       return `Revised ${id}; ${other} no longer conflicts with it.`;
     }
   }
