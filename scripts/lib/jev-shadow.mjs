@@ -723,10 +723,9 @@ function rememberJevModel(point, parsed) {
  * only when the answer really changed what the hook does. With
  * OMC_JEV_LOG_CONTEXT=1 the line carries the hook call's ids and the
  * request_id of this process's last request for the point, which is also in
- * that request's shadow.jsonl line; a caller that records after a later request
- * for the same point passes the earlier request's id as `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
- * The line names the served model itself (`jev_model`): the model of the point's last answer in
- * this process (by `requestId` where the ids travel), `null` when the response named none, and no
+ * that request's shadow.jsonl line. Only with OMC_JEV_APPLIED_LOG=1; never throws.
+ * The line names the served model itself (`jev_model`): the model that answered the point's last request
+ * in this process, else the point's last answer, `null` when the response named none, and no
  * field at all when no request of the point was answered here (a marker-only line). `extra` holds
  * further top-level fields of the line. `fallbackLogDir` is the
  * directory used when the hook has no Jev log directory (a line written

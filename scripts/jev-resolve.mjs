@@ -32,9 +32,8 @@
  * circuit-open and cap (the shared breaker or request limit held the call
  * back - caller falls back to its twin, as for degraded).
  * The calling script computes its own heuristic twin; this child never sees
- * the twin's code. The request cap and circuit breaker of the in-process runtime are
-  * meaningless for a one-shot child and omitted here.
- * Their cross-process counterpart is opt-in: OMC_JEV_BREAKER=1 and
+ * the twin's code. A one-shot child does not keep a request cap or a circuit breaker in memory, since each hook runs a
+ * fresh process. They are shared between processes instead, opt-in: OMC_JEV_BREAKER=1 and
  * OMC_JEV_MAX_RPM=<n> share a breaker and a per-minute limit between all
  * processes through files (lib/jev-breaker.mjs); without them nothing changes.
  * Degrade-never-block: any failure exits 0 with mode:"degraded" so a hook
