@@ -97,6 +97,11 @@ function imageMessage(from: string, id: string, caption?: string): Record<string
   return { from, id, timestamp: "1", type: "image", image };
 }
 
+/** The calls made to the Graph API or the media host through the global fetch. The webhook POST is not one of them. */
+function mediaCalls(calls: unknown[][]): unknown[][] {
+  return calls.filter(([input]) => /^https:\/\/(graph\.facebook\.com|lookaside\.example)/.test(String(input)));
+}
+
 async function serve(settings: ReturnType<typeof whatsAppCloudSettings>): Promise<{ port: number; received: InboundMessage[] }> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
@@ -311,11 +316,6 @@ describe("whatsapp-cloud media (T5)", () => {
   /** The messages of a body as the route parses them, with the test gate. */
   function parsed(body: string): InboundMessage[] {
     return whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate }).parse(body) as InboundMessage[];
-  }
-
-  /** The calls made to the Graph API or the media host through the global fetch. The webhook POST is not one of them. */
-  function mediaCalls(calls: unknown[][]): unknown[][] {
-    return calls.filter(([input]) => /^https:\/\/(graph\.facebook\.com|lookaside\.example)/.test(String(input)));
   }
 
   it("names no file of a sender outside the gate and fetches nothing", () => {
