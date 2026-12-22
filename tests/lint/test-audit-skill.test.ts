@@ -13,10 +13,12 @@ describe('test-audit skill', () => {
     expect(skillMd).toMatch(new RegExp(`^- \\*\\*${mark} \\(`, 'm'));
   });
 
-  it('requires a mutation confirmed by a sha256 check', () => {
-    const text = `${skillMd}\n${campaignMd}`;
-    expect(text).toContain('mutation');
-    expect(text).toContain('sha256');
+  it('requires a mutation confirmed by a sha256 check, in the Mutation check section of SKILL.md', () => {
+    const section = skillMd.split(/^## /m).find((part) => part.startsWith('Mutation check')) ?? '';
+    expect(section, 'Mutation check section').not.toBe('');
+    expect(section).toContain('one mutation is required');
+    expect(section).toContain('references/mutation.md');
+    expect(mutationMd).toContain('sha256');
   });
 
   it('states one mutation rule, the same in the skill and the campaign', () => {

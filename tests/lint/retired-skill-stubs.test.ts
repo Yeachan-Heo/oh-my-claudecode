@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseFrontmatter } from '../../src/utils/frontmatter.js';
 import { RETIRED_SKILL_REPLACEMENTS, validateSkillName } from '../../src/config/quality-gates.js';
@@ -20,6 +20,14 @@ const RETIRED_STUBS = [
   'ultrawork',
   'writer-memory',
 ];
+
+// The command name of each installed skill is its frontmatter name, which can differ from its directory: skills/review is omc-review.
+const INSTALLED_SKILL_NAMES = new Set(
+  readdirSync(join(REPO_ROOT, 'skills')).flatMap((dir) => {
+    const path = join(REPO_ROOT, 'skills', dir, 'SKILL.md');
+    return existsSync(path) ? [readFileSync(path, 'utf-8').match(/^name:\s*(\S+)/m)?.[1] ?? ''] : [];
+  }),
+);
 
 function readStub(name: string): { metadata: Record<string, string>; body: string; bytes: number } {
   const source = readFileSync(join(REPO_ROOT, 'skills', name, 'SKILL.md'), 'utf-8');
@@ -76,6 +84,18 @@ describe('retired-name stub skills (5.0.0)', () => {
 describe('retired-name stubs point to a command that exists', () => {
   it.each(RETIRED_STUBS)('%s stub description says it forwards the task to its successor', (name) => {
     expect(readStub(name).metadata.description, name).toContain('forwards the task');
+  });
+
+  it.each(RETIRED_STUBS)('%s stub carries the task and names only successor commands whose skill exists', (name) => {
+    const { body } = readStub(name);
+    expect(body, name).toContain('{{ARGUMENTS}}');
+    // mcp-setup points at native MCP configuration, not at a skill.
+    if (name === 'mcp-setup') return;
+    const targets = [...body.matchAll(/\/oh-my-claudecode:([a-z][a-z0-9-]*)/g)].map((match) => match[1]);
+    expect(targets.length, `${name} names a successor command`).toBeGreaterThan(0);
+    for (const target of targets) {
+      expect(INSTALLED_SKILL_NAMES.has(target), `${name} -> ${target}`).toBe(true);
+    }
   });
 
   it('merge-readiness names the review skill as omc-review, the name it installs under', () => {

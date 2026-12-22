@@ -3497,8 +3497,15 @@ describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => 
     return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
   }
 
+  // Each activation makes a git repository in the temporary directory; afterEach removes them.
+  const stubProjects: string[] = [];
+  afterEach(() => {
+    for (const dir of stubProjects.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
   function activateSkill(skill: string): string {
     const project = makeGitTemp('pte-skill-stub-');
+    stubProjects.push(project);
     runPreToolEnforcer({
       hook_event_name: 'PreToolUse',
       tool_name: 'Skill',

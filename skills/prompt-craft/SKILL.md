@@ -1,7 +1,7 @@
 ---
 name: prompt-craft
 description: "Writing rules for prompts the model reads (system prompts, agent definitions, skill bodies, tool descriptions) and a probe that measures how much of a tool prompt its JSON schema already implies. Manual: invoke it when you edit such a prompt."
-argument-hint: "[--tool <name> | --schema <file|json> --template <file|text> --name <tool>] [--show] [--provider <a,b>] [--samples <N>] [--ask-bin <path>]"
+argument-hint: "[--tool <name> | --schema <file|json> --template <file|text> --name <tool>] [--show] [--provider <a,b>] [--samples <N>]"
 disable-model-invocation: true
 metadata:
   credits:
@@ -73,11 +73,16 @@ node "$H/../../scripts/tool-prompt-probe.mjs" --schema <file|json> --template <f
 - `--tool <name>` reads the live schema and description of a registered tool.
 - `--schema` and `--template` take a file path or inline text. `--template` is the real prompt: the probe keeps its tags and blanks its prose.
 - `--show` prints the schema and the outline and calls no model. Run it before you spend tokens.
-- `--provider <a,b>` names the providers to ask (default `claude`); `omc ask --read-only` accepts only `claude`, `codex` and `gemini`. `--samples <N>` sets the samples per provider (default 3). `--ask-bin <path>` replaces `omc` for the calls.
-- Each sample runs `omc ask <provider> --read-only --prompt` in a fresh temporary git repository (`codex exec` refuses to run outside one), removed afterwards. The answer is read from the `## Raw output` block of the artifact `omc ask` prints.
-- The probe calls `omc` without a shell: it does not run on Windows.
+- `--provider <a,b>` names the CLIs to ask: `claude`, `codex` or `gemini` (default `claude`). `--samples <N>` sets the samples per provider (default 3).
+- `--template` that names a path which does not exist is an error. A prompt with spaces is taken as text.
+- Each sample calls the provider CLI directly with the prompt on stdin, in a fresh temporary git repository (`codex exec` refuses to run outside one), removed afterwards. Only stdout is the answer; stderr is never scored.
+- Isolation, as far as the CLIs allow it here:
+  - `claude` runs with no tools, no MCP servers and no settings sources (`--tools ''`, `--strict-mcp-config`, `--setting-sources ''`).
+  - `codex` and `gemini` run in read-only mode only. This repository has no flag for turning off their MCP servers or user configuration, so those still load.
+  - Nothing here turns off managed settings, hooks, plugins or memory. The probe does not check whether `claude` still loads `CLAUDE.md` with `--setting-sources ''`; do not state that it does not.
+- The probe calls the provider CLIs without a shell: it does not run on Windows.
 - Samples run in parallel: run the probe in the background or with a longer timeout.
-- The sandbox stops a sample from grepping your repository, but a sample can still read absolute paths it knows. State that limit when you report a result.
+- The sandbox stops a sample from grepping your repository through its working directory. `claude` has no tools, so it reads no files; `codex` and `gemini` can still read absolute paths they know. State that limit when you report a result.
 
 Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do.
 

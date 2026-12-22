@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -39,6 +39,21 @@ type WorkflowShape = {
 
 function read(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), 'utf8');
+}
+
+// SKILL.md and every references/*.md of one skill: the text a model reads when it runs the skill.
+function skillTexts(name: string): string[] {
+  const refs = join(REPO_ROOT, 'skills', name, 'references');
+  const files = existsSync(refs)
+    ? readdirSync(refs).filter((file) => file.endsWith('.md')).map((file) => read(`skills/${name}/references/${file}`))
+    : [];
+  return [read(`skills/${name}/SKILL.md`), ...files];
+}
+
+// The values after --allowedTools on the claude command line of a workflow step.
+function allowedToolsOf(run: string): string[] {
+  const line = run.slice(run.indexOf('--allowedTools')).split('\n')[0] ?? '';
+  return (line.match(/"[^"]*"/g) ?? []).map((value) => value.slice(1, -1));
 }
 
 function hygieneWorkflow(): WorkflowShape {
@@ -86,11 +101,19 @@ describe.each(AUDIT_SKILLS)('%s skill', (name) => {
     expect(body).not.toContain('task(');
   });
 
-  it('names only tools that exist in the standalone registry', () => {
+  it('names only tools that exist in the standalone registry, in SKILL.md and every references file', () => {
     const toolNames = new Set(allTools.map((tool) => tool.name));
-    const referenced = source.match(/\b(?:lsp_[a-z_]+|ast_grep_[a-z_]+|python_repl)\b/g) ?? [];
-    for (const tool of referenced) {
-      expect(toolNames.has(tool), `${tool} is not a registered tool`).toBe(true);
+    for (const text of skillTexts(name)) {
+      const referenced = text.match(/\b(?:lsp_[a-z_]+|ast_grep_[a-z_]+|python_repl)\b/g) ?? [];
+      for (const tool of referenced) {
+        expect(toolNames.has(tool), `${tool} is not a registered tool`).toBe(true);
+      }
+    }
+  });
+
+  it('names no search tool: Claude Code has Grep and Glob, not search', () => {
+    for (const text of skillTexts(name)) {
+      expect(text).not.toMatch(/`search` tool|tool `search`|`search`\(|name: 'search'/);
     }
   });
 });
@@ -148,14 +171,28 @@ describe('repo-hygiene example workflow', () => {
     expect(pushing).toEqual(['publish']);
   });
 
-  it('runs the model with a fixed command list that has no broad git or npx grant', () => {
-    const steps = hygieneWorkflow().jobs.fix.steps;
-    const fixRun = steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
-    expect(fixRun).toContain('"Bash(npm run lint:*)"');
-    expect(fixRun).toContain('"Bash(git commit:*)"');
-    expect(fixRun).toContain('"Bash(npx tsc:*)"');
-    expect(fixRun).not.toContain('"Bash(git:*)"');
-    expect(fixRun).not.toContain('"Bash(npx:*)"');
+  it('runs the fix model with exactly the tools its instructions allow, and no broad shell grant', () => {
+    const fixRun = hygieneWorkflow().jobs.fix.steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+    expect(allowedToolsOf(fixRun)).toEqual([
+      'Read',
+      'Edit',
+      'Write',
+      'Grep',
+      'Glob',
+      'Bash(git add:*)',
+      'Bash(git commit:*)',
+      'Bash(git status:*)',
+      'Bash(git diff:*)',
+      'Bash(git log:*)',
+      'Bash(npx tsc:*)',
+      'Bash(npx vitest run:*)',
+      'Bash(npm run lint:*)',
+    ]);
+  });
+
+  it('runs the scan model with read tools and Write only', () => {
+    const scanRun = hygieneWorkflow().jobs.scan.steps.find((step) => step.run?.includes('repo-hygiene scan'))?.run ?? '';
+    expect(allowedToolsOf(scanRun)).toEqual(['Read', 'Grep', 'Glob', 'Write']);
   });
 
   it('exports the fix commits as patches after the model runs and uploads them to publish', () => {
@@ -377,6 +414,9 @@ describe('repo-hygiene documents match the workflow', () => {
     for (const match of fix.matchAll(/\bgit (\w+)/g)) {
       expect(granted.has(match[1]), `fix.md names git ${match[1]}, which the fix job does not grant`).toBe(true);
     }
+    for (const sub of granted) {
+      expect(fix, `granted git ${sub} is named in fix.md`).toContain(`git ${sub}`);
+    }
     expect(fix).not.toMatch(/delete files you created/);
   });
 
@@ -396,14 +436,46 @@ describe('repo-hygiene documents match the workflow', () => {
     expect(summary?.if).toBe('always()');
   });
 
-  it('fails closed in the scan and fix jobs when the installed plugin has no repo-hygiene skill, at the current release tag', () => {
+  it('fails closed in the scan and fix jobs when the installed plugin has no repo-hygiene skill', () => {
     const { jobs } = hygieneWorkflow();
     for (const name of ['scan', 'fix'] as const) {
       const steps = jobs[name].steps;
       const install = steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@omc'));
-      expect(steps[install].env?.OMC_RELEASE_TAG, `${name} tag`).toBe('v5.22.0');
       expect(steps[install].run, `${name} checks for the skill`).toContain('skills/repo-hygiene/SKILL.md');
       expect(steps[install].run, `${name} exits 1 when the skill is absent`).toMatch(/exit 1/);
+    }
+  });
+
+  it('pins the scan and fix jobs to the same release tag', () => {
+    const { jobs } = hygieneWorkflow();
+    const tags = (['scan', 'fix'] as const).map((name) => {
+      const install = jobs[name].steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@omc'));
+      return jobs[name].steps[install].env?.OMC_RELEASE_TAG;
+    });
+    expect(tags[0]).toMatch(/^v\d+\.\d+\.\d+$/);
+    expect(tags[1]).toBe(tags[0]);
+  });
+
+  it.each(['scan', 'fix'] as const)('the %s install step stops when the plugin has no repo-hygiene skill, and goes on when it has one', (name) => {
+    const run = hygieneWorkflow().jobs[name].steps.find((step) => step.run?.includes('claude plugin install oh-my-claudecode@omc'))?.run ?? '';
+    const home = mkdtempSync(join(tmpdir(), 'audit-skills-home-'));
+    const bin = mkdtempSync(join(tmpdir(), 'audit-skills-bin-'));
+    try {
+      // Stands in for the claude CLI: the marketplace and install commands succeed and install nothing.
+      writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 0\n');
+      chmodSync(join(bin, 'claude'), 0o755);
+      const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH ?? ''}`, OMC_RELEASE_TAG: 'v5.22.0' };
+      const absent = spawnSync('bash', ['-c', run], { encoding: 'utf8', env });
+      expect(absent.status, name).toBe(1);
+      expect(absent.stderr).toContain('has no repo-hygiene skill');
+      const pluginSkill = join(home, '.claude', 'plugins', 'omc', 'skills', 'repo-hygiene');
+      mkdirSync(pluginSkill, { recursive: true });
+      writeFileSync(join(pluginSkill, 'SKILL.md'), '---\nname: repo-hygiene\n---\n');
+      const present = spawnSync('bash', ['-c', run], { encoding: 'utf8', env });
+      expect(present.status, present.stderr).toBe(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
     }
   });
 
@@ -482,8 +554,11 @@ describe('find-simplifications base branch', () => {
     expect(read('skills/find-simplifications/references/land.md')).toContain('`<id> — <territory> — landed — <date>`');
   });
 
-  it('records every recency drop, so no step drops silently', () => {
+  it('records every recency drop, both for a young symbol and for an empty git log', () => {
+    const survey = read('skills/find-simplifications/references/survey.md');
+    const step = survey.split('\n').find((line) => line.startsWith('3. Recency')) ?? '';
+    expect(step, 'recency step in survey.md').not.toBe('');
+    expect(step.match(/record `dropped-recency`/g)?.length ?? 0, 'both cases write the ledger').toBe(2);
     expect(read('skills/find-simplifications/SKILL.md')).not.toMatch(/silently/);
-    expect(read('skills/find-simplifications/references/survey.md')).not.toMatch(/silently/);
   });
 });
