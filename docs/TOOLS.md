@@ -927,7 +927,7 @@ sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
 
 #### `store_add`
 
-Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL goes through the SSRF check, and each redirect is checked before it is followed; a reply that is not text is refused.
+Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL is checked before each request, redirects included: its host name is resolved, every address it resolves to must be public (loopback, private, link-local, `100.64.0.0/10`, multicast and reserved addresses are refused; an IPv6 address that embeds an IPv4 address is judged by that IPv4 address), and the connection goes to the checked address, not to the name. A reply that is not text, one over 2 MB, or one with an HTTP error is refused. Storing the same label and path (or URL) again replaces the old version: a changed text is indexed again and the old one is no longer found by `output_search`; an unchanged text is kept once, its `created` time is renewed, and the reply says `already indexed`.
 
 ```
 store_add(path="docs", label="docs")

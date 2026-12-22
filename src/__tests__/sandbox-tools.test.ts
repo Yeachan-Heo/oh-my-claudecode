@@ -4,13 +4,22 @@
  * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+
+// store_add's network: names resolve through `lookup`, and each connection goes through `request`, which takes the address the
+// connection is made to from the lookup hook of its options.
+const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
+vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:http')>()), request: net.request }));
+vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
 // The sandbox group alone: its replies name output_fetch and output_search, which it registers without OMC_OUTPUT_INDEX.
@@ -249,8 +258,36 @@ describe('sandbox_batch: commands in order, their outputs in the index, hits for
 });
 
 describe('store_add: files, directories and URLs as doc: sources', () => {
+  // A name and the addresses it resolves to; a name not in the table does not resolve.
+  const dns = (table: Record<string, Array<{ address: string; family: number }>>) => {
+    net.lookup.mockImplementation(async (host: string) => {
+      if (!(host in table)) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
+      return table[host];
+    });
+  };
+  const PUBLIC = { 'docs.example': [{ address: '93.184.216.34', family: 4 }] };
+  // Serves the replies in order, one per connection, and returns the addresses the connections were made to.
+  const serve = (...replies: Array<{ status: number; headers: Record<string, string>; body?: string | Buffer }>) => {
+    const connected: string[] = [];
+    const queue = [...replies];
+    net.request.mockImplementation((url: URL, options: { lookup: (host: string, opts: object, cb: (error: null, address: string) => void) => void }, callback: (response: unknown) => void) => {
+      const request = new EventEmitter() as EventEmitter & { end: () => void };
+      request.end = () => {
+        const reply = queue.shift();
+        if (reply === undefined) throw new Error('store_add test: no reply left');
+        options.lookup(url.hostname, {}, (_error, address) => connected.push(address));
+        const response = Readable.from(reply.body === undefined ? [] : [Buffer.from(reply.body)]) as Readable & { statusCode: number; headers: Record<string, string> };
+        response.statusCode = reply.status;
+        response.headers = reply.headers;
+        callback(response);
+      };
+      return request;
+    });
+    return connected;
+  };
   afterEach(() => {
-    vi.unstubAllGlobals();
+    net.lookup.mockReset();
+    net.request.mockReset();
   });
 
   it('is registered in the sandbox category with destructiveHint', () => {
@@ -276,37 +313,86 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
   });
 
   it('refuses a URL in the metadata range before it requests it', async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal('fetch', fetchSpy);
     const reply = await call('store_add', { url: 'http://169.254.169.254/', label: 'meta' });
     expect(reply.isError).toBe(true);
     expect(replyText(reply)).toContain('blocked');
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(net.request).not.toHaveBeenCalled();
   });
 
-  it('indexes a text URL reply, and refuses a reply that is not text', async () => {
-    vi.stubGlobal('fetch', async () => new Response('hello from the stub page', { headers: { 'content-type': 'text/plain' } }));
-    const reply = await call('store_add', { url: 'https://example.com/page', label: 'web' });
+  it('refuses a name that resolves to an internal address, before any request', async () => {
+    dns({
+      'loopback.example': [{ address: '127.0.0.1', family: 4 }],
+      'localhost.': [{ address: '127.0.0.1', family: 4 }],
+      'cgnat.example': [{ address: '100.64.0.1', family: 4 }],
+      'mapped.example': [{ address: '::ffff:7f00:1', family: 6 }],
+    });
+    for (const url of ['http://loopback.example:8080/', 'http://localhost./', 'http://cgnat.example/', 'http://mapped.example/', 'http://100.64.0.1/']) {
+      const reply = await call('store_add', { url, label: 'internal' });
+      expect(reply.isError).toBe(true);
+      expect(replyText(reply)).toContain('blocked');
+    }
+    expect(net.request).not.toHaveBeenCalled();
+  });
+
+  it('indexes a text URL reply from a public name, connecting to the address that was checked', async () => {
+    dns(PUBLIC);
+    const connected = serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'hello from the stub page' });
+    const reply = await call('store_add', { url: 'https://docs.example/page', label: 'web' });
     expect(reply.isError).toBeUndefined();
     expect(replyText(reply)).toContain('1 document(s) under doc:web');
+    expect(connected).toEqual(['93.184.216.34']);
+    expect(net.lookup).toHaveBeenCalledTimes(1);
     expect(replyText(await call('output_search', { query: 'stub', source: 'doc:' }))).toContain('doc:web');
+  });
 
-    vi.stubGlobal('fetch', async () => new Response('\x89PNG', { headers: { 'content-type': 'image/png' } }));
-    const image = await call('store_add', { url: 'https://example.com/image.png', label: 'web' });
+  it('refuses a reply that is not text', async () => {
+    dns(PUBLIC);
+    serve({ status: 200, headers: { 'content-type': 'image/png' }, body: '\x89PNG' });
+    const image = await call('store_add', { url: 'https://docs.example/image.png', label: 'web' });
     expect(image.isError).toBe(true);
     expect(replyText(image)).toContain('is not text');
   });
 
-  it('refuses a redirect to the metadata range before a second request, and a reply over 2 MB without a content-length', async () => {
-    const redirect = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } }));
-    vi.stubGlobal('fetch', redirect);
-    const reply = await call('store_add', { url: 'https://example.com/redirect', label: 'hop' });
+  it('replaces the old version of a document stored again: output_search finds only the new text', async () => {
+    dns(PUBLIC);
+    serve(
+      { status: 200, headers: { 'content-type': 'text/plain' }, body: 'the zebrafish version' },
+      { status: 200, headers: { 'content-type': 'text/plain' }, body: 'the axolotl version' },
+    );
+    expect(replyText(await call('store_add', { url: 'https://docs.example/edit', label: 'edited' }))).toContain('1 document(s) under doc:edited; 0 already indexed');
+    expect(replyText(await call('store_add', { url: 'https://docs.example/edit', label: 'edited' }))).toContain('1 document(s) under doc:edited; 0 already indexed');
+    expect(replyText(await call('output_search', { query: 'zebrafish', source: 'doc:' }))).not.toContain('doc:edited');
+    expect(replyText(await call('output_search', { query: 'axolotl', source: 'doc:' }))).toContain('doc:edited');
+  });
+
+  it('keeps an unchanged document once when it is stored again', async () => {
+    dns(PUBLIC);
+    const page = { status: 200, headers: { 'content-type': 'text/plain' }, body: 'unchanged quokka page' };
+    serve(page, page);
+    await call('store_add', { url: 'https://docs.example/same', label: 'same' });
+    expect(replyText(await call('store_add', { url: 'https://docs.example/same', label: 'same' }))).toContain('1 already indexed');
+    expect(replyText(await call('output_search', { query: 'quokka', source: 'doc:' }))).toContain('doc:same');
+  });
+
+  it('refuses a redirect to an internal address before a second request', async () => {
+    dns({ ...PUBLIC, 'intranet.example': [{ address: '10.0.0.5', family: 4 }] });
+    serve({ status: 302, headers: { location: 'https://intranet.example/admin' } });
+    const reply = await call('store_add', { url: 'https://docs.example/start', label: 'hop' });
     expect(reply.isError).toBe(true);
     expect(replyText(reply)).toContain('blocked');
-    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(net.request).toHaveBeenCalledTimes(1);
+  });
 
-    vi.stubGlobal('fetch', async () => new Response('x'.repeat(2 * 1024 * 1024 + 1), { headers: { 'content-type': 'text/plain' } }));
-    const big = await call('store_add', { url: 'https://example.com/big', label: 'big' });
+  it('refuses a redirect to the metadata range before a second request, and a reply over 2 MB without a content-length', async () => {
+    dns(PUBLIC);
+    serve({ status: 302, headers: { location: 'http://169.254.169.254/' } });
+    const reply = await call('store_add', { url: 'https://docs.example/redirect', label: 'hop' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(net.request).toHaveBeenCalledTimes(1);
+
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'x'.repeat(2 * 1024 * 1024 + 1) });
+    const big = await call('store_add', { url: 'https://docs.example/big', label: 'big' });
     expect(big.isError).toBe(true);
     expect(replyText(big)).toContain('over 2097152 bytes');
   });

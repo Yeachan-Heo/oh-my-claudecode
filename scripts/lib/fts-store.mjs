@@ -265,12 +265,7 @@ function chunkText(text) {
  * or `doc:`. Returns `{ sha, added }`, where `sha` is the 12-character prefix of the text's sha256, or null when the index is off.
  */
 export function add(store, { sourceKey, kind, session = null, agent = null, tool = null, text }) {
-  if (typeof sourceKey !== 'string' || sourceKey === '') throw new TypeError('add needs a sourceKey');
-  if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
-  if (typeof text !== 'string') throw new TypeError('add needs text');
-  for (const value of [session, agent, tool]) {
-    if (value !== null && typeof value !== 'string') throw new TypeError('session, agent and tool must be strings or null');
-  }
+  checkSource({ sourceKey, kind, session, agent, tool, text });
   if (!store) return null;
   const sha = sha256(text).slice(0, 12);
   const bytes = Buffer.byteLength(text, 'utf8');
@@ -278,18 +273,64 @@ export function add(store, { sourceKey, kind, session = null, agent = null, tool
   return run(store, null, (db) => db.transaction(() => {
     const existing = db.prepare('SELECT sha FROM sources WHERE source_key = ?').get(sourceKey);
     if (existing) return { sha: existing.sha, added: false };
-    const info = db.prepare(
-      'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(sourceKey, kind, session, agent, tool, sha, bytes, Date.now(), text);
-    const id = Number(info.lastInsertRowid);
-    const porter = db.prepare('INSERT INTO chunks_porter (text, source_id, ord) VALUES (?, ?, ?)');
-    const trigram = db.prepare('INSERT INTO chunks_trigram (text, source_id, ord) VALUES (?, ?, ?)');
-    chunks.forEach((chunk, ord) => {
-      porter.run(chunk, id, ord);
-      trigram.run(chunk, id, ord);
-    });
+    insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text });
     return { sha, added: true };
   }).immediate());
+}
+
+/**
+ * Stores one source under `sourceKey` in place of the source already stored under that key. A new text removes the old chunks
+ * and is indexed again; the same text keeps its chunks and takes the time of this call as `created`, so the retention counts
+ * from this call. Returns `{ sha, added }`, where `added` is false when the text was already stored, or null when the index is
+ * off. Throws a TypeError for a bad `kind`, `sourceKey` or `text`.
+ */
+export function replaceSource(store, { sourceKey, kind, session = null, agent = null, tool = null, text }) {
+  checkSource({ sourceKey, kind, session, agent, tool, text });
+  if (!store) return null;
+  const sha = sha256(text).slice(0, 12);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  const chunks = chunkText(text);
+  return run(store, null, (db) => db.transaction(() => {
+    const existing = db.prepare('SELECT id, sha FROM sources WHERE source_key = ?').get(sourceKey);
+    if (existing && existing.sha === sha) {
+      db.prepare('UPDATE sources SET created = ? WHERE id = ?').run(Date.now(), existing.id);
+      return { sha, added: false };
+    }
+    if (existing) deleteSource(db, existing.id);
+    insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text });
+    return { sha, added: true };
+  }).immediate());
+}
+
+// The checks of add and replaceSource: the arguments of one source, or a TypeError.
+function checkSource({ sourceKey, kind, session, agent, tool, text }) {
+  if (typeof sourceKey !== 'string' || sourceKey === '') throw new TypeError('add needs a sourceKey');
+  if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
+  if (typeof text !== 'string') throw new TypeError('add needs text');
+  for (const value of [session, agent, tool]) {
+    if (value !== null && typeof value !== 'string') throw new TypeError('session, agent and tool must be strings or null');
+  }
+}
+
+// Writes one source row and indexes its chunks in both tables.
+function insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text }) {
+  const info = db.prepare(
+    'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(sourceKey, kind, session, agent, tool, sha, bytes, Date.now(), text);
+  const id = Number(info.lastInsertRowid);
+  const porter = db.prepare('INSERT INTO chunks_porter (text, source_id, ord) VALUES (?, ?, ?)');
+  const trigram = db.prepare('INSERT INTO chunks_trigram (text, source_id, ord) VALUES (?, ?, ?)');
+  chunks.forEach((chunk, ord) => {
+    porter.run(chunk, id, ord);
+    trigram.run(chunk, id, ord);
+  });
+}
+
+// Removes one source with its chunks in both tables.
+function deleteSource(db, id) {
+  db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?').run(id);
+  db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?').run(id);
+  db.prepare('DELETE FROM sources WHERE id = ?').run(id);
 }
 
 /**

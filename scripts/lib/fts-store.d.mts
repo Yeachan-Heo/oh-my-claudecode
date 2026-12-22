@@ -141,6 +141,13 @@ export function closeStore(store: FtsStore | null): void;
  */
 export function add(store: FtsStore | null, entry: AddEntry): AddResult | null;
 
+/**
+ * Stores one source under its key in place of the one already stored under it: a changed text is indexed again, the same text
+ * keeps its chunks and takes a new `created` time. `added` is false for the same text. Returns null when the store is null or a
+ * damaged index was just replaced. Throws a TypeError for a bad `kind`, `sourceKey` or `text`.
+ */
+export function replaceSource(store: FtsStore | null, entry: AddEntry): AddResult | null;
+
 /** Chunks matching the query, best first; [] for an empty query, a null store or a damaged index. */
 export function search(store: FtsStore | null, query: string, options?: SearchOptions): SearchHit[];
 

@@ -9,6 +9,9 @@
  * - Reserved/documentations ranges
  */
 
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+
 export interface SSRFValidationResult {
   allowed: boolean;
   reason?: string;
@@ -211,4 +214,105 @@ export function validateServiceUrl(urlString: string, options: ServiceUrlOptions
   }
   if (options.allowLoopbackHttp && LOOPBACK_HOSTS.includes(parsed.hostname)) return { allowed: true };
   return { allowed: false, reason: 'must use https:// unless the host is localhost, 127.0.0.1 or ::1' };
+}
+
+export type PinnedResolution =
+  | { allowed: true; address: string; family: 4 | 6 }
+  | { allowed: false; reason: string };
+
+// Blocked IPv4 networks as [network, prefix length]: this network, private, shared (100.64.0.0/10), loopback, link-local
+// (cloud metadata), private, IETF protocol assignments, private, benchmarking, multicast, reserved and broadcast.
+const BLOCKED_IPV4_NETWORKS: ReadonlyArray<readonly [string, number]> = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+];
+
+function ipv4ToNumber(address: string): number {
+  return address.split('.').reduce((value, octet) => ((value << 8) | Number(octet)) >>> 0, 0);
+}
+
+function isBlockedIPv4(address: string): boolean {
+  const value = ipv4ToNumber(address);
+  return BLOCKED_IPV4_NETWORKS.some(([network, bits]) => {
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return ((value & mask) >>> 0) === ((ipv4ToNumber(network) & mask) >>> 0);
+  });
+}
+
+// The eight 16-bit groups of an IPv6 address (an embedded dotted IPv4 tail included), or null when it does not parse.
+function ipv6Groups(address: string): number[] | null {
+  let text = address;
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const value = ipv4ToNumber(tail[1]);
+    text = `${text.slice(0, tail.index)}${((value >>> 16) & 0xffff).toString(16)}:${(value & 0xffff).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] === '' ? [] : halves[0].split(':');
+  const rest = halves.length === 2 && halves[1] !== '' ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return null;
+  const groups = [...head, ...Array<string>(fill).fill('0'), ...rest].map((group) => Number.parseInt(group, 16));
+  return groups.length === 8 && groups.every((group) => Number.isInteger(group) && group >= 0 && group <= 0xffff) ? groups : null;
+}
+
+/**
+ * True when an address (IPv4 or IPv6, as text) is not a public address a request may reach: loopback, private, link-local,
+ * shared (100.64.0.0/10), multicast, reserved, or an IPv6 address outside 2000::/3. An IPv6 address that embeds an IPv4 address
+ * (mapped, NAT64, 6to4) is judged by that IPv4 address. Text that is not an IP address is blocked.
+ */
+export function isBlockedAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return isBlockedIPv4(address);
+  if (family !== 6) return true;
+  const groups = ipv6Groups(address);
+  if (groups === null) return true;
+  const embeddedBlocked = (high: number, low: number) => isBlockedIPv4(`${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`);
+  const zeroTo = (end: number) => groups.slice(0, end).every((group) => group === 0);
+  if (zeroTo(5) && groups[5] === 0xffff) return embeddedBlocked(groups[6], groups[7]); // ::ffff:a.b.c.d
+  if (zeroTo(6)) return true; // ::, ::1 and the deprecated IPv4-compatible ::/96
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) return embeddedBlocked(groups[6], groups[7]); // 64:ff9b::/96
+  if (groups[0] === 0x2002) return embeddedBlocked(groups[1], groups[2]); // 2002::/16 (6to4)
+  if ((groups[0] & 0xe000) !== 0x2000) return true; // outside the global unicast range 2000::/3
+  return groups[0] === 0x2001 && groups[1] === 0; // Teredo 2001::/32
+}
+
+/**
+ * Validates a URL, resolves its host name once and checks every address it resolves to. On success, `address` is the address
+ * the connection must be made to: connect there, not to the name, so the name is not resolved a second time. A redirect is a
+ * new URL and needs its own call. An IP literal host is checked as it is, without a lookup.
+ */
+export async function resolvePinnedAddress(urlString: string): Promise<PinnedResolution> {
+  const check = validateUrlForSSRF(urlString);
+  if (!check.allowed) return { allowed: false, reason: check.reason ?? 'URL is not allowed' };
+  const hostname = new URL(urlString).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const literalFamily = isIP(hostname);
+  let addresses: Array<{ address: string; family: number }>;
+  if (literalFamily !== 0) {
+    addresses = [{ address: hostname, family: literalFamily }];
+  } else {
+    try {
+      addresses = await lookup(hostname, { all: true, verbatim: true });
+    } catch {
+      return { allowed: false, reason: `Hostname '${hostname}' does not resolve` };
+    }
+  }
+  if (addresses.length === 0) return { allowed: false, reason: `Hostname '${hostname}' does not resolve` };
+  for (const { address } of addresses) {
+    if (isBlockedAddress(address)) {
+      return { allowed: false, reason: `Hostname '${hostname}' resolves to a blocked internal/private address (${address})` };
+    }
+  }
+  const [first] = addresses;
+  return { allowed: true, address: first.address, family: first.family === 6 ? 6 : 4 };
 }

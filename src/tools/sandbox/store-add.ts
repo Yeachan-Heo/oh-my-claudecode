@@ -1,16 +1,18 @@
 /**
  * store_add: indexes a file, the text files of a directory (at most 200) or a URL into the output index as `doc:<label>`
  * sources, so that output_search and the sandbox replies find them. A path must lie inside the project. A URL goes through
- * validateUrlForSSRF, and each redirect hop is checked the same way before it is followed.
+ * resolvePinnedAddress: each hop resolves its host name, checks every address it resolves to, and connects to the checked
+ * address, so a redirect to an internal address is refused before it is requested.
  */
 
-import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { join, relative } from 'node:path';
 import { z } from 'zod';
-import { add, ftsStoreUnavailableReason } from '../../../scripts/lib/fts-store.mjs';
+import { ftsStoreUnavailableReason, replaceSource } from '../../../scripts/lib/fts-store.mjs';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { validateUrlForSSRF } from '../../utils/ssrf-guard.js';
+import { resolvePinnedAddress } from '../../utils/ssrf-guard.js';
 import { withOutputIndex } from '../output-tools.js';
 import { capToolText, resolveToolFile } from '../tool-output.js';
 
@@ -76,44 +78,69 @@ function readProjectPath(path: string): Gathered {
   return gathered;
 }
 
+// One GET to `url`, sent over a connection to `address`: the lookup hook hands the checked address to the socket, so the
+// host name is not resolved a second time. The request has no redirect of its own; readUrl follows them hop by hop.
+function getPinned(url: URL, address: string, family: 4 | 6, signal: AbortSignal): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const options: RequestOptions = {
+      method: 'GET',
+      signal,
+      lookup: (_hostname, lookupOptions, callback) => {
+        if (lookupOptions.all) callback(null, [{ address, family }]);
+        else callback(null, address, family);
+      },
+    };
+    const request = url.protocol === 'https:' ? httpsRequest(url, options, resolve) : httpRequest(url, options, resolve);
+    request.on('error', reject);
+    request.end();
+  });
+}
+
 // The body of a reply, read to its end; the read stops as soon as the body is over the bound, so memory stays bounded.
-async function readBounded(response: Response): Promise<Buffer> {
-  const reader = response.body?.getReader();
-  if (reader === undefined) return Buffer.alloc(0);
+async function readBounded(response: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
+  for await (const chunk of response) {
+    size += chunk.byteLength;
     if (size > URL_MAX_BYTES) {
-      await reader.cancel();
+      response.destroy();
       throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
     }
-    chunks.push(Buffer.from(value));
+    chunks.push(chunk);
   }
   return Buffer.concat(chunks);
 }
 
-// Fetches a URL. Each hop is checked before it is requested, redirects included; a non-text reply or one over the bound is refused.
+// Fetches a URL. Each hop is resolved, checked and connected to its checked address before the next one, redirects included;
+// a non-text reply or one over the bound is refused.
 async function readUrl(url: string): Promise<Gathered> {
   let current = url;
   for (let hop = 0; hop <= REDIRECTS_MAX; hop += 1) {
-    const check = validateUrlForSSRF(current);
-    if (!check.allowed) throw new Error(`store_add: ${check.reason}`);
-    const response = await fetch(current, { redirect: 'manual', signal: AbortSignal.timeout(URL_TIMEOUT_MS) });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      await response.body?.cancel();
-      if (location === null) throw new Error(`store_add: redirect ${response.status} without a location`);
+    const pinned = await resolvePinnedAddress(current);
+    if (!pinned.allowed) throw new Error(`store_add: ${pinned.reason}`);
+    const response = await getPinned(new URL(current), pinned.address, pinned.family, AbortSignal.timeout(URL_TIMEOUT_MS));
+    const status = response.statusCode ?? 0;
+    if (status >= 300 && status < 400) {
+      const location = response.headers.location;
+      response.resume();
+      if (location === undefined) throw new Error(`store_add: redirect ${status} without a location`);
       current = new URL(location, current).toString();
       continue;
     }
-    if (!response.ok) throw new Error(`store_add: HTTP ${response.status}`);
-    const type = response.headers.get('content-type') ?? '';
-    if (!TEXT_TYPE.test(type)) throw new Error(`store_add: content type ${type || 'missing'} is not text`);
-    const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > URL_MAX_BYTES) throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
+    if (status < 200 || status > 299) {
+      response.resume();
+      throw new Error(`store_add: HTTP ${status}`);
+    }
+    const type = response.headers['content-type'] ?? '';
+    if (!TEXT_TYPE.test(type)) {
+      response.resume();
+      throw new Error(`store_add: content type ${type || 'missing'} is not text`);
+    }
+    const declared = Number(response.headers['content-length']);
+    if (Number.isFinite(declared) && declared > URL_MAX_BYTES) {
+      response.resume();
+      throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
+    }
     const buffer = await readBounded(response);
     return { docs: [{ rel: current, text: buffer.toString('utf8') }], skipped: 0, notRead: 0 };
   }
@@ -135,8 +162,8 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
     const lines: string[] = [];
     let already = 0;
     for (const doc of gathered.docs) {
-      const contentHash = createHash('sha256').update(doc.text).digest('hex');
-      const stored = add(store, { sourceKey: `doc:${label}:${doc.rel}:${contentHash}`, kind: `doc:${label}`, tool: 'store_add', text: `[${doc.rel}]\n${doc.text}` });
+      // One source per label and document: a changed document replaces its old version in the index.
+      const stored = replaceSource(store, { sourceKey: `doc:${label}:${doc.rel}`, kind: `doc:${label}`, tool: 'store_add', text: `[${doc.rel}]\n${doc.text}` });
       if (!stored) return errorReply('store_add: the output index did not keep a document');
       if (!stored.added) already += 1;
       lines.push(`sha=${stored.sha} ${doc.rel} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
