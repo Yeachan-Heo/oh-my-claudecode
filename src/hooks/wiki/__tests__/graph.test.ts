@@ -14,7 +14,7 @@ import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registr
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
-import { runWikiGraph } from '../graph.js';
+import { liveRelations, runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
@@ -994,6 +994,86 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(text.endsWith(marker)).toBe(true);
     expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + marker.length);
     expect(text).not.toContain('\uFFFD');
+  });
+});
+
+describe('wiki_graph after a withdraw or a correct (OMC_WIKI_HISTORY=1)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| CONTRIBUTED_TO | person | service | |', '',
+  ].join('\n');
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+  let previousHistory: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-lifecycle-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    process.env.OMC_WIKI_HISTORY = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Billing', tags: ['service'] },
+      content: '\n# Billing\n\nBilling service.\n',
+    });
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/retry.md', evidence: EVIDENCE }],
+      },
+      content: `\n# Alice\n\n${EVIDENCE}.\n`,
+    });
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toContain('in   alice.md -[CONTRIBUTED_TO]-> billing.md');
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  it('serves no relation of a withdrawn page in wiki_graph or in the audit relations', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'alice.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-graph',
+      reason: 'wrong source',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
+  });
+
+  it('serves no relation of a page that a correct replaced, and the replacement carries none', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'alice.md',
+      title: 'Alice Smith',
+      content: 'Alice Smith wrote the retry logic.',
+      expectedRevision: 1,
+      requestId: 'req-correct-graph',
+      reason: 'name fix',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
   });
 });
 
