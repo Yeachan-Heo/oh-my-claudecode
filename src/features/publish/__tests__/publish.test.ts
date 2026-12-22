@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -559,13 +559,13 @@ describe('T7 omc publish through the program', () => {
   const CLOUD_VARS = ['CLAUDE_CONFIG_DIR', 'CLOUDFLARE_ACCOUNT_ID', 'CF_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN', 'CLOUDFLARE_PAGES_PROJECT_NAME', 'OMC_PUBLISH_CREATE_PROJECT', 'OMC_SECURITY'];
 
   /** Runs `omc publish` as the CLI does, with no Cloudflare credentials, so nothing leaves the machine. */
-  const runPublish = (args: string[]) => {
+  const runPublish = (args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root, OMC_PUBLISH: '1' };
     for (const name of CLOUD_VARS) delete env[name];
     return spawnSync(
       process.execPath,
       ['--import', join(repoRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs'), join(repoRoot, 'src', 'cli', 'index.ts'), 'publish', ...args],
-      { cwd: root, env, encoding: 'utf-8', timeout: 120_000 },
+      { cwd: options.cwd ?? root, env: { ...env, ...options.env }, encoding: 'utf-8', timeout: 120_000 },
     );
   };
 
@@ -583,6 +583,16 @@ describe('T7 omc publish through the program', () => {
     const confirmed = runPublish(['abc', '--yes']);
     expect(confirmed.status).toBe(0);
     expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(true);
+  }, 180_000);
+
+  it('publishes with --yes under OMC_SECURITY=strict from a subfolder, and leaves no staging folder', () => {
+    expect(spawnSync('git', ['init', '-q'], { cwd: root }).status).toBe(0);
+    const subfolder = join(root, 'deep', 'folder');
+    mkdirSync(subfolder, { recursive: true });
+    const confirmed = runPublish(['abc', '--yes'], { cwd: subfolder, env: { OMC_SECURITY: 'strict' } });
+    expect(confirmed.status).toBe(0);
+    expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(true);
+    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual([]);
   }, 180_000);
 
   it('refuses an invalid session id even with --yes, and writes nothing', () => {
@@ -607,6 +617,31 @@ describe('T6 records that are not what the user typed', () => {
       { role: 'user', text: 'typed' },
       { role: 'assistant', text: 'answer' },
     ]);
+  });
+});
+
+describe('the staging folder', () => {
+  const staged = (): string[] =>
+    existsSync(join(root, '.omc')) ? readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-')) : [];
+  const run = (env: NodeJS.ProcessEnv, fetchFn: typeof fetch, confirm: boolean) =>
+    publishSession({ projectRoot: root, sessionId: 'abc', targets: [transcriptTarget()], confirm, env, fetchFn });
+
+  it('is removed after a publish', async () => {
+    const result = await run(CLOUD_ENV, cloudflareFake({ projectStatus: 200 }).fetchFn, true);
+    expect(result.exitCode).toBe(0);
+    expect(staged()).toEqual([]);
+  });
+
+  it('is removed after a failed publish', async () => {
+    const result = await run(CLOUD_ENV, cloudflareFake({ projectStatus: 500, failure: 'server down' }).fetchFn, true);
+    expect(result.exitCode).toBe(1);
+    expect(staged()).toEqual([]);
+  });
+
+  it('is removed when consent is refused', async () => {
+    const result = await run(CLOUD_ENV, refusedFetch(), false);
+    expect(result.exitCode).toBe(2);
+    expect(staged()).toEqual([]);
   });
 });
 
