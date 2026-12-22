@@ -7,7 +7,8 @@ import { join } from "path";
  * `gh api <path>` answers with the fixture named after the path without its query, so
  * `repos/acme/app/issues/12/comments?since=...` reads `repos_acme_app_issues_12_comments`. A list fixture honors
  * `since` (against updated_at, submitted_at or created_at, whichever the item has) and `per_page`/`page`, as GitHub
- * does. A missing fixture is a failed call. Writes are logged for the assertions.
+ * does. A PATCH marks the thread read, and without `all=true` a read thread is left out, as on GitHub. A missing
+ * fixture is a failed call. Writes are logged for the assertions.
  */
 export interface GithubFixture {
   /** Root of the fixture; the state root for the channel lives under it */
@@ -18,6 +19,10 @@ export interface GithubFixture {
   /** Text the claude stub prints; `undefined` restores "stub answer" */
   setAnswer(text: string | undefined): void;
   setClaudeFails(fails: boolean): void;
+  /** While on, the claude stub sleeps until its run is killed */
+  setClaudeHangs(hangs: boolean): void;
+  /** Path of the fixture file that setFixture writes for apiPath */
+  fixturePath(apiPath: string): string;
   setPostFails(fails: boolean): void;
   /** One entry per claude run: its argument vector, oldest first */
   claudeCalls(): string[][];
@@ -89,7 +94,10 @@ const path = args[1];
 const methodAt = args.indexOf("--method");
 const method = methodAt < 0 ? "GET" : args[methodAt + 1];
 fs.appendFileSync(cfg.ghLog, args.join(" ") + "\\n");
-if (method === "PATCH") process.exit(0);
+if (method === "PATCH") {
+fs.writeFileSync(cfg.fixtures + "/read_" + path.split("/").pop(), "");
+process.exit(0);
+}
 if (method === "POST") {
   fs.appendFileSync(cfg.postsLog, fs.readFileSync(0, "utf8") + "\\n");
   if (fs.existsSync(cfg.postFail)) {
@@ -114,6 +122,9 @@ if (Array.isArray(value)) {
     const floor = Date.parse(since);
     value = value.filter((item) => Date.parse(item.updated_at || item.submitted_at || item.created_at) >= floor);
   }
+  if (name === "notifications" && params.get("all") !== "true") {
+    value = value.filter((item) => !fs.existsSync(cfg.fixtures + "/read_" + item.id));
+  }
   const perPage = Number(params.get("per_page") || 30);
   const page = Number(params.get("page") || 1);
   value = value.slice((page - 1) * perPage, page * perPage);
@@ -132,6 +143,7 @@ export function createGithubFixture(): GithubFixture {
   const postsLog = join(dir, "posts.jsonl");
   const answerFile = join(dir, "answer.txt");
   const claudeFail = join(dir, "claude.fail");
+  const claudeHang = join(dir, "claude.hang");
   const postFail = join(dir, "post.fail");
 
   const gh = join(bin, "gh");
@@ -147,18 +159,22 @@ export function createGithubFixture(): GithubFixture {
       `printf '%s\\0' "$@" >> '${claudeLog}'`,
       `printf '\\036' >> '${claudeLog}'`,
       `if [ -f '${claudeFail}' ]; then echo boom >&2; exit 1; fi`,
+      `if [ -f '${claudeHang}' ]; then exec sleep 30; fi`,
       `if [ -f '${answerFile}' ]; then cat '${answerFile}'; else echo "stub answer"; fi`,
       "",
     ].join("\n"),
   );
   chmodSync(claude, 0o755);
 
+  const fixturePath = (apiPath: string): string => join(fixtures, apiPath.replace(/\//g, "_"));
+
   return {
     dir,
     bin,
     setFixture(apiPath, value) {
-      writeFileSync(join(fixtures, apiPath.replace(/\//g, "_")), JSON.stringify(value));
+      writeFileSync(fixturePath(apiPath), JSON.stringify(value));
     },
+    fixturePath,
     setAnswer(text) {
       if (text === undefined) rmSync(answerFile, { force: true });
       else writeFileSync(answerFile, text);
@@ -166,6 +182,10 @@ export function createGithubFixture(): GithubFixture {
     setClaudeFails(fails) {
       if (fails) writeFileSync(claudeFail, "");
       else rmSync(claudeFail, { force: true });
+    },
+    setClaudeHangs(hangs) {
+      if (hangs) writeFileSync(claudeHang, "");
+      else rmSync(claudeHang, { force: true });
     },
     setPostFails(fails) {
       if (fails) writeFileSync(postFail, "");

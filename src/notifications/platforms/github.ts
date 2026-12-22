@@ -57,7 +57,7 @@ export type ChannelDecision =
       routeKey: string;
       key: string;
       outcome: "skipped";
-      reason: "machine_author" | "not_addressed" | "sender_not_allowed" | "no_request_event";
+      reason: "machine_author" | "not_addressed" | "sender_not_allowed" | "no_request_event" | "no_sender";
     }
   | { routeKey: string; key: string; outcome: "send_unknown"; error?: string }
   /** A reply or error comment for this request is already on record: an earlier poll posted it and stopped before saving the key. */
@@ -105,6 +105,7 @@ interface TimelineEvent {
   created_at: string;
   actor: Actor | null;
   assignee?: Actor | null;
+  assigner?: Actor | null;
   requested_reviewer?: Actor | null;
 }
 
@@ -126,7 +127,7 @@ interface Request extends Target {
   /** The request names the bot, or is an assignment or review request by itself */
   explicit: boolean;
   /** Set when the request cannot be answered and is only recorded: the reason */
-  skip: "no_request_event" | null;
+  skip: "no_request_event" | "no_sender" | null;
 }
 
 interface PollState {
@@ -291,6 +292,12 @@ function eventTarget(event: TimelineEvent, reason: string): Actor | null | undef
   return reason === "assign" ? event.assignee : event.requested_reviewer;
 }
 
+/** Who made the request: the assigner of an assignment, else the actor of the event. Null when GitHub names neither. */
+function requesterOf(event: TimelineEvent, reason: string): Actor | null {
+  const assigner = reason === "assign" ? event.assigner : null;
+  return assigner ?? event.actor ?? null;
+}
+
 /**
  * The request of an assignment or review request. The key holds the id of the timeline event that made the request,
  * so a second request for the same thread is a new request. The one who made it is the sender, not the author.
@@ -323,13 +330,17 @@ function laneRequests(options: GithubChannelOptions, target: Target, thread: Thr
       },
     ];
   }
+  const requester = requesterOf(event, thread.reason);
+  if (requester === null) {
+    return [{ ...target, key: `${prefix}${event.id}`, sender: "", senderType: "", text: "", explicit: true, skip: "no_sender" }];
+  }
   const issue = ghJson<Issue>(options, `repos/${target.repo}/issues/${target.number}`);
   return [
     {
       ...target,
       key: `${prefix}${event.id}`,
-      sender: event.actor?.login ?? "",
-      senderType: event.actor?.type ?? "",
+      sender: requester.login,
+      senderType: requester.type,
       text: `${issue.title}\n\n${issue.body ?? ""}`,
       explicit: true,
       skip: null,
@@ -420,7 +431,7 @@ async function decide(
 }
 
 /**
- * One poll, under a file lock on the account: lists the unread notifications since the window, decides each request
+ * One poll, under a file lock on the account: lists the notifications since the window, read ones too, decides each request
  * once, and marks each thread read after its requests are decided. The first poll starts at the connect time, so an
  * old backlog is not answered.
  */
@@ -458,7 +469,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
 
   const connectedMs = Date.parse(connectedAt);
   const windowMs = Math.max(connectedMs, (cursor === null ? connectedMs : Date.parse(cursor)) - OVERLAP_MS);
-  const threads = ghPages<Thread>(options, `notifications?since=${encodeURIComponent(new Date(windowMs).toISOString())}`, 50);
+  // The thread is marked read after its requests were read, so a comment written during the run would leave the unread
+  // list. The full list keeps it; the seen keys drop what was already decided.
+  const threads = ghPages<Thread>(options, `notifications?all=true&since=${encodeURIComponent(new Date(windowMs).toISOString())}`, 50);
   const decisions: ChannelDecision[] = [];
 
   const decideAndRecord = async (request: Request): Promise<void> => {

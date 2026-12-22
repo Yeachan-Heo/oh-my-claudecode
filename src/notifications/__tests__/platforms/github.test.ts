@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
 import {
@@ -30,8 +30,34 @@ function seedPoll(state: { connectedAt: string; cursor: string | null; seen: str
   writeFileSync(join(pollDir(), "poll.json"), JSON.stringify(state));
 }
 
-function assignedEvent(id: number, actor: string, createdAt: string) {
-  return { id, event: "assigned", created_at: createdAt, actor: { login: actor, type: "User" }, assignee: { login: "omcbot", type: "Bot" } };
+/** An assignment made by `assigner`. The event's actor is the bot here: reading the sender from the actor would be wrong. */
+function assignedEvent(id: number, assigner: string, createdAt: string) {
+  return {
+    id,
+    event: "assigned",
+    created_at: createdAt,
+    actor: { login: "omcbot", type: "Bot" },
+    assigner: { login: assigner, type: "User" },
+    assignee: { login: "omcbot", type: "Bot" },
+  };
+}
+
+/** Newer activity on the thread and its comments, as a comment written after the previous poll would be. */
+function freshActivity(): void {
+  const now = new Date().toISOString();
+  fx.setFixture("notifications", [{ ...githubThread("1", "mention", 12), updated_at: now }]);
+  fx.setFixture(COMMENTS, [
+    githubComment(101, "dependabot[bot]", "Bot", "automated note", now),
+    githubComment(102, "alice", "User", "@omcbot sprawdź", now),
+  ]);
+}
+
+/** Resolves once `condition` holds; fails after five seconds. */
+async function waitUntil(condition: () => boolean): Promise<void> {
+  for (let waited = 0; !condition(); waited += 10) {
+    if (waited >= 5000) throw new Error("condition not met within five seconds");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 function reviewRequestedEvent(id: number, actor: string, createdAt: string) {
@@ -88,7 +114,7 @@ describe("GitHub channel: inbound", () => {
     expect(args).toContain("--print");
     expect(args[args.indexOf("--session-id") + 1]).toMatch(UUID_V4);
     expect(args[args.indexOf("--permission-prompts") + 1]).toBe("none");
-    expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read,Grep,Glob");
+    expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read(./**)");
     expect(args.at(-1)).toContain("@omcbot sprawdź");
   });
 
@@ -128,8 +154,10 @@ describe("GitHub channel: inbound", () => {
 
   it("does not answer a request twice across polls", async () => {
     await pollGithubOnce(options);
+    freshActivity();
 
     expect(await pollGithubOnce(options)).toEqual([]);
+    expect(fx.ghCalls().filter((call) => call.includes(COMMENTS))).toHaveLength(2);
     expect(fx.claudeCalls()).toHaveLength(1);
   });
 
@@ -152,6 +180,28 @@ describe("GitHub channel: inbound", () => {
     expect(calls[0].at(-1)).toContain("Fix it");
     expect(calls[0].at(-1)).toContain("from @alice");
     expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
+  });
+
+  it("answers an assignment by the actor when GitHub names no assigner", async () => {
+    fx.setFixture("notifications", [githubThread("2", "assign", 13)]);
+    fx.setFixture("repos/acme/app/issues/13", { id: 1013, title: "Fix it", body: "please", user: { login: "bob", type: "User" }, created_at: "2026-12-19T00:00:00Z" });
+    fx.setFixture("repos/acme/app/issues/13/timeline", [{ ...assignedEvent(9003, "alice", "2026-12-19T00:00:00Z"), assigner: undefined, actor: { login: "alice", type: "User" } }]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "answered", key: "acme/app#issue:13:assign:9003" }]);
+    expect(fx.claudeCalls()[0].at(-1)).toContain("from @alice");
+  });
+
+  it("skips an assignment that names neither an assigner nor an actor, and reports the skip", async () => {
+    fx.setFixture("notifications", [githubThread("2", "assign", 13)]);
+    fx.setFixture("repos/acme/app/issues/13", { id: 1013, title: "Fix it", body: "please", user: { login: "bob", type: "User" }, created_at: "2026-12-19T00:00:00Z" });
+    fx.setFixture("repos/acme/app/issues/13/timeline", [{ ...assignedEvent(9004, "alice", "2026-12-19T00:00:00Z"), assigner: undefined, actor: null }]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "skipped", reason: "no_sender", key: "acme/app#issue:13:assign:9004" }]);
+    expect(fx.claudeCalls()).toEqual([]);
   });
 
   it("answers a review request by the account that made it, not by the author of the pull request", async () => {
@@ -342,6 +392,7 @@ describe("GitHub channel: replies and failures", () => {
 
     const first = await pollGithubOnce(options);
     fx.setPostFails(false);
+    freshActivity();
     const second = await pollGithubOnce(options);
 
     expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "send_unknown", error: expect.stringContaining("refused") }]);
@@ -363,14 +414,49 @@ describe("GitHub channel: replies and failures", () => {
     expect(fx.ghCalls().filter((call) => call.includes("issues/13")).length).toBe(3);
   });
 
-  it("posts no failure comment and decides nothing when the channel is stopped during a run", async () => {
+  it("stops a run that is waiting on claude: the run is killed, nothing is posted, and the request stays undecided", async () => {
+    fx.setClaudeHangs(true);
     const stop = new AbortController();
+    const poll = pollGithubOnce({ ...options, signal: stop.signal });
+    await waitUntil(() => fx.claudeCalls().length > 0);
     stop.abort();
 
-    await expect(pollGithubOnce({ ...options, signal: stop.signal })).rejects.toThrow("the channel was stopped");
-    expect(fx.claudeCalls()).toEqual([]);
+    await expect(poll).rejects.toThrow("the channel was stopped");
     expect(fx.posts()).toEqual([]);
     expect(fx.ghCalls().some((call) => call.includes("PATCH"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(pollDir(), "poll.json"), "utf-8")).seen).toEqual([]);
+  });
+
+  it("answers a comment written while a run was in progress, on the next poll", async () => {
+    const now = new Date().toISOString();
+    const thread = { ...githubThread("1", "mention", 12), updated_at: now };
+    const comments = [
+      githubComment(101, "dependabot[bot]", "Bot", "automated note"),
+      githubComment(102, "alice", "User", "@omcbot sprawdź"),
+      githubComment(103, "alice", "User", "@omcbot jeszcze to", now),
+    ];
+    // The first run writes the late comment and the thread's new activity, then answers as the stub does.
+    const lateRun = join(fx.dir, "claude-late");
+    writeFileSync(
+      lateRun,
+      [
+        "#!/bin/sh",
+        `printf '%s' '${JSON.stringify([thread])}' > '${fx.fixturePath("notifications")}'`,
+        `printf '%s' '${JSON.stringify(comments)}' > '${fx.fixturePath(COMMENTS)}'`,
+        `exec '${join(fx.bin, "claude")}' "$@"`,
+        "",
+      ].join("\n"),
+    );
+    chmodSync(lateRun, 0o755);
+    options.claudeCommand = lateRun;
+
+    const first = await pollGithubOnce(options);
+    options.claudeCommand = join(fx.bin, "claude");
+    const second = await pollGithubOnce(options);
+
+    expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "answered", key: `${ROUTE}:comment:102` }]);
+    expect(second).toMatchObject([{ outcome: "answered", key: `${ROUTE}:comment:103` }]);
+    expect(fx.posts()).toHaveLength(2);
   });
 
   it("refuses a poll while another poll of the account holds its lock, and runs nothing", async () => {
