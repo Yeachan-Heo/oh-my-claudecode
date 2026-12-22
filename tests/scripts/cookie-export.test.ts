@@ -9,7 +9,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createCipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,7 +147,7 @@ describe('cookie export from a dedicated browser profile', () => {
     };
     const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run });
     expect(cookies[0]).toMatchObject({ name: 'sid', value: 'abc' });
-    expect(commands).toEqual([['secret-tool', 'lookup', 'application', 'chromium']]);
+    expect(commands).toEqual([['secret-tool', 'lookup', 'application', 'chrome'], ['secret-tool', 'lookup', 'application', 'chromium']]);
   });
 
   it('refuses a Chromium v11 cookie when the keyring gives no key', () => {
@@ -157,6 +157,8 @@ describe('cookie export from a dedicated browser profile', () => {
       throw new Error('no secret service');
     };
     expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run }))).toBe('keyring_unavailable');
+    const empty = () => '\n';
+    expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run: empty }))).toBe('keyring_unavailable');
   });
 
   it('refuses an encryption prefix it does not know instead of guessing', () => {
@@ -218,6 +220,12 @@ describe('cookie export from a dedicated browser profile', () => {
       ['chromium', join(home, '.config', 'BraveSoftware', 'Brave-Browser-Beta', 'Default')],
       ['chromium', join(home, '.config', 'microsoft-edge-dev', 'Default')],
       ['chromium', join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome', 'Default')],
+      ['chromium', join(home, '.config', 'microsoft-edge-beta', 'Default')],
+      ['chromium', join(home, '.config', 'BraveSoftware', 'Brave-Browser-Dev', 'Default')],
+      ['chromium', join(home, '.config', 'BraveSoftware', 'Brave-Browser-Nightly', 'Default')],
+      ['chromium', join(home, '.config', 'vivaldi-snapshot', 'Default')],
+      ['chromium', join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware', 'Brave-Browser', 'Default')],
+      ['chromium', join(home, '.var', 'app', 'com.vivaldi.Vivaldi', 'config', 'vivaldi', 'Default')],
     ];
     for (const [browser, profileDir] of cases) {
       expect(refusalCode(() => readCookies({ browser, profileDir, domain: 'ex.com', env, platform: 'linux' })), profileDir).toBe('live_profile');
@@ -324,7 +332,67 @@ describe('cookie export from a dedicated browser profile', () => {
     };
     const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run });
     expect(cookies[0]).toMatchObject({ name: 'sid', value: 'abc' });
-    expect(commands).toEqual([['secret-tool', 'lookup', 'application', 'chrome']]);
+    expect(commands).toEqual([['secret-tool', 'lookup', 'application', 'chrome'], ['secret-tool', 'lookup', 'application', 'chromium']]);
+  });
+
+  it('reads a v11 cookie of a profile outside any google-chrome path with the chrome key alone', () => {
+    const profile = join(root, 'profiles', 'automation', 'Default');
+    const chromeKey = pbkdf2Sync('chrome-only', 'saltysalt', 1, 16, 'sha1');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), chromeKey, 'v11') }]);
+    const applications: string[] = [];
+    const run = (_command: string, args: string[]) => {
+      const application = args.at(-1) ?? '';
+      applications.push(application);
+      return application === 'chrome' ? 'chrome-only\n' : '';
+    };
+    const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run });
+    expect(cookies).toEqual([expect.objectContaining({ name: 'sid', value: 'abc' })]);
+    expect(applications).toEqual(['chrome', 'chromium']);
+  });
+
+  it('reads a v11 cookie of a profile outside any google-chrome path with the chromium key alone', () => {
+    const profile = join(root, 'profiles', 'automation-chromium', 'Default');
+    const chromiumKey = pbkdf2Sync('chromium-only', 'saltysalt', 1, 16, 'sha1');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), chromiumKey, 'v11') }]);
+    const run = (_command: string, args: string[]) => (args.at(-1) === 'chromium' ? 'chromium-only\n' : '');
+    expect(readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run })).toEqual([expect.objectContaining({ name: 'sid', value: 'abc' })]);
+  });
+
+  it('reads v11 cookies encrypted under either keyring key when both are stored, looking each one up once', () => {
+    const profile = join(root, 'profiles', 'automation-both', 'Default');
+    const chromeKey = pbkdf2Sync('both-chrome', 'saltysalt', 1, 16, 'sha1');
+    const chromiumKey = pbkdf2Sync('both-chromium', 'saltysalt', 1, 16, 'sha1');
+    makeChromiumProfile(profile, [
+      { host: '.ex.com', name: 'by-chrome', encrypted: chromiumEncrypt(Buffer.from('c1'), chromeKey, 'v11') },
+      { host: '.ex.com', name: 'by-chromium', encrypted: chromiumEncrypt(Buffer.from('c2'), chromiumKey, 'v11') },
+    ]);
+    const secrets: Record<string, string> = { chrome: 'both-chrome\n', chromium: 'both-chromium\n' };
+    const applications: string[] = [];
+    const run = (_command: string, args: string[]) => {
+      const application = args.at(-1) ?? '';
+      applications.push(application);
+      return secrets[application] ?? '';
+    };
+    const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run });
+    expect(cookies.map((cookie) => [cookie.name, cookie.value]).sort()).toEqual([['by-chrome', 'c1'], ['by-chromium', 'c2']]);
+    expect(applications).toEqual(['chrome', 'chromium']);
+  });
+
+  it('refuses a v11 cookie that neither keyring key decrypts', () => {
+    const profile = join(root, 'profiles', 'automation-neither', 'Default');
+    const otherKey = pbkdf2Sync('neither', 'saltysalt', 1, 16, 'sha1');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), otherKey, 'v11') }]);
+    const run = () => 'some-other-secret\n';
+    expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run }))).toBe('unsupported_encryption');
+  });
+
+  it('does not query the keyring for a profile without a v11 value', () => {
+    const profile = join(root, 'profiles', 'v10-only', 'Default');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), V10_KEY) }]);
+    const run = () => {
+      throw new Error('the keyring must not be queried');
+    };
+    expect(readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run })).toEqual([expect.objectContaining({ value: 'abc' })]);
   });
 
   it('tightens the mode of an existing export file and of its directory', () => {
@@ -361,6 +429,25 @@ describe('cookie export from a dedicated browser profile', () => {
     const failed = cli(['--browser', 'firefox', '--profile', profile, '--domain', 'ex.com'], env);
     expect(failed.status, failed.stderr).toBe(1);
     expect(failed.stderr).toContain('better-sqlite3');
+  });
+
+  it('replaces a link at the export path instead of writing through it', () => {
+    const linkEnv = { HOME: join(root, 'home-file-link'), OMC_COOKIE_EXPORT: '1' };
+    const profile = join(root, 'profiles', 'ff-file-link');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const dir = join(linkEnv.HOME, '.local', 'state', 'omc', 'cookies');
+    mkdirSync(dir, { recursive: true });
+    const victim = join(root, 'victim.json');
+    writeFileSync(victim, 'victim');
+    chmodSync(victim, 0o644);
+    symlinkSync(victim, join(dir, 'ex.com.json'));
+    const { file } = exportCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env: linkEnv });
+    expect(readFileSync(victim, 'utf8')).toBe('victim');
+    expect(statSync(victim).mode & 0o777).toBe(0o644);
+    expect(lstatSync(file).isSymbolicLink()).toBe(false);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file, 'utf8')).cookies).toHaveLength(1);
+    expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
   it('runs through a symlink to the script directory', () => {
@@ -410,6 +497,24 @@ describe('cookie export from a dedicated browser profile', () => {
     expect(existsSync(join(repo, 'state'))).toBe(false);
   });
 
+  it('refuses a state directory reached through a link into the git worktree of the working directory', () => {
+    const profile = join(root, 'profiles', 'ff-state-link');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const repo = join(root, 'repo-link');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    const stateLink = join(root, 'state-link');
+    symlinkSync(repo, stateLink, 'dir');
+    const result = spawnSync(process.execPath, [SCRIPT, '--browser', 'firefox', '--profile', profile, '--domain', 'ex.com'], {
+      cwd: repo,
+      env: { HOME: join(root, 'home-state-link'), OMC_COOKIE_EXPORT: '1', XDG_STATE_HOME: stateLink },
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(result.status, result.stderr).toBe(3);
+    expect(result.stderr).toContain('inside_repository');
+    expect(existsSync(join(repo, 'omc'))).toBe(false);
+  });
+
   it('exports only the default container and unpartitioned cookies of Firefox', () => {
     const profile = join(root, 'profiles', 'ff-containers');
     makeFirefoxProfile(profile, [
@@ -428,6 +533,51 @@ describe('cookie export from a dedicated browser profile', () => {
     ]);
     const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' });
     expect(cookies.map((cookie) => cookie.value)).toEqual(['plain']);
+  });
+
+  it('keeps the partitioned cookies whose top-level site is the domain, and drops a partitioned copy of a plain cookie', () => {
+    const profile = join(root, 'profiles', 'cr-first-party');
+    makeChromiumProfile(profile, [
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('plain'), V10_KEY) },
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('shadowed'), V10_KEY), topFrameSite: 'https://ex.com' },
+      { host: '.ex.com', name: 'cf', encrypted: chromiumEncrypt(Buffer.from('clearance'), V10_KEY), topFrameSite: 'https://ex.com' },
+      { host: '.ex.com', name: 'cf', encrypted: chromiumEncrypt(Buffer.from('foreign'), V10_KEY), topFrameSite: 'https://other.example' },
+    ]);
+    const values = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }).map((cookie) => cookie.value).sort();
+    expect(values).toEqual(['clearance', 'plain']);
+  });
+
+  it('keeps a partitioned cookie of a parent site when the domain is a subdomain of it', () => {
+    const profile = join(root, 'profiles', 'cr-subdomain');
+    makeChromiumProfile(profile, [
+      { host: '.app.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('kept'), V10_KEY), topFrameSite: 'https://ex.com' },
+      { host: '.app.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('foreign'), V10_KEY), topFrameSite: 'https://other.example' },
+    ]);
+    const values = readCookies({ browser: 'chromium', profileDir: profile, domain: 'app.ex.com', env, platform: 'linux' }).map((cookie) => cookie.value);
+    expect(values).toEqual(['kept']);
+  });
+
+  it('reads a Chromium database without the top_frame_site_key column, where every cookie is unpartitioned', () => {
+    const profile = join(root, 'profiles', 'cr-no-partition-column');
+    mkdirSync(profile, { recursive: true });
+    const db = new Database(join(profile, 'Cookies'));
+    db.exec('CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER)');
+    db.prepare('INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?)').run('.ex.com', 'sid', '', chromiumEncrypt(Buffer.from('abc'), V10_KEY), '/', 0, 1, 1, -1);
+    db.close();
+    expect(readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' })).toEqual([expect.objectContaining({ name: 'sid', value: 'abc' })]);
+  });
+
+  it('keeps the Firefox partitioned cookies of the domain, drops containers and foreign partitions, and drops a partitioned copy of a plain cookie', () => {
+    const profile = join(root, 'profiles', 'ff-first-party');
+    makeFirefoxProfile(profile, [
+      { host: '.ex.com', name: 'sid', value: 'plain' },
+      { host: '.ex.com', name: 'sid', value: 'shadowed', originAttributes: '^partitionKey=%28https%2Cex.com%29' },
+      { host: '.ex.com', name: 'cf', value: 'clearance', originAttributes: '^partitionKey=%28https%2Cex.com%29' },
+      { host: '.ex.com', name: 'cf', value: 'foreign', originAttributes: '^partitionKey=%28https%2Cother.example%29' },
+      { host: '.ex.com', name: 'cf', value: 'container', originAttributes: '^userContextId=2&partitionKey=%28https%2Cex.com%29' },
+    ]);
+    const values = readCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env }).map((cookie) => cookie.value).sort();
+    expect(values).toEqual(['clearance', 'plain']);
   });
 
   it('prefers the Network/Cookies database over the older Cookies file of the same profile', () => {
