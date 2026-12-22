@@ -408,6 +408,21 @@ describe("notifyCommand", () => {
     }
   });
 
+  it("refuses to send from the off-record session named by CLAUDE_CODE_SESSION_ID and sends nothing", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    process.env.CLAUDE_CODE_SESSION_ID = "sess-off-cli";
+    setOffRecord({ sessionId: "sess-off-cli", offRecord: true });
+    try {
+      await notifyCommand().parseAsync(["send", "--to", "telegram", "hello"], { from: "user" });
+
+      expect(process.exitCode).toBe(2);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("off-record"));
+      expect(telegram.requests).toHaveLength(0);
+    } finally {
+      setOffRecord({ sessionId: "sess-off-cli", offRecord: false });
+    }
+  });
+
   it("approves a pairing code for a platform whose adapter takes pairing", async () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");

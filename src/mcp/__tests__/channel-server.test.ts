@@ -6,7 +6,7 @@ import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { frameUntrusted } from '../../tools/tool-output.js';
@@ -381,5 +381,81 @@ describe('message_channel on the channel server', () => {
     });
 
     expect(JSON.stringify(result)).toContain('telegram is not configured');
+  });
+});
+
+describe('message_channel through the channel server entry', () => {
+  // The entry runs on import: its stdio transport is replaced by an in-memory pair, process.exit is replaced, and the
+  // project is a git repository under the home directory, so the sources it starts keep their state there.
+  let startDir: string;
+  let project: string;
+  let listenersBefore: Array<Set<unknown>>;
+  const sources: Array<[NodeJS.EventEmitter, string]> = [];
+
+  beforeEach(() => {
+    startDir = process.cwd();
+    project = mkdtempSync(join(homedir(), 'omc-channel-entry-'));
+    spawnSync('git', ['init', '-q'], { cwd: project, windowsHide: true });
+    process.chdir(project);
+    sources.push(
+      [process, 'SIGTERM'],
+      [process, 'SIGINT'],
+      [process, 'disconnect'],
+      [process.stdin, 'end'],
+      [process.stdin, 'close'],
+    );
+    listenersBefore = sources.map(([emitter, event]) => new Set<unknown>(emitter.listeners(event)));
+  });
+
+  afterEach(() => {
+    vi.doUnmock('@modelcontextprotocol/sdk/server/stdio.js');
+    vi.restoreAllMocks();
+    // Shutdown removes its once-listeners when it fires; the signal and close listeners it leaves behind are removed here.
+    sources.forEach(([emitter, event], index) => {
+      for (const listener of emitter.listeners(event)) {
+        if (!listenersBefore[index].has(listener)) emitter.removeListener(event, listener);
+      }
+    });
+    sources.length = 0;
+    process.chdir(startDir);
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  async function listToolsOfEntry(messageTool: string | undefined): Promise<string[]> {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    vi.doMock('@modelcontextprotocol/sdk/server/stdio.js', () => ({
+      StdioServerTransport: class {
+        constructor() {
+          return serverTransport;
+        }
+      },
+    }));
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    const saved = process.env.OMC_CHANNEL_MESSAGE_TOOL;
+    if (messageTool === undefined) delete process.env.OMC_CHANNEL_MESSAGE_TOOL;
+    else process.env.OMC_CHANNEL_MESSAGE_TOOL = messageTool;
+    try {
+      vi.resetModules();
+      await import('../channel-server-main.js');
+      const client = new Client({ name: 'channel-entry-test', version: '1.0.0' });
+      await client.connect(clientTransport);
+      const names = (await client.listTools()).tools.map((tool) => tool.name);
+      await client.close();
+      // Ending stdin is one of the shutdown signals the entry waits for: it closes its sources, then exits with 0.
+      process.stdin.emit('end');
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+      return names;
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANNEL_MESSAGE_TOOL;
+      else process.env.OMC_CHANNEL_MESSAGE_TOOL = saved;
+    }
+  }
+
+  it('lists message_channel when OMC_CHANNEL_MESSAGE_TOOL is 1', async () => {
+    expect(await listToolsOfEntry('1')).toContain('message_channel');
+  });
+
+  it('does not list message_channel when OMC_CHANNEL_MESSAGE_TOOL is unset', async () => {
+    expect(await listToolsOfEntry(undefined)).not.toContain('message_channel');
   });
 });
