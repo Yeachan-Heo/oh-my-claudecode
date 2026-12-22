@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelFingerprint, open, readChannel, seal } from '../channel.js';
 import { PeerTextError, sendA2aMessage, type A2aSendOptions } from '../client.js';
-import { setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
+import { addPeerCommand, identityCommand, setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
 import { claudeCore } from '../core.js';
 import { REPLY_SIGNATURE_HEADER, signReply } from '../request-sig.js';
 import { decideHeldTask, startA2aServer, type A2aCore } from '../server.js';
@@ -287,6 +287,58 @@ describe('protected A2A channel', () => {
       { publicKey: bravo.publicKey, channelKey: bravo.channelKey },
     );
     expect(lines.join('\n')).toContain(expected);
+  });
+});
+
+describe('omc a2a from identity to a2a_send, end to end', () => {
+  it('two instances make their identities, add and accept each other, and a2a_send gets the reply through the guard', async () => {
+    const alphaDir = mkdtempSync(join(tmpdir(), 'a2a-e2e-alpha-'));
+    const bravoDir = mkdtempSync(join(tmpdir(), 'a2a-e2e-bravo-'));
+    const env: NodeJS.ProcessEnv = {
+      OMC_A2A: '1',
+      OMC_A2A_PEERS: '1',
+      OMC_A2A_GUARD: '1',
+      PATH: `${allowingClaude()}:${process.env.PATH ?? ''}`,
+    };
+    const ctxOf = (stateDir: string, out: string[]): A2aCommandContext => ({
+      cwd: stateDir,
+      stateDir,
+      env,
+      out: (line) => out.push(line),
+      err: (line) => out.push(line),
+    });
+    // The card of bravo carries its address, so the address is known before the server starts: a port that was free a moment ago.
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+    const port = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const url = `http://127.0.0.1:${port}`;
+
+    const aliceOut: string[] = [];
+    const bobOut: string[] = [];
+    const alice = ctxOf(alphaDir, aliceOut);
+    const bob = ctxOf(bravoDir, bobOut);
+    expect(await identityCommand(alice, { name: 'alpha' })).toBe(0);
+    expect(await identityCommand(bob, { name: 'bravo', address: url })).toBe(0);
+    const aliceCard = aliceOut[0]!;
+    const bobCard = bobOut[0]!;
+
+    const core = vi.fn(async () => ({ text: '42' }));
+    const server = await startA2aServer({ stateDir: bravoDir, core: core as A2aCore, env, port });
+    try {
+      expect(await addPeerCommand(alice, bobCard)).toBe(0);
+      expect(await addPeerCommand(bob, aliceCard)).toBe(0);
+      expect(await setPeerStatusCommand(bob, 'alpha', 'accepted')).toBe(0);
+      expect(await setPeerStatusCommand(alice, 'bravo', 'accepted')).toBe(0);
+
+      const reply = await createA2aSendTool({ stateDir: alphaDir, env }).handler({ peer: 'bravo', text: 'ile to 6*7?' });
+      expect(reply.isError).toBeFalsy();
+      expect(reply.content[0]!.text).toContain('is completed');
+      expect(reply.content[0]!.text).toContain('42');
+      expect(core).toHaveBeenCalledWith(expect.objectContaining({ text: 'ile to 6*7?', peer: 'alpha' }));
+    } finally {
+      await server.close();
+    }
   });
 });
 
