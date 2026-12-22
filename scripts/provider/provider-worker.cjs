@@ -724,6 +724,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   });
   let result;
   let args = finalArgs;
+  let resumeRefusal = null; // the exit code of a resume that got no account or key (the wrapper ends with it, see the exit below)
   try {
     for (;;) {
       result = await runChild(args, { ...childEnv, ...poolEnv });
@@ -739,6 +740,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       if (!taken.ok) {
         record({ ...baseRow, session_id: row.session_id, result: taken.result, reason: taken.message, error: row.error });
         console.error(`provider-worker: the session is not resumed: ${taken.message}`);
+        resumeRefusal = 3; // the refusal code of a start without an account or key
         break;
       }
       record({ ...baseRow, session_id: row.session_id, result: RESULT.RESUMED_ON, error: row.error, account: taken.account, resume: resumes });
@@ -793,5 +795,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   // Exit code: a signal to the wrapper wins over the child signal and the child code (wrapper interrupted: 128 + that signal, also when the child ignored it and ended normally);
   // otherwise the child code, or 128 + the child signal number.
-  process.exit(interrupted ? signalCode(interrupted) : result.signal ? signalCode(result.signal) : result.status ?? 0);
+  // A resume that got no account or key ends the wrapper with its refusal code, not with the signal or status of the child it had ended.
+  process.exit(interrupted ? signalCode(interrupted) : resumeRefusal ?? (result.signal ? signalCode(result.signal) : result.status ?? 0));
 })();
