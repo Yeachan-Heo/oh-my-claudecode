@@ -77,6 +77,6 @@ Quote matching compares text after collapsing whitespace. It shows that the quot
 
 ## Exit codes
 
-- `omc council run`: 0 started (or a warning was printed), 1 off or blocked by `disableExternalLLM`, 2 bad roster, missing context file, or artifact path with `OMC_COUNCIL_REQUIRE_CONTEXT=1`.
-- `omc council wait`: 0 summary written, 2 timeout (the round may still run).
-- `omc council status`: always 0; prints `{"state":"running"}` or `{"state":"done","status":...}`.
+- `omc council run`: 0 started (or a warning was printed), 1 off or blocked by `disableExternalLLM`, 2 bad roster (fewer than two seats), missing context file, or artifact path with `OMC_COUNCIL_REQUIRE_CONTEXT=1`.
+- `omc council wait`: 0 summary written, 1 no run in `--run-dir` (no `request.json`) or the worker exited without a summary, 2 timeout (the round may still run).
+- `omc council status`: 0 with `{"state":"running"}` or `{"state":"done","status":...}`; 1 with a message for a missing run or a dead worker. The worker's PID is kept in `worker.pid` in the run directory.

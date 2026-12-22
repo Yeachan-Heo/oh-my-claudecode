@@ -2,12 +2,13 @@ import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Command } from 'commander';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
 import { dispatch } from '../../scripts/lib/council/runner.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
-import { councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
+import { councilCommand, councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
 // Fake provider CLI, one file per provider name. It answers --version, logs start and end events to
 // COUNCIL_STUB_LOG, reads the prompt from stdin (or the argument after -p, or the last argument), and answers by seat.
@@ -404,9 +405,113 @@ describe('omc council run, wait and status', () => {
     expect(start.runDir).toBeUndefined();
   });
 
+  it('refuses a round with fewer than two seats before any seat is dispatched', async () => {
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: councilEnv({ OMC_COUNCIL_ROSTER: 'claude' }),
+      task: 'review it',
+      contextFiles: [],
+      argv: [],
+    });
+    expect(start.exitCode).toBe(2);
+    expect(start.message).toContain('at least 2 seats');
+    expect(start.runDir).toBeUndefined();
+  });
+
+  it('reports a missing run and a dead worker as errors, not as running', async () => {
+    const missing = join(wd, 'no-such-run');
+    expect(councilRunStatus(missing)).toMatchObject({ state: 'error' });
+    expect((await waitCouncilRun({ runDir: missing, timeoutSec: 2, pollMs: 200 })).exitCode).toBe(1);
+    const dead = join(wd, 'dead-round');
+    mkdirSync(dead, { recursive: true });
+    writeFileSync(join(dead, 'request.json'), '{}\n', 'utf8');
+    const exited = spawnSync(process.execPath, ['-e', '0']);
+    writeFileSync(join(dead, 'worker.pid'), `${exited.pid}\n`, 'utf8');
+    expect(councilRunStatus(dead)).toMatchObject({ state: 'error' });
+    expect((await waitCouncilRun({ runDir: dead, timeoutSec: 2, pollMs: 200 })).exitCode).toBe(1);
+  });
+
+  it('applies a per-provider limit from OMC_COUNCIL_MAX_PARALLEL_CODEX', async () => {
+    await runCouncil(councilEnv({ OMC_COUNCIL_ROSTER: 'codex,codex,codex', OMC_COUNCIL_MAX_PARALLEL_CODEX: '2' }));
+    expect(maxConcurrency(readJsonLines(stubLog))).toBe(2);
+  });
+
+  it('makes one chair attempt when OMC_COUNCIL_CHAIR_FALLBACK_MAX is 0', async () => {
+    const { summary } = await runCouncil(councilEnv({ COUNCIL_STUB_CHAIR_FAIL: '1', OMC_COUNCIL_CHAIR_FALLBACK_MAX: '0' }));
+    expect(summary?.chair).toMatchObject({ seat: null, status: 'failed', attempts: 1 });
+  });
+
+  it('reads every OMC_COUNCIL_* limit and grounding switch into the round request', async () => {
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: councilEnv({
+        OMC_COUNCIL_MAX_PARALLEL: '3',
+        OMC_COUNCIL_MAX_PARALLEL_GEMINI: '4',
+        OMC_COUNCIL_MAX_PARALLEL_CLAUDE: '5',
+        OMC_COUNCIL_CHAIR_FALLBACK_MAX: '0',
+        OMC_COUNCIL_QUOTE_VERIFY: '0',
+        OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE: '1',
+        OMC_COUNCIL_DIFF_BASE: 'main',
+      }),
+      task: 'review it',
+      contextFiles: [],
+      argv: ['council', 'run'],
+    });
+    expect(start.exitCode).toBe(0);
+    const runDir = start.runDir as string;
+    const request = JSON.parse(readFileSync(join(runDir, 'request.json'), 'utf8')) as Record<string, any>;
+    expect(request.limits).toEqual({ max: 3, providerDefault: 1, providerMax: { codex: 1, gemini: 4, claude: 5 } });
+    expect(request.chairFallbackMax).toBe(0);
+    expect(request.grounding).toEqual({ quoteVerify: false, requireGroundedApprove: true, diffBase: 'main' });
+    await waitCouncilRun({ runDir, timeoutSec: 60, pollMs: 100 });
+  }, 30_000);
+
+  it('wires run, wait and status into the CLI and passes --context-file into the round', async () => {
+    const saved = {
+      PATH: process.env.PATH,
+      OMC_COUNCIL: process.env.OMC_COUNCIL,
+      OMC_COUNCIL_ROSTER: process.env.OMC_COUNCIL_ROSTER,
+      COUNCIL_STUB_LOG: process.env.COUNCIL_STUB_LOG,
+    };
+    Object.assign(process.env, {
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_COUNCIL: '1',
+      OMC_COUNCIL_ROSTER: 'codex,gemini,claude',
+      COUNCIL_STUB_LOG: stubLog,
+    });
+    const lines: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      lines.push(String(line));
+    });
+    // A fresh program per call: commander keeps option values between parses of the same program.
+    const cli = (...args: string[]) => {
+      const program = new Command();
+      program.addCommand(councilCommand());
+      return program.parseAsync(['node', 'omc', ...args]);
+    };
+    try {
+      await cli('council', 'run', 'review it', '--context-file', join(wd, 'src', 'service.ts'));
+      const runDir = lines[0];
+      const request = JSON.parse(readFileSync(join(runDir, 'request.json'), 'utf8')) as { contextFiles: string[] };
+      expect(request.contextFiles).toEqual([join(wd, 'src', 'service.ts')]);
+      await cli('council', 'wait', '--run-dir', runDir, '--timeout', '60');
+      expect(process.exitCode ?? 0).toBe(0);
+      await cli('council', 'status', '--run-dir', runDir);
+      expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ state: 'done' });
+    } finally {
+      logSpy.mockRestore();
+      process.exitCode = undefined;
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }, 30_000);
+
   it('returns exit code 2 when wait times out on a run without a summary', async () => {
     const runDir = join(wd, 'running-round');
     mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'request.json'), '{}\n', 'utf8');
     const waited = await waitCouncilRun({ runDir, timeoutSec: 2, pollMs: 200 });
     expect(waited.exitCode).toBe(2);
     expect((await councilRunStatus(runDir)).state).toBe('running');
@@ -422,7 +527,7 @@ describe('omc council run, wait and status', () => {
     clearSecurityConfigCache();
     const start = await startCouncilRun({
       cwd: wd,
-      env: councilEnv({ OMC_COUNCIL_ROSTER: 'codex' }),
+      env: councilEnv({ OMC_COUNCIL_ROSTER: 'codex,gemini' }),
       task: 'review it',
       contextFiles: [],
       argv: [],
