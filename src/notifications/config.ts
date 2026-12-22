@@ -970,7 +970,15 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) {
+    // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
+    if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
+      console.warn(
+        "[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled",
+      );
+    }
+    return null;
+  }
 
   // Read reply-specific config
   const raw = readRawConfig();
