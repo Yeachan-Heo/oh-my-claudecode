@@ -85,6 +85,13 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
     expect(rows?.every((row) => row.type === 'decision' && /^[0-9a-f]{10}$/.test(row.id))).toBe(true);
   });
 
+  it('lists at most ten observations of the file, the newest ones', async () => {
+    for (let i = 0; i < 12; i++) await observe(`change ${i}`, file, file);
+
+    const rows = fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: ON });
+    expect(rows?.map((row) => row.title)).toEqual(Array.from({ length: 10 }, (_, i) => `change ${11 - i}`));
+  });
+
   it('matches the file as the tool call gave it, relative to the project, and by realpath', async () => {
     const linked = join(holder, 'linked');
     const linkedFile = join(linked, 'src', 'big.ts');
