@@ -34,7 +34,6 @@ import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-g
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
-import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import {
@@ -52,7 +51,6 @@ import {
 } from './standalone-handlers.js';
 import type { Sdk2Connection } from './sdk2/server.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
-import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
@@ -93,7 +91,6 @@ function sessionProjectRoot(): string {
 }
 
 // Create the MCP server
-const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',

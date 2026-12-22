@@ -19,7 +19,6 @@ const { BatchError } = require('./lib/batch-plan.cjs');
 const { contextOf } = require('./lib/batch-context.cjs');
 const engine = require('./lib/batch-engine.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
-const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 

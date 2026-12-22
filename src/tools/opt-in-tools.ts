@@ -26,7 +26,6 @@ import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
-import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
@@ -59,8 +58,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools in custom tool directories.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx, xlsx, pptx text.',
   [TOOL_CATEGORIES.INFO]: 'info: omc_info reports the harness state.',
@@ -125,9 +124,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ENCODING, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(encodingTools as unknown as ToolDef[], TOOL_CATEGORIES.ENCODING)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
