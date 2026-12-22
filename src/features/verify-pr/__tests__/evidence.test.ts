@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { renderEvidence, resolveAssetsTarget } from '../evidence.js';
 import { installFakeTools, prependPath, readGhCalls, setGhRules } from './fakes.js';
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 let root: string;
 let binDir: string;
@@ -58,7 +60,7 @@ describe('verify-pr evidence', () => {
   it('skips PNG names outside [A-Za-z0-9._-] and uploads nothing for them', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000002');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', 'x)[y].png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', 'x)[y].png'), PNG);
     const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
     expect(readGhCalls(binDir)).toEqual([]);
     expect(markdown).not.toContain('x)[y]');
@@ -68,7 +70,7 @@ describe('verify-pr evidence', () => {
   it('uploads PNG evidence to the configured assets repo and links it', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000000');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), PNG);
     const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
     const upload = readGhCalls(binDir).find((call) => call.args.some((arg) => arg.startsWith('repos/dobry/repo/contents/')));
     expect(upload).toBeDefined();
@@ -80,7 +82,7 @@ describe('verify-pr evidence', () => {
   it('lists PNG names only and uploads nothing without an assets repo', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000001');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), PNG);
     const markdown = renderEvidence({ roundDir, pr: 7, target: undefined });
     expect(readGhCalls(binDir)).toEqual([]);
     expect(markdown).toContain('01-ab.png');
@@ -90,8 +92,8 @@ describe('verify-pr evidence', () => {
   it('keeps the safe PNG names with a target and without one, and counts the skipped name', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000003');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', 'ok.png'), Buffer.from([0x89]));
-    writeFileSync(join(roundDir, 'evidence', 'bad](x).png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', 'ok.png'), PNG);
+    writeFileSync(join(roundDir, 'evidence', 'bad](x).png'), PNG);
     const withTarget = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
     const uploads = readGhCalls(binDir).filter((call) => call.args.some((arg) => arg.startsWith('repos/dobry/repo/contents/')));
     expect(uploads).toHaveLength(1);
@@ -107,15 +109,42 @@ describe('verify-pr evidence', () => {
     setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Not Found (HTTP 404)\n' }]);
     const roundDir = join(root, 'pr7-verify-20261218-000005');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), PNG);
     expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/HTTP 404/);
+  });
+
+  it('refuses a link named .png and uploads nothing, so a link to a secret file is never sent', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000007');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    const secret = join(root, 'hosts.yml');
+    writeFileSync(secret, 'github.com:\n  oauth_token: gho_example\n');
+    symlinkSync(secret, join(roundDir, 'evidence', '01-link.png'));
+    expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/not a regular file/);
+    expect(readGhCalls(binDir)).toEqual([]);
+  });
+
+  it('refuses a text file named .png and uploads nothing', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000008');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-log.png'), 'GH_TOKEN=example\n');
+    expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/PNG signature/);
+    expect(readGhCalls(binDir)).toEqual([]);
+  });
+
+  it('checks every file before the first upload, so one text file stops the whole set', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000009');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', 'a-ok.png'), PNG);
+    writeFileSync(join(roundDir, 'evidence', 'b-bad.png'), 'not an image\n');
+    expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/PNG signature/);
+    expect(readGhCalls(binDir)).toEqual([]);
   });
 
   it('raises a 422 that does not say the sha is missing', () => {
     setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Validation failed (HTTP 422)\n' }]);
     const roundDir = join(root, 'pr7-verify-20261218-000006');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), PNG);
     expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/HTTP 422/);
   });
 
@@ -123,7 +152,7 @@ describe('verify-pr evidence', () => {
     setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Invalid request.\n\n"sha" wasn\'t supplied. (HTTP 422)\n' }]);
     const roundDir = join(root, 'pr7-verify-20261218-000004');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), PNG);
     const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
     expect(markdown).toContain(`raw.githubusercontent.com/dobry/repo/assets/verify-pr/pr7/${basename(roundDir)}/evidence/01-ab.png`);
   });

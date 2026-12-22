@@ -86,6 +86,9 @@ export function verifyPrCommand(program: Command): Command {
       });
       console.log(`round: ${result.roundDir}`);
       console.log(`digest: ${result.digest}`);
+      if (result.context.executionApproval.mode === 'vm') {
+        console.log('vm: the operator declares that this machine is a disposable virtual machine; OMC does not create or check it');
+      }
       return 0;
     }));
 
@@ -109,8 +112,8 @@ export function verifyPrCommand(program: Command): Command {
     .command('exec <dir> <command...>')
     .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round')
     .option('--timeout <seconds>', 'time limit for the command', '600')
-    .action(guarded((dir: string, command: string[], options: { timeout: string }) => {
-      const result = execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command, omcRoot: getOmcRoot() });
+    .action(guarded(async (dir: string, command: string[], options: { timeout: string }) => {
+      const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command, omcRoot: getOmcRoot() });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));
@@ -125,9 +128,10 @@ export function verifyPrCommand(program: Command): Command {
 
   group
     .command('scan <dir>')
-    .description('Report artifacts that contain secret-shaped text')
-    .action(guarded((dir: string) => {
-      const flagged = scanArtifacts(dir);
+    .description('Report artifacts that contain secret-shaped text; git ids named by the context are not secrets')
+    .requiredOption('--context <file>', 'context.json written by prepare')
+    .action(guarded((dir: string, options: { context: string }) => {
+      const flagged = scanArtifacts(dir, readContext(options.context));
       for (const name of flagged) console.log(`secret-like text in ${name}`);
       return flagged.length === 0 ? 0 : 1;
     }));

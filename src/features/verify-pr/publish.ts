@@ -69,7 +69,7 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
   }
 
   // A secret in any artifact stops the post: the round's own output goes public through the comment.
-  const secretFiles = scanArtifacts(options.roundDir);
+  const secretFiles = scanArtifacts(options.roundDir, readContext(options.contextPath));
   if (secretFiles.length > 0) {
     return { code: 1, lines: [...secretFiles.map((name) => `secret-like text in ${name}`), 'publish: refused'] };
   }

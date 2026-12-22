@@ -200,6 +200,20 @@ describe('verify-pr prepare', () => {
     expect(existsSync(join(root, 'omc'))).toBe(false);
   });
 
+  it('gives the head back to the gate when a watch round fails after the head was registered', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    // The PR's base commit is one the origin does not have, so the base fetch fails after the head was registered.
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: 'd'.repeat(40) }) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+    ]);
+    expect(() => prepareRound(options({ watch: true, trustPrHead: true }))).toThrow(/could not be fetched/);
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBe(`resync ${origin.headSha}`);
+  });
+
   it('does not consume a watch round when the approval is refused', () => {
     expect(() => prepareRound(options({ watch: true }))).toThrow(/needs an approval/);
     expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(0);

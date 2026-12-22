@@ -15,7 +15,7 @@ merges, or closes anything.
 
 - `<pr-number>` and `--repo <owner/repo>`. The repository is always explicit; never infer it.
 - `--execution <container|vm|host>` is required. `container` is the recommended value and runs the PR code in an isolated container.
-  `vm` and `host` run it on this machine and need an approval: `--trust-pr-head` (a maintainer decision made
+  `vm` and `host` run it on this machine and need an approval. `vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check that VM. Approval: `--trust-pr-head` (a maintainer decision made
   here) or `--approval <permalink>` (an approval comment that carries the round marker, as `references/hard-rules.md`
   describes, and whose author has write access).
 - `--publish` posts the checked report as a PR comment; `--no-publish` (default) keeps it local.

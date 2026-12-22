@@ -13,8 +13,10 @@ The output is wrapped in `logs/exec-<n>.log` with a time limit. The limit runs i
 so the command itself is stopped; a timed-out command exits 124. A runtime error (for example an output buffer overflow)
 exits 125 and the log says so.
 
+`vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check it. The consent record of a `vm` or `host` round is written by `prepare` to the OMC state directory, outside the round, and `exec` runs only a round whose record and `boundary.json` match its approval. That stops a round that was not prepared, or one changed inside the round; it does not stop code that already runs on this machine as the operator.
+
 A `vm` or `host` round has no container. `start` refuses it and `stop` removes nothing. `exec` runs the command on this machine
-in the round's `clone/`, with the host environment minus secret-shaped variables (`scrubbedEnv`). The time limit is enforced by the host
+in the round's `clone/`, with only `PATH`, `HOME`, `LANG` and `CI=1` from the host environment. The time limit is enforced by the host on the whole process group
 (SIGKILL, exit 124), not by `timeout` inside a container. Its log is `logs/exec-<n>.log` without a `container-nonce` line; the mount,
 network and nonce rules above do not apply to it.
 

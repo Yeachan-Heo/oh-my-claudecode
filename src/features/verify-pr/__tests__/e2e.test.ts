@@ -72,8 +72,9 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(context.executionApproval.mode).toBe('container');
 
     startContainer({ context, runtime: 'docker', uid: 1000, gid: 1000 });
-    const head = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
-    const base = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const omcRoot = join(root, 'omc');
+    const head = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const base = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(head.exitCode).toBe(1);
     expect(base.exitCode).toBe(0);
 
@@ -83,7 +84,7 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
 
     expect(checkRound(roundDir, { contextPath: contextOut, contextSha256: digest }).code).toBe(0);
-    expect(scanArtifacts(roundDir)).toEqual([]);
+    expect(scanArtifacts(roundDir, context)).toEqual([]);
 
     const published = await publishRound({
       roundDir,
@@ -100,14 +101,14 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
 
     const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8')) as { name: string };
-    stopRound(roundDir);
+    stopRound(roundDir, join(root, 'omc'));
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
     expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
   });
 
   it('flags a secret written into an artifact of the round', () => {
     const contextOut = join(root, 'context.json');
-    const { roundDir } = prepareRound({
+    const { roundDir, context } = prepareRound({
       pr: 7,
       repo: 'octo/repo',
       execution: 'container',
@@ -117,6 +118,6 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
       cacheRoot: join(root, 'cache'),
     });
     writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
-    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+    expect(scanArtifacts(roundDir, context)).toEqual(['report.md']);
   });
 });

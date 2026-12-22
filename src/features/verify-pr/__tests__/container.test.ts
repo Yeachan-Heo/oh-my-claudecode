@@ -3,7 +3,6 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { execInRound, stopRound, scanArtifacts, startContainer } from '../container.js';
 import { consentPath, prepareRound, type PrepareContext } from '../prepare.js';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
@@ -123,64 +122,85 @@ describe('verify-pr container', () => {
     expect(JSON.parse(readFileSync(join(roundDir, 'boundary.json'), 'utf8')).mode).toBe('container');
   });
 
-  it('runs a command in the container, records its exit code and the nonce line in the log', () => {
+  it('runs a command in the container, records its exit code and the nonce line in the log', async () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const result = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
     expect(result.exitCode).toBe(1);
     const nonce = readFileSync(join(containerHome, '.omc-verify-nonce'), 'utf8').trim();
     const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
     expect(log).toContain(`container-nonce: ${nonce}`);
   });
 
-  it('refuses to exec when the nonce in the container was replaced', () => {
+  it('refuses to exec when the nonce in the container was replaced', async () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     writeFileSync(join(containerHome, '.omc-verify-nonce'), 'f'.repeat(64));
-    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/nonce/);
+    await expect(execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/nonce/);
+  });
+
+  it('refuses a gate whose runtime is not docker or podman, before any docker exec', async () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8'));
+    writeFileSync(join(roundDir, 'boundary-gate.json'), JSON.stringify({ ...gate, runtime: 'sh' }));
+    const before = readDockerCalls(binDir).length;
+    await expect(execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/docker or podman/);
+    expect(readDockerCalls(binDir)).toHaveLength(before);
   });
 
   it('flags an artifact that carries a secret-like token and names the file', () => {
     writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
-    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+    expect(scanArtifacts(roundDir, context())).toEqual(['report.md']);
   });
 
-  it('keeps git object ids in the report head and in mutations.json, and still flags a real secret beside them', () => {
+  it('keeps git object ids the round context names, and still flags a real secret beside them', () => {
     const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+    const ctx = { ...context(), headSha: sha, productionCommits: [sha] };
     const firstLine = `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${sha}\``;
     writeFileSync(join(roundDir, 'report.md'), `${firstLine}\n`);
     writeFileSync(join(roundDir, 'mutations.json'), JSON.stringify({ coverageClaim: 'per-commit', productionCommits: [sha], rows: [{ commit: sha, mutation: 'm1', caught: true }] }));
-    expect(scanArtifacts(roundDir)).toEqual([]);
+    expect(scanArtifacts(roundDir, ctx)).toEqual([]);
     writeFileSync(join(roundDir, 'report.md'), `${firstLine}\ntoken sk-ant-abcdef1234567890XYZ leaked\n`);
-    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+    expect(scanArtifacts(roundDir, ctx)).toEqual(['report.md']);
+  });
+
+  it('flags a 40- or 64-digit hex string that the round context does not name', () => {
+    const unknown40 = 'fedcba9876543210fedcba9876543210fedcba98';
+    const unknown64 = '0123456789abcdef'.repeat(4);
+    writeFileSync(join(roundDir, 'report.md'), `key ${unknown40}\n`);
+    expect(scanArtifacts(roundDir, context())).toEqual(['report.md']);
+    writeFileSync(join(roundDir, 'report.md'), `key ${unknown64}\n`);
+    expect(scanArtifacts(roundDir, context())).toEqual(['report.md']);
+    writeFileSync(join(roundDir, 'report.md'), `base ${'b'.repeat(40)} head ${'a'.repeat(40)}\n`);
+    expect(scanArtifacts(roundDir, context())).toEqual([]);
   });
 
   it('passes clean artifacts', () => {
     writeFileSync(join(roundDir, 'report.md'), 'no secrets here\n');
-    expect(scanArtifacts(roundDir)).toEqual([]);
+    expect(scanArtifacts(roundDir, context())).toEqual([]);
   });
 
   it('flags a container-nonce line whose value is not the gate nonce', () => {
     writeFileSync(join(roundDir, 'boundary-gate.json'), JSON.stringify({ nonceSha256: 'a'.repeat(64) }));
     writeFileSync(join(roundDir, 'report.md'), 'container-nonce: sk-ant-abcdef1234567890XYZ\n');
-    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+    expect(scanArtifacts(roundDir, context())).toEqual(['report.md']);
   });
 
   it('scans the string values of assertions.json and not its keys', () => {
     writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1, failures: [], note: 'token sk-ant-abcdef1234567890XYZ' }));
-    expect(scanArtifacts(roundDir)).toEqual(['assertions.json']);
+    expect(scanArtifacts(roundDir, context())).toEqual(['assertions.json']);
   });
 
-  it('times a command out inside the container and records exit 124', () => {
+  it('times a command out inside the container and records exit 124', async () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    const result = execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    const result = await execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
     expect(result.exitCode).toBe(124);
     const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
     expect(log).toContain('timed out after 1s');
   });
 
-  it('stops a timed-out command itself, so it writes nothing after its limit', () => {
+  it('stops a timed-out command itself, so it writes nothing after its limit', async () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const late = join(root, 'late.txt');
-    const result = execInRound({
+    const result = await execInRound({
       omcRoot,
       roundDir,
       timeoutSec: 1,
@@ -188,7 +208,7 @@ describe('verify-pr container', () => {
     });
     expect(result.exitCode).toBe(124);
     // Long enough for a command that survived its limit to reach its write.
-    execFileSync('sleep', ['3']);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
     expect(existsSync(late)).toBe(false);
   });
 
@@ -205,20 +225,11 @@ describe('verify-pr container', () => {
     expect(existsSync(join(roundDir, 'boundary-gate.json'))).toBe(false);
   });
 
-  it('runs the command through docker exec in the PR clone, bounded by timeout inside the container', () => {
+  it('runs the command through docker exec in the PR clone, bounded by timeout inside the container', async () => {
     const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     const last = readDockerCalls(binDir).at(-1);
     expect(last?.args).toEqual(['exec', '-w', join(roundDir, 'clone'), gate.name, 'timeout', '-k', '5', '30', 'node', '-e', 'process.exit(0)']);
-  });
-
-  it('refuses a gate whose runtime is not docker or podman, before any docker exec', () => {
-    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8'));
-    writeFileSync(join(roundDir, 'boundary-gate.json'), JSON.stringify({ ...gate, runtime: 'sh' }));
-    const before = readDockerCalls(binDir).length;
-    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/docker or podman/);
-    expect(readDockerCalls(binDir)).toHaveLength(before);
   });
 
   it('removes the container by its gate name on stop', () => {
@@ -258,9 +269,9 @@ describe('verify-pr host and vm rounds', () => {
     expect(JSON.parse(readFileSync(join(roundDir, 'boundary.json'), 'utf8')).mode).toBe('host');
   });
 
-  it('runs exec on this machine in the PR clone, writes its numbered log, and makes no docker call', () => {
+  it('runs exec on this machine in the PR clone, writes its numbered log, and makes no docker call', async () => {
     hostRound('vm');
-    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(process.cwd()); process.exit(3)'] });
+    const result = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(process.cwd()); process.exit(3)'] });
     expect(result).toEqual({ exitCode: 3, logFile: 'exec-1.log' });
     const log = readFileSync(join(roundDir, 'logs', 'exec-1.log'), 'utf8');
     expect(log.startsWith('$ node')).toBe(true);
@@ -270,47 +281,70 @@ describe('verify-pr host and vm rounds', () => {
     expect(readDockerCalls(binDir)).toEqual([]);
   });
 
-  it('numbers the logs of a host round after the ones before it', () => {
+  it('numbers the logs of a host round after the ones before it', async () => {
     hostRound('host');
-    execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
-    const second = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const second = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(second.logFile).toBe('exec-2.log');
   });
 
-  it('times out a host command, records exit 124 and the timeout in its log', () => {
+  it('times out a host command, records exit 124 and the timeout in its log', async () => {
     hostRound('host');
-    const result = execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    const result = await execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
     expect(result.exitCode).toBe(124);
     expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('timed out after 1s');
   });
 
-  it('does not pass the secret variables to a host command', () => {
-    hostRound('host');
-    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(String(process.env.GH_TOKEN))'] });
-    expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('undefined');
+  it('gives a host command only the allowlisted environment, without cloud, password or agent-socket variables', async () => {
+    const leaked = ['AWS_SECRET_ACCESS_KEY', 'DB_PASSWORD', 'SSH_AUTH_SOCK', ...SECRET_NAMES];
+    for (const name of leaked) process.env[name] = `${name.toLowerCase()}-value`;
+    try {
+      hostRound('host');
+      const result = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env)))'] });
+      const keys: string[] = JSON.parse(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8').split('\n')[1]);
+      for (const name of leaked) expect(keys).not.toContain(name);
+      expect(keys).toContain('PATH');
+      expect(keys.every((name) => ['PATH', 'HOME', 'LANG', 'CI'].includes(name))).toBe(true);
+    } finally {
+      for (const name of leaked) delete process.env[name];
+    }
   });
 
-  it('refuses to run a boundary.json that a PR planted, when prepare recorded no consent', () => {
+  it('kills the children of a timed-out host command along with it', async () => {
+    hostRound('host');
+    const ticks = join(root, 'ticks.txt');
+    // The command starts a grandchild that appends to ticks.txt every 20 ms, then sleeps. The grandchild has no output pipe.
+    const grandchild = `setInterval(() => require('fs').appendFileSync(${JSON.stringify(ticks)}, 'x'), 20)`;
+    const command = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'ignore' }); setInterval(() => {}, 1000)`;
+    const result = await execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', command] });
+    expect(result.exitCode).toBe(124);
+    const atLimit = readFileSync(ticks, 'utf8').length;
+    expect(atLimit).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(readFileSync(ticks, 'utf8').length).toBe(atLimit);
+  });
+
+  it('refuses to run a boundary.json that a PR planted, when prepare recorded no consent', async () => {
     writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'host' }));
-    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/no consent from prepare/);
+    await expect(execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/no consent from prepare/);
     expect(existsSync(join(roundDir, 'logs'))).toBe(false);
   });
 
-  it('refuses to run a round whose boundary.json was changed after prepare', () => {
+  it('refuses to run a round whose boundary.json was changed after prepare', async () => {
     hostRound('host');
     writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'vm' }));
-    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/does not match the approval/);
+    await expect(execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/does not match the approval/);
     expect(existsSync(join(roundDir, 'logs'))).toBe(false);
   });
 
-  it('refuses to run a round with the consent record of another round', () => {
+  it('refuses to run a round with the consent record of another round', async () => {
     hostRound('host');
     const approved = readFileSync(join(roundDir, 'boundary.json'), 'utf8');
     const other = join(root, 'pr7-verify-other');
     mkdirSync(join(other, 'clone'), { recursive: true });
     copyFileSync(consentPath(omcRoot, roundDir), consentPath(omcRoot, other));
     writeFileSync(join(other, 'boundary.json'), approved);
-    expect(() => execInRound({ omcRoot, roundDir: other, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/names another round/);
+    await expect(execInRound({ omcRoot, roundDir: other, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/names another round/);
   });
 
   it('stop has nothing to remove for a host round and makes no docker call', () => {

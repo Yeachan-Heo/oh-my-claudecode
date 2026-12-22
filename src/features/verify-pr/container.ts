@@ -10,7 +10,7 @@
  * The container is process enforcement, not a system boundary: the PR code shares the container with its own nonce.
  */
 import { randomBytes } from 'node:crypto';
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
@@ -23,6 +23,10 @@ export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
 /** The only host variables forwarded into the container; `CI=1` is set literally. PATH is not forwarded: the image's own PATH finds sleep, sh and node. */
 const FORWARDED_ENV = ['LANG'];
+/** The only host variables a host or vm command gets. The PR code runs as the operator, so every other variable stays out. */
+const HOST_ENV = ['PATH', 'HOME', 'LANG'];
+/** A git object id as it appears in text: 40 lowercase hex digits, not part of a longer hex run. */
+const GIT_ID = /(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g;
 /** Host-side limit on the detached `run` call; it stops a hung docker client, the container itself keeps running. */
 const START_TIMEOUT_MS = 120_000;
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
@@ -58,6 +62,15 @@ export function scrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(source)) {
     if (value !== undefined && !SECRET_ENV.test(name)) env[name] = value;
+  }
+  return env;
+}
+
+/** The environment of a host or vm command: CI=1 as in the container, and the HOST_ENV variables of this process. */
+function hostEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { CI: '1' };
+  for (const name of HOST_ENV) {
+    if (source[name] !== undefined) env[name] = source[name];
   }
   return env;
 }
@@ -214,27 +227,72 @@ function execInGate(options: { roundDir: string; timeoutSec: number; argv: reado
   return writeExecLog(options.roundDir, [`container-nonce: ${nonce}`], options.argv, options.timeoutSec, outcomeOf(result));
 }
 
-/** Runs one command for a host or vm round on this machine, in the PR clone, with the secret variables removed. */
-function execOnHost(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+/**
+ * Runs one command for a host or vm round on this machine, in the PR clone, with the HOST_ENV environment only. The command
+ * leads its own process group and the time limit kills the whole group, so the command's children do not outlive it.
+ */
+async function execOnHost(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): Promise<ExecResult> {
   const [command, ...args] = options.argv;
   if (command === undefined) throw new Error('exec needs a command');
-  const result = spawnSync(command, args, {
-    cwd: join(options.roundDir, 'clone'),
-    encoding: 'utf8',
-    env: scrubbedEnv(),
-    timeout: options.timeoutSec * 1000,
-    killSignal: 'SIGKILL',
-    maxBuffer: OUTPUT_MAX_BYTES,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const outcome = await new Promise<Outcome>((resolveOutcome) => {
+    const child = spawn(command, args, {
+      cwd: join(options.roundDir, 'clone'),
+      env: hostEnv(),
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let timedOut = false;
+    let runtimeError: string | undefined;
+    let bytes = 0;
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    const killGroup = (): void => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    };
+    const collect = (chunks: Buffer[]) => (chunk: Buffer): void => {
+      bytes += chunk.length;
+      if (bytes > OUTPUT_MAX_BYTES) {
+        runtimeError ??= `output exceeded ${OUTPUT_MAX_BYTES} bytes`;
+        killGroup();
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout.on('data', collect(stdout));
+    child.stderr.on('data', collect(stderr));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, options.timeoutSec * 1000);
+    // Whatever the command left running in its group is stopped when the command exits, so its output pipes close.
+    child.on('exit', () => killGroup());
+    child.on('error', (error) => {
+      runtimeError = error.message;
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolveOutcome({
+        exitCode: timedOut ? 124 : runtimeError !== undefined ? 125 : (code ?? 1),
+        timedOut,
+        runtimeError,
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: Buffer.concat(stderr).toString('utf8'),
+      });
+    });
   });
-  return writeExecLog(options.roundDir, [], options.argv, options.timeoutSec, outcomeOf(result));
+  return writeExecLog(options.roundDir, [], options.argv, options.timeoutSec, outcome);
 }
 
 /**
  * Runs one command for the round, with its numbered exec log: in the started container for a container round, on this
  * machine in the PR clone for a host or vm round.
  */
-export function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[]; omcRoot: string }): ExecResult {
+export async function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[]; omcRoot: string }): Promise<ExecResult> {
   if (options.argv.length === 0) throw new Error('exec needs a command');
   return consentOf(options.roundDir, options.omcRoot) ? execOnHost(options) : execInGate(options);
 }
@@ -282,12 +340,21 @@ function structuredStrings(raw: string): string {
   return values.join('\n');
 }
 
+/** The git object ids of a round's context: the only 40-digit hex strings an artifact may carry. */
+export interface ScanContext {
+  headSha: string;
+  baseSha: string;
+  productionCommits: readonly string[];
+}
+
 /**
  * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped.
- * Git object ids are kept (keepGitHashes): the report's `Verified head` and mutations.json carry them, and they are not secrets.
+ * The report's `Verified head`, mutations.json and the per-commit list carry git object ids of the round's own context, and
+ * those are let through. Any other 40- or 64-digit hex string is treated as a possible secret.
  */
-export function scanArtifacts(roundDir: string): string[] {
+export function scanArtifacts(roundDir: string, context: ScanContext): string[] {
   const nonceHash = gateNonceHash(roundDir);
+  const known = new Set([context.headSha, context.baseSha, ...context.productionCommits]);
   const flagged: string[] = [];
   for (const path of listFiles(roundDir, roundDir)) {
     const name = relative(roundDir, path);
@@ -297,7 +364,8 @@ export function scanArtifacts(roundDir: string): string[] {
     const text = STRUCTURED_FILES.has(name)
       ? structuredStrings(raw)
       : raw.split('\n').filter((line) => !isGateNonceLine(line, nonceHash)).join('\n');
-    if (maskSecrets(text, { keepGitHashes: true }) !== text) flagged.push(name);
+    const withoutIds = text.replace(GIT_ID, (id) => (known.has(id) ? 'KNOWN-GIT-ID' : id));
+    if (maskSecrets(withoutIds) !== withoutIds) flagged.push(name);
   }
   return flagged.sort();
 }

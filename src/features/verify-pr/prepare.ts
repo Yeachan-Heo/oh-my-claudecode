@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { assertRepo, ghApiJson, runGh } from './gh.js';
-import { ensureWatchState, loadWatchState, registerRound, type WatchState } from './watch.js';
+import { ensureWatchState, loadWatchState, registerRound, releaseWatch, type WatchState } from './watch.js';
 
 export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
@@ -231,34 +231,40 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   // Approval is checked before any clone or write: a refused round leaves nothing behind.
   const approval = resolveApproval(options, pr.headRefOid, round, pending, repo);
   const registered = options.watch ? registerRound(stateDir, options.pr, pr.headRefOid) : undefined;
-  if (registered && registered.seq !== round) {
-    throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
+  try {
+    if (registered && registered.seq !== round) {
+      throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
+    }
+    const roundDir = join(roundsRoot(options.omcRoot), `pr${options.pr}-verify-${utcStamp(now)}`);
+    const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
+    mkdirSync(roundDir, { recursive: true });
+    mkdirSync(options.cacheRoot, { recursive: true });
+    ensureCache(cloneUrl, cacheDir, options.pr, pr.baseRefOid);
+    const clone = join(roundDir, 'clone');
+    cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
+    writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);
+    const context: PrepareContext = {
+      schema: 1,
+      repo,
+      pr: options.pr,
+      round,
+      roundDir,
+      headSha: pr.headRefOid,
+      baseSha: pr.baseRefOid,
+      registrationNonce: pending?.registrationNonce ?? 'none',
+      productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
+      executionApproval: approval,
+    };
+    const contextText = `${JSON.stringify(context, null, 2)}\n`;
+    writeFileSync(options.contextOut, contextText);
+    if (options.execution !== 'container') {
+      writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
+      writeConsent(options.omcRoot, { schema: 1, roundDir: resolve(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
+    }
+    return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
+  } catch (error) {
+    // The registration put this head in flight. A round that did not prepare gives it back, so the gate resyncs it.
+    if (registered) releaseWatch(stateDir, options.pr);
+    throw error;
   }
-  const roundDir = join(roundsRoot(options.omcRoot), `pr${options.pr}-verify-${utcStamp(now)}`);
-  const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
-  mkdirSync(roundDir, { recursive: true });
-  mkdirSync(options.cacheRoot, { recursive: true });
-  ensureCache(cloneUrl, cacheDir, options.pr, pr.baseRefOid);
-  const clone = join(roundDir, 'clone');
-  cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
-  writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);
-  const context: PrepareContext = {
-    schema: 1,
-    repo,
-    pr: options.pr,
-    round,
-    roundDir,
-    headSha: pr.headRefOid,
-    baseSha: pr.baseRefOid,
-    registrationNonce: pending?.registrationNonce ?? 'none',
-    productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
-    executionApproval: approval,
-  };
-  const contextText = `${JSON.stringify(context, null, 2)}\n`;
-  writeFileSync(options.contextOut, contextText);
-  if (options.execution !== 'container') {
-    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
-    writeConsent(options.omcRoot, { schema: 1, roundDir: resolve(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
-  }
-  return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
 }

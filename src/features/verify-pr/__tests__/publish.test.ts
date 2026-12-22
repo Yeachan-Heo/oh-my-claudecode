@@ -110,7 +110,7 @@ function uploadCalls() {
 
 function addPng(roundDir: string): void {
   mkdirSync(join(roundDir, 'evidence'), { recursive: true });
-  writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 }
 
 function setAssetsRepo(): void {
