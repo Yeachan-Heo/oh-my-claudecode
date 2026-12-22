@@ -30,17 +30,23 @@ describe('visual-qa skill contract', () => {
     }
   });
 
-  it('gives every checklist item A1 to J1 exactly one line', () => {
+  it('gives every checklist item A1 to J2 exactly one line', () => {
     const lines = checklist.split('\n');
     for (const letter of 'ABCDEFGHIJ') {
-      const id = `${letter}1`;
-      expect(lines.filter((line) => line.startsWith(`- ${id} `)), id).toHaveLength(1);
+      for (const number of '12') {
+        const id = `${letter}${number}`;
+        expect(lines.filter((line) => line.startsWith(`- ${id} `)), id).toHaveLength(1);
+      }
     }
   });
 
   it('splits the oracles: pass A covers G to J, pass B covers A to F', () => {
-    for (const letter of 'GHIJ') expect(mentionsId(passA, `${letter}1`), `pass A ${letter}`).toBe(true);
-    for (const letter of 'ABCDEF') expect(mentionsId(passB, `${letter}1`), `pass B ${letter}`).toBe(true);
+    for (const letter of 'GHIJ') {
+      for (const number of '12') expect(mentionsId(passA, `${letter}${number}`), `pass A ${letter}${number}`).toBe(true);
+    }
+    for (const letter of 'ABCDEF') {
+      for (const number of '12') expect(mentionsId(passB, `${letter}${number}`), `pass B ${letter}${number}`).toBe(true);
+    }
   });
 
   it('keeps pass A to items G to J and puts the DESIGN.md rule in pass B', () => {
@@ -48,6 +54,9 @@ describe('visual-qa skill contract', () => {
     expect(passA).not.toContain('F and B');
     expect(passB).toContain('DESIGN.md');
     expect(passB).toContain('blocked_capability');
+    // Without DESIGN.md the B and F items are judged from the captures, so a GOOD verdict stays reachable.
+    expect(passB).toContain('B1 and B2 need no design system');
+    expect(passB).not.toContain('B1, B2, F1 and F2) are UNVERIFIED');
   });
 
   it('keeps the verdict schema parseable with its assessment and tag values', () => {
@@ -81,14 +90,16 @@ describe('visual-qa skill contract', () => {
 describe('visual-qa pointers', () => {
   it('gives the visual-parity playbook the fixed image-diff command and the zero-diff rule', () => {
     const playbook = readFileSync(join(process.cwd(), 'skills', 'map', 'playbooks', 'visual-parity.md'), 'utf-8');
-    expect(playbook).toContain('visual-qa.mjs image-diff');
+    expect(playbook).toContain('visual-qa.mjs" image-diff');
+    expect(playbook).toContain('OMC_PLUGIN_ROOT');
     expect(playbook).toContain('diffPixels: 0');
     expect(playbook).not.toContain('skill-bodies');
   });
 
-  it('uses the skill directory variable in the commands, not the {skill_dir} placeholder', () => {
-    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" image-diff');
-    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" tui-check');
+  it('finds the script through the plugin roots, so the commands also work in a compact install', () => {
+    expect(skill).toContain('for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/visual-qa" "${OMC_PLUGIN_ROOT:-}/skills/visual-qa"');
+    expect(skill).toContain('node "$H/scripts/visual-qa.mjs" image-diff');
+    expect(skill).toContain('node "$H/scripts/visual-qa.mjs" tui-check');
     expect(skill).not.toContain('{skill_dir}');
   });
 });

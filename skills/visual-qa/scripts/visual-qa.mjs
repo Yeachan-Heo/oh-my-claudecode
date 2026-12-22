@@ -32,7 +32,9 @@ const ZERO_WIDTH_RANGES = [
   [0x20d0, 0x20ff],
   [0xfe00, 0xfe0f],
 ];
-// East Asian Wide and Fullwidth ranges, plus emoji blocks: two terminal cells each.
+// East Asian Wide and Fullwidth ranges, plus emoji blocks: two terminal cells each. Other emoji with the
+// Emoji_Presentation property are two cells too; cellWidth checks that property.
+const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u;
 const WIDE_RANGES = [
   [0x1100, 0x115f],
   [0x2e80, 0x303e],
@@ -276,7 +278,8 @@ function imageDiffCommand(argv) {
 // check runs first because some of these code points lie inside a wide range.
 function cellWidth(codePoint) {
   if (ZERO_WIDTH_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high)) return 0;
-  return WIDE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high) ? 2 : 1;
+  if (WIDE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high)) return 2;
+  return EMOJI_PRESENTATION.test(String.fromCodePoint(codePoint)) ? 2 : 1;
 }
 
 // Width of one line in terminal cells, and the starting cell of every frame character on it.
@@ -317,8 +320,9 @@ function blockReferences(scans) {
   return references;
 }
 
-// Heuristic checks for a saved TUI pane. A framed line that lacks a frame column of its block's reference
-// is reported once as a misaligned border.
+// Heuristic checks for a saved TUI pane. A framed line whose border sits one cell off a column of its block's
+// reference is reported once as a misaligned border. A reference column with no frame character on the line is
+// not enough: a shorter panel or an inner frame that ends above the line is normal.
 function tuiFindings(text, cols) {
   const findings = [];
   const lines = text.split('\n').map((raw) => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
@@ -330,7 +334,8 @@ function tuiFindings(text, cols) {
     if (cols !== null && width > cols) findings.push({ line: number, rule: 'overflow' });
     if (line.includes(REPLACEMENT_CHAR)) findings.push({ line: number, rule: 'replacement-char' });
     const reference = references[index];
-    if (reference && [...reference].some((column) => !frame.has(column))) {
+    const shifted = (column) => !frame.has(column) && (frame.has(column - 1) || frame.has(column + 1));
+    if (reference && [...reference].some(shifted)) {
       findings.push({ line: number, rule: 'border-misaligned' });
     }
   });

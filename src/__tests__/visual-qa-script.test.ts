@@ -136,6 +136,33 @@ describe('visual-qa image-diff', () => {
     expect(report.hotspots[0]).toEqual({ cell: 0, diffPixels: 1 });
   });
 
+  it.each([0, 1, 2, 3])('counts a difference in channel %i of an RGBA image', (channel) => {
+    const a = write(`chan-a-${channel}.png`, makePng({ width: 2, height: 2, colorType: 6, pixel: () => [10, 10, 10, 255] }));
+    const b = write(
+      `chan-b-${channel}.png`,
+      makePng({
+        width: 2,
+        height: 2,
+        colorType: 6,
+        pixel: (x, y) => {
+          const p = [10, 10, 10, 255];
+          if (x === 0 && y === 0) p[channel] = 20;
+          return p;
+        },
+      })
+    );
+    expect(JSON.parse(run(['image-diff', a, b, '--json']).stdout)).toMatchObject({ diffPixels: 1 });
+  });
+
+  it('counts a difference in the alpha channel of a grey-alpha image', () => {
+    const a = write('ga-a.png', makePng({ width: 2, height: 2, colorType: 4, pixel: () => [10, 255] }));
+    const b = write(
+      'ga-b.png',
+      makePng({ width: 2, height: 2, colorType: 4, pixel: (x, y) => [10, x === 0 && y === 0 ? 200 : 255] })
+    );
+    expect(JSON.parse(run(['image-diff', a, b, '--json']).stdout)).toMatchObject({ diffPixels: 1 });
+  });
+
   it('orders hotspots by differing pixels, not by cell, and keeps at most five', () => {
     const a = write('hot-a.png', makePng({ width: 16, height: 16, colorType: 6, pixel: gradient }));
     const changed = (points: Array<[number, number]>) =>
@@ -312,6 +339,16 @@ describe('visual-qa tui-check', () => {
     const result = run(['tui-check', file, '--json']);
     expect(result.code).toBe(1);
     expect(JSON.parse(result.stdout)).toEqual({ findings: [{ line: 1, rule: 'replacement-char' }] });
+  });
+
+  it('counts Emoji_Presentation characters outside the wide ranges as two columns', () => {
+    const file = write('emoji.txt', ['│ ✅ │', '│ 🚀 │', '│ ab │', ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });
+  });
+
+  it('does not flag an inner frame that ends above the outer-only rows', () => {
+    const file = write('nested.txt', ['│ │ a │ │', '│ │ b │ │', '│ │ c │ │', '│       │', ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({ findings: [] });
   });
 });
 
