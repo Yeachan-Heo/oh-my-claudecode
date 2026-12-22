@@ -6,12 +6,16 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const NOTICE_SCRIPT = fileURLToPath(new URL('../../../scripts/accounts-notice.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const ACCOUNTS = require('../../../scripts/provider/lib/accounts.cjs');
+const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
 
 const GATEWAY_PORT = 41008;
 // The gateway keys the lead of an account session carries (see worker-accounts.test.mjs).
@@ -43,6 +47,7 @@ const FAKE_CLAUDE = [
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
+  "  if (process.env.FAKE_REPEAT_MS) setTimeout(() => spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' }), Number(process.env.FAKE_REPEAT_MS));",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
   '  else process.exit(1);',
   '} else {',
@@ -139,6 +144,21 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     const rows = f.rowsOf('workers.jsonl');
     expect(rows.some((row) => row.result === 'aborted-no-account' && row.error === 'rate_limit')).toBe(true);
     expect(rows.some((row) => row.result === 'resumed_on' && row.resume === 2)).toBe(false);
+  }, 60_000);
+
+  it('a limit that comes back after a wait with no free account is handled: the live child is stopped and resumed on the account that frees up', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    // c is benched for 4 s only. The first limit (a) resumes on b, the second (b) finds no free account, and the row the live child writes again
+    // (6 s after its start) finds c free: the child is stopped and the session resumes on c.
+    const { profile } = loadProfile(f.env);
+    ACCOUNTS.markFailure(profile, f.env, { account: 'c', reason: 'retry_after', resetAt: Date.now() + 4_000 });
+    const r = f.run({ FAKE_FAIL_RUNS: '2', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1', FAKE_REPEAT_MS: '6000' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b'), tokenOf('c')]);
+    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(true);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.some((row) => row.result === 'aborted-no-account')).toBe(true);
+    expect(rows.some((row) => row.result === 'resumed_on' && row.account === 'c')).toBe(true);
   }, 60_000);
 
   it('a child that exits by itself after a failure row is resumed the same way', () => {
