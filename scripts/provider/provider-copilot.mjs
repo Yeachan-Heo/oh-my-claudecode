@@ -36,6 +36,9 @@ const BRIDGE = fileURLToPath(new URL('./copilot/adapter.py', import.meta.url));
 const PROFILE_NAME = 'copilot';
 export const DEFAULT_PORT = 33178;
 const START_WAIT_MS = 10 * 1000;
+// A streamed turn that prints nothing for this long gets its 200 status and an SSE comment. The proxy gives up on a
+// response without headers after 300 s, so the wait is kept well under that.
+const TURN_KEEPALIVE_MS = 60 * 1000;
 const CALL_TIMEOUT_MS = 10 * 60 * 1000;
 const UNAUTHORIZED_TEXT = 'the client token is missing or wrong';
 // Variables the adapter gets. Everything else is left out, which also removes the SDK's BYOK and endpoint overrides.
@@ -176,7 +179,7 @@ export function runAdapter({ env, dir, request, timeoutMs = CALL_TIMEOUT_MS, onD
         cut = buffer.indexOf('\n');
       }
     });
-    child.on('error', () => finish(new GatewayError(`the Copilot adapter could not start; check OMC_COPILOT_PYTHON (${python})`, 500)));
+    child.on('error', () => finish(new GatewayError(`the Copilot adapter could not start; check OMC_COPILOT_PYTHON (${python})`, 400)));
     child.on('close', (code) => {
       try {
         handle(buffer);
@@ -241,28 +244,21 @@ function tiersOf(flags, previous) {
   return { opus: flags.opus ?? kept('opus'), sonnet: flags.sonnet ?? kept('sonnet'), haiku: flags.haiku ?? kept('haiku') };
 }
 
-// The copilot profile: the gateway address, the client token file, and every tier on the Chat Completions wire.
-// A contextWindow that the profile sets by hand is kept, because the profile is replaced as a whole.
-async function writeCopilotProfile(env, dir, port, tiers, previous) {
-  ensureClientToken(dir);
-  const tier = (id) => ({ id, wireApi: 'chat-completions' });
-  const plan = {
-    name: PROFILE_NAME,
-    target: 'providers',
-    file: profilesFilePath(env),
-    entry: {
-      baseUrl: `http://127.0.0.1:${port}/v1`,
-      apiKey: { file: join(dir, 'client-token') },
-      models: { opus: tier(tiers.opus), sonnet: tier(tiers.sonnet), haiku: tier(tiers.haiku) },
-      ...(previous?.contextWindowExplicit ? { contextWindow: previous.contextWindow } : {}),
-    },
-  };
+// Writes the members in `entry` to the copilot profile. Its other members keep their text: the proxy section and a
+// contextWindow set by hand. pinDefault also makes a lone existing profile the default, so that it stays selected.
+async function writeCopilotProfile(env, entry, { pinDefault = false } = {}) {
+  const plan = { name: PROFILE_NAME, target: 'providers', file: profilesFilePath(env), merge: true, pinDefault, entry };
   try {
     await writeProfile(plan, env, { replace: true });
   } catch (error) {
     throw new GatewayError(error.message);
   }
 }
+
+// The gateway address that the copilot profile names. The proxy reads its upstream from there.
+const gatewayBaseUrl = (port) => `http://127.0.0.1:${port}/v1`;
+
+const chatTier = (id) => ({ id, wireApi: 'chat-completions' });
 
 async function askYes(stdin, stdout, question) {
   const rl = createInterface({ input: stdin, output: stdout });
@@ -283,6 +279,11 @@ async function commandLogin({ env, stdin, stdout, stderr, flags }) {
       return EXIT.CONFIG;
     }
     allow = await askYes(stdin, stdout, `Keep the GitHub sign-in in a file under ${join(dir, 'copilot-sdk')}? [y/N] `);
+    if (!allow) {
+      // The adapter always ends a device login by asking for this consent, so a no cannot succeed: stop before the code.
+      stderr.write('provider-copilot: login stopped before the device code: the sign-in can only be kept in a file, and you did not agree\n');
+      return EXIT.FAILURE;
+    }
   }
   const answer = await runAdapter({
     env,
@@ -296,7 +297,12 @@ async function commandLogin({ env, stdin, stdout, stderr, flags }) {
   });
   if (answer.authenticated !== true) throw new GatewayError('the sign-in did not finish');
   writeStatus(dir, { ...readStatus(dir), authenticated: true, login: answer.login ?? '' });
-  await writeCopilotProfile(env, dir, port, tiers, previous);
+  ensureClientToken(dir);
+  await writeCopilotProfile(env, {
+    baseUrl: gatewayBaseUrl(port),
+    apiKey: { file: join(dir, 'client-token') },
+    models: { opus: chatTier(tiers.opus), sonnet: chatTier(tiers.sonnet), haiku: chatTier(tiers.haiku) },
+  }, { pinDefault: true });
   stdout.write(`signed in as ${answer.login}; profile ${PROFILE_NAME} points at 127.0.0.1:${port}\n`);
   return EXIT.OK;
 }
@@ -316,9 +322,14 @@ async function commandStatus({ env, stdout }) {
   return EXIT.OK;
 }
 
-async function commandLogout({ env, stdout }) {
+async function commandLogout({ env, stdout, stderr }) {
   const dir = gatewayDir(env);
-  await runAdapter({ env, dir, request: { operation: 'logout' } });
+  const answer = await runAdapter({ env, dir, request: { operation: 'logout' } });
+  if (answer.authenticated === true) {
+    // The adapter still reports a signed-in account, so the status file keeps its state and the command fails.
+    stderr.write('provider-copilot: still signed in: the account comes from an environment variable (GH_TOKEN, GITHUB_TOKEN or COPILOT_GITHUB_TOKEN); unset it, then run logout again\n');
+    return EXIT.FAILURE;
+  }
   writeStatus(dir, { ...readStatus(dir), authenticated: false, login: '' });
   stdout.write('signed out\n');
   return EXIT.OK;
@@ -434,7 +445,7 @@ function toolCallsOf(calls, indexed) {
 
 // Loopback gateway on 127.0.0.1. `dir` holds the client token and the status file; `python` overrides OMC_COPILOT_PYTHON.
 // Requests are checked in this order: Host header (DNS rebinding), client token, route. Each one is one adapter run.
-export function startGateway({ dir, port = 0, env = process.env, python }) {
+export function startGateway({ dir, port = 0, env = process.env, python, keepAliveMs = TURN_KEEPALIVE_MS }) {
   const adapterEnvironment = python ? { ...env, OMC_COPILOT_PYTHON: python } : env;
   const token = ensureClientToken(dir);
 
@@ -496,10 +507,18 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
       start();
       chunk({ content: text });
     };
+    // A turn silent for keepAliveMs gets its 200 status and an SSE comment, and one more comment every keepAliveMs after
+    // that. The proxy's SSE parser ignores comments.
+    let keepAlive = setTimeout(function ping() {
+      start();
+      res.write(': ping\n\n');
+      keepAlive = setTimeout(ping, keepAliveMs);
+    }, keepAliveMs);
     let answer;
     try {
       answer = await runAdapter({ env: adapterEnvironment, dir, request, signal, onDelta });
     } catch (error) {
+      clearTimeout(keepAlive);
       if (!started) throw error;
       // The 200 status is already sent, so a failed turn ends the stream with an error event.
       if (signal.aborted) return;
@@ -508,6 +527,7 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
       res.end('data: [DONE]\n\n');
       return;
     }
+    clearTimeout(keepAlive);
     start();
     recordCall(dir, answer, meta.model);
     if (answer.tool_calls?.length) chunk({ tool_calls: toolCallsOf(answer.tool_calls, true) });
@@ -583,7 +603,10 @@ async function waitUntil(check, ms) {
 
 // Runs the gateway in the background unless it already listens, then starts the provider proxy on the copilot profile.
 async function commandStart({ env, stdout, stderr, flags }) {
-  const port = portOf(flags, savedPortOf(currentCopilotProfile(env)));
+  const previous = currentCopilotProfile(env);
+  const port = portOf(flags, savedPortOf(previous));
+  // The proxy takes the gateway address from the profile, so a port that differs from the profile is written before the proxy starts.
+  if (previous && port !== savedPortOf(previous)) await writeCopilotProfile(env, { baseUrl: gatewayBaseUrl(port) });
   if (await gatewayListening(port)) {
     stdout.write(`gateway already running on 127.0.0.1:${port}\n`);
   } else {
@@ -616,7 +639,7 @@ async function commandServe({ env, flags }) {
     return EXIT.FAILURE;
   }
   const pidFile = join(dir, 'gateway.pid');
-  writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
+  writeFileSync(pidFile, `${process.pid}\n${gateway.port}\n`, { mode: 0o600 });
   await new Promise((done) => {
     process.once('SIGTERM', done);
     process.once('SIGINT', done);
@@ -635,13 +658,21 @@ function processAlive(pid) {
   }
 }
 
-// Stops the background gateway that serve recorded in gateway.pid. A stale pid file is removed.
+// Stops the gateway that serve recorded in gateway.pid (its pid and port). The pid is signalled only when the recorded
+// port answers as this gateway; a pid that is not a gateway may belong to another process and is left alone. The pid file
+// is removed in every case.
 async function commandStop({ env, stdout }) {
   const pidFile = join(gatewayDir(env), 'gateway.pid');
-  const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0;
+  const [pidText = '', portText = ''] = existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n') : [];
   rmSync(pidFile, { force: true });
+  const pid = Number(pidText);
+  const port = Number(portText);
   if (!Number.isInteger(pid) || pid < 1 || !processAlive(pid)) {
     stdout.write('gateway is not running\n');
+    return EXIT.OK;
+  }
+  if (!Number.isInteger(port) || port < 1 || !(await gatewayListening(port))) {
+    stdout.write(`pid ${pid} is not a running gateway on its recorded port; nothing was stopped\n`);
     return EXIT.OK;
   }
   process.kill(pid, 'SIGTERM');

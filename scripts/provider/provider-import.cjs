@@ -364,21 +364,51 @@ async function planOf(opts, source, env, io) {
   };
 }
 
-// Replaces the text of the value of `name` (with --replace) or inserts a new member, keeping every comment and other member.
-function upsertProfile(text, name, body, replace) {
+// Writes the entry of profile `name` into the profiles object, keeping every comment and other member. An existing
+// profile is replaced with --replace. With merge, the members of that profile which the entry does not set keep their text.
+function upsertProfile(text, name, entry, { replace, merge }) {
   const scanned = scanObject(text, skipSpace(text, 0));
   const profiles = scanned.members.find((member) => member.key === 'profiles');
   if (!profiles || text[profiles.valueStart] !== '{') throw new ImportError('the profiles file has no "profiles" object');
-  const scope = scanObject(text, profiles.valueStart);
-  const key = JSON.stringify(name);
-  const existing = scope.members.find((member) => member.key === name);
-  if (existing) {
-    if (!replace) throw new ImportError(`profile ${name} already exists; give --replace to replace it`);
-    return text.slice(0, existing.valueStart) + body + text.slice(existing.valueEnd);
-  }
+  const existing = scanObject(text, profiles.valueStart).members.find((member) => member.key === name);
+  if (existing && !replace) throw new ImportError(`profile ${name} already exists; give --replace to replace it`);
+  const body = existing && merge ? mergedBody(text, existing, entry) : entryBody(entry);
+  return setMember(text, profiles.valueStart, name, body, '    ');
+}
+
+// Sets member `key` of the object at `open` to the text `value`: an existing member's value is replaced, and a new member
+// is added after the last one.
+function setMember(text, open, key, value, indent) {
+  const scope = scanObject(text, open);
+  const member = scope.members.find((item) => item.key === key);
+  if (member) return text.slice(0, member.valueStart) + value + text.slice(member.valueEnd);
+  const pair = `${JSON.stringify(key)}: ${value}`;
   const last = scope.members[scope.members.length - 1];
-  if (last) return text.slice(0, last.valueEnd) + `,\n    ${key}: ${body}` + text.slice(last.valueEnd);
-  return text.slice(0, scope.open + 1) + `\n    ${key}: ${body}\n  ` + text.slice(scope.open + 1);
+  if (last) return text.slice(0, last.valueEnd) + `,\n${indent}${pair}` + text.slice(last.valueEnd);
+  return text.slice(0, scope.open + 1) + `\n${indent}${pair}\n${indent.slice(2)}` + text.slice(scope.open + 1);
+}
+
+function entryBody(entry) {
+  return JSON.stringify(entry, null, 2).replace(/\n/g, '\n    ');
+}
+
+// The body of an existing profile: its members that the entry does not set, with their text, then the entry's members.
+function mergedBody(text, existing, entry) {
+  const kept = scanObject(text, existing.valueStart).members
+    .filter((member) => !Object.hasOwn(entry, member.key))
+    .map((member) => `${JSON.stringify(member.key)}: ${text.slice(member.valueStart, member.valueEnd)}`);
+  const set = Object.entries(entry).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value, null, 2).replace(/\n/g, '\n      ')}`);
+  return `{\n      ${[...kept, ...set].join(',\n      ')}\n    }`;
+}
+
+// The only profile of a file that names no defaultProfile, or null.
+function soleProfileOf(text) {
+  const root = scanObject(text, skipSpace(text, 0));
+  if (root.members.some((member) => member.key === 'defaultProfile')) return null;
+  const profiles = root.members.find((member) => member.key === 'profiles');
+  if (!profiles || text[profiles.valueStart] !== '{') return null;
+  const names = scanObject(text, profiles.valueStart).members.map((member) => member.key);
+  return names.length === 1 ? names[0] : null;
 }
 
 // A small scanner for JSONC objects: it finds the members of an object and the text range of each value.
@@ -474,10 +504,13 @@ function writeAtomic(file, text) {
   renameSync(tmp, file);
 }
 
+// plan.merge keeps the members of an existing profile that the entry does not set. plan.pinDefault makes the only
+// profile of the file the defaultProfile when the file names none and the plan adds another profile.
 async function writeProfile(plan, env, opts) {
   const current = existsSync(plan.file) ? readFileSync(plan.file, 'utf8') : null;
-  const body = JSON.stringify(plan.entry, null, 2).replace(/\n/g, '\n    ');
-  const next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, body, opts.replace);
+  const sole = plan.pinDefault && current !== null ? soleProfileOf(current) : null;
+  let next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, plan.entry, { replace: opts.replace, merge: plan.merge === true });
+  if (sole !== null && sole !== plan.name) next = setMember(next, skipSpace(next, 0), 'defaultProfile', JSON.stringify(sole), '  ');
   if (plan.target === 'endpoints') {
     const { parseEndpointRegistry } = await endpointModule();
     try {
