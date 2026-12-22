@@ -12,8 +12,14 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { evaluate, loadSamples } from "../dist/features/commitments/eval.js";
-import { buildPrompt, runClaude } from "../dist/features/commitments/scan.js";
+// Loaded at run time from the built output: a literal import of a dist module would make the inventory graph
+// (scripts/generate-inventory-graph.mjs) report an edge to a file that is not tracked in git.
+const { evaluate, loadSamples } = await import(
+  new URL("../dist/features/commitments/eval.js", import.meta.url).href
+);
+const { buildPrompt, runClaude } = await import(
+  new URL("../dist/features/commitments/scan.js", import.meta.url).href
+);
 
 const fixture = fileURLToPath(
   new URL("../src/features/commitments/__tests__/fixtures/eval-samples.json", import.meta.url),

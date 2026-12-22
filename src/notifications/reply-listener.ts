@@ -362,7 +362,7 @@ export function unreadFollowThroughSources(
     config.slackAppToken &&
     config.slackBotToken &&
     config.slackChannelId &&
-    config.authorizedSlackUserIds.length > 0 &&
+    config.authorizedSlackUserIds.length !== 0 &&
     typeof WebSocket !== "undefined"
   )
     readable.add(`sl:${config.slackChannelId}`);
