@@ -713,7 +713,12 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   }, 15000);
 
   it('a provider that goes silent after its headers ends the stream with an error event naming the silence', async () => {
-    const fake = await fakeProvider((rec, res) => sseHead(res));
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      // Node sends the headers only with the first body write. Flush them so the proxy sees the answer and the silence bound applies,
+      // not the response header timeout.
+      res.flushHeaders();
+    });
     const c = newCase('silent');
     const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none',
       '--idle-timeout', '120', '--response-header-timeout-ms', '1500'];
