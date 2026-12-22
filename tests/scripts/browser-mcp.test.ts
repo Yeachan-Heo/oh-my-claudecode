@@ -470,6 +470,57 @@ describe('launcher run, enable, disable, doctor', () => {
     }
   }, 90_000);
 
+  it('a recorded Chrome whose start identity cannot be read and whose endpoint does not answer fails the run: it is neither signalled nor replaced', () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      // Port 1 answers nothing, so the recorded endpoint is unreachable. The identity probe of this pid returns null (the test hook of state-lock.mjs).
+      recordManagedState(sb, pid, 'recorded-start');
+      const result = launcher(sb, ['run'], {
+        FAKE_NPX_ID: 'un',
+        NODE_ENV: 'test',
+        OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID: String(pid),
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`Chrome pid ${pid} of profile "omc" is alive, but its start identity cannot be read`);
+      expect(result.stderr).toContain('not starting a second Chrome');
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(0);
+      expect(isAlive(pid)).toBe(true);
+      expect(stateFile(sb).chromePid).toBe(pid);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('a Chrome started without a readable start identity is stopped and the run fails, so no state is recorded', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // Without /proc and without ps on the PATH, the start identity of the new Chrome cannot be read.
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'st', NODE_OPTIONS: `--require "${preload}"` });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('cannot read the start time of the Chrome just started; it was stopped');
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    expect(existsSync(join(sb.state, 'non-git', 'state', 'browser', 'omc.json'))).toBe(false);
+    // The stopped Chrome no longer answers on the DevTools port it was started with.
+    const argv = JSON.parse(readFileSync(join(sb.root, 'chrome-argv.json'), 'utf8')) as string[];
+    const port = Number(argv.find((arg) => arg.startsWith('--remote-debugging-port='))?.split('=')[1]);
+    const answers = async (): Promise<boolean> => {
+      try {
+        await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(500) });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 20_000;
+    while (await answers()) {
+      if (Date.now() > deadline) throw new Error(`Chrome on port ${port} still answers after the run failed`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    }
+  }, 90_000);
+
   it('two runs under one parent keep separate leases: releasing one leaves the other its Chrome', async () => {
     const sb = makeSandbox({ chrome: true });
     const releases = [join(sb.root, 'release-1'), join(sb.root, 'release-2')];
