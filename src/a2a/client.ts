@@ -121,11 +121,6 @@ export async function sendKnock(options: {
   return json.result.status;
 }
 
-/** Whether `name` is an accepted peer of this state dir, so the trust path can reach it. */
-export function isAcceptedPeer(stateDir: string, name: string): boolean {
-  return readTrust(stateDir).peers.some((entry) => entry.name === name && entry.status === 'accepted');
-}
-
 export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendResult> {
   const identity = identityOf(options.stateDir);
   const peer = acceptedPeer(options.stateDir, options.peer);

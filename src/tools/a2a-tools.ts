@@ -8,9 +8,11 @@
  */
 import { z } from 'zod';
 import { A2A_SWITCH_MESSAGE, a2aSwitchOn } from '../a2a/commands.js';
-import { cancelA2aTask, isAcceptedPeer, readA2aTask, sendA2aMessage, type StoredPeerTask } from '../a2a/client.js';
+import { cancelA2aTask, readA2aTask, sendA2aMessage, type StoredPeerTask } from '../a2a/client.js';
 import { cancelDelivery, deliverOnce, deliveryStatus, type StoredDeliveryResult } from '../a2a/deliver.js';
-import { findAgent, loadA2aRegistry } from '../a2a/registry.js';
+import { guardEnabled } from '../a2a/guard.js';
+import { findAgent, loadA2aRegistry, type A2aAgentEntry } from '../a2a/registry.js';
+import { readTrust } from '../a2a/trust.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import type { ToolDef } from '../mcp/tool-registry.js';
 
@@ -30,6 +32,18 @@ function untrustedReply(peer: string, text: string): string {
 /** The project whose agent registry a tool reads: the option, else the session's working directory, else the process's. */
 function registryCwd(options: ToolOptions, context: ToolContext | undefined): string {
   return options.cwd ?? context?.workingDirectory ?? process.cwd();
+}
+
+/** Whether a name is a peer of this state dir in any status. A peer never takes the registry path: the peer path refuses one that is not accepted. */
+function isPeerName(stateDir: string, name: string): boolean {
+  return readTrust(stateDir).peers.some((peer) => peer.name === name);
+}
+
+/** The registry agent a name names, or undefined. A disabled agent is refused here, before any request is made. */
+function registryAgentNamed(name: string, cwd: string): A2aAgentEntry | undefined {
+  const agent = findAgent(loadA2aRegistry({ cwd }), name);
+  if (agent && !agent.enabled) throw new Error(`registry agent "${name}" is disabled; no request was made`);
+  return agent;
 }
 
 /** Clips a tool result to `maxBytes` of UTF-8, marking the cut. */
@@ -71,11 +85,15 @@ export function createA2aSendTool(options: ToolOptions = {}): ToolDef {
         const env = options.env ?? process.env;
         if (!a2aSwitchOn(env)) throw new Error(A2A_SWITCH_MESSAGE);
         const stateDir = options.stateDir ?? getGlobalOmcStatePath('a2a');
-        // An accepted peer wins over a registry agent of the same name. Any other name goes to the peer path, which refuses it.
-        const registryAgent = isAcceptedPeer(stateDir, input.peer)
+        // A peer in any status wins over a registry agent of the same name. Any other name goes to the peer path, which refuses it.
+        const registryAgent = isPeerName(stateDir, input.peer)
           ? undefined
-          : findAgent(loadA2aRegistry({ cwd: registryCwd(options, context) }), input.peer);
+          : registryAgentNamed(input.peer, registryCwd(options, context));
         if (registryAgent) {
+          // The registry has no protected channel: under the guard the text would leave unsealed, so nothing is sent.
+          if (guardEnabled(env)) {
+            throw new Error('OMC_A2A_GUARD=1 refuses a send to a registry agent: the registry has no protected channel');
+          }
           if (input.idempotency_key === undefined) {
             throw new Error('a registry agent needs an idempotency_key: a2a_status and a2a_cancel find the task by it');
           }
@@ -106,8 +124,8 @@ export function createA2aSendTool(options: ToolOptions = {}): ToolDef {
 }
 
 const taskSchema = {
-  agent: z.string().min(1).describe('Name of the accepted peer or of the registry agent the task was sent to'),
-  idempotency_key: z.string().min(1).describe('The idempotency_key of the a2a_send call'),
+  agent: z.string().min(1).describe('Accepted peer or registry agent the task was sent to'),
+  idempotency_key: z.string().min(1).describe('Key of the a2a_send call'),
 };
 
 /** The text of a task answer: the status line, then the reply framed as untrusted text when there is one. */
@@ -138,7 +156,7 @@ function registryTaskText(agent: string, task: StoredDeliveryResult): string {
 }
 
 /**
- * The trust path when `agent` is an accepted peer, else the registry path. Both read the journal record of the key, under
+ * The trust path when `agent` is a peer of this state dir in any status, else the registry path. Both read the journal record of the key, under
  * the scope `a2a-<agent>`, and both report the remote state.
  */
 async function taskOf(
@@ -147,12 +165,12 @@ async function taskOf(
   options: { stateDir: string; env: NodeJS.ProcessEnv; cwd: string },
   op: 'status' | 'cancel',
 ): Promise<string> {
-  if (isAcceptedPeer(options.stateDir, agent)) {
+  if (isPeerName(options.stateDir, agent)) {
     const input = { stateDir: options.stateDir, peer: agent, idempotencyKey, env: options.env };
     const task = op === 'status' ? await readA2aTask(input) : await cancelA2aTask(input);
     return trustTaskText(agent, task);
   }
-  const entry = findAgent(loadA2aRegistry({ cwd: options.cwd }), agent);
+  const entry = registryAgentNamed(agent, options.cwd);
   if (!entry) throw new Error(`no accepted peer or registry agent named "${agent}"`);
   const input = { agent: entry, idempotencyKey, stateDir: options.stateDir, env: options.env };
   const task = op === 'status' ? await deliveryStatus(input) : await cancelDelivery(input);

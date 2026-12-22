@@ -6,8 +6,9 @@ import { dirname, join } from 'path';
 import { beginEffect, readEffectRecord, sha256Hex } from '../../features/effect-journal/journal.js';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { createA2aCancelTool, createA2aSendTool, createA2aStatusTool } from '../../tools/a2a-tools.js';
-import { cancelDelivery, deliverOnce, deliveryStatus } from '../deliver.js';
+import { cancelDelivery, deliverOnce, deliveryStatus, scopeOf } from '../deliver.js';
 import { projectAgentsFile, type A2aAgentEntry } from '../registry.js';
+import { makePeer, trust } from './support.js';
 
 interface FakeTask {
   id: string;
@@ -188,7 +189,7 @@ describe('deliverOnce: delivery and idempotency key', () => {
     fake.delayMs = 600;
     const entry = agent(`${fake.baseUrl}/rpc`);
     await deliver(entry, 'hello', 'k1');
-    expect(existsSync(join(stateDir, 'effects', 'a2a-peer'))).toBe(true);
+    expect(existsSync(join(stateDir, 'effects', scopeOf(entry, `${fake.baseUrl}/rpc`)))).toBe(true);
   });
 });
 
@@ -303,7 +304,7 @@ describe('deliverOnce: intent records and replays', () => {
     const fake = await startFake();
     const broken = agent(`${fake.baseUrl}/rpc`, { agentCardJson: { name: 'Peer', protocolVersion: '1', url: `${fake.baseUrl}/rpc` } });
     await expect(deliver(broken, 'hello', 'k1')).rejects.toThrow('is not a version');
-    expect(readEffectRecord(stateDir, 'a2a-peer', 'k1')).toBeUndefined();
+    expect(readEffectRecord(stateDir, scopeOf(broken, `${fake.baseUrl}/rpc`), 'k1')).toBeUndefined();
     expect(fake.sends).toBe(0);
     expect(await deliver(agent(`${fake.baseUrl}/rpc`), 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
     expect(fake.sends).toBe(1);
@@ -311,7 +312,12 @@ describe('deliverOnce: intent records and replays', () => {
 
   it('claims an intent that a call left before dispatching, and sends the message once', async () => {
     const fake = await startFake();
-    beginEffect({ stateDir, scope: 'a2a-peer', key: 'k2', bindingSha256: sha256Hex(JSON.stringify(['peer', 'hello', null])) });
+    beginEffect({
+      stateDir,
+      scope: scopeOf(agent(`${fake.baseUrl}/rpc`), `${fake.baseUrl}/rpc`),
+      key: 'k2',
+      bindingSha256: sha256Hex(JSON.stringify(['peer', 'hello', null])),
+    });
     expect(await deliver(agent(`${fake.baseUrl}/rpc`), 'hello', 'k2')).toEqual({ status: 'accepted', taskId: 'task-1' });
     expect(fake.sends).toBe(1);
   });
@@ -325,7 +331,7 @@ describe('deliverOnce: intent records and replays', () => {
     fake.delayMs = 0;
     fake.errorOnSend = true;
     expect(await deliver(entry, 'hello', 'k3')).toEqual({ status: 'outcome_unknown' });
-    expect(readEffectRecord(stateDir, 'a2a-peer', 'k3')?.state).toBe('outcome_unknown');
+    expect(readEffectRecord(stateDir, scopeOf(entry, `${fake.baseUrl}/rpc`), 'k3')?.state).toBe('outcome_unknown');
   });
 });
 
@@ -336,10 +342,10 @@ function inSession(tool: ToolDef, workingDirectory: string): (args: unknown) => 
 }
 
 /** A registry agent at the fake's address, in the project file the tools read. Project entries carry no auth block. */
-function writeRegistry(fake: Fake): void {
-  const file = projectAgentsFile(root);
+function writeRegistry(fake: Fake, extra: Record<string, unknown> = {}, cwd = root): void {
+  const file = projectAgentsFile(cwd);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify([{ name: 'reg', agent_card_json: { name: 'Reg', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc` } }]));
+  writeFileSync(file, JSON.stringify([{ name: 'reg', agent_card_json: { name: 'Reg', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc` }, ...extra }]));
 }
 
 describe('a2a tools with a registry agent', () => {
@@ -374,5 +380,92 @@ describe('a2a tools with a registry agent', () => {
     const result = await inSession(createA2aSendTool({ stateDir, env }), root)({ peer: 'reg', text: 'hello' });
     expect(result.isError).toBe(true);
     expect(fake.sends).toBe(0);
+  });
+
+  it('refuses a registry send under OMC_A2A_GUARD=1, and sends nothing', async () => {
+    const fake = await startFake();
+    writeRegistry(fake);
+    const send = inSession(createA2aSendTool({ stateDir, env: { OMC_A2A: '1', OMC_A2A_GUARD: '1' } }), root);
+    const result = await send({ peer: 'reg', text: 'the key is AKIAIOSFODNN7EXAMPLE', idempotency_key: 'k5' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain('OMC_A2A_GUARD=1');
+    expect(fake.sends).toBe(0);
+  });
+
+  it('refuses a disabled registry agent for send, status and cancel, with no request after the disable', async () => {
+    const fake = await startFake();
+    writeRegistry(fake);
+    const send = inSession(createA2aSendTool({ stateDir, env }), root);
+    const status = inSession(createA2aStatusTool({ stateDir, env }), root);
+    const cancel = inSession(createA2aCancelTool({ stateDir, env }), root);
+    expect((await send({ peer: 'reg', text: 'hello', idempotency_key: 'k6' })).isError).toBeFalsy();
+    writeRegistry(fake, { enabled: false });
+    const refused = [
+      await send({ peer: 'reg', text: 'hello', idempotency_key: 'k6' }),
+      await status({ agent: 'reg', idempotency_key: 'k6' }),
+      await cancel({ agent: 'reg', idempotency_key: 'k6' }),
+    ];
+    for (const result of refused) expect(result.isError).toBe(true);
+    expect(fake.sends).toBe(1);
+    expect(fake.gets + fake.cancels).toBe(0);
+  });
+
+  it('sends a name that is a peer in any status to the peer path, never to the registry agent', async () => {
+    const fake = await startFake();
+    writeRegistry(fake);
+    const alpha = makePeer('alpha');
+    const bravo = makePeer('bravo');
+    trust(alpha.dir, [{ peer: bravo, name: 'reg', status: 'pending' }]);
+    const send = inSession(createA2aSendTool({ stateDir: alpha.dir, env }), root);
+    const status = inSession(createA2aStatusTool({ stateDir: alpha.dir, env }), root);
+    const sent = await send({ peer: 'reg', text: 'hello', idempotency_key: 'k7' });
+    expect(sent.isError).toBe(true);
+    expect(sent.content[0]!.text).toBe('peer-not-approved');
+    await status({ agent: 'reg', idempotency_key: 'k7' });
+    expect(fake.sends + fake.gets).toBe(0);
+  });
+
+  it('keeps one registry name at two addresses apart: the same key in two projects sends twice', async () => {
+    const first = await startFake();
+    const second = await startFake();
+    writeRegistry(first, {}, join(root, 'a'));
+    writeRegistry(second, {}, join(root, 'b'));
+    const sendA = createA2aSendTool({ stateDir, env, cwd: join(root, 'a') });
+    const sendB = createA2aSendTool({ stateDir, env, cwd: join(root, 'b') });
+    expect((await sendA.handler({ peer: 'reg', text: 'hello', idempotency_key: 'k8' })).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect((await sendB.handler({ peer: 'reg', text: 'hello', idempotency_key: 'k8' })).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect(first.sends).toBe(1);
+    expect(second.sends).toBe(1);
+  });
+
+  it('reads a key of a registry agent only at the address that sent it', async () => {
+    const first = await startFake();
+    const second = await startFake();
+    writeRegistry(first, {}, join(root, 'a'));
+    writeRegistry(second, {}, join(root, 'b'));
+    const sent = await createA2aSendTool({ stateDir, env, cwd: join(root, 'a') }).handler({ peer: 'reg', text: 'hello', idempotency_key: 'k9' });
+    expect(sent.isError).toBeFalsy();
+    const other = { stateDir, env, cwd: join(root, 'b') };
+    const status = await createA2aStatusTool(other).handler({ agent: 'reg', idempotency_key: 'k9' });
+    const cancel = await createA2aCancelTool(other).handler({ agent: 'reg', idempotency_key: 'k9' });
+    expect(status.content[0]!.text).toBe('not_found: no send was recorded under this key.');
+    expect(cancel.content[0]!.text).toBe('not_found: no send was recorded under this key.');
+    expect(second.sends + second.gets + second.cancels).toBe(0);
+  });
+
+  it('makes the messageId of a registry send depend on its state dir: two instances differ, a replay repeats its own', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const card = { name: 'Reg', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc`, capabilities: { idempotentMessageId: true } };
+    writeRegistry(fake, { timeout: 0.2, agent_card_json: card });
+    const instanceA = createA2aSendTool({ stateDir: join(root, 'a'), env, cwd: root });
+    const instanceB = createA2aSendTool({ stateDir: join(root, 'b'), env, cwd: root });
+    const message = { peer: 'reg', text: 'hello', idempotency_key: 'k10' };
+    expect((await instanceA.handler(message)).content[0]!.text).toBe('Task (none) of "reg": outcome_unknown.');
+    fake.delayMs = 0;
+    expect((await instanceA.handler(message)).content[0]!.text).toBe('Task task-1 of "reg": accepted.');
+    expect(fake.tasks.size).toBe(1);
+    expect((await instanceB.handler(message)).content[0]!.text).toBe('Task task-2 of "reg": accepted.');
+    expect(fake.tasks.size).toBe(2);
   });
 });
