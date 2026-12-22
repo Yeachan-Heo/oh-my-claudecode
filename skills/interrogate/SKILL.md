@@ -129,7 +129,7 @@ end of the work.
 
 1. Write the verified findings to a findings file in the scratch directory:
    `{"verdict": "block|revise|pass", "findings": [{severity, claim, location, command, actualOutput, expectedOutput, intendedBehavior, reviewers}]}`.
-   `location` is `path:line` or `path:start-end` with a repo-relative path (an absolute path under the checkout is made relative by the script); `reviewers` names the reviewers whose run produced the finding.
+   `location` is `path:line` or `path:start-end` with a repo-relative path (an absolute path under the checkout is made relative by the script); `reviewers` names the reviewers whose run produced the finding. Before anything is sent, the script stops with exit 1 when the local HEAD is not the PR head or a reviewed file has uncommitted changes: push the commits, or check out the PR head and review it.
 2. Show the trial payload. The script writes nothing without `--post`:
 
 ```bash

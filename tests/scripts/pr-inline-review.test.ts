@@ -17,6 +17,7 @@ import {
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const ENABLED = { OMC_PR_INLINE_PUBLISH: '1' };
+const BASE = 'fedcba9876543210fedcba9876543210fedcba98';
 
 // The new side of src/a.ts holds lines 8 to 17; lines 10 to 14 are added. src/gen/x.ts is a new file.
 const PATCH = [
@@ -99,6 +100,9 @@ interface Harness {
   calls: Call[];
   posted: Record<string, unknown>[];
   gh: (args: Call) => string;
+  git: (args: Call) => string;
+  baseReview: string | null;
+  repo: { head: string; tracked: string[]; untracked: string[] };
 }
 
 function setup(options: {
@@ -109,15 +113,28 @@ function setup(options: {
 }): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'pr-inline-review-'));
   writeFileSync(join(dir, 'findings.json'), JSON.stringify({ verdict: 'block', findings: options.findings }));
-  writeFileSync(join(dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- src/gen/\n');
+  // The checkout's own REVIEW.md skips everything: the script must not read it.
+  writeFileSync(join(dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- *\n');
   const harness: Harness = {
     dir,
     calls: [],
     posted: [],
+    baseReview: '# Review\n\n## Skip\n\n- src/gen/\n',
+    repo: { head: SHA, tracked: [], untracked: [] },
+    git: (args: Call): string => {
+      if (args[0] === 'rev-parse') return `${harness.repo.head}\n`;
+      if (args[0] === 'diff') return harness.repo.tracked.map((path) => `${path}\0`).join('');
+      if (args[0] === 'ls-files') return harness.repo.untracked.map((path) => `${path}\0`).join('');
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
     gh: (args: Call): string => {
       harness.calls.push(args);
       if (args[0] === 'pr' && args[1] === 'diff') return PATCH;
-      if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ headRefOid: SHA });
+      if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ headRefOid: SHA, baseRefOid: BASE });
+      if (args[0] === 'api' && (args[1] ?? '').includes('/contents/REVIEW.md')) {
+        if (harness.baseReview === null) throw new Error('gh: Not Found (HTTP 404)');
+        return JSON.stringify({ content: Buffer.from(harness.baseReview).toString('base64'), encoding: 'base64' });
+      }
       if (args.includes('--method')) {
         if (options.failPost === true) throw new Error('connection reset');
         const file = args[args.indexOf('--input') + 1];
@@ -141,6 +158,7 @@ function run(harness: Harness, argv: string[], options: { env?: Record<string, s
       cwd: harness.dir,
       env: options.env ?? {},
       gh: harness.gh,
+      git: harness.git,
       scanText: options.scan ?? (() => []),
       loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
       out: (text: string) => out.push(text),
@@ -307,7 +325,7 @@ describe('pr-inline-review: payload in trial mode', () => {
 
   it('a Skip section that covers every finding is reported on stderr, and the run still exits 0', async () => {
     const harness = track(setup({ findings: [BLOCKER, OFF_DIFF] }));
-    writeFileSync(join(harness.dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- *\n');
+    harness.baseReview = '# Review\n\n## Skip\n\n- *\n';
     const result = await run(harness, []);
     expect(result.code).toBe(0);
     expect(result.stderr).toContain('warning');
@@ -321,6 +339,7 @@ describe('pr-inline-review: payload in trial mode', () => {
       cwd: harness.dir,
       env: {},
       gh: harness.gh,
+      git: harness.git,
       scanText: () => [],
       loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
       out: (text: string) => out.push(text),
@@ -329,6 +348,7 @@ describe('pr-inline-review: payload in trial mode', () => {
     expect(code).toBe(0);
     expect(harness.calls.some((call) => call.includes('-R'))).toBe(false);
     expect(harness.calls.filter((call) => call[0] === 'api').map((call) => call[1])).toEqual([
+      `repos/{owner}/{repo}/contents/REVIEW.md?ref=${BASE}`,
       'repos/{owner}/{repo}/pulls/7/comments',
       'repos/{owner}/{repo}/pulls/7/reviews',
     ]);
@@ -408,16 +428,204 @@ describe('pr-inline-review: outbound gate', () => {
 
   it('loadScanConfig reads the rules from the Claude config directory, not from the project', () => {
     const configDir = mkdtempSync(join(tmpdir(), 'pr-inline-config-'));
-    dirs.push(configDir);
+    const projectDir = mkdtempSync(join(tmpdir(), 'pr-inline-project-'));
+    dirs.push(configDir, projectDir);
     const previous = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
     try {
       writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ publicBoundary: { orgMarkers: ['Acme-Internal'] } }));
-      expect(loadScanConfig({ cwd: configDir }).orgMarkers).toEqual(['Acme-Internal']);
+      writeFileSync(join(projectDir, '.omc-config.json'), JSON.stringify({ publicBoundary: { orgMarkers: ['Project-Only'] } }));
+      expect(loadScanConfig({ cwd: projectDir }).orgMarkers).toEqual(['Acme-Internal']);
     } finally {
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = previous;
     }
+  });
+});
+
+describe('pr-inline-review: default outbound gate wiring', () => {
+  // Nothing is injected here: the real scanner and the rules of CLAUDE_CONFIG_DIR decide what may leave.
+  const GHP = `ghp_${'A'.repeat(36)}`;
+  let configDir = '';
+  let previous: string | undefined;
+  beforeEach(() => {
+    configDir = mkdtempSync(join(tmpdir(), 'pr-inline-config-'));
+    dirs.push(configDir);
+    previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previous;
+  });
+
+  function runDefault(harness: Harness, argv: string[]) {
+    const out: string[] = [];
+    const err: string[] = [];
+    return runInlineReview([join(harness.dir, 'findings.json'), '--pr', '7', '--repo', 'o/r', ...argv], {
+      cwd: harness.dir,
+      env: ENABLED,
+      gh: harness.gh,
+      git: harness.git,
+      out: (text: string) => out.push(text),
+      err: (text: string) => err.push(text),
+    }).then((code) => ({ code, stdout: out.join(''), stderr: err.join('') }));
+  }
+
+  it('the comment gate refuses a provider token in a claim, names the finding and the field, and writes nothing', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, claim: `token ${GHP}` }] }));
+    const result = await runDefault(harness, ['--post']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('finding 1, field claim');
+    expect(result.stderr).not.toContain(GHP);
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('the summary gate refuses a token in an item outside the diff', async () => {
+    const harness = track(setup({ findings: [{ ...OFF_DIFF, claim: `token ${GHP}` }] }));
+    const result = await runDefault(harness, ['--post']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('finding 1, field claim');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('the header gate refuses a token in the verdict', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    writeFileSync(join(harness.dir, 'findings.json'), JSON.stringify({ verdict: `block ${GHP}`, findings: [BLOCKER] }));
+    const result = await runDefault(harness, ['--post']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('the review header, field verdict');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('clean text passes the real gate, and an org marker in the Claude config directory refuses it', async () => {
+    const clean = track(setup({ findings: [BLOCKER, OFF_DIFF, NO_LINE] }));
+    const passed = await runDefault(clean, ['--post']);
+    expect(passed.code, passed.stderr).toBe(0);
+    expect(writes(clean)).toHaveLength(1);
+
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ publicBoundary: { orgMarkers: ['Acme-Internal'] } }));
+    const marked = track(setup({ findings: [{ ...BLOCKER, claim: 'Acme-Internal service crashes on empty input' }] }));
+    const refused = await runDefault(marked, ['--post']);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain('org_marker');
+    expect(writes(marked)).toEqual([]);
+  });
+
+  it('a refusal names the finding and the field that holds the hit, never the path', async () => {
+    const harness = track(setup({ findings: [BLOCKER, { ...BLOCKER, claim: 'Second crash', command: 'cat /home/user/notes.txt' }] }));
+    const result = await runDefault(harness, ['--post']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('finding 2, field command');
+    expect(result.stderr).not.toContain('/home/user');
+    expect(writes(harness)).toEqual([]);
+  });
+});
+
+describe('pr-inline-review: PR head and reviewed files', () => {
+  it('a local HEAD that is not the PR head stops trial and post alike, and sends nothing', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    harness.repo.head = 'a'.repeat(40);
+    const trial = await run(harness, []);
+    expect(trial.code).toBe(1);
+    expect(trial.stdout).toBe('');
+    expect(trial.stderr).toContain('is not the PR head');
+    const post = await run(harness, ['--post'], { env: ENABLED });
+    expect(post.code).toBe(1);
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('an uncommitted change to a reviewed file, tracked or untracked, stops the run', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    harness.repo.tracked = ['src/a.ts'];
+    const tracked = await run(harness, ['--post'], { env: ENABLED });
+    expect(tracked.code).toBe(1);
+    expect(tracked.stderr).toContain('uncommitted changes (src/a.ts)');
+    harness.repo.tracked = [];
+    harness.repo.untracked = ['src/gen/x.ts'];
+    const untracked = await run(harness, ['--post'], { env: ENABLED });
+    expect(untracked.code).toBe(1);
+    expect(untracked.stderr).toContain('src/gen/x.ts');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a change to a file the review does not cover does not stop it', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    harness.repo.tracked = ['README.md'];
+    harness.repo.untracked = ['notes/scratch.txt'];
+    const result = await run(harness, ['--post'], { env: ENABLED });
+    expect(result.code, result.stderr).toBe(0);
+    expect(writes(harness)).toHaveLength(1);
+  });
+});
+
+describe('pr-inline-review: Skip section', () => {
+  it('the globs come from the base branch REVIEW.md, not from the checkout', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    harness.baseReview = null;
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ new: 1, omitted: 0 });
+  });
+
+  it('a glob in the base REVIEW.md leaves the finding out', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    harness.baseReview = '# Review\n\n## Skip\n\n- src/a.ts\n';
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ new: 0, omitted: 1 });
+  });
+});
+
+describe('pr-inline-review: working-tree paths', () => {
+  it('a Windows absolute location under the working tree is published repo-relative', async () => {
+    const harness = track(setup({ findings: [] }));
+    const native = harness.dir.split('/').join('\\');
+    writeFileSync(
+      join(harness.dir, 'findings.json'),
+      JSON.stringify({
+        verdict: 'block',
+        findings: [
+          { ...BLOCKER, location: `${native}\\src\\a.ts:12` },
+          { ...OFF_DIFF, location: `${native}\\src\\a.ts:40` },
+        ],
+      }),
+    );
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[]; body: string } };
+    expect(report.payload.comments).toEqual([expect.objectContaining({ path: 'src/a.ts', line: 12 })]);
+    expect(report.payload.body).toContain('src/a.ts:40, outside the diff');
+    const sent = JSON.stringify(report.payload);
+    expect(sent).not.toContain(harness.dir);
+    expect(sent).not.toContain(native);
+  });
+
+  it('a relative location written with backslashes is the same repo-relative path', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, location: 'src\\a.ts:12' }] }));
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[] } };
+    expect(report.payload.comments).toEqual([expect.objectContaining({ path: 'src/a.ts', line: 12 })]);
+  });
+
+  it('the command and the actual output lose the working-tree prefix, written with either separator', async () => {
+    const harness = track(setup({ findings: [] }));
+    const native = harness.dir.split('/').join('\\');
+    writeFileSync(
+      join(harness.dir, 'findings.json'),
+      JSON.stringify({
+        verdict: 'block',
+        findings: [{ ...BLOCKER, command: `node ${harness.dir}/repro.mjs`, actualOutput: `at ${native}\\src\\a.ts:12` }],
+      }),
+    );
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[] } };
+    const body = String(report.payload.comments[0].body);
+    expect(body).toContain('node repro.mjs');
+    expect(body).toContain('at src\\a.ts:12');
+    expect(JSON.stringify(report.payload)).not.toContain(harness.dir);
   });
 });
 

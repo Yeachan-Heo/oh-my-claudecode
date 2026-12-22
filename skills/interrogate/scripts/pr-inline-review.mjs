@@ -8,9 +8,10 @@
 // Exit codes: 0 done (trial, posted, or nothing new to post), 1 refused or failed (usage, gate, read, write),
 // 2 publication disabled.
 
+import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -35,7 +36,7 @@ export function parseLocation(location) {
   const start = Number(match[2]);
   const end = match[3] === undefined ? undefined : Number(match[3]);
   if (start < 1 || (end !== undefined && end < start)) return null;
-  return { path: match[1].replace(/^\.\//, ''), start, end: end === undefined || end === start ? undefined : end };
+  return { path: match[1].replace(/\\/g, '/').replace(/^\.\//, ''), start, end: end === undefined || end === start ? undefined : end };
 }
 
 // Lines of the new side that a review comment can sit on: the added and the context lines of each hunk.
@@ -208,13 +209,25 @@ function reviewersText(finding) {
   return list.length > 0 ? list.join(', ') : 'not recorded';
 }
 
-function inlineBody(finding) {
+// The fields of an inline comment as the gate sees them. The working-tree prefix is cut from the command and the outputs.
+function inlineFields(finding, clean) {
+  const fields = [['claim', finding.claim]];
+  if (finding.command) fields.push(['command', clean(finding.command)]);
+  if (finding.expectedOutput) fields.push(['expectedOutput', clean(finding.expectedOutput)]);
+  if (finding.actualOutput) fields.push(['actualOutput', clean(finding.actualOutput)]);
+  if (finding.intendedBehavior) fields.push(['intendedBehavior', finding.intendedBehavior]);
+  fields.push(['reviewers', reviewersText(finding)]);
+  return fields;
+}
+
+function inlineBody(finding, fields) {
+  const value = Object.fromEntries(fields);
   const lines = [`**${finding.severity}: ${finding.claim}**`, ''];
-  if (finding.command) lines.push(`- Reproduction: \`${finding.command}\``);
-  if (finding.expectedOutput) lines.push(`- Expected: ${finding.expectedOutput}`);
-  if (finding.actualOutput) lines.push(`- Actual: ${finding.actualOutput}`);
-  if (finding.intendedBehavior) lines.push(`- Intended: ${finding.intendedBehavior}`);
-  lines.push(`- Reviewers: ${reviewersText(finding)}`);
+  if (value.command) lines.push(`- Reproduction: \`${value.command}\``);
+  if (value.expectedOutput) lines.push(`- Expected: ${value.expectedOutput}`);
+  if (value.actualOutput) lines.push(`- Actual: ${value.actualOutput}`);
+  if (value.intendedBehavior) lines.push(`- Intended: ${value.intendedBehavior}`);
+  lines.push(`- Reviewers: ${value.reviewers}`);
   return lines.join('\n');
 }
 
@@ -223,17 +236,27 @@ function summaryItem(finding, reason, where) {
   return `- [${finding.severity}] ${finding.claim} (${place}; reviewers: ${reviewersText(finding)})`;
 }
 
-// Refuses the text when the scanner reports a hit or fails; the text itself never reaches an error message.
-function gate(text, scan, config) {
+// Refuses the text when the scanner reports a hit or fails. The error names the place and the field that holds the hit,
+// never the text: `fields` are the parts the text is built from, as [name, value] pairs.
+function gate(text, scan, config, place) {
   let hits;
   try {
     hits = scan(text, config);
   } catch {
-    throw new Error('outbound gate failed; nothing was sent');
+    throw new Error(`outbound gate failed for ${place.label}; nothing was sent`);
   }
   if (hits.length > 0) {
     const categories = [...new Set(hits.map((hit) => hit.category))].join(', ');
-    throw new Error(`outbound gate refused the text (${categories}); nothing was sent`);
+    const field = place.fields.find(([, value]) => fieldHits(scan, value, config))?.[0] ?? 'fixed text';
+    throw new Error(`outbound gate refused ${place.label}, field ${field} (${categories}); nothing was sent`);
+  }
+}
+
+function fieldHits(scan, value, config) {
+  try {
+    return scan(String(value), config).length > 0;
+  } catch {
+    return true;
   }
 }
 
@@ -262,9 +285,9 @@ function inDiff(lines, location) {
   return true;
 }
 
-function defaultGh(cwd) {
+function defaultRunner(program, cwd) {
   return (args) =>
-    execFileSync('gh', args, {
+    execFileSync(program, args, {
       cwd,
       encoding: 'utf8',
       maxBuffer: GH_MAX_BUFFER,
@@ -273,11 +296,78 @@ function defaultGh(cwd) {
     });
 }
 
+// The working tree as a `/` path with a trailing `/`: the prefix that repo-relative paths are cut from.
+function rootPrefix(cwd) {
+  return resolve(cwd).split('\\').join('/').replace(/\/?$/, '/');
+}
+
+// A location under the working tree becomes repo-relative; any other path is kept. Drive letters compare as the platform does.
+function relativeToRoot(cwd, path) {
+  const root = rootPrefix(cwd);
+  const head = path.slice(0, root.length);
+  const same = process.platform === 'win32' ? head.toLowerCase() === root.toLowerCase() : head === root;
+  return same ? path.slice(root.length) : path;
+}
+
+// Free text (a command, an output) loses the working-tree prefix, which may be written with either separator.
+function stripRoot(text, cwd) {
+  const root = rootPrefix(cwd);
+  if (root.length <= 1) return text;
+  const body = root.slice(0, -1).split('/').map(escapeRegExp).join('[\\\\/]');
+  return text.replace(new RegExp(`${body}[\\\\/]`, process.platform === 'win32' ? 'gi' : 'g'), '');
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// REVIEW.md of the base branch, read through the API: the checkout of the reviewed branch cannot change which findings are
+// skipped. A base without the file skips nothing.
+function baseReviewText(gh, repoPath, baseRefOid) {
+  if (typeof baseRefOid !== 'string' || baseRefOid === '') {
+    throw new Error('the base branch of the pull request is unknown; nothing was sent');
+  }
+  let file;
+  try {
+    file = JSON.parse(gh(['api', `${repoPath}/contents/REVIEW.md?ref=${baseRefOid}`]));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('HTTP 404')) return '';
+    throw error;
+  }
+  return Buffer.from(file.content, 'base64').toString('utf8');
+}
+
+// Line numbers are the PR head's: the checkout must be that head, and no reviewed file may have an uncommitted change.
+// Runs before anything is sent, in trial mode too, so a trial payload is never built on another tree.
+function assertReviewedTree(git, headRefOid, reviewed) {
+  const local = git(['rev-parse', 'HEAD']).trim();
+  if (local.toLowerCase() !== headRefOid.toLowerCase()) {
+    throw new Error(
+      `local HEAD ${local.slice(0, 7)} is not the PR head ${headRefOid.slice(0, 7)}; push your commits, or check out the PR head and review it; nothing was sent`,
+    );
+  }
+  const listed =
+    git(['diff', '--name-only', '--no-renames', '-z', 'HEAD']) +
+    git(['ls-files', '--others', '--exclude-standard', '--full-name', '-z']);
+  const dirty = new Set(listed.split('\0').filter((path) => path !== ''));
+  const changed = [...reviewed].filter((path) => dirty.has(path)).sort();
+  if (changed.length > 0) {
+    throw new Error(
+      `reviewed files have uncommitted changes (${changed.join(', ')}); commit and push them, or check out the PR head and review it; nothing was sent`,
+    );
+  }
+}
+
+// A repo-relative location with its line or range, as the review names it.
+function formatLocation({ path, start, end }) {
+  return end === undefined ? `${path}:${start}` : `${path}:${start}-${end}`;
+}
+
 /**
  * Builds the review for the findings of one interrogate run and, with --post and OMC_PR_INLINE_PUBLISH=1, writes it.
  *
  * @param {string[]} argv
- * @param {{ cwd?: string, env?: Record<string, string | undefined>, gh?: (args: string[]) => string,
+ * @param {{ cwd?: string, env?: Record<string, string | undefined>, gh?: (args: string[]) => string, git?: (args: string[]) => string,
  *   scanText?: (text: string, config: unknown) => { category: string }[], loadConfig?: () => unknown,
  *   out?: (text: string) => void, err?: (text: string) => void }} [options]
  * @returns {Promise<number>} exit code
@@ -287,7 +377,8 @@ export async function runInlineReview(argv, options = {}) {
   const env = options.env ?? process.env;
   const out = options.out ?? ((text) => process.stdout.write(text));
   const err = options.err ?? ((text) => process.stderr.write(text));
-  const gh = options.gh ?? defaultGh(cwd);
+  const gh = options.gh ?? defaultRunner('gh', cwd);
+  const git = options.git ?? defaultRunner('git', cwd);
   const scan = options.scanText ?? scanText;
 
   let args;
@@ -312,27 +403,26 @@ export async function runInlineReview(argv, options = {}) {
     }
     const repoArgs = args.repo === null ? [] : ['-R', args.repo];
     const repoPath = args.repo === null ? 'repos/{owner}/{repo}' : `repos/${args.repo}`;
-    const head = JSON.parse(gh(['pr', 'view', args.pr, ...repoArgs, '--json', 'headRefOid']));
+    const head = JSON.parse(gh(['pr', 'view', args.pr, ...repoArgs, '--json', 'headRefOid,baseRefOid']));
     const lines = commentableLines(gh(['pr', 'diff', args.pr, ...repoArgs]));
-    const patterns = skipPatterns(existsSync(join(cwd, 'REVIEW.md')) ? readFileSync(join(cwd, 'REVIEW.md'), 'utf8') : '');
+    const patterns = skipPatterns(baseReviewText(gh, repoPath, head.baseRefOid));
     const known = markersIn([
       ...parseLines(gh(['api', `${repoPath}/pulls/${args.pr}/comments`, '--paginate', '--jq', '.[] | tojson'])),
       ...parseLines(gh(['api', `${repoPath}/pulls/${args.pr}/reviews`, '--paginate', '--jq', '.[] | tojson'])),
     ]);
 
-    // An absolute location under the working tree is matched and published as repo-relative; the local root never leaves.
-    const root = resolve(cwd).replace(/\/?$/, '/');
-    const shown = (text) => String(text ?? '').split(root).join('');
+    // A location under the working tree is published repo-relative; the local root never leaves the machine.
+    const clean = (text) => stripRoot(String(text ?? ''), cwd);
     const seen = new Set();
     const inline = [];
     const summary = [];
     let omitted = 0;
     let duplicates = 0;
     let persistent = 0;
-    for (const finding of findings) {
+    for (const [index, finding] of findings.entries()) {
+      const number = index + 1;
       const parsed = parseLocation(finding.location);
-      const location =
-        parsed !== null && parsed.path.startsWith(root) ? { ...parsed, path: parsed.path.slice(root.length) } : parsed;
+      const location = parsed === null ? null : { ...parsed, path: relativeToRoot(cwd, parsed.path) };
       if (location !== null && patterns.some((pattern) => globMatches(pattern, location.path))) {
         omitted += 1;
         continue;
@@ -348,18 +438,21 @@ export async function runInlineReview(argv, options = {}) {
         continue;
       }
       if (location !== null && inDiff(lines, location)) {
-        inline.push({ key, finding, location });
+        inline.push({ number, key, finding, location });
       } else {
-        summary.push({ key, finding, reason: location === null ? 'no line' : 'outside the diff' });
+        summary.push({ number, key, finding, location, reason: location === null ? 'no line' : 'outside the diff' });
       }
     }
 
+    const published = [...inline, ...summary].flatMap(({ location }) => (location === null ? [] : [location.path]));
+    assertReviewedTree(git, head.headRefOid, new Set([...lines.keys(), ...published]));
     if (findings.length > 0 && omitted === findings.length) {
-      err('pr-inline-review: warning: REVIEW.md skips every finding; check that it is the base branch version\n');
+      err('pr-inline-review: warning: REVIEW.md of the base branch skips every finding\n');
     }
-    const comments = inline.map(({ key, finding, location }) => {
-      const body = inlineBody(finding);
-      gate(body, scan, config);
+    const comments = inline.map(({ number, key, finding, location }) => {
+      const fields = inlineFields(finding, clean);
+      const body = inlineBody(finding, fields);
+      gate(body, scan, config, { label: `finding ${number}`, fields });
       const comment = {
         path: location.path,
         line: location.end ?? location.start,
@@ -372,13 +465,21 @@ export async function runInlineReview(argv, options = {}) {
       }
       return comment;
     });
-    const summaryItems = summary.map(({ key, finding, reason }) => {
-      const item = summaryItem(finding, reason, shown(finding.location));
-      gate(item, scan, config);
+    const summaryItems = summary.map(({ number, key, finding, location, reason }) => {
+      const where = location === null ? clean(finding.location) : formatLocation(location);
+      const item = summaryItem(finding, reason, where);
+      gate(item, scan, config, {
+        label: `finding ${number}`,
+        fields: [
+          ['claim', finding.claim],
+          ['location', where],
+          ['reviewers', reviewersText(finding)],
+        ],
+      });
       return `${item} <!-- omc-interrogate:${key} -->`;
     });
     const header = `Interrogate verdict: ${verdict}`;
-    gate(header, scan, config);
+    gate(header, scan, config, { label: 'the review header', fields: [['verdict', verdict]] });
 
     const fresh = comments.length + summaryItems.length;
     const payload =
