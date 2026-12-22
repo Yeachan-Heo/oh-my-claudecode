@@ -2,7 +2,7 @@
  * generate_image (OMC_ENABLE_TOOLS=image): the configuration checks, the OpenAI Images API route and the guards around
  * it. `fetch` is replaced by a stub, so no request leaves the test. The key used here is a made-up value.
  */
-import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -156,6 +156,20 @@ describe('generate_image: configuration', () => {
     const result = await tool().handler({ subject: 'a fox' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('generate_image: input images', () => {
+  it('refuses input images that together pass 64 MiB, before the second one is read or any request is sent', async () => {
+    setEnv({ OMC_IMAGE_PROVIDER: 'gemini', OMC_IMAGE_MODEL: 'gemini-2.5-flash-image', OMC_IMAGE_API_KEY: KEY });
+    for (const name of ['first.png', 'second.png']) {
+      writeFileSync(join(projectRoot, name), PNG_BYTES);
+      truncateSync(join(projectRoot, name), 35 * MIB);
+    }
+    const result = await tool().handler({ subject: 'a fox', input_images: ['first.png', 'second.png'] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('total of 64 MiB');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

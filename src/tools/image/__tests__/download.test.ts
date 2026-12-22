@@ -8,7 +8,7 @@ import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { downloadImage, imageFromUrl } from '../download.js';
-import { IMAGE_MAX_BYTES } from '../guard.js';
+import { IMAGE_MAX_BYTES, IMAGE_TOTAL_TOO_LARGE_MESSAGE } from '../guard.js';
 
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('body')]);
 const PUBLIC_ADDRESS = '93.184.216.34';
@@ -125,6 +125,15 @@ describe('downloadImage: which URLs are fetched', () => {
       'more than 5 redirects',
     );
     expect(calls).toHaveLength(6);
+  });
+});
+
+describe('downloadImage: the budget of a call', () => {
+  it('refuses a body that passes the bytes left of the call budget, with the total-size message', async () => {
+    serve(() => reply(200, { 'content-type': 'image/png' }, Buffer.concat([PNG_BYTES, Buffer.alloc(2000)])));
+    await expect(
+      downloadImage('https://images.example.com/a.png', { resolver: resolverFor([PUBLIC_ADDRESS]), maxBytes: 1000 }),
+    ).rejects.toThrow(IMAGE_TOTAL_TOO_LARGE_MESSAGE);
   });
 });
 

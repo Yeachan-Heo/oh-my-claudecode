@@ -10,7 +10,7 @@ import https from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import { isIP, type LookupFunction } from 'node:net';
 import { validatePublicHttpUrl, type AddressResolver } from '../../utils/ssrf-guard.js';
-import { IMAGE_MAX_BYTES, IMAGE_MAX_REDIRECTS } from './guard.js';
+import { IMAGE_MAX_BYTES, IMAGE_MAX_REDIRECTS, IMAGE_TOTAL_TOO_LARGE_MESSAGE } from './guard.js';
 import { inlineImageOf, MIME_BY_RASTER_FORMAT, rasterFormatOf } from './bytes.js';
 import type { InlineImage } from './types.js';
 
@@ -20,6 +20,8 @@ export interface DownloadOptions {
   signal?: AbortSignal;
   /** Resolves a host name for the address check. The default is the system resolver. */
   resolver?: AddressResolver;
+  /** The most bytes this image may take: the bytes left of a call's total input budget. The default is IMAGE_MAX_BYTES. */
+  maxBytes?: number;
 }
 
 /**
@@ -54,25 +56,30 @@ function requestOnce(url: string, addresses: string[], signal: AbortSignal | und
   });
 }
 
-/** The refusal of an image over IMAGE_MAX_BYTES, from a download or from a data URL. */
-function tooLarge(): Error {
-  return new Error('Image response exceeds the maximum size of 35 MiB.');
+/**
+ * The refusal of an image over `limit` bytes: the cap of one image, or the bytes left of a call's total input budget when
+ * that is the smaller limit.
+ */
+function tooLarge(limit: number): Error {
+  return new Error(
+    limit < IMAGE_MAX_BYTES ? IMAGE_TOTAL_TOO_LARGE_MESSAGE : 'Image response exceeds the maximum size of 35 MiB.',
+  );
 }
 
-/** The body as bytes. Refused, and the stream stopped, as soon as it passes IMAGE_MAX_BYTES. */
-async function readBounded(response: IncomingMessage): Promise<Buffer> {
-  if (Number(response.headers['content-length'] ?? 0) > IMAGE_MAX_BYTES) {
+/** The body as bytes. Refused, and the stream stopped, as soon as it passes `limit`. */
+async function readBounded(response: IncomingMessage, limit: number): Promise<Buffer> {
+  if (Number(response.headers['content-length'] ?? 0) > limit) {
     response.destroy();
-    throw tooLarge();
+    throw tooLarge(limit);
   }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of response) {
     const buffer = chunk as Buffer;
     total += buffer.length;
-    if (total > IMAGE_MAX_BYTES) {
+    if (total > limit) {
       response.destroy();
-      throw tooLarge();
+      throw tooLarge(limit);
     }
     chunks.push(buffer);
   }
@@ -89,7 +96,7 @@ export async function imageFromUrl(url: string, options: DownloadOptions = {}): 
   const data = DATA_URL_PATTERN.exec(url)?.[1];
   if (data !== undefined) {
     // The decoded size follows from the base64 length, so an oversized image is refused before it is decoded or kept.
-    if (Buffer.byteLength(data, 'base64') > IMAGE_MAX_BYTES) throw tooLarge();
+    if (Buffer.byteLength(data, 'base64') > IMAGE_MAX_BYTES) throw tooLarge(IMAGE_MAX_BYTES);
     return inlineImageOf(data);
   }
   return downloadImage(url, options);
@@ -97,6 +104,7 @@ export async function imageFromUrl(url: string, options: DownloadOptions = {}): 
 
 /** The image at `url` as base64 data. Its MIME type comes from its bytes, not from the reply headers. */
 export async function downloadImage(url: string, options: DownloadOptions = {}): Promise<InlineImage> {
+  const limit = Math.min(IMAGE_MAX_BYTES, options.maxBytes ?? IMAGE_MAX_BYTES);
   let current = url;
   for (let redirects = 0; ; redirects++) {
     let parsed: URL;
@@ -131,7 +139,7 @@ export async function downloadImage(url: string, options: DownloadOptions = {}):
       throw new Error(`Image download failed with HTTP ${status}.`);
     }
 
-    const bytes = await readBounded(response);
+    const bytes = await readBounded(response, limit);
     const format = rasterFormatOf(bytes);
     if (!format) throw new Error('Image response is not a png, jpeg, gif or webp image.');
     return { data: bytes.toString('base64'), mimeType: MIME_BY_RASTER_FORMAT[format] };

@@ -13,6 +13,11 @@ export const PROVIDER_BODY_MAX_BYTES = 64 * 1024 * 1024;
 /** An image downloaded from a URL, or read from a file, larger than this is refused (35 MiB). */
 export const IMAGE_MAX_BYTES = 35 * 1024 * 1024;
 
+/** The input images of one call, together by their bytes: at most this many (64 MiB). */
+export const IMAGE_INPUTS_MAX_BYTES = 64 * 1024 * 1024;
+
+export const IMAGE_TOTAL_TOO_LARGE_MESSAGE = 'The input images of one call exceed the total of 64 MiB.';
+
 /** A download may follow this many redirects; the next one is an error. */
 export const IMAGE_MAX_REDIRECTS = 5;
 
