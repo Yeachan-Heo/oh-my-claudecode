@@ -65,6 +65,8 @@ interface Runner {
   stderrTail: string;
   /** Bytes of the reply line being received, without its newline. */
   lineBytes: number;
+  /** Why the interpreter is being stopped. Set once; the calls waiting on it are rejected with it after the exit. */
+  stopReason: Error | null;
 }
 
 const STDERR_TAIL_CHARS = 2000;
@@ -137,13 +139,13 @@ function onLine(runner: Runner, line: string): void {
 
 /** Counts the bytes of the reply line being received. A line over the limit stops the interpreter at once. */
 function countReplyBytes(runner: Runner, chunk: Buffer): void {
+  if (runner.stopReason !== null) return; // the interpreter is already being stopped
   let start = 0;
   for (;;) {
     const newline = chunk.indexOf(0x0a, start);
     runner.lineBytes += (newline < 0 ? chunk.length : newline) - start;
     if (runner.lineBytes > REPLY_MAX_BYTES) {
-      failRunner(runner, new ResearchRunnerOutputError(REPLY_MAX_BYTES));
-      runner.child.kill('SIGKILL');
+      void terminate(runner, new ResearchRunnerOutputError(REPLY_MAX_BYTES));
       return;
     }
     if (newline < 0) return;
@@ -159,7 +161,7 @@ function startRunner(projectRoot: string): Runner {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '', lineBytes: 0 };
+  const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '', lineBytes: 0, stopReason: null };
   child.stderr.setEncoding('utf-8');
   child.stderr.on('data', (chunk: string) => {
     runner.stderrTail = (runner.stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
@@ -171,7 +173,8 @@ function startRunner(projectRoot: string): Runner {
   child.on('exit', (code, signal) =>
     failRunner(
       runner,
-      new Error(`research runner exited (code ${code}, signal ${signal}): ${runner.stderrTail.trim()}`),
+      runner.stopReason ??
+        new Error(`research runner exited (code ${code}, signal ${signal}): ${runner.stderrTail.trim()}`),
     ),
   );
   return runner;
@@ -208,7 +211,9 @@ export function executeInResearchRunner(
     const timer = setTimeout(() => {
       active.pending.delete(id);
       // Rejects once the killed process has exited, so the caller never sees a process that is still alive.
-      void terminate(researchSessionID, active).finally(() => reject(new ResearchRunnerTimeoutError(timeoutMs)));
+      void terminate(active, stoppedError(researchSessionID)).finally(() =>
+        reject(new ResearchRunnerTimeoutError(timeoutMs)),
+      );
     }, timeoutMs);
     active.pending.set(id, {
       resolve: (reply) => {
@@ -224,16 +229,26 @@ export function executeInResearchRunner(
   });
 }
 
-async function terminate(researchSessionID: string, runner: Runner): Promise<void> {
+function stoppedError(researchSessionID: string): Error {
+  return new Error(`research runner of run ${researchSessionID} was stopped`);
+}
+
+/**
+ * Kill the interpreter and wait until it has exited. The calls waiting on it are rejected with `reason` by the exit
+ * event, so no caller sees a failure while the old process is still alive.
+ */
+async function terminate(runner: Runner, reason: Error): Promise<void> {
   detach(runner);
+  const stop = runner.stopReason ?? reason;
+  runner.stopReason = stop;
   const { child } = runner;
   // A process that never started (no pid: the interpreter was not found) has no exit event to wait for.
-  const exited =
-    child.pid === undefined || child.exitCode !== null || child.signalCode !== null
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+    failRunner(runner, stop);
+    return;
+  }
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
   child.kill('SIGKILL');
-  failRunner(runner, new Error(`research runner of run ${researchSessionID} was stopped`));
   await exited;
 }
 
@@ -241,7 +256,7 @@ async function terminate(researchSessionID: string, runner: Runner): Promise<voi
 export async function stopResearchRunner(researchSessionID: string): Promise<void> {
   const runner = runners.get(researchSessionID);
   if (runner === undefined) return;
-  await terminate(researchSessionID, runner);
+  await terminate(runner, stoppedError(researchSessionID));
 }
 
 /** Stop every interpreter. Used when the server closes. */
