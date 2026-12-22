@@ -379,13 +379,14 @@ function messageOf(error) {
 // Anthropic event writer shared by both stream translators. Blocks stay open until their stop: text
 // closes when a tool starts; tool blocks close at the end of the answer.
 class AnthropicEvents {
-  constructor(model) {
+  constructor(model, redact) {
     this.model = model;
+    this.redact = redact;
     this.frames = [];
     this.nextIndex = 0;
-    this.textIndex = null;
-    this.toolIndex = new Map();
-    this.openIndexes = [];
+    this.textBlock = null;
+    this.toolBlocks = new Map();
+    this.queue = [];
     this.inputTokens = 0;
     this.outputTokens = 0;
     this.finished = false;
@@ -412,47 +413,69 @@ class AnthropicEvents {
     return this.take();
   }
 
-  startBlock(block) {
-    const index = this.nextIndex++;
-    this.emit('content_block_start', { index, content_block: block });
-    this.openIndexes.push(index);
-    return index;
+  // Blocks reach the client one at a time. A block opened while another is still open waits in the queue, with its
+  // events, until every block before it has stopped, so the client never sees two open blocks.
+  openBlock(content) {
+    const block = { content, index: null, events: [], closed: false };
+    this.queue.push(block);
+    this.advance();
+    return block;
   }
 
-  stopBlock(index) {
-    const at = this.openIndexes.indexOf(index);
-    if (at === -1) return;
-    this.openIndexes.splice(at, 1);
-    this.emit('content_block_stop', { index });
+  // Sends the events of the block at the front of the queue and moves on once that block has stopped.
+  advance() {
+    while (this.queue.length > 0) {
+      const block = this.queue[0];
+      if (block.index === null) {
+        block.index = this.nextIndex++;
+        this.emit('content_block_start', { index: block.index, content_block: block.content });
+      }
+      for (const [type, data] of block.events) this.emit(type, { index: block.index, ...data });
+      block.events = [];
+      if (!block.closed) return;
+      this.emit('content_block_stop', { index: block.index });
+      this.queue.shift();
+    }
+  }
+
+  blockEvent(block, type, data) {
+    block.events.push([type, data]);
+    this.advance();
+  }
+
+  closeBlock(block) {
+    block.closed = true;
+    this.advance();
   }
 
   text(delta) {
-    if (this.textIndex === null) this.textIndex = this.startBlock({ type: 'text', text: '' });
-    this.emit('content_block_delta', { index: this.textIndex, delta: { type: 'text_delta', text: delta } });
+    if (this.textBlock === null) this.textBlock = this.openBlock({ type: 'text', text: '' });
+    this.blockEvent(this.textBlock, 'content_block_delta', { delta: { type: 'text_delta', text: delta } });
   }
 
   hasTool(key) {
-    return this.toolIndex.has(key);
+    return this.toolBlocks.has(key);
   }
 
   tool(key, id, name) {
-    if (this.toolIndex.has(key)) return;
-    if (this.textIndex !== null) {
-      this.stopBlock(this.textIndex);
-      this.textIndex = null;
+    if (this.toolBlocks.has(key)) return;
+    if (this.textBlock !== null) {
+      this.closeBlock(this.textBlock);
+      this.textBlock = null;
     }
-    this.toolIndex.set(key, this.startBlock({ type: 'tool_use', id, name, input: {} }));
+    this.toolBlocks.set(key, this.openBlock({ type: 'tool_use', id, name, input: {} }));
   }
 
   toolArgs(key, partial) {
-    const index = this.toolIndex.get(key);
-    if (index === undefined || typeof partial !== 'string' || partial === '') return;
-    this.emit('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: partial } });
+    const block = this.toolBlocks.get(key);
+    if (block === undefined || typeof partial !== 'string' || partial === '') return;
+    this.blockEvent(block, 'content_block_delta', { delta: { type: 'input_json_delta', partial_json: partial } });
   }
 
   closeAll() {
-    for (const index of [...this.openIndexes].sort((a, b) => a - b)) this.stopBlock(index);
-    this.textIndex = null;
+    for (const block of this.queue) block.closed = true;
+    this.textBlock = null;
+    this.advance();
   }
 
   finish(stopReason) {
@@ -477,7 +500,7 @@ class AnthropicEvents {
   abort(message, type = 'api_error') {
     if (this.finished) return;
     this.closeAll();
-    this.emit('error', { error: { type, message } });
+    this.emit('error', { error: { type, message: this.redact(message) } });
     this.finished = true;
   }
 
@@ -491,8 +514,8 @@ class AnthropicEvents {
 // Chat Completions chunks: text deltas, tool_calls with index and argument fragments, finish_reason, a usage
 // chunk (when include_usage was sent) and the [DONE] line.
 class ChatStream extends AnthropicEvents {
-  constructor(model, ids) {
-    super(model);
+  constructor(model, ids, redact) {
+    super(model, redact);
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
@@ -558,8 +581,8 @@ class ChatStream extends AnthropicEvents {
 
 // Responses stream events, told apart by their type field.
 class ResponsesStream extends AnthropicEvents {
-  constructor(model, ids) {
-    super(model);
+  constructor(model, ids, redact) {
+    super(model, redact);
     this.ids = ids;
     this.parser = new SseParser();
   }
@@ -609,7 +632,7 @@ class ResponsesStream extends AnthropicEvents {
         const usage = isObject(response.usage) ? response.usage : {};
         this.inputTokens = count(usage.input_tokens);
         this.outputTokens = count(usage.output_tokens);
-        this.finish(responsesStopReason(this.toolIndex.size > 0, response.incomplete_details?.reason));
+        this.finish(responsesStopReason(this.toolBlocks.size > 0, response.incomplete_details?.reason));
         return;
       }
       case 'response.failed':
@@ -624,9 +647,9 @@ class ResponsesStream extends AnthropicEvents {
 
 // Translator for one streamed answer: start() once, push(text) for each provider chunk, end(rest) at the end of the
 // provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send.
-function createStreamTranslator(wireApi, { model, ids }) {
-  if (wireApi === 'responses') return new ResponsesStream(model, ids);
-  return new ChatStream(model, ids);
+function createStreamTranslator(wireApi, { model, ids, redact }) {
+  if (wireApi === 'responses') return new ResponsesStream(model, ids, redact);
+  return new ChatStream(model, ids, redact);
 }
 
 // --- errors ---------------------------------------------------------------------------------------

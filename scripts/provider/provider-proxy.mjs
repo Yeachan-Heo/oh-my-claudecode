@@ -882,7 +882,8 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    const redact = (text) => redactText(text, secrets);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
@@ -893,7 +894,7 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    sendJson(res, 502, wireErrorBody(502, redactText(message, secrets)));
   }
 }
 

@@ -711,6 +711,80 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  // The text of every file the server wrote to its state directory: the proxy log and the output files.
+  const stateText = (c) => readdirSync(c.stateDir).filter((f) => /\.(log|out)$/.test(f)).map((f) => readFileSync(join(c.stateDir, f), 'utf8')).join('\n');
+  // A provider error that echoes the request's authorization header, which carries the key.
+  const echoed = (rec) => `rejected ${rec.headers.authorization}`;
+  const respUser = { ...chatUser, model: 'resp-model' };
+
+  it('a 400 answer that echoes the key reaches the client and the log without the key', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 400, { error: { message: echoed(rec) } }));
+    const c = newCase('mask-400');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(400);
+      expect(reply.json().error.message).toContain('[REDACTED]');
+      expect(reply.text).not.toContain(KEY);
+      expect(stateText(c)).not.toContain(KEY);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a 200 answer with status failed that echoes the key reaches the client and the log without the key', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, { id: 'r1', status: 'failed', error: { message: echoed(rec) }, output: [] }));
+    const c = newCase('mask-failed');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', respUser);
+      expect(reply.status).toBe(502);
+      expect(reply.json().error.message).toContain('[REDACTED]');
+      expect(reply.text).not.toContain(KEY);
+      expect(stateText(c)).not.toContain(KEY);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('an error event of a stream that echoes the key reaches the client without the key', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { error: { message: echoed(rec) } });
+      res.end();
+    });
+    const c = newCase('mask-stream');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      const error = sseEvents(reply.text).find((e) => e.event === 'error');
+      expect(error.data.error.message).toContain('[REDACTED]');
+      expect(reply.text).not.toContain(KEY);
+      expect(stateText(c)).not.toContain(KEY);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: 429 answers that echo the account keys reach the client without them, held and exhausted alike', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 429, { error: { message: echoed(rec) } }, { 'retry-after': accountOf(rec) === 'alpha' ? '251000' : '7200' }));
+    const c = newCase('mask-pool-429', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const held = await post(port, '/v1/messages', chatUser);
+      const exhausted = await post(port, '/v1/messages', chatUser);
+      expect(fake.requests.map(accountOf)).toEqual(['alpha', 'beta']);
+      for (const reply of [held, exhausted]) {
+        expect(reply.status).toBe(429);
+        expect(reply.text).toContain('[REDACTED]');
+        for (const key of Object.values(POOL_KEYS)) expect(reply.text).not.toContain(key);
+      }
+      for (const key of Object.values(POOL_KEYS)) expect(stateText(c)).not.toContain(key);
+    } finally {
+      await c.stop();
+    }
+  }, 20000);
+
   it('a gzip-encoded stream of a translated request is refused with 502 instead of being read as text', async () => {
     const fake = await fakeProvider((rec, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
