@@ -1849,6 +1849,35 @@ async function main() {
       return;
     }
 
+    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the named workflow paths, which include it in their output; its seen record is committed only
+    // when that output is emitted.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
+    }
+
     // Named profiles are parsed before generic autopilot detection so a failed
     // profile lookup cannot leave a generic autopilot state behind.
     const workflowInvocation = parseWorkflowInvocation(prompt);
@@ -1865,7 +1894,8 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -1873,7 +1903,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -1896,36 +1927,15 @@ async function main() {
       return;
     }
 
-    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const taskSizeNotes = [];
     const taskSizeNoteCommits = [];
     const commitTaskSizeNotes = () => {
       for (const commit of taskSizeNoteCommits) commit();
     };
 
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const omcRoot = await resolveOmcStateRoot(directory);
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
-      let seenPaths = null;
-      if (safeSessionId) {
-        try {
-          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
-        } catch {
-          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
-        }
-      }
-      const workContextNotes = workContextNoteFor(seenPaths, workContext);
-      if (workContextNotes.text) {
-        taskSizeNotes.push(workContextNotes.text);
-        taskSizeNoteCommits.push(workContextNotes.commit);
-      }
+    if (workContextNoteText) {
+      taskSizeNotes.push(workContextNoteText);
+      taskSizeNoteCommits.push(commitWorkContextNote);
     }
 
     // Collect all matching keywords

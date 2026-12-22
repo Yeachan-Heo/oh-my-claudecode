@@ -8,8 +8,9 @@
 // the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor). Types are in
 // work-context.d.mts.
 
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -38,10 +39,13 @@ const DEV_TERMS = [
   'endpoint', 'api', 'kod', 'code', 'migrac', 'migration',
 ];
 
-// Root-level files that name a code project's package manager.
-const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml'];
+// Root-level files that name a code project's package manager or build system.
+const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'meson.build'];
 const DOC_EXTENSIONS = new Set(['.md', '.docx', '.pdf']);
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java']);
+const CODE_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
+  '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+]);
 
 function findTerms(text, stems) {
   const words = new Set();
@@ -95,6 +99,32 @@ export function readWorkContextMode(omcRoot) {
 export function writeWorkContextMode(omcRoot, mode) {
   if (!MODES.has(mode)) throw new TypeError(`unknown work context mode: ${mode}`);
   atomicWriteFileSync(workContextStatePath(omcRoot), `${JSON.stringify({ mode }, null, 2)}\n`);
+}
+
+/**
+ * The project root for a directory: the nearest workspace marker before home, then the nearest git root, then the
+ * directory itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which files are scanned.
+ */
+export function projectScanDirectory(directory) {
+  const start = resolve(directory);
+  const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
+  let cursor = start;
+  if (process.env.OMC_DISABLE_MULTIREPO !== '1') {
+    for (;;) {
+      if (cursor === home) break;
+      if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  cursor = start;
+  for (;;) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return start;
+    cursor = parent;
+  }
 }
 
 /**
