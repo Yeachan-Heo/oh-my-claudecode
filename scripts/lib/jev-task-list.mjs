@@ -1183,12 +1183,33 @@ export const journalHead = (env = process.env) => readJournalSeq(join(journalDir
 // The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
 // retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
 // since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
-// `floor` is the oldest number still on disk (0 when none), `head` the highest number ever assigned.
+// `head` is the highest number ever assigned (journal/seq). `floor` is the oldest number still on disk, known when the directory was listed
+// (null when the records were read in order without a listing). `hole` names a number at or below the head that is gone: the batch ends before it.
 export function readJournal(since, limit, env = process.env) {
   const dir = journalDir(env);
-  // The seq is read before the listing: a record is linked before the seq that names it is written, so every number up to the head is
-  // listed when the head was read first. A head read after the listing could name a record the listing missed.
+  // The seq is read before any record: a record is linked before the seq that names it is written, so every number up to the head is on disk
+  // when the head was read first. A number above the head may still be in flight.
   const head = readJournalSeq(join(dir, 'seq'));
+  // The catch-up reads one record per number, in order. The directory is listed only when a number is missing or cannot be read.
+  const records = [];
+  let next = since + 1;
+  let stop = 'limit';
+  while (records.length < limit) {
+    const { record, broken } = readRecord(join(dir, `${String(next).padStart(12, '0')}.json`));
+    if (!record) {
+      stop = broken ? 'broken' : 'missing';
+      break;
+    }
+    records.push(record);
+    next += 1;
+  }
+  // A number missing above the head is a write in flight: the batch ends before it, and the next read returns it.
+  if (stop === 'limit' || (stop === 'missing' && records.length > 0 && next > head)) return { truncated: false, since, floor: null, head, records };
+  return readListed(dir, since, limit, head);
+}
+
+// The listing of the journal: the checkpoint against the window, and the first number that is not there. Used when a number is missing or unreadable.
+function readListed(dir, since, limit, head) {
   let names = [];
   try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
   const numberOf = (name) => Number(name.slice(0, 12));
@@ -1196,7 +1217,7 @@ export function readJournal(since, limit, env = process.env) {
   const newest = names.length ? numberOf(names.at(-1)) : 0;
   const top = Math.max(head, newest);
   // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
-  if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
+  if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head, records: [] };
   const records = [];
   let next = since + 1;
   for (const name of names) {
@@ -1206,8 +1227,8 @@ export function readJournal(since, limit, env = process.env) {
     // the next read returns it. At or below the head it is gone for good (removed, or a partly restored journal): a hole, as an unreadable record is.
     if (numberOf(name) !== next) {
       if (next > head) break;
-      if (records.length === 0) return { truncated: true, since, floor: numberOf(name), head: top, records: [] };
-      return { truncated: false, since, floor, head: top, records, hole: next };
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name), head, records: [] };
+      return { truncated: false, since, floor, head, records, hole: next };
     }
     next += 1;
     const { record } = readRecord(join(dir, name));
@@ -1215,12 +1236,18 @@ export function readJournal(since, limit, env = process.env) {
       // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record
       // before it, a reader whose checkpoint sits before the hole is refused, as a pruned window is, with the hole's successor as the floor.
       // With records before it, they are returned and `hole` names the unreadable one: a reader that wants the whole journal (export) refuses.
-      if (records.length === 0) return { truncated: true, since, floor: numberOf(name) + 1, head: top, records: [] };
-      return { truncated: false, since, floor, head: top, records, hole: numberOf(name) };
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name) + 1, head, records: [] };
+      return { truncated: false, since, floor, head, records, hole: numberOf(name) };
     }
     records.push(record);
   }
-  return { truncated: false, since, floor, head: top, records };
+  // The records end before the head: the number after the last one read is gone for good, and no listing shows it (only the head does). With no
+  // record before it, the checkpoint is refused as truncated, with head + 1 as the floor: a reader resumes from the head.
+  if (records.length < limit && next <= head) {
+    if (records.length === 0) return { truncated: true, since, floor: head + 1, head, records: [] };
+    return { truncated: false, since, floor, head, records, hole: next };
+  }
+  return { truncated: false, since, floor, head, records };
 }
 
 // Under the lock: fold, write the list, then remove the events that went into `base` (retention: the folder holds the events of the window, and

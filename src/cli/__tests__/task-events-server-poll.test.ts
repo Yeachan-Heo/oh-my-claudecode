@@ -121,9 +121,68 @@ describe('omc tasks events serve: a backlog', () => {
       const reads = vi.mocked(lstatSync).mock.calls.slice(before).filter(([path]) => /\d{12}\.json$/.test(String(path))).length;
       expect(ids).toEqual(Array.from({ length: N }, (_, i) => i + 1));
       // each record once, plus the probe of the watch before the stream opened
+      expect(reads).toBeGreaterThanOrEqual(N);
       expect(reads).toBeLessThanOrEqual(N + 2);
     } finally {
       await backlog.close();
     }
   }, 120_000);
+});
+
+/** A GET of the server's JSON: the status and the body parsed. */
+function getJson(port: number, path: string): Promise<{ status: number; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET' }, (res: IncomingMessage) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/** Reads an event stream until its truncated event, and returns the text read. */
+function watchUntilTruncated(port: number, path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    let timer: NodeJS.Timeout | undefined;
+    const settle = (fn: () => void) => { clearTimeout(timer); fn(); };
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET' }, (res: IncomingMessage) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => {
+        text += chunk;
+        if (text.includes('event: truncated')) settle(() => { req.destroy(); resolve(text); });
+      });
+      res.on('end', () => settle(() => resolve(text)));
+    });
+    timer = setTimeout(() => settle(() => { req.destroy(); reject(new Error(`no truncated event: ${text}`)); }), 8000);
+    req.on('error', (error) => { if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') settle(() => reject(error)); });
+    req.end();
+  });
+}
+
+describe('omc tasks events serve: the newest record missing', () => {
+  it('serves the records before it, refuses a checkpoint right before it, and closes a stream with truncated', async () => {
+    const lastLogs = join(TMP, 'last-logs');
+    const processEnv = { ...env(), OMC_TASK_LIST_LOG_DIR: lastLogs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0' };
+    for (let n = 1; n <= 5; n += 1) {
+      L.recordListCall({ session_id: 'last-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: `task ${n}`, status: 'pending' }] }, tool_use_id: `last-${n}` }, processEnv);
+    }
+    rmSync(join(lastLogs, 'journal', '000000000005.json'));
+    const last = await startTaskEventsServer({ env: processEnv, port: 0 });
+    try {
+      const page = await getJson(last.port, '/v0/tasks/events?since=0');
+      expect(page).toMatchObject({ status: 200, body: { head: 5 } });
+      expect((page.body as { records: Array<{ seq: number }> }).records.map((r) => r.seq)).toEqual([1, 2, 3, 4]);
+      expect(await getJson(last.port, '/v0/tasks/events?since=4')).toMatchObject({ status: 410, body: { code: 'events_journal_truncated', since: 4, floor: 6, head: 5 } });
+
+      const text = await watchUntilTruncated(last.port, '/v0/tasks/events:watch?since=0');
+      expect([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1]))).toEqual([1, 2, 3, 4]);
+      expect(text).toContain('event: truncated\ndata: {"code":"events_journal_truncated","since":4,"floor":6,"head":5}');
+    } finally {
+      await last.close();
+    }
+  }, 20_000);
 });

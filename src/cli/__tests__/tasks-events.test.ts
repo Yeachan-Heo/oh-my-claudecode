@@ -298,6 +298,44 @@ describe('omc tasks events with a record missing from the middle of the journal'
   });
 });
 
+describe('omc tasks events with the newest record missing from the journal', () => {
+  const lastLogs = () => join(TMP, 'last-logs');
+
+  beforeAll(() => {
+    for (let n = 1; n <= 3; n += 1) {
+      L.recordListCall(
+        { session_id: 'last-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `last-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: lastLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    rmSync(join(lastLogs(), 'journal', '000000000003.json'));
+  });
+
+  it('tail prints the records before the missing newest one and exits 2 with events_journal_hole', async () => {
+    const lines: string[] = [];
+    const result = await events(['tail'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }), write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 3 });
+    expect(seqsOf(lines)).toEqual([1, 2]);
+  });
+
+  it('tail refuses a checkpoint right before the missing record as truncated, with the floor after the head', async () => {
+    const result = await events(['tail'], { since: '2', processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }), write: () => {} });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_truncated', since: 2, floor: 4, head: 3 });
+  });
+
+  it('export refuses the journal with the same hole and writes no file', async () => {
+    const result = await events(['export', 'last.jsonl'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 3 });
+    expect(existsSync(join(CWD, 'last.jsonl'))).toBe(false);
+  });
+});
+
 describe('the retention values in the env block of settings.json', () => {
   const retainLogs = () => join(TMP, 'retain-settings-logs');
 
