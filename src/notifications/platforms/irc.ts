@@ -4,15 +4,16 @@
  * hermes-agent (MIT): apps/docs/content/en/user-guide/messaging/irc.md.
  * Settings come from the environment: OMC_IRC_SERVER, OMC_IRC_CHANNEL (comma-separated), OMC_IRC_NICK, OMC_IRC_PORT,
  * OMC_IRC_TLS=0 for plain text (TLS is the default), OMC_IRC_SERVER_PASSWORD, OMC_IRC_NICKSERV_PASSWORD.
- * The senders are the nicks in OMC_IRC_ALLOWED_USERS, checked by the listener; nicks compare without case. A nick is
- * not proof of identity: anyone can take a nick the owner is not using. NickServ enforcement must be on for every nick
- * in OMC_IRC_ALLOWED_USERS, or the allow list trusts whoever holds the nick. IRC has no message ids, so the message id
- * is a digest of channel, nick and text: identical text from the same nick in the same channel within the dedup window
- * (20 minutes) counts as a redelivery. A send connects as the nick plus a suffix, so it does not clash with the inbound
+ * The senders are the names in OMC_IRC_ALLOWED_USERS, checked by the listener; names compare without case. When the
+ * server confirms the account-tag capability, a sender is the NickServ account it reports, and a message without one is
+ * dropped. Without that capability a sender is its nick, which is not proof of identity: anyone can take a nick the owner
+ * is not using, so the listener logs a warning at start. NickServ enforcement must be on for every account in
+ * OMC_IRC_ALLOWED_USERS. IRC has no message ids and never redelivers a line, so every
+ * received line gets its own message id. A send connects as the nick plus a suffix, so it does not clash with the inbound
  * connection that holds the plain nick.
  */
 
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -32,7 +33,24 @@ const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 const SEND_NICK_SUFFIX = "-tx";
 /** A connection that stayed up this long was healthy: when it ends, the reconnect pauses start again. */
 const HEALTHY_SESSION_MS = 60_000;
+/** Silence on a connection before the client asks the server with its own PING, and the further silence that drops it. */
+export interface IrcIdleTimings {
+  pingMs: number;
+  deadMs: number;
+}
+const IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
+const IDLE_PING_TOKEN = "omc-idle";
+/** Pause before a channel that refused the join, or kicked the listener, is joined again. */
+const REJOIN_DELAY_MS = 30_000;
+/** The first PRIVMSG lines of a send go out at once; the rest are paced, so the server's flood control does not cut them. */
+const PRIVMSG_BURST = 4;
+const PRIVMSG_PACE_MS = 1000;
+/** Sent with a PING after the lines; the server's PONG with this token means it took them all. */
+const SEND_CONFIRM_TOKEN = "omc-sent";
+/** Replies that refuse a PRIVMSG to the channel; the channel is the second parameter. */
+const SEND_REFUSED_CODES = new Set(["403", "404", "405", "477"]);
 const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
+const ACCOUNT_TAG_CAP = "account-tag";
 const SETTINGS_ERROR =
   "OMC_IRC_SERVER, OMC_IRC_CHANNEL and OMC_IRC_NICK must be set; OMC_IRC_PORT must be a port number from 1 to 65535";
 
@@ -94,11 +112,31 @@ export interface IrcMessage {
   prefix?: string;
   command: string;
   params: string[];
+  /** IRCv3 message tags, present only on a line that carries them. */
+  tags?: Map<string, string>;
+}
+
+/** IRCv3 message tags ("a=1;b"); a tag without a value maps to "". Values are kept as sent: account names need no escapes. */
+function parseTags(text: string): Map<string, string> {
+  const tags = new Map<string, string>();
+  for (const item of text.split(";")) {
+    if (item === "") continue;
+    const eq = item.indexOf("=");
+    tags.set(eq < 0 ? item : item.slice(0, eq), eq < 0 ? "" : item.slice(eq + 1));
+  }
+  return tags;
 }
 
 /** Parse one IRC line (without CRLF): optional ":prefix", the command, and the parameters; a trailing ":x" is one parameter. */
 export function parseIrcLine(line: string): IrcMessage | null {
   let rest = line;
+  let tags: Map<string, string> | undefined;
+  if (rest.startsWith("@")) {
+    const space = rest.indexOf(" ");
+    if (space < 0) return null;
+    tags = parseTags(rest.slice(1, space));
+    rest = rest.slice(space + 1).replace(/^ +/, "");
+  }
   let prefix: string | undefined;
   if (rest.startsWith(":")) {
     const space = rest.indexOf(" ");
@@ -112,7 +150,7 @@ export function parseIrcLine(line: string): IrcMessage | null {
   const command = words.shift();
   if (command === undefined) return null;
   const params = trailingAt >= 0 ? [...words, rest.slice(trailingAt + 2)] : words;
-  return { prefix, command: command.toUpperCase(), params };
+  return { prefix, command: command.toUpperCase(), params, tags };
 }
 
 /** The nick of a user prefix ("nick!user@host"); undefined for a server prefix. */
@@ -136,6 +174,10 @@ function isOwnSendNick(name: string, nick: string): boolean {
 }
 
 interface IrcSession {
+  /** The nick the server registered this connection under; it can be shorter than the nick asked for. */
+  nick: string;
+  /** True once the server confirmed account-tag: each message then carries its sender's account. */
+  accountTags: boolean;
   /** Write one line; CRLF is added. */
   write(line: string): void;
   /** Send QUIT and close once the line is flushed. */
@@ -158,15 +200,20 @@ function runIrcSession(
   nick: string,
   onLine: (message: IrcMessage, session: IrcSession) => void,
   signal: AbortSignal,
+  idle: IrcIdleTimings,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = openSocket(settings);
     let buffered = "";
     let settled = false;
+    let pingSent = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     const write = (line: string) => {
       if (!socket.destroyed) socket.write(`${line}\r\n`);
     };
     const session: IrcSession = {
+      nick,
+      accountTags: false,
       write,
       quit: (reason) => socket.end(`QUIT :${reason}\r\n`),
     };
@@ -174,6 +221,7 @@ function runIrcSession(
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(idleTimer);
       signal.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve();
@@ -181,13 +229,35 @@ function runIrcSession(
     if (signal.aborted) socket.destroy();
     else signal.addEventListener("abort", onAbort, { once: true });
 
+    // Silence on an open socket raises no event: a peer that vanished (laptop asleep, network changed) is seen only by
+    // this timer. After pingMs without data the client asks the server; deadMs more without data drops the connection.
+    const onIdle = () => {
+      if (!pingSent) {
+        pingSent = true;
+        write(`PING :${IDLE_PING_TOKEN}`);
+        armIdle(idle.deadMs);
+        return;
+      }
+      finish(new Error("no data from the server"));
+      socket.destroy();
+    };
+    const armIdle = (ms: number) => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(onIdle, ms);
+    };
+    armIdle(idle.pingMs);
+
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       if (settings.serverPassword) write(`PASS ${settings.serverPassword}`);
+      write(`CAP REQ :${ACCOUNT_TAG_CAP}`);
       write(`NICK ${nick}`);
       write(`USER ${nick} 0 * :${nick}`);
+      write("CAP END");
     });
     socket.on("data", (chunk: string) => {
+      pingSent = false;
+      armIdle(idle.pingMs);
       buffered += chunk;
       let end = buffered.indexOf("\n");
       while (end >= 0) {
@@ -199,8 +269,15 @@ function runIrcSession(
         if (message.command === "PING") {
           write(`PONG :${message.params[0] ?? ""}`);
         } else if (message.command === "001") {
+          session.nick = message.params[0] ?? nick;
           if (settings.nickservPassword) write(`PRIVMSG NickServ :IDENTIFY ${settings.nickservPassword}`);
           for (const channel of settings.channels) write(`JOIN ${channel}`);
+          onLine(message, session);
+        } else if (message.command === "CAP") {
+          // CAP <nick> ACK|NAK :<capabilities>; the answer to our REQ arrives before the server registers the connection.
+          if (message.params[1] === "ACK" && (message.params[2] ?? "").split(" ").includes(ACCOUNT_TAG_CAP)) {
+            session.accountTags = true;
+          }
         } else if (message.command === "432" || message.command === "433") {
           finish(new Error(`IRC rejected the nick ${nick} (${message.command})`));
           socket.destroy();
@@ -238,15 +315,14 @@ export interface IrcInboundOptions {
   log: (message: string) => void;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
-}
-
-/** A digest of the fields a PRIVMSG carries; a redelivered line gets the same id. */
-function ircMessageId(chat: string, sender: string, text: string): string {
-  return createHash("sha256").update(`${chat}\n${sender}\n${text}`).digest("hex");
+  /** Silence limits of the connection; injected by tests. */
+  idle?: IrcIdleTimings;
+  /** Pause before joining again after a refused join or a kick; injected by tests. */
+  rejoinMs?: number;
 }
 
 /** A PRIVMSG to a configured channel from another nick becomes an inbound message; anything else is ignored. */
-function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMessage | null {
+function inboundMessage(settings: IrcSettings, message: IrcMessage, accountTags: boolean): InboundMessage | null {
   if (message.command !== "PRIVMSG") return null;
   const sender = nickOf(message.prefix);
   const target = message.params[0];
@@ -256,25 +332,59 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMess
   if (sameName(sender, settings.nick) || isOwnSendNick(sender, settings.nick)) return null;
   const chat = settings.channels.find((channel) => sameName(target, channel));
   if (chat === undefined) return null;
-  return { platform: "irc", chat, senderId: sender, sender, messageId: ircMessageId(chat, sender, text), text };
+  let senderId = sender;
+  if (accountTags) {
+    // The server names the account only for a logged in sender; a message without one is not identified.
+    const account = message.tags?.get("account");
+    if (account === undefined) return null;
+    senderId = account;
+  }
+  return { platform: "irc", chat, senderId, sender, messageId: randomUUID(), text };
+}
+
+/** The configured channel a server line says the listener has left: a refused join, or a KICK of our own nick. */
+function lostChannel(settings: IrcSettings, message: IrcMessage, nick: string): { channel: string; reason: string } | null {
+  if (JOIN_REFUSED_CODES.has(message.command)) {
+    const channel = settings.channels.find((item) => sameName(message.params[1], item));
+    return channel === undefined ? null : { channel, reason: message.command };
+  }
+  if (message.command === "KICK" && sameName(message.params[1], nick)) {
+    const channel = settings.channels.find((item) => sameName(message.params[0], item));
+    return channel === undefined ? null : { channel, reason: "KICK" };
+  }
+  return null;
 }
 
 /** Run the listener until the signal aborts. A connection that ends on its own is reopened after the first pause. */
 export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
   const sleep = options.sleep ?? delay;
+  const idle = options.idle ?? IDLE_TIMINGS;
+  const rejoinMs = options.rejoinMs ?? REJOIN_DELAY_MS;
   let failures = 0;
+  let warnedNoAccountTag = false;
   while (!signal.aborted) {
     const started = Date.now();
     try {
       await runIrcSession(
         settings,
         settings.nick,
-        (message) => {
-          const inbound = inboundMessage(settings, message);
+        (message, session) => {
+          if (message.command === "001" && !session.accountTags && !warnedNoAccountTag) {
+            warnedNoAccountTag = true;
+            log("WARN: irc server did not confirm account-tag; senders are matched by nick, and anyone can take a nick");
+          }
+          const lost = lostChannel(settings, message, session.nick);
+          if (lost) {
+            log(`WARN: irc left ${lost.channel} (${lost.reason}); joining again in ${rejoinMs / 1000} s`);
+            // A write after the connection closed does nothing, so a timer left behind is harmless.
+            setTimeout(() => session.write(`JOIN ${lost.channel}`), rejoinMs).unref();
+          }
+          const inbound = inboundMessage(settings, message, session.accountTags);
           if (inbound) onMessage(inbound);
         },
         signal,
+        idle,
       );
       if (signal.aborted) return;
       log("WARN: irc connection closed by the server; reconnecting");
@@ -288,14 +398,31 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   }
 }
 
+/** Writes the PRIVMSG lines of a send: a short burst, then one line per pace, then the PING that confirms them. */
+function postLines(session: IrcSession, channel: string, lines: string[], paceMs: number): () => void {
+  let next = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const writeNext = (): void => {
+    timer = undefined;
+    if (next < lines.length) session.write(`PRIVMSG ${channel} :${lines[next++]}`);
+    if (next >= lines.length) {
+      session.write(`PING :${SEND_CONFIRM_TOKEN}`);
+      return;
+    }
+    timer = setTimeout(writeNext, next < PRIVMSG_BURST ? 0 : paceMs);
+  };
+  writeNext();
+  return () => clearTimeout(timer);
+}
+
 /**
- * Join the first channel as the send nick, post the text as PRIVMSG lines, and quit. Fails when the join is not
- * confirmed within the timeout.
+ * Join the first channel as the send nick, post the text as PRIVMSG lines, and quit once the server confirms them. Fails
+ * when the join is not confirmed within the timeout, when the server refuses a line, or when it never confirms.
  */
 export async function sendIrc(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; paceMs?: number } = {},
 ): Promise<NotificationResult> {
   const settings = ircSettings(env);
   if (!settings) return { platform: "irc", success: false, error: SETTINGS_ERROR };
@@ -305,38 +432,58 @@ export async function sendIrc(
   // The send connection never gives the main nick's password to NickServ: its own nick is not the one that owns it.
   const sendSettings: IrcSettings = { ...settings, nickservPassword: undefined };
   const timeout = AbortSignal.timeout(options.timeoutMs ?? SEND_TIMEOUT_MS);
+  const pace = options.paceMs ?? PRIVMSG_PACE_MS;
   for (let attempt = 0; ; attempt++) {
     const nick = sendNick(settings.nick, attempt);
     let posted = false;
+    let confirmed = false;
     let refused: string | undefined;
+    let stopPacing = () => {};
     try {
       await runIrcSession(
         sendSettings,
         nick,
         (message, session) => {
-          if (posted || refused !== undefined) return;
-          if (JOIN_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
-            refused = message.command;
-            session.quit("join refused");
+          if (confirmed || refused !== undefined) return;
+          if (!posted) {
+            if (JOIN_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
+              refused = message.command;
+              session.quit("join refused");
+              return;
+            }
+            if (message.command !== "JOIN") return;
+            if (!sameName(nickOf(message.prefix), session.nick) || !sameName(message.params[0], channel)) return;
+            posted = true;
+            stopPacing = postLines(session, channel, lines, pace);
             return;
           }
-          if (message.command !== "JOIN") return;
-          if (!sameName(nickOf(message.prefix), nick) || !sameName(message.params[0], channel)) return;
-          posted = true;
-          for (const line of lines) session.write(`PRIVMSG ${channel} :${line}`);
-          session.quit("sent");
+          if (message.command === "PONG" && message.params.includes(SEND_CONFIRM_TOKEN)) {
+            confirmed = true;
+            session.quit("sent");
+          } else if (SEND_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
+            refused = message.command;
+            stopPacing();
+            session.quit("message refused");
+          }
         },
         timeout,
+        IDLE_TIMINGS,
       );
     } catch (error) {
+      stopPacing();
       // The send nick is taken, most likely by a send still in progress: one retry under the next send nick.
       if (attempt === 0 && String(error).includes("(433)")) continue;
       return { platform: "irc", success: false, error: `irc send failed: ${String(error)}` };
     }
+    stopPacing();
     if (refused !== undefined) {
-      return { platform: "irc", success: false, error: `irc send failed: the channel refused the join (${refused})` };
+      const stage = posted ? "message" : "join";
+      return { platform: "irc", success: false, error: `irc send failed: the channel refused the ${stage} (${refused})` };
     }
     if (!posted) return { platform: "irc", success: false, error: "irc send timed out waiting for the channel join" };
+    if (!confirmed) {
+      return { platform: "irc", success: false, error: "irc send was not confirmed by the server before the timeout" };
+    }
     return { platform: "irc", success: true };
   }
 }
