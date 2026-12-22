@@ -1121,10 +1121,10 @@ export async function dispatchNotifications(
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
   }
 
-  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
-  // holds it (the screen is unlocked, or locked for less than the idle time).
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
+  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
   for (const adapter of platformAdapters()) {
-    if (!isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     promises.push(adapter.send(payloadFor(adapter.id)));
   }
 

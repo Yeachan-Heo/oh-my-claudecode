@@ -313,6 +313,20 @@ describe('omc cron run', () => {
     expect(process.env.OMC_TELEGRAM).toBeUndefined();
   });
 
+  it('narrows the notification to the job platforms, so an enabled adapter is not named', async () => {
+    process.env.OMC_NTFY = '1';
+    try {
+      registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram'] });
+
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect(platforms.has('ntfy')).toBe(false);
+    } finally {
+      delete process.env.OMC_NTFY;
+    }
+  });
+
   it('refuses to register deliver notify without a platform, so no run ends in a delivery failure', () => {
     const host = fakeHost('');
     writeScript('.omc/cron-scripts/disk.sh', "printf 'disk 91%%\\n'\n");

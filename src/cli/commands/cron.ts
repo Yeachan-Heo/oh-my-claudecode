@@ -268,7 +268,7 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   return { kind: 'output', text: truncateUtf8(stdout, MAX_OUTPUT_BYTES) };
 }
 
-/** Send through notify with exactly the job's platforms switched on. */
+/** Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output. */
 async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<boolean> {
   const saved = new Map<string, string | undefined>();
   for (const [platform, switchName] of Object.entries(PLATFORM_SWITCHES)) {
@@ -286,6 +286,7 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<b
       cronOutput: text,
       tmuxPaneId: '',
       tmuxSession: '',
+      platforms: job.platforms,
     });
     return result?.anySuccess === true;
   } finally {
