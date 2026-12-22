@@ -152,9 +152,18 @@ export function undeliveredSummary(omcRoot, limit = 5) {
   return undeliveredNotice(omcRoot, limit)?.text ?? null;
 }
 
-/** Marks these jobs delivered. The caller does this only once their notice is in the SessionStart output. */
+/**
+ * Marks these jobs delivered. The caller does this only once their notice is in the SessionStart output. A job whose mark cannot
+ * be written stays undelivered, so the next start reports it again; the other jobs are still marked.
+ */
 export function markMediaJobsDelivered(omcRoot, jobIds) {
-  for (const id of jobIds) updateJob(omcRoot, id, { delivered: true });
+  for (const id of jobIds) {
+    try {
+      updateJob(omcRoot, id, { delivered: true });
+    } catch {
+      // Left undelivered: the notice repeats at the next start.
+    }
+  }
 }
 
 /**
