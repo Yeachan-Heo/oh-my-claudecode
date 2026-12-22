@@ -94,6 +94,21 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     return stub;
   }
 
+  it('(U4) the resume options are read before a `--` terminator only: a prompt after it that names --session and --resume-on reaches claude intact', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session, '--', '--session', 'text', '--resume-on']);
+    expect(r.status).toBe(0);
+    expect(r.argv).toEqual(['--resume', session, '--', '--session', 'text', '--resume-on']);
+  });
+
+  it('(U4b) --resume-on given twice: exit 2, claude not called', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+  });
+
   it('(1) a profile with the pool switched off: exit 2, claude not called, no settings copy', () => {
     const f = fixture({ pool: false });
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
