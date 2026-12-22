@@ -297,6 +297,20 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     expect(replyText(image)).toContain('is not text');
   });
 
+  it('refuses a redirect to the metadata range before a second request, and a reply over 2 MB without a content-length', async () => {
+    const redirect = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } }));
+    vi.stubGlobal('fetch', redirect);
+    const reply = await call('store_add', { url: 'https://example.com/redirect', label: 'hop' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(redirect).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal('fetch', async () => new Response('x'.repeat(2 * 1024 * 1024 + 1), { headers: { 'content-type': 'text/plain' } }));
+    const big = await call('store_add', { url: 'https://example.com/big', label: 'big' });
+    expect(big.isError).toBe(true);
+    expect(replyText(big)).toContain('over 2097152 bytes');
+  });
+
   it('refuses both path and url, a label with a space, and a path outside the project', async () => {
     expect((await call('store_add', { path: 'README.md', url: 'https://example.com/', label: 'x' })).isError).toBe(true);
     expect((await call('store_add', { label: 'x' })).isError).toBe(true);
