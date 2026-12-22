@@ -84,6 +84,25 @@ describe("transcribe", () => {
     await expect(transcribe(audio, { env })).rejects.toThrow(/answered more than/);
   });
 
+  it("refuses an endpoint URL that is neither https nor loopback http, naming the variable, before any request", async () => {
+    const key = { OMC_VOICE_STT_KEY: "test-key-value" };
+    const remote = { ...process.env, ...key, OMC_VOICE_STT_URL: "http://stt.example.com/v1/audio/transcriptions" };
+    const notUrl = { ...process.env, ...key, OMC_VOICE_STT_URL: "not a url" };
+
+    const remoteError = await transcribe(audio, { env: remote }).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const notUrlError = await transcribe(audio, { env: notUrl }).then(
+      () => null,
+      (error: Error) => error,
+    );
+
+    expect(remoteError?.message).toMatch(/^OMC_VOICE_STT_URL must use https:\/\//);
+    expect(notUrlError?.message).toBe("OMC_VOICE_STT_URL is not a valid URL");
+    expect(remoteError?.message).not.toContain("test-key-value");
+  });
+
   it("posts the audio to an OpenAI-compatible endpoint with the key as bearer token", async () => {
     const seen: { auth?: string; body?: string } = {};
     server = createServer((req, res) => {

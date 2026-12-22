@@ -12,6 +12,7 @@ import { spawn } from "child_process";
 import { readFileSync } from "fs";
 import { basename } from "path";
 import { killProcessTreeSync } from "../platform/process-utils.js";
+import { validateServiceUrl } from "../utils/ssrf-guard.js";
 import { engineEnv, splitArgv } from "./tts.js";
 
 export interface TranscribeOptions {
@@ -62,6 +63,8 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   }
   const url = sttUrl(env);
   if (url) {
+    const check = validateServiceUrl(url, { allowLoopbackHttp: true });
+    if (!check.allowed) throw new Error(`OMC_VOICE_STT_URL ${check.reason}`);
     const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
     return { text: dropSilence(await postAudio(url, audioPath, env, lang, timeoutMs)) };
   }
