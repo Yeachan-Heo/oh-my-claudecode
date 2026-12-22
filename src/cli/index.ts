@@ -2587,6 +2587,10 @@ program
 program
   .command('deck [subcommand] [args...]')
   .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { deckCommand } = await import('./commands/deck.js');
     process.exitCode = await deckCommand(subcommand, args ?? []);
   });
