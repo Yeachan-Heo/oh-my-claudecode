@@ -40,7 +40,7 @@ const MAX_BYTES = 6000;
 const PERMISSION_FILE = 'permission-mode.json';
 /** The variables the report lists. */
 const SHOWN_ENV = /^(OMC_|ANTHROPIC_|CLAUDE_)/;
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|HEADER|PRIVATE/i;
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|HEADER|PRIVATE|WEBHOOK|DSN/i;
 const MAX_VALUE_CHARS = 200;
 const META = { tool: 'omc_info', source: 'harness state' };
 
@@ -93,8 +93,10 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([name, value]) => {
         if (SECRET_NAME.test(name)) return `${name}=<set>`;
-        // The password of a URL (scheme://user:password@host) is masked; the rest of the value is shown.
-        const safe = value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, '$1<masked>@');
+        // The password of a URL (scheme://user:password@host) and its query string (often a key) are masked; the rest is shown.
+        const safe = value
+          .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, '$1<masked>@')
+          .replace(/^([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)\?[^\s#]*/i, '$1?<masked>');
         const shown = safe.length > MAX_VALUE_CHARS ? `${safe.slice(0, MAX_VALUE_CHARS)}...` : safe;
         return `${name}=${shown}`;
       });

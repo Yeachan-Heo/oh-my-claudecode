@@ -30,6 +30,8 @@ const KEYS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_CUSTOM_HEADERS',
   'ANTHROPIC_BASE_URL',
+  'OMC_SLACK_WEBHOOK_URL',
+  'OMC_DISCORD_WEBHOOK_URL',
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -116,6 +118,19 @@ describe('omc_info report', () => {
     } finally {
       surface.count = 40;
     }
+  });
+
+  it('masks webhook addresses, and the query string of a URL', async () => {
+    process.env.OMC_SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/slacksecret';
+    process.env.OMC_DISCORD_WEBHOOK_URL = 'https://discord.com/api/webhooks/1/discordsecret';
+    process.env.ANTHROPIC_BASE_URL = 'https://gateway.example/v1?api_key=querysecret';
+    const text = await report({ section: 'env' });
+    expect(text).toContain('OMC_SLACK_WEBHOOK_URL=<set>');
+    expect(text).toContain('OMC_DISCORD_WEBHOOK_URL=<set>');
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://gateway.example/v1?<masked>');
+    expect(text).not.toContain('slacksecret');
+    expect(text).not.toContain('discordsecret');
+    expect(text).not.toContain('querysecret');
   });
 
   it('masks variables whose names look like credentials, and the password in a URL', async () => {
