@@ -5,11 +5,11 @@
  */
 
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { openAiSpeechConfig } from './config.js';
+import { OPENAI_SPEECH_BASE_URL, openAiSpeechConfig } from './config.js';
 import type { Persona, PersonaBinding } from './persona.js';
 import { maskSecrets } from './http.js';
 import { writeAudio, type SpeechCodec } from './output.js';
-import { synthesizeOpenAi } from './providers/openai.js';
+import { OPENAI_SPEECH_MAX_CHARS, synthesizeOpenAi } from './providers/openai.js';
 import { synthesizeXai, xaiApiKey, type XaiSpeechRequest } from './providers/xai.js';
 
 export const TTS_PROVIDERS = ['openai', 'xai'] as const;
@@ -80,6 +80,9 @@ function cloudCall(provider: TtsProviderName, job: SpeechJob, binding: PersonaBi
         throw new Skip('it does not take sample_rate or bit_rate');
       }
       const config = openAiSpeechConfig(binding.model);
+      if (config.baseUrl === OPENAI_SPEECH_BASE_URL && job.text.length > OPENAI_SPEECH_MAX_CHARS) {
+        throw new Skip(`the default endpoint takes at most ${OPENAI_SPEECH_MAX_CHARS} characters`);
+      }
       return {
         detail: `model=${config.model}`,
         secret: config.apiKey,
