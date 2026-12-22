@@ -48,7 +48,7 @@ Recommend who should review a pull request and, with consent, request exactly on
 
 - `requested_verified`: the reviewer is in the pull request's review requests.
 - `commented_verified`: GitHub refused the request with HTTP 403 or 404, so one comment mentioning the reviewer was posted and is visible.
-- `already_requested`: a person has already been asked or has reviewed, or the reviewer is already mentioned. Nothing was written.
+- `already_requested`: a person has already been asked or has reviewed (a bot review does not count), or a fallback comment this script posted for any reviewer already asks for the review. Nothing was written.
 - `no_candidates`: every ranked candidate was excluded.
 - `request_failed` or `request_unverified`: report the status and stop. Do not retry the write and do not post another comment.
 - `head_mismatch`: the checkout is not the pull request's head. Check out the pull request and run the command again.

@@ -104,11 +104,16 @@ function gh(args) {
   return { status: result.error ? null : result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
-// The REST endpoint, not `gh pr edit --add-reviewer`: a REST refusal prints its HTTP status (`HTTP 403: ...`), while the
+function pullRequestParts(prUrl) {
+  const [, owner, repo, number] = /\/([^/]+)\/([^/]+)\/pull\/(\d+)$/.exec(prUrl);
+  return { owner, repo, number };
+}
+
+// The REST endpoint, not `gh pr edit --add-reviewer`: a REST refusal prints its HTTP status (`gh: <message> (HTTP 403)`), while the
 // GraphQL error of the edit prints no status, so a permission refusal would never earn the fallback comment.
 function requestReviewerApi(prUrl, login) {
-  const [, owner, repo, number] = /\/([^/]+)\/([^/]+)\/pull\/(\d+)$/.exec(prUrl);
-  return gh(['api', '-X', 'POST', `repos/${owner}/${repo}/pulls/${number}/requested_reviewers`, '-f', `reviewers[]=${login}`]);
+  const { owner, repo, number } = pullRequestParts(prUrl);
+  return gh(['api', '--hostname', 'github.com', '-X', 'POST', `repos/${owner}/${repo}/pulls/${number}/requested_reviewers`, '-f', `reviewers[]=${login}`]);
 }
 
 /**
@@ -143,7 +148,10 @@ function readCodeowners(repoPath, baseRef, changedFiles) {
     .forEach((text, index) => {
       const line = text.trim();
       if (line === '' || line.startsWith('#')) return;
-      const [pattern, ...owners] = line.split(/\s+/);
+      const [pattern, ...fields] = line.split(/\s+/);
+      // A `#` token starts a comment that runs to the end of the line, so it is not an owner.
+      const comment = fields.findIndex((field) => field.startsWith('#'));
+      const owners = comment === -1 ? fields : fields.slice(0, comment);
       const match = compileCodeownersPattern(pattern);
       if (match === null) {
         diagnostics.push({ code: 'codeowners_pattern_unsupported', line: index + 1 });
@@ -308,7 +316,7 @@ function parsePullRequestUrl(value) {
 }
 
 function pullRequest(url) {
-  const result = gh(['pr', 'view', url, '--json', 'author,reviewRequests,reviews,comments,headRefOid']);
+  const result = gh(['pr', 'view', url, '--json', 'author,reviewRequests,comments,headRefOid']);
   if (result.status !== 0) throw new ReviewerPlanError('gh pr view failed; check gh authentication and the PR URL', 1);
   try {
     return JSON.parse(result.stdout);
@@ -317,13 +325,62 @@ function pullRequest(url) {
   }
 }
 
+// `gh api --paginate` prints one JSON array per page, back to back, with no separator (gh 2.46 has no --slurp).
+// A page ends at its matching `]` outside strings, so a bracket inside a review body does not split it.
+function parsePages(text) {
+  const invalid = () => new ReviewerPlanError('gh api returned invalid JSON for the reviews', 1);
+  const pages = [];
+  let depth = 0;
+  let start = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+    } else if (depth === 0) {
+      if (char === '[') {
+        start = index;
+        depth = 1;
+      } else if (!/\s/.test(char)) {
+        throw invalid();
+      }
+    } else if (char === '"') {
+      inString = true;
+    } else if (char === '[') {
+      depth += 1;
+    } else if (char === ']') {
+      depth -= 1;
+      if (depth === 0) pages.push(JSON.parse(text.slice(start, index + 1)));
+    }
+  }
+  if (depth !== 0 || inString || pages.length === 0) throw invalid();
+  return pages;
+}
+
+// The reviews of the pull request, all pages. The REST user carries the account type; a failed read is an error, never an empty list.
+function pullRequestReviews(prUrl) {
+  const { owner, repo, number } = pullRequestParts(prUrl);
+  const result = gh(['api', '--paginate', '--hostname', 'github.com', `repos/${owner}/${repo}/pulls/${number}/reviews`]);
+  if (result.status !== 0) throw new ReviewerPlanError('gh api reviews failed; check gh authentication and the PR URL', 1);
+  let pages;
+  try {
+    pages = parsePages(result.stdout);
+  } catch {
+    throw new ReviewerPlanError('gh api returned invalid JSON for the reviews', 1);
+  }
+  return pages.flat();
+}
+
 function loginOf(actor) {
   return typeof actor?.login === 'string' ? actor.login.toLowerCase() : null;
 }
 
-// gh reports the account type as is_bot. The [bot] suffix is the REST form of a bot login, which the GraphQL login lacks.
-function isBotAccount(actor) {
-  return actor?.is_bot === true || (typeof actor?.login === 'string' && actor.login.endsWith('[bot]'));
+// The reviewer requests of gh 2.46 carry no account type; the [bot] suffix is the only bot marker they can have.
+function isBotLogin(actor) {
+  return typeof actor?.login === 'string' && actor.login.endsWith('[bot]');
 }
 
 // Only the fallback comment this script posts counts as a request made; a human comment that names a reviewer does not.
@@ -344,14 +401,19 @@ function fallbackCommentBody(login) {
 
 function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes }) {
   const before = pullRequest(prUrl);
+  const reviews = pullRequestReviews(prUrl);
   const author = loginOf(before.author);
   const isOtherPerson = (actor) => {
     const login = loginOf(actor);
-    return login !== null && login !== author && !isBotAccount(actor);
+    return login !== null && login !== author && !isBotLogin(actor);
   };
   // A requested team has no login and still counts as coverage.
   const requested = (before.reviewRequests ?? []).some((request) => loginOf(request) === null || isOtherPerson(request));
-  const reviewed = (before.reviews ?? []).some((review) => isOtherPerson(review.author));
+  // A bot review is not a person's. A deleted account has no user, but its review still came from a person, so it counts.
+  const reviewed = reviews.some((review) => {
+    const reviewer = loginOf(review.user);
+    return review.user?.type !== 'Bot' && (reviewer === null || reviewer !== author);
+  });
   // A fallback comment for any reviewer is a request already made, so it is checked before the ranking.
   const commented = (before.comments ?? []).some((comment) => isFallbackComment(comment.body));
   if (requested || reviewed || commented) return { data: { schema: REQUEST_SCHEMA, status: 'already_requested', pr: prUrl }, exitCode: 0 };
