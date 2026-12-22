@@ -156,6 +156,19 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
+  it('a subscription limit error pauses the tuners: the next run makes no model call', async () => {
+    await setUpCorrection('we use spaces now');
+    process.env.FAKE_MODE = 'subscription';
+    const first = await tunePreferences({ directory: box.project, now: NOW });
+    expect(first.lines.join('\n')).toContain('provider limit error');
+
+    process.env.FAKE_MODE = '';
+    const second = await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(second.lines.join('\n')).toContain('paused');
+    expect(readCalls(box)).toHaveLength(1);
+  });
+
   it('does nothing while the tuner is off, with no model call', async () => {
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
     writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR).toISOString() }]);

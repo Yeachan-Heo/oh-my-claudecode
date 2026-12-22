@@ -53,6 +53,9 @@ function loadProviderLib(): ProviderLib {
 
 const TUNER_MODEL = 'haiku';
 
+// The limit texts of a subscription login. failure-class.cjs counts only billing errors as quota, so these are checked here.
+const SUBSCRIPTION_LIMIT = /hit your limit|usage limit|limit reached|rate_limit_error/i;
+
 export type TunerRefusal = 'off' | 'paused' | 'limit' | 'busy' | 'failed' | 'quota';
 export type TunerCall = { ok: true; text: string } | { ok: false; reason: TunerRefusal };
 
@@ -128,8 +131,8 @@ export async function askTunerModel({
     const result = await lib.runClaudeChild({ env: process.env, role, model: TUNER_MODEL, prompt, maxTurns: 1 });
     const text = answerText(result);
     if (text === null) {
-      const failure = lib.failureClass({ text: [result.stdout, result.stderr, result.error].filter(Boolean).join('\n') });
-      if (failure === lib.FAILURE_CLASSES.QUOTA) {
+      const output = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+      if (lib.failureClass({ text: output }) === lib.FAILURE_CLASSES.QUOTA || SUBSCRIPTION_LIMIT.test(output)) {
         writeTunerState(directory, { ...readTunerState(directory), pausedUntil: now + PAUSE_MS });
         return { ok: false, reason: 'quota' };
       }
