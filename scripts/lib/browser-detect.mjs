@@ -8,7 +8,7 @@
  */
 import { accessSync, constants, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, posix, resolve, win32 } from 'node:path';
+import { isAbsolute, join, posix, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
 const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
@@ -94,7 +94,7 @@ const WINDOWS_NAMES = {
 
 // Executables inside a Playwright browser folder, per platform.
 const PLAYWRIGHT_BINARIES = {
-  linux: ['chrome-linux/chrome'],
+  linux: ['chrome-linux64/chrome', 'chrome-linux/chrome'],
   darwin: [
     'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
     'chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium',
@@ -130,14 +130,22 @@ function candidatesFor(browser, { platform, fsRoot, home, env }) {
   return { names: [], paths: [] };
 }
 
-/** Playwright browsers: the folder from PLAYWRIGHT_BROWSERS_PATH, then XDG_CACHE_HOME or ~/.cache. Newest revision first. */
-function playwrightBinaries({ platform, home, env, cwd }) {
-  const base = env.INIT_CWD || cwd;
+/**
+ * Playwright browsers, newest revision first. PLAYWRIGHT_BROWSERS_PATH names the folder and must be absolute: a relative
+ * value or "0" would search the project folder. Without it the launcher reads Playwright's default folder on Linux only,
+ * $XDG_CACHE_HOME/ms-playwright or ~/.cache/ms-playwright. On macOS and Windows the default folder is not searched.
+ */
+function playwrightBinaries({ platform, home, env }) {
   const configured = env.PLAYWRIGHT_BROWSERS_PATH;
   let dir;
-  if (configured === '0') dir = join(base, 'node_modules', 'playwright-core', '.local-browsers');
-  else if (configured) dir = resolve(base, configured);
-  else dir = join(env.XDG_CACHE_HOME || join(home, '.cache'), 'ms-playwright');
+  if (configured) {
+    if (!isAbsolute(configured)) throw new Error(`PLAYWRIGHT_BROWSERS_PATH must be an absolute path, got: ${configured}`);
+    dir = configured;
+  } else if (platform === 'linux') {
+    dir = join(env.XDG_CACHE_HOME || join(home, '.cache'), 'ms-playwright');
+  } else {
+    return [];
+  }
 
   let entries;
   try {
@@ -162,7 +170,6 @@ export function detectBrowser({
   env = process.env,
   platform = process.platform,
   home = homedir(),
-  cwd = process.cwd(),
 } = {}) {
   if (env.CHROME_PATH) {
     if (!isExecutableFile(env.CHROME_PATH)) throw new Error(`CHROME_PATH is not an executable file: ${env.CHROME_PATH}`);
@@ -179,7 +186,7 @@ export function detectBrowser({
       if (isExecutableFile(path)) return { name: browser, path };
     }
   }
-  for (const path of playwrightBinaries({ platform, home, env, cwd })) {
+  for (const path of playwrightBinaries({ platform, home, env })) {
     if (isExecutableFile(path)) return { name: 'Playwright Chromium', path };
   }
   throw new Error(`no browser found (checked: ${BROWSERS.join(', ')}, Playwright Chromium); set CHROME_PATH to a browser executable`);
