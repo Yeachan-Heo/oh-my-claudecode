@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -749,5 +749,23 @@ describe('config migration user scope', () => {
     expect(retry.removed).toEqual(['alpha']);
     expect(targets()).toEqual(before);
     expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('refuses before any write when config.toml has a second hard link, and changes no target', () => {
+    linkSync(codexPath, join(testRoot, 'codex-copy.toml'));
+    const before = targets();
+
+    expect(() => applyUser()).toThrow(/hard links/);
+    expect(targets()).toEqual(before);
+    expect(existsSync(registryPath)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('refuses before any write when config.toml is read-only, and changes no target', () => {
+    chmodSync(codexPath, 0o444);
+    const before = targets();
+
+    expect(() => applyUser()).toThrow(/not writable/);
+    expect(targets()).toEqual(before);
+    expect(existsSync(registryPath)).toBe(false);
   });
 });

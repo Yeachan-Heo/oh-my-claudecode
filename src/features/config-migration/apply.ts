@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from 'fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from 'fs';
 import { basename, dirname, join } from 'path';
 
 import {
@@ -264,6 +264,25 @@ function entryHashes(servers: Record<string, unknown>): Record<string, string> {
   return Object.fromEntries(Object.entries(servers).map(([name, entry]) => [name, sha256Entry(entry)]));
 }
 
+/**
+ * Refuses a target that exists and could not take its bytes back: a second hard link would be split by the rename, and a file or
+ * directory that cannot be written stops the write. A missing target, or a link to one, is created, so it is not checked.
+ */
+function assertReplaceable(path: string): void {
+  if (!existsSync(path)) return;
+  const target = lstatSync(path).isSymbolicLink() ? realpathSync(path) : path;
+  const { nlink } = lstatSync(target);
+  if (nlink > 1) {
+    throw new Error(`cannot change ${target}: it has ${nlink} hard links, and a write would split them. Nothing was written.`);
+  }
+  try {
+    accessSync(target, constants.W_OK);
+    accessSync(dirname(target), constants.W_OK);
+  } catch {
+    throw new Error(`cannot change ${target}: the file or its directory is not writable. Nothing was written.`);
+  }
+}
+
 /** The user-scope targets before apply. */
 function captureUserBefore(): UserBefore {
   return {
@@ -337,6 +356,12 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   // the registry file at its main path only, the one apply writes.
   const registryMerged = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
   const userBefore = userItems.length > 0 ? captureUserBefore() : null;
+  // Checked before the first write: a target that exists must take its bytes back at rollback, which a hard link or a read-only file stops.
+  if (userItems.length > 0) {
+    for (const path of [getUnifiedMcpRegistryPath(), getUnifiedMcpRegistryStatePath(), getCodexConfigPath(), getClaudeMcpConfigPath()]) {
+      assertReplaceable(path);
+    }
+  }
 
   const fileBefore = new Map<string, Buffer | null>();
   const fileModeBefore = new Map<string, number | null>();
