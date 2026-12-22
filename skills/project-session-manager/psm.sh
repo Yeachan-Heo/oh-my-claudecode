@@ -163,11 +163,21 @@ Examples:
 EOF
 }
 
-# Authority-surface precheck of a PR: scripts/pr-safety-precheck.mjs prints the decision and exits 3 for manual_required.
+# Authority-surface precheck of a PR: prints the JSON assessment and exits 3 for manual_required, 2 when it cannot run.
+# A repository or plugin layout has scripts/pr-safety-precheck.mjs beside the skill. A standalone install has no scripts/ next to it,
+# so the installed omc command runs the same check with the same arguments and exit codes.
 psm_pr_precheck() {
     local repo="$1"
     local pr_number="$2"
-    node "$SCRIPT_DIR/../../scripts/pr-safety-precheck.mjs" "$pr_number" --repo "$repo" --json
+    local script="$SCRIPT_DIR/../../scripts/pr-safety-precheck.mjs"
+    if [[ -f "$script" ]]; then
+        node "$script" "$pr_number" --repo "$repo" --json
+    elif command -v omc >/dev/null 2>&1; then
+        omc pr-precheck "$pr_number" --repo "$repo" --json
+    else
+        log_error "PR precheck needs scripts/pr-safety-precheck.mjs next to the skill or the omc command on PATH; neither was found."
+        return 2
+    fi
 }
 
 # Prints the JSON assessment of psm_pr_precheck as the lines a person reads: the decision, the head SHA and the reason codes.

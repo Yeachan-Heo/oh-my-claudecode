@@ -165,5 +165,29 @@ else
     fail "stops with exit 1 and no worktree when the fetched head is not the assessed one" "exit $rc: $(tr '\n' ' ' < "${TMPDIR_TEST}/out4.txt")"
 fi
 
+echo ""
+# 5. Standalone install: the skill has no scripts/ beside it, so the precheck runs the installed omc command with the same arguments.
+STANDALONE="${TMPDIR_TEST}/standalone"
+mkdir -p "${STANDALONE}/skills" "${TMPDIR_TEST}/omc-bin"
+cp -R "${SCRIPT_DIR}/.." "${STANDALONE}/skills/project-session-manager"
+cat > "${TMPDIR_TEST}/omc-bin/omc" << 'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$OMC_LOG"
+cat "$OMC_STUB_JSON"
+exit 3
+STUB
+chmod +x "${TMPDIR_TEST}/omc-bin/omc"
+cat > "${TMPDIR_TEST}/omc-stub.json" << 'JSON'
+{"decision":"manual_required","head_sha":"abc123","reason_codes":["protected_path:authority_surface"]}
+JSON
+export OMC_LOG="${TMPDIR_TEST}/omc.log" OMC_STUB_JSON="${TMPDIR_TEST}/omc-stub.json"
+PATH="${TMPDIR_TEST}/omc-bin:$PATH" OMC_PSM_PR_PRECHECK=1 bash "${STANDALONE}/skills/project-session-manager/psm.sh" review o/r#7 --no-tmux --no-claude > "${TMPDIR_TEST}/out5.txt" 2>&1
+rc=$?
+if [[ $rc -eq 3 ]] && grep -qx "pr-precheck 7 --repo o/r --json" "$OMC_LOG" && grep -q "protected_path:authority_surface" "${TMPDIR_TEST}/out5.txt"; then
+    pass "standalone install runs omc pr-precheck with the same arguments and stops on exit 3"
+else
+    fail "standalone install runs omc pr-precheck with the same arguments and stops on exit 3" "exit $rc: $(tr '\n' ' ' < "${TMPDIR_TEST}/out5.txt") log: $(cat "$OMC_LOG" 2>/dev/null)"
+fi
+
 echo "Results: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]
