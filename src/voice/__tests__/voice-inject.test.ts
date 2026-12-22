@@ -102,7 +102,7 @@ describe("omc voice inject", () => {
     await runVoice(["inject", "--pane", "%5", "Voice swabble from mac: summarize the diff"]);
 
     expect(tmuxCalls()).toEqual([
-      "send-keys|-t|%5|-l|summarize the diff|",
+      "send-keys|-t|%5|-l|--|summarize the diff|",
       "send-keys|-t|%5|Enter|",
     ]);
     expect(process.exitCode).toBe(0);
@@ -114,7 +114,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject", "--pane", "%5", "Voice swabble from mac: hey omc status"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hey omc status|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|hey omc status|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -129,7 +129,7 @@ describe("omc voice inject", () => {
   it("types --text that carries a wake trigger", async () => {
     await runVoice(["inject", "--pane", "%5", "--text", "hey omc run the tests"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hey omc run the tests|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|hey omc run the tests|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -138,7 +138,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject", "--pane", "%5"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hello there|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|hello there|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -147,7 +147,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject", "--pane", "%5"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|list[2J files|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|list[2J files|");
     expect(readFileSync(tmuxLog, "utf8")).not.toContain("\u001b");
   });
 
@@ -198,7 +198,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject", "--text", "hey omc run the tests"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hey omc run the tests|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|hey omc run the tests|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -217,7 +217,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%7|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%7|-l|--|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -227,7 +227,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject", "--pane", "%5"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|summarize the diff|");
   });
 
   it("types into the current tmux pane before the registry", async () => {
@@ -238,13 +238,13 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|--|summarize the diff|");
   });
 
   it("takes --text over the text argument", async () => {
     await runVoice(["inject", "--pane", "%5", "--text", "hey omc run the tests", "hey omc status"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hey omc run the tests|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|hey omc run the tests|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -256,7 +256,7 @@ describe("omc voice inject", () => {
     await runVoice(["inject", "--pane", "%5"]);
 
     expect(tmuxCalls()).toEqual([
-      "send-keys|-t|%5|-l|summarize the diff|",
+      "send-keys|-t|%5|-l|--|summarize the diff|",
       "send-keys|-t|%5|Enter|",
     ]);
     expect(process.exitCode).toBe(1);
@@ -291,7 +291,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -304,7 +304,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -315,7 +315,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|--|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
@@ -328,7 +328,7 @@ describe("omc voice inject", () => {
 
     await runVoice(["inject"]);
 
-    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|summarize the diff|");
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|--|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
