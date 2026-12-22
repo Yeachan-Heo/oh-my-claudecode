@@ -279,13 +279,17 @@ describe('judge and wiki hits', () => {
   it('judges a hit from the global library by its own page flags', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     const savedOmcHome = process.env.OMC_HOME;
+    const savedScope = process.env.OMC_MEMORY_SCOPE;
     process.env.OMC_MEMORY_INDEX = '1';
     process.env.OMC_HOME = path.join(home, 'omc');
-    const other = await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-global-'));
+    // The default scope is the project alone: the library is searched only with project-tagged or global.
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    const other = await fsp.mkdtemp(path.join(os.homedir(), 'recall-global-'));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     try {
-      // The global library is a directory of pages: copy one written by the page writer into it.
-      writePage(other, wikiPage('global-checklist.md', 'Global checklist', 'Global checklist notes in full.', { recall: true }));
+      // The global library is a directory of pages: copy one written by the page writer into it. The title holds a
+      // word of the prompt, so the keyword search of the library finds the page.
+      writePage(other, wikiPage('global-checklist.md', 'Deploy checklist', 'Global checklist notes in full.', { recall: true }));
       await fsp.mkdir(globalWikiDir(), { recursive: true });
       await fsp.copyFile(path.join(getWikiDir(other), 'global-checklist.md'), path.join(globalWikiDir(), 'global-checklist.md'));
       const result = await runRecall({
@@ -305,6 +309,8 @@ describe('judge and wiki hits', () => {
       else process.env.OMC_MEMORY_INDEX = savedIndex;
       if (savedOmcHome === undefined) delete process.env.OMC_HOME;
       else process.env.OMC_HOME = savedOmcHome;
+      if (savedScope === undefined) delete process.env.OMC_MEMORY_SCOPE;
+      else process.env.OMC_MEMORY_SCOPE = savedScope;
     }
   });
 
