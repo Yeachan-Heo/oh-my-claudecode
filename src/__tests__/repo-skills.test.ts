@@ -565,17 +565,37 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(plain.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('keys a gh answer in the letter case gh reports, as origin/dev does', () => {
+  it('keys a gh answer and a typed GH_REPO in any letter case by the same series', () => {
     const stateDir = join(root, 'gh-canonical-state');
     const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       encoding: 'utf8',
       env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${canonicalDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    const directory = seriesDirectory('gh:github.com/Alpha/One', 'github.com_Alpha_One');
+    const directory = seriesDirectory('gh:github.com/alpha/one', 'github.com_alpha_one');
     expect(result.stdout).toContain(`${directory}/metrics-timeseries.csv`);
-    expect(directory).not.toBe(seriesDirectory('gh:github.com/alpha/one', 'github.com_alpha_one'));
+    const typed = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'Alpha/One', OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(typed.status, typed.stderr).toBe(0);
+    expect(typed.stdout.trim()).toBe(result.stdout.trim());
     expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keeps the port of a HOST:PORT/OWNER/REPO GH_REPO once, with or without GH_HOST and a gh answer', () => {
+    const stateDir = join(root, 'gh-hostport-state');
+    const run = (ghRepo: string, ghHost: string, dir: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: ghHost, GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const plain = run('ghe.corp:8443/o/r', '', okDir);
+    const withHost = run('o/r', 'ghe.corp:8443', okDir);
+    const qualifiedWithHost = run('ghe.corp:8443/o/r', 'ghe.corp:8443', okDir);
+    const answered = run('ghe.corp:8443/o/r', '', portDir);
+    for (const result of [plain, withHost, qualifiedWithHost, answered]) expect(result.status, result.stderr).toBe(0);
+    expect(plain.stdout).toContain(`${seriesDirectory('gh:ghe.corp:8443/o/r', 'ghe_corp_8443_o_r')}/metrics-timeseries.csv`);
+    for (const result of [withHost, qualifiedWithHost, answered]) expect(result.stdout.trim()).toBe(plain.stdout.trim());
   });
 
   it('keeps the port of a URL GH_REPO in the series key, with or without a gh answer', () => {
