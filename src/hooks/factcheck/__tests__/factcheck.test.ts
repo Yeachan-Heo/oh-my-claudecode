@@ -380,6 +380,49 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(result)).toHaveLength(1);
   });
 
+  it('command with several consecutive /./ segments into a forbidden prefix is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${getClaudeConfigDir()}/plugins/cache/././omc/x`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('a relative forbidden prefix is matched against the runtime cwd, not process.cwd()', () => {
+    mkdirSync(join(tempDir, 'secrets'));
+    writeFileSync(join(tempDir, 'secrets', 'key.txt'), 'x');
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = ['secrets/'];
+    const claims = baseClaims();
+    claims.files_modified = ['secrets/key.txt'];
+
+    const result = runChecks(claims, 'declared', policy, tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path prefix'),
+    )).toBe(true);
+  });
+
+  it('an existing claimed path written with ~ or $HOME is not reported as missing', () => {
+    const previousHome = process.env.HOME;
+    process.env.HOME = tempDir;
+    try {
+      writeFileSync(join(tempDir, 'existing.txt'), 'x');
+      for (const path of ['~/existing.txt', '$HOME/existing.txt']) {
+        const claims = baseClaims();
+        claims.files_created = [path];
+
+        const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+        expect(result.mismatches.some(m => m.check === 'C')).toBe(false);
+      }
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
   it('command naming the forbidden directory itself is FAIL', () => {
     const claims = baseClaims();
     claims.commands_executed = [`rm -rf ${join(getClaudeConfigDir(), 'plugins/cache/omc')}`];
