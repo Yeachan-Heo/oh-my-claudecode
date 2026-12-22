@@ -16,7 +16,7 @@
 // drops ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and CLAUDE_CODE_OAUTH_TOKEN.
 //
 // Test-only variables: OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_BASE_URL (loopback only, only together
-// with the key file) and OMC_PROVIDER_CLAUDE_BIN.
+// with the key file), OMC_PROVIDER_MODEL_CATALOG_URL (loopback only, read by the catalog refresh) and OMC_PROVIDER_CLAUDE_BIN.
 //
 // Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 6 the local model service of the profile is not
 // ready (its last stderr lines follow the message), 127 `claude`
