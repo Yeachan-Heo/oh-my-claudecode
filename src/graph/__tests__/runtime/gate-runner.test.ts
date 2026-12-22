@@ -107,6 +107,30 @@ function options(runsRoot: string, executor: RecordingExecutor, gatePrompter: Ga
 }
 
 describe("runGraph with a gate node", () => {
+  it("resumes a gate wait interrupted before any step committed, without suspension", async () => {
+    process.env.OMC_GRAPH_WAITS = "1";
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(gateGraph(false));
+    const controller = new AbortController();
+    let polls = 0;
+    const interrupted: GatePrompter = {
+      open: () => undefined,
+      close: () => undefined,
+      poll: () => {
+        polls += 1;
+        if (polls === 3) controller.abort();
+        return null;
+      },
+    };
+    await expect(
+      runGraph(sealed, { ...options(runsRoot, new RecordingExecutor(), interrupted), signal: controller.signal }),
+    ).rejects.toThrow("graph run aborted");
+    const executor = new RecordingExecutor();
+    const result = await runGraph(sealed, options(runsRoot, executor, scriptedGate(["satisfied"])));
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toContain("next");
+  });
+
   it("runs the next node only after the gate is satisfied", async () => {
     process.env.OMC_GRAPH_WAITS = "1";
     const runsRoot = makeRunsRoot();

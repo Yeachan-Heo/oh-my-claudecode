@@ -16,6 +16,30 @@ function fakeGh(stdout: string, status: number | null = 0) {
   return { run, calls };
 }
 
+describe("evaluateGate gh event after the deadline", () => {
+  const startedAt = 0;
+  const timeout = 1_000;
+  const fakeGh = (json: object) => () => ({ status: 0, stdout: JSON.stringify(json) });
+
+  it("expires a pull request merged after the deadline", () => {
+    const run = fakeGh({ state: "MERGED", mergedAt: new Date(2_000).toISOString() });
+    const result = evaluateGate({ gate: { type: "gh_pr", number: 7 }, timeout_ms: timeout }, 3_000, startedAt, run);
+    expect(result.status).toBe("expired");
+  });
+
+  it("satisfies a pull request merged before the deadline", () => {
+    const run = fakeGh({ state: "MERGED", mergedAt: new Date(500).toISOString() });
+    const result = evaluateGate({ gate: { type: "gh_pr", number: 7 }, timeout_ms: timeout }, 3_000, startedAt, run);
+    expect(result.status).toBe("satisfied");
+  });
+
+  it("expires a run whose last update came after the deadline", () => {
+    const run = fakeGh({ status: "completed", conclusion: "success", updatedAt: new Date(2_000).toISOString() });
+    const result = evaluateGate({ gate: { type: "gh_run", run_id: "42" }, timeout_ms: timeout }, 3_000, startedAt, run);
+    expect(result.status).toBe("expired");
+  });
+});
+
 describe("evaluateGate timer", () => {
   const spec = { gate: { type: "timer" as const, wait_ms: 60 * MIN }, timeout_ms: 600 * MIN };
 
