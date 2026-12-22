@@ -17,7 +17,7 @@ interface ToolResult {
 
 interface Tool {
   name: string;
-  handler: (args: unknown) => Promise<ToolResult>;
+  handler: (args: unknown, context?: { workingDirectory?: string }) => Promise<ToolResult>;
 }
 
 interface Call {
@@ -67,7 +67,8 @@ else if (first === 'issue' && second === 'create') out('https://github.com/acme/
 else if (first === 'pr' && second === 'view' && args.includes('headRefOid')) out((process.env.FAKE_GH_HEAD || 'abc123') + '\\n');
 else if (first === 'pr' && second === 'view' && args.includes('--json')) out('{"title":"T","state":"OPEN"}\\n');
 else if (first === 'issue' && second === 'view') out('Issue ' + args[2] + '\\nbody\\n');
-else if (first === 'pr' || first === 'issue') out('ok\\n');
+else if (first === 'repo' && second === 'view') out('{"nameWithOwner":"acme/widgets","url":"https://github.com/acme/widgets"}\n');
+else if (first === 'pr' || first === 'issue') out('ok\n');
 else { process.stderr.write('gh: unexpected call\\n'); process.exit(1); }
 `;
 
@@ -284,11 +285,25 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(calls().at(-1)).toMatchObject({ configDir: profileDir(), token: 'bot-token' });
   });
 
-  it('github_view without a repository argument reads the origin remote, and gh is not asked to resolve the repository', async () => {
+  it('github_view without a repository argument leaves the choice to gh, run in the working directory, and reads with the profile', async () => {
     const result = await tool('github_view').handler({ kind: 'issue', number: 1 });
     expect(result.isError).toBeFalsy();
-    expect(calls().some((call) => call.args[0] === 'repo')).toBe(false);
-    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'github.com/acme/widgets'], token: 'bot-token' });
+    expect(calls()[0]).toMatchObject({ args: ['repo', 'view', '--json', 'nameWithOwner,url'], configDir: null, token: null });
+    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'github.com/acme/widgets'], configDir: profileDir(), token: 'bot-token' });
+  });
+
+  it('github_publish and github_identity_status act on the session directory, not on the directory the server started in', async () => {
+    const session = join(root, 'session');
+    mkdirSync(session);
+    execFileSync('git', ['init', '-q'], { cwd: session });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/other.git'], { cwd: session });
+    const context = { workingDirectory: session };
+    const published = await tool('github_publish').handler({ action: 'create_comment', issueNumber: 7, body: 'ok' }, context);
+    expect(published.isError).toBeFalsy();
+    expect(calls().at(-1)).toMatchObject({ repo: 'acme/other' });
+    const status = textOf(await tool('github_identity_status').handler({}, context));
+    expect(status).toContain('acme/other');
+    expect(status).not.toContain('acme/widgets');
   });
 
   it('is absent from the tool list without the github group', async () => {
