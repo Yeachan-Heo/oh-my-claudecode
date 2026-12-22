@@ -5,9 +5,9 @@
 // Usage: split-weeks.mjs TIMELINE --out DIR      write the week files and the README, then verify them
 //        split-weeks.mjs TIMELINE --verify DIR   check the existing week files against TIMELINE (exit 1 on any difference)
 //        split-weeks.mjs --carry DIGEST          print the carry-forward block of DIGEST, at most 350 words
-import { readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { dayHeading, isoWeekOf } from './lib/journey.mjs';
@@ -18,6 +18,8 @@ export const CARRY_FORWARD_WORDS = 350;
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const WEEK_FILE = /^\d{4}-W\d{2}-.*\.md$/;
+// The name split-weeks gives its own week files: `YYYY-WNN-MonDD-to-MonDD.md`. Only these are removed when a timeline loses a week.
+const GENERATED_WEEK_FILE = /^\d{4}-W\d{2}-[A-Z][a-z]{2}\d{2}-to-[A-Z][a-z]{2}\d{2}\.md$/;
 const ROW = /^\d{2}:\d{2} /;
 const pad = (value) => String(value).padStart(2, '0');
 
@@ -106,9 +108,13 @@ function indexText(weeks) {
 // Writes the week files and the README into `dir`, removing week files that no longer belong to the timeline.
 export function writeWeeks(weeks, dir) {
   mkdirSync(dir, { recursive: true });
+  const readme = join(dir, 'README.md');
+  if (existsSync(readme) && !readFileSync(readme, 'utf-8').startsWith('# Timeline weeks')) {
+    throw new Error(`refusing to overwrite ${readme}: it is not the index split-weeks writes`);
+  }
   const wanted = new Set(weeks.map((week) => week.file));
   for (const name of readdirSync(dir)) {
-    if (WEEK_FILE.test(name) && !wanted.has(name)) rmSync(join(dir, name));
+    if (GENERATED_WEEK_FILE.test(name) && !wanted.has(name)) rmSync(join(dir, name));
   }
   for (const week of weeks) writeFileSync(join(dir, week.file), weekText(week));
   writeFileSync(join(dir, 'README.md'), indexText(weeks));
@@ -186,7 +192,8 @@ function main(argv) {
   process.stdout.write(`${JSON.stringify({ dir, ...summaryOf(weeks) })}\n`);
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+// realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
+const isMain = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   try {
     main(process.argv.slice(2));
