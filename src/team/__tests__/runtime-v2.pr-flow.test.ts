@@ -1,0 +1,408 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+
+// The team PR flow at the entry point: startTeamV2 stores the flow and its base branch in the team config, and forces named worktrees.
+// Tmux and the provider launch are mocked as in runtime-v2.gemini-preflight.test.ts; git and the team state are real.
+
+const mocks = vi.hoisted(() => ({
+  createTeamSession: vi.fn(),
+  spawnWorkerInPane: vi.fn(),
+  spawnOwnedWorkerInPane: vi.fn(),
+  splitTeamWorkerPaneWithEvidence: vi.fn(),
+  workerPaneBelongsToOwnedProviderTarget: vi.fn(async () => true),
+  observeTmuxServerIdentity: vi.fn(async () => 'matching' as const),
+  getOwnedWorkerLiveness: vi.fn(async () => 'dead' as const),
+  adoptWorkerPaneOwnership: vi.fn(),
+  deliverStartupInbox: vi.fn(),
+  waitForPaneReady: vi.fn(),
+  applyMainVerticalLayout: vi.fn(),
+  tmuxExecAsync: vi.fn(),
+  queueInboxInstruction: vi.fn(),
+  workerPaneBelongsToProviderTarget: vi.fn(async () => true),
+}));
+
+const launchMocks = vi.hoisted(() => ({
+  withWorkerLaunchAttemptFence: vi.fn(async (_attempt: unknown, fn: () => Promise<unknown>) => ({ ok: true as const, value: await fn() })),
+}));
+
+const FIXTURE_TMUX_SERVER_IDENTITY = {
+  socket_path: '/tmp/omc-test-tmux.sock',
+  server_pid: 4242,
+  process_started_at: process.platform === 'darwin'
+    ? 'darwin:1700000000:123456'
+    : 'linux:01234567-89ab-cdef-0123-456789abcdef:424242',
+};
+
+vi.mock('../worker-launch-ack.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-launch-ack.js')>();
+  return { ...actual, withWorkerLaunchAttemptFence: launchMocks.withWorkerLaunchAttemptFence };
+});
+
+vi.mock('../../cli/tmux-utils.js', () => ({
+  tmuxExecAsync: mocks.tmuxExecAsync,
+}));
+
+vi.mock('../tmux-session.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../tmux-session.js')>(),
+  createTeamSession: mocks.createTeamSession,
+  spawnWorkerInPane: mocks.spawnWorkerInPane,
+  spawnOwnedWorkerInPane: mocks.spawnOwnedWorkerInPane,
+  splitTeamWorkerPaneWithEvidence: mocks.splitTeamWorkerPaneWithEvidence,
+  workerPaneBelongsToOwnedProviderTarget: mocks.workerPaneBelongsToOwnedProviderTarget,
+  observeTmuxServerIdentity: mocks.observeTmuxServerIdentity,
+  getOwnedWorkerLiveness: mocks.getOwnedWorkerLiveness,
+  adoptWorkerPaneOwnership: mocks.adoptWorkerPaneOwnership,
+  deliverStartupInbox: mocks.deliverStartupInbox,
+  waitForPaneReady: mocks.waitForPaneReady,
+  paneHasActiveTask: vi.fn(() => false),
+  paneLooksReady: vi.fn(() => true),
+  applyMainVerticalLayout: mocks.applyMainVerticalLayout,
+  workerPaneBelongsToProviderTarget: mocks.workerPaneBelongsToProviderTarget,
+}));
+
+vi.mock('../model-contract.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../model-contract.js')>(),
+  resolveValidatedBinaryPath: (agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`,
+  buildWorkerArgv: (agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`],
+  assertHeadlessSupported: () => {},
+  isHeadlessSupportedOnPlatform: () => true,
+}));
+
+vi.mock('../mcp-comm.js', () => ({
+  queueInboxInstruction: mocks.queueInboxInstruction,
+}));
+
+// A git repository with one commit on `branch`; the state directory is ignored so the leader stays clean.
+function initLeaderRepo(dir: string, branch: string): void {
+  const git = (args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  git(['init', '-q']);
+  git(['symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
+  git(['config', 'user.email', 'test@test.com']);
+  git(['config', 'user.name', 'Test']);
+  git(['config', 'commit.gpgsign', 'false']);
+  writeFileSync(join(dir, '.gitignore'), '.omc/\n');
+  writeFileSync(join(dir, 'README.md'), '# Test\n');
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'Initial commit']);
+}
+
+const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+const PR_LINE = 'gh pr create --fill --base main';
+
+describe('runtime-v2 PR flow wiring', () => {
+  let cwd = '';
+  let home = '';
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    home = await mkdtemp(join(tmpdir(), 'pr-flow-wiring-home-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.resetModules();
+    mocks.createTeamSession.mockResolvedValue({
+      sessionName: 'pr-flow-wiring-session',
+      leaderPaneId: '%1',
+      workerPaneIds: [],
+      sessionMode: 'split-pane',
+      tmuxServerIdentity: FIXTURE_TMUX_SERVER_IDENTITY,
+    });
+    mocks.splitTeamWorkerPaneWithEvidence.mockImplementation(async (
+      splitTarget: string,
+      direction: 'right' | 'down',
+      _cwd: string,
+      provider: 'tmux' | 'cmux' = 'tmux',
+      identity?: typeof FIXTURE_TMUX_SERVER_IDENTITY,
+    ) => ({
+      commandSucceeded: true as const,
+      provider,
+      splitTarget,
+      direction,
+      rawOutput: '%2\n',
+      stderr: '',
+      paneId: '%2',
+      ...(provider === 'tmux' ? { tmuxServerIdentity: identity ?? FIXTURE_TMUX_SERVER_IDENTITY } : {}),
+    }));
+    mocks.adoptWorkerPaneOwnership.mockImplementation(async (input: {
+      paneId: string;
+      providerTarget: string;
+      leaderPaneId: string;
+      provider?: 'tmux' | 'cmux';
+      tmuxServerIdentity?: typeof FIXTURE_TMUX_SERVER_IDENTITY;
+    }) => ({
+      ok: true as const,
+      ownership: {
+        provider: input.provider ?? 'tmux',
+        providerTarget: input.providerTarget,
+        paneId: input.paneId,
+        splitTarget: '',
+        leaderPaneId: input.leaderPaneId,
+        reservedPaneIds: [],
+        source: 'adopted' as const,
+        ...(input.provider !== 'cmux'
+          ? { tmuxServerIdentity: input.tmuxServerIdentity ?? FIXTURE_TMUX_SERVER_IDENTITY }
+          : {}),
+      },
+    }));
+    mocks.spawnWorkerInPane.mockResolvedValue(undefined);
+    mocks.spawnOwnedWorkerInPane.mockImplementation(async (sessionName: string, ownership: { paneId: string }, config: { teamName: string; workerName: string; provider: string }) => {
+      await mocks.spawnWorkerInPane(sessionName, ownership.paneId, config);
+      return {
+        ownership,
+        provider: config.provider,
+        attempt: {
+          attempt_id: '11111111-1111-4111-8111-111111111111',
+          team_name: config.teamName,
+          worker_name: config.workerName,
+          pane_id: ownership.paneId,
+        },
+      };
+    });
+    mocks.waitForPaneReady.mockResolvedValue(true);
+    mocks.deliverStartupInbox.mockImplementation(async (context: {
+      attempt: { attempt_id: string; team_name: string; worker_name: string };
+    }) => {
+      const workerDir = join(cwd, '.omc', 'state', 'team', context.attempt.team_name, 'workers', context.attempt.worker_name);
+      const { mkdir } = await import('fs/promises');
+      await mkdir(workerDir, { recursive: true });
+      await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+        state: 'working',
+        current_task_id: '1',
+        updated_at: new Date().toISOString(),
+        launch_attempt_id: context.attempt.attempt_id,
+      }));
+      return { ok: true, kind: 'attempted_unconfirmed' };
+    });
+    mocks.applyMainVerticalLayout.mockResolvedValue(undefined);
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => {
+      if (args[0] === 'split-window') {
+        return { stdout: '%2\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+    mocks.queueInboxInstruction.mockResolvedValue({ ok: true, reason: 'transport_direct', transport: 'transport_direct' });
+    cwd = await mkdtemp(join(tmpdir(), 'pr-flow-wiring-'));
+    initLeaderRepo(cwd, 'main');
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    if (cwd) await rm(cwd, { recursive: true, force: true });
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  it('stores the flow and its base branch in the team config and forces named worktrees', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { readTeamConfig } = await import('../monitor.js');
+
+    await startTeamV2({
+      teamName: 'pr-flow-wiring',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = await readTeamConfig('pr-flow-wiring', cwd);
+    expect(config?.worktree_mode).toBe('named');
+    expect(config?.pr_flow_base_branch).toBe('main');
+  });
+
+  it('stores no base branch when the flow is off', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { readTeamConfig } = await import('../monitor.js');
+
+    await startTeamV2({
+      teamName: 'pr-flow-off',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = await readTeamConfig('pr-flow-off', cwd);
+    expect(config?.pr_flow_base_branch).toBeUndefined();
+  });
+
+  // The worker's start: the pane env, the overlay on disk and the startup instruction follow the team's stored decision.
+  it.each([
+    ['on', '1', true],
+    ['off', '', false],
+  ] as const)('starts the worker with the flow %s: pane env, overlay and instruction', async (_label, flow, expectedOn) => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', flow);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = `pr-flow-start-${expectedOn ? 'on' : 'off'}`;
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const paneConfig = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { envVars: Record<string, string | undefined> } | undefined;
+    const overlay = await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'workers', 'worker-1', 'AGENTS.md'), 'utf8');
+    const instruction = mocks.queueInboxInstruction.mock.calls[0]?.[0]?.inbox as string | undefined;
+    expect(paneConfig?.envVars.OMC_TEAM_PR_FLOW).toBe(expectedOn ? '1' : undefined);
+    expect(overlay.includes(PR_LINE)).toBe(expectedOn);
+    expect(instruction).toBeDefined();
+    expect(instruction!.includes(PR_LINE)).toBe(expectedOn);
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH when the worktree mode is disabled', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', '');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-disabled',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH needs a worktree mode other than disabled');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH for a team of two workers', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-two',
+      workerCount: 2,
+      agentTypes: ['claude', 'claude'],
+      tasks: [{ subject: 'Task 1', description: 'Do it' }, { subject: 'Task 2', description: 'Do it too' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH under the PR flow, because the guard cannot push a resumed branch', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-flow',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // The merge orchestrator watches omc-team/<team>/<worker>, not the resumed branch: the two cannot be combined.
+  it('refuses OMC_TEAM_RESUME_BRANCH with auto-merge, because the orchestrator would merge another branch', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-automerge',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+      autoMerge: true,
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // A reviewer task (critic) of a flow team gets no publication step and no PR line: neither in its overlay nor in its startup instruction.
+  it('gives a reviewer task of the flow no publication step and no PR line, in the overlay and the instruction', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = 'pr-flow-reviewer';
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Review', description: 'Read the change and judge it.', role: 'critic' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const overlay = await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'workers', 'worker-1', 'AGENTS.md'), 'utf8');
+    const instruction = mocks.queueInboxInstruction.mock.calls[0]?.[0]?.inbox as string | undefined;
+    expect(overlay).not.toContain(PR_LINE);
+    expect(overlay).not.toContain('PR: <url>');
+    expect(instruction).toBeDefined();
+    expect(instruction!).not.toContain(PR_LINE);
+    expect(instruction!).not.toContain('PR: <url>');
+  });
+
+  // The resumed branch reaches the worker: the team config names it and the worker worktree is on it.
+  it('starts the worker on the resumed branch when OMC_TEAM_RESUME_BRANCH names one', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    execFileSync('git', ['branch', 'feature/resume'], { cwd, stdio: 'pipe' });
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { readTeamConfig } = await import('../monitor.js');
+
+    await startTeamV2({
+      teamName: 'pr-flow-resume-ok',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const worker = (await readTeamConfig('pr-flow-resume-ok', cwd))?.workers[0];
+    expect(worker?.worktree_branch).toBe('feature/resume');
+    expect(execFileSync('git', ['branch', '--show-current'], { cwd: worker!.worktree_path!, encoding: 'utf8' }).trim()).toBe('feature/resume');
+  });
+
+  // A recovered worker is started from the team's stored flow, not from the caller's environment: the stored flow wins both ways.
+  it.each([
+    ['stored on, caller off', '1', '', '1'],
+    ['stored off, caller on', '', '1', undefined],
+  ] as const)('the recovery pane env follows the stored flow (%s)', async (_label, storedFlow, callerFlow, expected) => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', storedFlow);
+    const { startTeamV2, buildRecoveryPaneContext } = await import('../runtime-v2.js');
+    const teamName = `pr-flow-recovery-${storedFlow ? 'on' : 'off'}`;
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    vi.stubEnv('OMC_TEAM_PR_FLOW', callerFlow);
+    const pending = await buildRecoveryPaneContext(
+      { teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID } as never,
+      { workerName: 'worker-1', recoveryId: 'recovery-1', replacementGeneration: 1 } as never,
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], working_dir: cwd } as never,
+      { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude', args: [] } as never,
+      { provider: 'tmux', providerTarget: 'demo-session:0', paneId: '%2', splitTarget: '', leaderPaneId: '%1', reservedPaneIds: [], source: 'adopted' } as never,
+      'attempt-1',
+      INSTANCE_ID as never,
+    );
+
+    expect(pending.gate.env?.OMC_TEAM_PR_FLOW).toBe(expected);
+  });
+});
