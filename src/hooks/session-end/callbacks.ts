@@ -16,6 +16,7 @@ import {
   type StopCallbackDiscordConfig,
   type StopCallbackSlackConfig,
 } from '../../features/auto-update.js';
+import { normalizeDiscordTagList, normalizeTelegramTagList, prefixMessageWithTags } from '../../notifications/dispatcher.js';
 
 /**
  * Format session summary for notifications
@@ -74,26 +75,9 @@ export interface SessionEndActionOutcome {
   detail?: string;
 }
 
-function normalizeDiscordTagList(tagList?: string[]): string[] {
-  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => {
-    if (tag === '@here' || tag === '@everyone') return tag;
-    const roleMatch = tag.match(/^role:(\d+)$/);
-    if (roleMatch) return `<@&${roleMatch[1]}>`;
-    return /^\d+$/.test(tag) ? `<@${tag}>` : tag;
-  });
-}
-
-function normalizeTelegramTagList(tagList?: string[]): string[] {
-  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => tag.startsWith('@') ? tag : `@${tag}`);
-}
-
 /** Slack tags use Slack's mention syntax (`<!here>`, `<@MEMBER_ID>`, `<!subteam^GROUP_ID>`) and are sent as given. */
 function normalizeSlackTagList(tagList?: string[]): string[] {
   return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean);
-}
-
-function prefixMessageWithTags(message: string, tags: string[]): string {
-  return tags.length === 0 ? message : `${tags.join(' ')}\n${message}`;
 }
 
 /** Interpolate path placeholders. */
