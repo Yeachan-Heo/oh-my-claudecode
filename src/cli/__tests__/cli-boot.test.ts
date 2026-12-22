@@ -6,7 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -66,6 +66,19 @@ describe('CLI runtime boot', () => {
 
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it('omc --version does not run the PR precheck', () => {
+    // The precheck library is bundled into this file; importing it must not start its command-line run.
+    const run = spawnSync('node', [CLI_ENTRY, '--version'], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('Decision:');
+    expect(run.stderr).not.toContain('Unexpected argument');
   });
 });
 

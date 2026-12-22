@@ -1,12 +1,56 @@
 /**
- * Pure assessment of a pull request before it reaches the review (scripts/pr-safety-precheck.mjs).
+ * Pure assessment of a pull request before it reaches the review (scripts/lib/pr-safety-precheck.mjs).
  * The diffs are hand-written unified diffs; no git or gh is involved here.
  */
 
+import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { assessPullRequestSafety } from '../../scripts/pr-safety-precheck.mjs';
+import { assessPullRequestSafety } from '../../scripts/lib/pr-safety-precheck.mjs';
+
+const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const LIB = resolve(SRC, '..', 'scripts', 'lib', 'pr-safety-precheck.mjs');
+// Matches an import of the command-line script; the library and the source tree must never import it.
+const THIN_SCRIPT_IMPORT = /scripts\/pr-safety-precheck\.mjs['"]/;
 
 const PR = { headRefOid: 'abc', title: 't', body: '' };
+
+describe('precheck library has no entry point', () => {
+  it('writes nothing when imported', () => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(LIB).href)});`], {
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toBe('');
+  });
+
+  it('writes nothing when the library file is process.argv[1]', () => {
+    const run = spawnSync(process.execPath, [LIB, '--version'], { encoding: 'utf-8', timeout: 10_000 });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toBe('');
+  });
+
+  it('no file under src imports the command-line script', () => {
+    const offenders = sourceFiles(SRC).filter((file) => THIN_SCRIPT_IMPORT.test(readFileSync(file, 'utf-8')));
+
+    expect(offenders).toEqual([]);
+  }, 30_000);
+});
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return sourceFiles(path);
+    return /\.(?:[cm]?[jt]sx?)$/.test(entry.name) ? [path] : [];
+  });
+}
 
 function diffAdding(path: string, added: string[]): string {
   return [

@@ -3,7 +3,7 @@
  * Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
  */
 
-import { renderPrecheck, runPrSafetyPrecheck } from '../../../scripts/pr-safety-precheck.mjs';
+import { renderPrecheck, runPrSafetyPrecheck } from '../../../scripts/lib/pr-safety-precheck.mjs';
 
 export interface PrPrecheckOptions {
   pr: string;
