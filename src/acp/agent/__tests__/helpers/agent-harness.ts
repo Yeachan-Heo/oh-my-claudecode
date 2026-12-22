@@ -100,6 +100,8 @@ export interface QueryControl {
   modes: string[];
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
+  /** When true, interrupt() rejects and the turn keeps running, as the SDK does when it cannot interrupt. */
+  failInterrupt: boolean;
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
   canUseTool(toolName: string, input: Message, toolUseID: string): Promise<Message>;
 }
@@ -121,6 +123,7 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   const control: QueryControl = {
     options: params.options,
     interruptCalls: 0,
+    failInterrupt: false,
     modes: [],
     interrupted,
     canUseTool: async (toolName, input, toolUseID) => {
@@ -169,6 +172,7 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   return Object.assign(run(), {
     interrupt: async () => {
       control.interruptCalls += 1;
+      if (control.failInterrupt) throw new Error('interrupt refused');
       release();
     },
     setPermissionMode: async (mode: string) => {

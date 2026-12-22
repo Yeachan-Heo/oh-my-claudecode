@@ -42,6 +42,14 @@ const respond: Responder = async function* (text: string, control: QueryControl)
     yield resultMessage('s');
     return;
   }
+  // "slow-gated" is interrupted, then waits for the gate: the turn in progress is still running while a stop is pending.
+  if (text === 'slow-gated') {
+    yield assistantText('s', 'working');
+    await control.interrupted;
+    await gate;
+    yield resultMessage('s', 'error_during_execution');
+    return;
+  }
   if (text === 'slow') {
     yield assistantText('s', 'working');
     await control.interrupted;
@@ -171,6 +179,13 @@ describe('omc serve (06.6)', () => {
     expect(response.status).toBe(404);
   });
 
+  it('a run whose tool needs a decision gets a denial, with no approval to wait for', async () => {
+    const runId = await startRun('ask');
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('"text":"deny"');
+    expect(events).toContain('event: run.completed');
+  });
+
   it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {
     const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'Hello' }] });
     expect(response.status).toBe(200);
@@ -251,16 +266,31 @@ describe('omc serve: client text reaches the session with no @path to expand', (
     expect(events.match(/event: run\.completed/g)).toHaveLength(1);
   });
 
-  it('stop drops the steer texts not yet sent, and a steer after stop answers 409', async () => {
-    const runId = await startRun('slow');
+  it('stop drops the steer texts not yet sent, and a steer while the stop is pending answers 409', async () => {
+    const runId = await startRun('slow-gated');
     await readEvents(runId, (text) => text.includes('working'));
     expect((await post(`/v1/runs/${runId}/steer`, { text: 'never sent' })).status).toBe(200);
     expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(200);
     expect((await post(`/v1/runs/${runId}/steer`, { text: 'too late' })).status).toBe(409);
+    openGate();
 
     const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
     expect(events).toContain('event: run.cancelled');
-    expect(texts).toEqual(['slow']);
+    expect(texts).toEqual(['slow-gated']);
+  });
+
+  it('a stop the SDK refuses keeps the steer texts out of the turn that follows', async () => {
+    const runId = await startRun('hold');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'never sent' })).status).toBe(200);
+    queryControls[0].failInterrupt = true;
+    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(500);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'too late' })).status).toBe(409);
+    openGate();
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('event: run.completed');
+    expect(texts).toEqual(['hold']);
   });
 });
 
