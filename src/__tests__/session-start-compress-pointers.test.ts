@@ -1,5 +1,5 @@
 /**
- * Pointers to the outputs that a compaction removed from the context. With OMC_COMPRESS_POINTERS=1 a SessionStart after a
+ * Pointers to the outputs that a compaction removed from the context. With OMC_COMPRESS_POINTERS=1 and OMC_OUTPUT_INDEX=1 a SessionStart after a
  * compaction (source 'compact') adds one block that names the newest outputs of the session kept in the output index, each
  * with the output_fetch call that reads it back. The block is at most 800 bytes. Other sources, and the switch off, add nothing.
  */
@@ -41,11 +41,11 @@ function seed(dir: string, count: number, toolOf: (i: number) => string): string
 
 function sessionStart(source: string, env: Record<string, string> = {}): string {
   const base: Record<string, string> = { ...(process.env as Record<string, string>), HOME: home, USERPROFILE: home };
-  for (const key of ['OMC_COMPRESS_POINTERS', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV']) delete base[key];
+  for (const key of ['OMC_COMPRESS_POINTERS', 'OMC_OUTPUT_INDEX', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV']) delete base[key];
   return execFileSync(process.execPath, [SESSION_START], {
     input: JSON.stringify({ session_id: SESSION, source, cwd: project }),
     encoding: 'utf-8',
-    env: { ...base, ...env },
+    env: { ...base, OMC_OUTPUT_INDEX: '1', ...env },
     timeout: 15000,
   });
 }
@@ -75,7 +75,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('SessionStart after a compaction with OMC_COMPRESS_POINTERS=1', () => {
+describe('SessionStart after a compaction with OMC_COMPRESS_POINTERS=1 and the output index', () => {
   it('names the 8 newest saved outputs with output_fetch, in at most 800 bytes', () => {
     const block = blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1' }));
 
@@ -108,12 +108,19 @@ describe('SessionStart after a compaction with OMC_COMPRESS_POINTERS=1', () => {
     for (const sha of shas.slice(OUTPUTS - 8)) expect(block).toContain(`output_fetch {sha: ${sha}}`);
   });
 
-  it('adds no block after a startup', () => {
+  it('adds no block after a startup, though a compaction adds one', () => {
+    expect(blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1' }))).toContain(HEADER);
     expect(blockOf(sessionStart('startup', { OMC_COMPRESS_POINTERS: '1' }))).toBe('');
   });
 
-  it('adds no block without the switch', () => {
+  it('adds no block without the switch, though a compaction with it adds one', () => {
+    expect(blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1' }))).toContain(HEADER);
     expect(blockOf(sessionStart('compact'))).toBe('');
+  });
+
+  it('adds no block without the output index, though the switch is on', () => {
+    expect(blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1' }))).toContain(HEADER);
+    expect(blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1', OMC_OUTPUT_INDEX: '0' }))).toBe('');
   });
 });
 
