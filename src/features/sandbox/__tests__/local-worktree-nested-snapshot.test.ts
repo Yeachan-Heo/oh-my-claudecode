@@ -36,4 +36,14 @@ describe('local_worktree nested snapshots', () => {
     expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
+
+  it('refuses to destroy a branch whose .git was removed while it holds an inner snapshot', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    createLocalWorktreeProvider(branch.location).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    rmSync(join(branch.location, '.git'), { force: true });
+
+    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+  });
 });

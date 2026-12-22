@@ -5,13 +5,13 @@
 
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { OmcPaths, findWorkspaceRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -226,7 +226,10 @@ function isRegisteredWorktree(root: string, location: string): boolean {
  * temporarily unavailable.
  */
 function removeBranchWorktree(root: string, location: string): void {
-  if (isRegisteredWorktree(root, location)) git(root, ['worktree', 'remove', '--force', location]);
+  const registered = isRegisteredWorktree(root, location);
+  // Git refuses to remove a checkout whose `.git` is gone, even with --force: the directory goes first, then its registration.
+  if (!existsSync(join(location, '.git'))) rmSync(location, { recursive: true, force: true });
+  if (registered) git(root, ['worktree', 'remove', '--force', location]);
   rmSync(location, { recursive: true, force: true });
 }
 
@@ -562,36 +565,54 @@ function descendantWorktrees(root: string, parent: string): string[] {
   return live;
 }
 
+/** Whether the checkouts' registries share their directory with other checkouts: OMC_STATE_DIR or a workspace marker decides. */
+function hasSharedStateRoot(location: string): boolean {
+  return Boolean(process.env.OMC_STATE_DIR) || findWorkspaceRoot(location) !== null;
+}
+
+/** Whether the registry file at `path` may hold snapshots. A missing file holds none; an unreadable or unparsable one may. */
+function holdsSnapshots(path: string): boolean {
+  let text: string;
+  try {
+    text = readRegularFile(path);
+  } catch (error) {
+    // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
+    return (error as { code?: unknown }).code !== 'ENOENT';
+  }
+  try {
+    const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
+    return !registry.snapshots || Object.keys(registry.snapshots).length > 0;
+  } catch {
+    // An unparsable registry may hold a snapshot, so treat it as occupied.
+    return true;
+  }
+}
+
 /**
  * The registries of a branch's own providers, when they hold snapshots: deleting the branch would strand their refs. A
- * provider keys its registry by the toplevel `git rev-parse --show-toplevel` reports for its directory, and writes it
- * where resolveOmcPath places it for that root (the checkout's .omc/, OMC_STATE_DIR, or a workspace marker). So the
- * registry of the branch root and of every submodule checked out in the branch, nested ones included, is read.
+ * checkout's provider writes its registry under that checkout's state root. Without a shared state root that is the
+ * branch's own `.omc/state/sandbox`, used by the branch root and by every submodule in it, nested and deinitialized ones
+ * included. The directory is read whole, so git is not asked about the checkouts, whose `.git` may already be gone. A
+ * shared state root holds the registries of other checkouts too, and a registry records no root path to match them by,
+ * so there the checkouts are walked through their gitlinks instead.
  */
 function nestedSnapshotRegistries(location: string): string[] {
   if (!existsSync(location)) return [];
-  const occupied: string[] = [];
-  for (const checkout of branchCheckouts(location)) {
-    const path = registryPathFor(checkout);
-    const name = basename(path);
-    let text: string;
-    try {
-      text = readRegularFile(path);
-    } catch (error) {
-      if ((error as { code?: unknown }).code === 'ENOENT') continue;
-      // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
-      occupied.push(name);
-      continue;
-    }
-    try {
-      const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
-      if (!registry.snapshots || Object.keys(registry.snapshots).length > 0) occupied.push(name);
-    } catch {
-      // An unparsable registry may hold a snapshot, so treat it as occupied.
-      occupied.push(name);
-    }
+  if (hasSharedStateRoot(location)) {
+    return branchCheckouts(location)
+      .map((checkout) => registryPathFor(checkout))
+      .filter((path) => holdsSnapshots(path))
+      .map((path) => basename(path));
   }
-  return occupied;
+  const dir = join(location, OmcPaths.STATE, 'sandbox');
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return [];
+    throw new SandboxError('registry_invalid', `cannot read ${dir}: ${(error as Error).message}`);
+  }
+  return names.filter((name) => /^registry-.+\.json$/.test(name) && holdsSnapshots(join(dir, name)));
 }
 
 /**

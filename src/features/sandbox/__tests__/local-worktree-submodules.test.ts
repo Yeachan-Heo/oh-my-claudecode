@@ -199,6 +199,30 @@ describe('local_worktree sandbox provider', () => {
       }
     });
   });
+  it('refuses to destroy a branch whose submodule holds a snapshot after the parent deinitialized that submodule', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      createLocalWorktreeProvider(join(branch.location, 'modsub')).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      git(repo, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    });
+  });
+
+  it('refuses to destroy a branch whose submodule holds a snapshot after the branch deinitialized that submodule', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      createLocalWorktreeProvider(join(branch.location, 'modsub')).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      git(branch.location, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    });
+  });
+
   it('refuses to destroy a branch that holds a snapshot taken inside one of its submodules', () => {
     withLocalSubmodule(repo, () => {
       const provider = createLocalWorktreeProvider(repo);
