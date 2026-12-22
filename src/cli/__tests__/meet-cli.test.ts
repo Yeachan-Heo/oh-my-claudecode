@@ -1,0 +1,83 @@
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { Command } from 'commander';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerMeetCommand } from '../commands/meet.js';
+import { isEnded, readUtterances } from '../../meetings/transcript.js';
+
+const browser = vi.hoisted(() => ({ openProfilePage: vi.fn() }));
+vi.mock('../../meetings/browser.js', () => browser);
+vi.mock('../../meetings/guest-join.js', () => ({ joinAsGuest: vi.fn() }));
+vi.mock('../../meetings/slack-huddle.js', () => ({ joinSlackHuddle: vi.fn() }));
+
+let root: string;
+const savedMeetings = process.env.OMC_MEETINGS;
+const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-meet-cli-'));
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  delete process.env.OMC_MEETINGS;
+  process.exitCode = undefined;
+  browser.openProfilePage.mockReset();
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  process.exitCode = undefined;
+  if (savedMeetings === undefined) delete process.env.OMC_MEETINGS;
+  else process.env.OMC_MEETINGS = savedMeetings;
+  if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** Runs one `omc meet` command and returns its exit code, 0 when it set none. */
+async function meet(...args: string[]): Promise<number> {
+  process.exitCode = undefined;
+  const program = new Command();
+  program.exitOverride();
+  registerMeetCommand(program);
+  await program.parseAsync(['node', 'omc', 'meet', ...args]);
+  return Number(process.exitCode ?? 0);
+}
+
+describe('omc meet switch and arguments', () => {
+  it('refuses every transcript command while OMC_MEETINGS is unset', async () => {
+    expect(await meet('transcript', 'add', 'm1', 'Ana', 'hi')).toBe(1);
+    expect(await meet('transcript', 'stop', 'm1')).toBe(1);
+    expect(readUtterances('m1')).toEqual([]);
+    expect(isEnded('m1')).toBe(false);
+  });
+
+  it('refuses join and slack-huddle while OMC_MEETINGS is unset, before any browser profile opens', async () => {
+    expect(await meet('join', 'teams', 'https://example.com/m', '--name', 'Omc')).toBe(1);
+    expect(await meet('slack-huddle', 'https://example.com/h')).toBe(1);
+    expect(browser.openProfilePage).not.toHaveBeenCalled();
+  });
+
+  it('checks join arguments before a browser profile opens', async () => {
+    process.env.OMC_MEETINGS = '1';
+    expect(await meet('join', 'slack', 'https://example.com/m', '--name', 'Omc')).toBe(1);
+    expect(await meet('join', 'zoom', 'http://example.com/m', '--name', 'Omc')).toBe(1);
+    expect(await meet('join', 'zoom', 'https://example.com/m', '--name', 'Omc', '--mic', 'maybe')).toBe(1);
+    expect(browser.openProfilePage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a notes interval that is not a positive number before recording starts', async () => {
+    process.env.OMC_MEETINGS = '1';
+    expect(await meet('transcript', 'start', 'm1', '--notes-interval', '0')).toBe(1);
+    expect(await meet('transcript', 'start', 'm1', '--notes-interval', 'soon')).toBe(1);
+  });
+
+  it('adds a line and stops the meeting while OMC_MEETINGS=1', async () => {
+    process.env.OMC_MEETINGS = '1';
+    expect(await meet('transcript', 'add', 'm2', 'Ana', 'hello', 'there')).toBe(0);
+    expect(readUtterances('m2').map((u) => u.text)).toEqual(['hello there']);
+    expect(await meet('transcript', 'stop', 'm2')).toBe(0);
+    expect(isEnded('m2')).toBe(true);
+  });
+});

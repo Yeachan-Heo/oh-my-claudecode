@@ -120,6 +120,11 @@ export function markEnded(id: string, now: Date = new Date()): void {
  * and a line says how many were left out.
  */
 export function renderTranscript(utterances: Utterance[], maxBytes: number = TRANSCRIPT_INPUT_MAX_BYTES): string {
+  return fitTranscript(utterances, maxBytes).text;
+}
+
+/** The newest lines that fit `maxBytes` as text, and how many of the oldest lines were left out. */
+function fitTranscript(utterances: Utterance[], maxBytes: number): { text: string; omitted: number } {
   const lines = utterances.map((u) => `[${u.ts}] ${u.speaker}: ${u.text.replace(/\s*\n\s*/g, ' ')}`);
   const kept: string[] = [];
   let bytes = 0;
@@ -130,7 +135,8 @@ export function renderTranscript(utterances: Utterance[], maxBytes: number = TRA
     bytes += size;
   }
   const omitted = lines.length - kept.length;
-  return (omitted > 0 ? `[${omitted} earlier utterances left out]\n` : '') + kept.join('\n');
+  const marker = omitted > 0 ? `[${omitted} earlier utterances left out]\n` : '';
+  return { text: marker + kept.join('\n'), omitted };
 }
 
 /** The default notes runner: one isolated `claude -p` run with the notes prompt. */
@@ -145,12 +151,18 @@ export function defaultNotesRunner(input: string): Promise<string> {
 export async function writeNotes(id: string, runner: NotesRunner = defaultNotesRunner): Promise<boolean> {
   const utterances = readUtterances(id);
   if (utterances.length === 0) return false;
-  const input = frameUntrusted(renderTranscript(utterances), { tool: 'meetings', source: 'transcript' });
+  const fitted = fitTranscript(utterances, TRANSCRIPT_INPUT_MAX_BYTES);
+  const input = frameUntrusted(fitted.text, { tool: 'meetings', source: 'transcript' });
   const notes = (await runner(input)).trim();
   const missing = NOTES_SECTIONS.filter((section) => !new RegExp(`^##\\s+${section}\\s*$`, 'm').test(notes));
   if (missing.length > 0) throw new Error(`notes have no sections: ${missing.join(', ')}`);
+  // The model never sees the oldest lines of a long meeting; the notes file says so instead of hiding the gap.
+  const coverage =
+    fitted.omitted > 0
+      ? `_Notes cover the newest utterances only; ${fitted.omitted} earlier utterances are in the transcript file and not in these notes._\n\n`
+      : '';
   mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
-  atomicWriteFileSync(notesPath(id), `${notes}\n`);
+  atomicWriteFileSync(notesPath(id), `${coverage}${notes}\n`);
   return true;
 }
 
@@ -165,29 +177,32 @@ export interface TranscriptLoopOptions {
 
 /**
  * Runs notes every `notesIntervalMs` until the meeting is stopped, then one last pass. A failed pass is reported on
- * stderr and the loop goes on, so one bad model answer does not end the recording.
+ * stderr and the loop goes on, so one bad model answer does not end the recording. A failed last pass rejects.
+ * Resolves with true when the last pass wrote notes, false when the meeting has no lines.
  */
-export async function runTranscriptLoop(id: string, options: TranscriptLoopOptions): Promise<void> {
+export async function runTranscriptLoop(id: string, options: TranscriptLoopOptions): Promise<boolean> {
   const pollMs = options.pollMs ?? POLL_MS;
   const wait = options.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const runner = options.runner ?? defaultNotesRunner;
   // The line count of the last notes pass that wrote notes. A pass with no new lines is skipped, except the last one.
   let notedLines = 0;
-  const pass = async (last: boolean): Promise<void> => {
+  // Resolves with whether this pass wrote notes. A failed last pass throws; a failed interval pass is reported and skipped.
+  const pass = async (last: boolean): Promise<boolean> => {
     try {
       const lines = readUtterances(id).length;
-      if (!last && lines === notedLines) return;
-      if (await writeNotes(id, runner)) notedLines = lines;
+      if (!last && lines === notedLines) return false;
+      const written = await writeNotes(id, runner);
+      if (written) notedLines = lines;
+      return written;
     } catch (error) {
+      if (last) throw error;
       process.stderr.write(`omc meet: notes not written: ${error instanceof Error ? error.message : String(error)}\n`);
+      return false;
     }
   };
   let sinceNotes = 0;
   for (;;) {
-    if (isEnded(id)) {
-      await pass(true);
-      return;
-    }
+    if (isEnded(id)) return pass(true);
     await wait(pollMs);
     sinceNotes += pollMs;
     if (sinceNotes >= options.notesIntervalMs) {

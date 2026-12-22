@@ -136,6 +136,14 @@ describe('notes', () => {
     expect(existsSync(notesPath('empty'))).toBe(false);
   });
 
+  it('says in the notes file when the oldest utterances are not in them', async () => {
+    for (let i = 0; i < 35; i++) appendUtterance('m9', 'Ana', `${i} ${'x'.repeat(1990)}`, at(i));
+    expect(await writeNotes('m9', async () => NOTES)).toBe(true);
+    const notes = readFileSync(notesPath('m9'), 'utf8');
+    expect(notes).toMatch(/^_Notes cover the newest utterances only; \d+ earlier utterances/);
+    expect(notes.match(/^## /gm)).toHaveLength(4);
+  });
+
   it('rejects model output without the four sections and keeps no notes file', async () => {
     appendUtterance('m3', 'Ana', 'only one line');
     await expect(writeNotes('m3', async () => 'free text, no sections')).rejects.toThrow(/sections/);
@@ -146,6 +154,7 @@ describe('notes', () => {
     const args = isolatedClaudeArgs('system', 'haiku');
     expect(args).toEqual(expect.arrayContaining(['-p', '--tools', '', '--disallowedTools', 'mcp__*', '--strict-mcp-config']));
     expect(args).toEqual(expect.arrayContaining(['--no-session-persistence', '--permission-prompts', 'none', '--max-turns']));
+    expect(args).toEqual(expect.arrayContaining(['--setting-sources', 'user']));
     expect(args).not.toContain('--dangerously-skip-permissions');
   });
 });
@@ -165,6 +174,33 @@ describe('transcript loop with a test clock', () => {
     });
     // The 60 s tick runs; the 120 s tick sees no new line and is skipped; the last pass after stop runs.
     expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('rejects when the last notes pass fails, so the command exits with an error', async () => {
+    appendUtterance('m10', 'Ana', 'one', at(0));
+    markEnded('m10', at(1));
+    await expect(
+      runTranscriptLoop('m10', {
+        notesIntervalMs: 60_000,
+        pollMs: 1000,
+        wait: async () => {},
+        runner: async () => {
+          throw new Error('model unavailable');
+        },
+      }),
+    ).rejects.toThrow('model unavailable');
+  });
+
+  it('resolves false when the meeting ended with no lines', async () => {
+    markEnded('m11', at(0));
+    const written = await runTranscriptLoop('m11', {
+      notesIntervalMs: 60_000,
+      pollMs: 1000,
+      wait: async () => {},
+      runner: async () => NOTES,
+    });
+    expect(written).toBe(false);
+    expect(existsSync(notesPath('m11'))).toBe(false);
   });
 
   it('goes on after a notes pass fails and writes notes on a later pass', async () => {

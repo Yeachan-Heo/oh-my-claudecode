@@ -67,8 +67,9 @@ export function registerMeetCommand(program: Command): void {
         requireEnabled();
         const minutes = parseIntervalMinutes(options.notesInterval);
         console.log(`recording ${id}; notes every ${minutes} min; stop with: omc meet transcript stop ${id}`);
-        await runTranscriptLoop(id, { notesIntervalMs: minutes * 60_000 });
-        console.log(`meeting ${id} ended; transcript ${transcriptPath(id)}; notes ${notesPath(id)}`);
+        const notesWritten = await runTranscriptLoop(id, { notesIntervalMs: minutes * 60_000 });
+        if (notesWritten) console.log(`meeting ${id} ended; transcript ${transcriptPath(id)}; notes ${notesPath(id)}`);
+        else console.log(`meeting ${id} ended with no lines; no notes written`);
       }),
     );
 
