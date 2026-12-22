@@ -102,6 +102,51 @@ describe('assessPullRequestSafety', () => {
     expect(result.reason_codes).toContain('protected_path:authority_surface');
   });
 
+  it('reads a pure rename into the authority surface from its rename lines alone', () => {
+    const diff = [
+      'diff --git a/docs/a.md b/.github/workflows/a.yml',
+      'similarity index 100%',
+      'rename from docs/a.md',
+      'rename to .github/workflows/a.yml',
+      'diff --git a/docs/b.md b/docs/b.md',
+      '--- a/docs/b.md',
+      '+++ b/docs/b.md',
+      '@@ -0,0 +1 @@',
+      '+Plain prose about the tool.',
+      '',
+    ].join('\n');
+    const result = assessPullRequestSafety({ pr: PR, diff });
+    expect(result.reason_codes).toContain('protected_path:authority_surface');
+  });
+
+  it('matches the protected paths case-insensitively, .claude at any depth, and the bridge, commands and bin directories', () => {
+    for (const path of [
+      'Claude.md',
+      'CLAUDE.local.md',
+      '.Claude/commands/x.md',
+      'packages/x/.claude/commands/y.md',
+      'commands/x.md',
+      'bridge/mcp-server.cjs',
+      'bin/tool',
+    ]) {
+      const result = assessPullRequestSafety({ pr: PR, diff: diffAdding(path, ['Plain prose about the tool.']) });
+      expect(result.reason_codes, path).toContain('protected_path:authority_surface');
+    }
+  });
+
+  it('does not treat a name that only starts like a protected one as protected', () => {
+    const result = assessPullRequestSafety({ pr: PR, diff: diffAdding('docs/claude-notes.md', ['Plain prose about the tool.']) });
+    expect(result.reason_codes).toEqual([]);
+  });
+
+  it('scans long runs of separators in the added text without a quadratic blow-up', () => {
+    const result = assessPullRequestSafety({
+      pr: PR,
+      diff: diffAdding('docs/a.md', ['-'.repeat(200_000), 'a-'.repeat(100_000)]),
+    });
+    expect(result.reason_codes).toEqual([]);
+  });
+
   it('refuses a diff that was cut at the read limit', () => {
     const result = assessPullRequestSafety({
       pr: PR,

@@ -1,7 +1,7 @@
 // Authority-surface precheck for a pull request from outside the maintainers. Pure assessment; the gh reads are in runPrSafetyPrecheck.
 // Ported from qwen-code .github/scripts/pr-safety-precheck.mjs (Apache-2.0): assessPullRequestSafety, the secret, environment-dump,
 // cloud-metadata and prompt-injection patterns, and the git diff path reading. Changed for OMC: the protected paths are the OMC
-// authority surface (.github, .claude, .claude-plugin, .husky, .omc, hooks, scripts, skills, agents, templates, and the context and manifest file names at any
+// authority surface (.github, .claude, .claude-plugin, .husky, .omc, hooks, scripts, skills, agents, templates, commands, bridge, bin, and the context and manifest file names at any
 // depth), and the qwen release-text exceptions and the qwen bot command are left out. The codes are signals for a person, not proof of safety.
 
 import { spawn } from 'node:child_process';
@@ -40,11 +40,16 @@ const PROTECTED_DIR_PREFIXES = [
   'skills/',
   'agents/',
   'templates/',
+  'commands/',
+  'bridge/',
+  'bin/',
 ];
 // Context, manifest and settings files load from any depth, so a nested copy steers the agent or the install too.
+// Compared lowercase: macOS and Windows file systems open `claude.md` as CLAUDE.md, and the agent loads CLAUDE.local.md as instructions too.
 const PROTECTED_FILE_NAMES = new Set([
-  'CLAUDE.md',
-  'AGENTS.md',
+  'claude.md',
+  'claude.local.md',
+  'agents.md',
   'package.json',
   'package-lock.json',
   '.mcp.json',
@@ -171,11 +176,11 @@ const SECRET_VALUE_PATTERNS = [
   ],
   [
     'secret_value:url_credentials',
-    /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]{20,}@/i,
+    /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]{20,}@/i,
   ],
   [
     'secret_value:assignment',
-    /(?:^|[^A-Za-z0-9])(?:[A-Z0-9_-]*(?:api[_-]?key|token|secret|password|pat))\b[^=\n:]{0,32}(?::?=|:)\s*['"`][A-Za-z0-9._~+/=-]{20,}['"`]/i,
+    /(?<![A-Za-z0-9_-])(?:[A-Z0-9_-]*(?:api[_-]?key|token|secret|password|pat))\b[^=\n:]{0,32}(?::?=|:)\s*['"`][A-Za-z0-9._~+/=-]{20,}['"`]/i,
   ],
 ];
 
@@ -256,9 +261,12 @@ function changedPaths(diffText) {
 }
 
 function isProtectedPath(path) {
+  const lower = path.toLowerCase();
+  const segments = lower.split('/');
   return (
-    PROTECTED_DIR_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
-    PROTECTED_FILE_NAMES.has(path.slice(path.lastIndexOf('/') + 1))
+    PROTECTED_DIR_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
+    segments.slice(0, -1).includes('.claude') ||
+    PROTECTED_FILE_NAMES.has(segments[segments.length - 1])
   );
 }
 
@@ -366,6 +374,15 @@ function runGh(args, limit = Infinity) {
   });
 }
 
+// Host of a pull request URL, or '' when the URL does not parse. gh api needs it to reach the same host as the pull request.
+function hostnameFromUrl(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
 // owner/repo from a pull request URL, or '' when the URL does not name one.
 function repoFromUrl(url) {
   try {
@@ -383,13 +400,15 @@ export async function runPrSafetyPrecheck({ pr, repo = '' }) {
   const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'headRefOid,title,body,isCrossRepository,author,url']);
   if (view.code !== 0) throw new Error(`gh pr view failed: ${view.stderr.trim() || `exit ${view.code}`}`);
   const data = JSON.parse(view.stdout);
-  const slug = repo || repoFromUrl(data.url);
+  // gh reads a pull request URL's own repository and host, so the URL names the repository the permission lookup uses.
+  const slug = repoFromUrl(data.url) || repo;
+  const apiHost = hostnameFromUrl(data.url);
   const login = typeof data.author?.login === 'string' ? data.author.login : '';
 
   let trustedAuthor = false;
   let metadataUnavailable = false;
   if (login && slug) {
-    const permission = await runGh(['api', `repos/${slug}/collaborators/${login}/permission`, '--jq', '.permission']);
+    const permission = await runGh(['api', ...(apiHost ? ['--hostname', apiHost] : []), `repos/${slug}/collaborators/${login}/permission`, '--jq', '.permission']);
     if (permission.code === 0) trustedAuthor = TRUSTED_PERMISSIONS.has(permission.stdout.trim());
     else metadataUnavailable = true;
   } else {
@@ -428,18 +447,21 @@ export function renderPrecheck(result) {
 function parseArgs(argv) {
   let pr = '';
   let repo = '';
+  let json = false;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--repo' && argv[i + 1]) {
       repo = argv[i + 1];
       i += 1;
+    } else if (argv[i] === '--json') {
+      json = true;
     } else if (!argv[i].startsWith('--') && !pr) {
       pr = argv[i];
     } else {
       throw new Error(`Unexpected argument: ${argv[i]}`);
     }
   }
-  if (!pr) throw new Error('Usage: pr-safety-precheck.mjs <pr> [--repo owner/repo]');
-  return { pr, repo };
+  if (!pr) throw new Error('Usage: pr-safety-precheck.mjs <pr> [--repo owner/repo] [--json]');
+  return { pr, repo, json };
 }
 
 // Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
@@ -453,12 +475,12 @@ async function main(argv) {
   }
   let result;
   try {
-    result = await runPrSafetyPrecheck(args);
+    result = await runPrSafetyPrecheck({ pr: args.pr, repo: args.repo });
   } catch (error) {
     console.error(error.message);
     return 2;
   }
-  console.log(renderPrecheck(result));
+  console.log(args.json ? JSON.stringify(result, null, 2) : renderPrecheck(result));
   return result.decision === 'manual_required' ? 3 : 0;
 }
 
