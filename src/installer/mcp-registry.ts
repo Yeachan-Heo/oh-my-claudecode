@@ -1207,12 +1207,17 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
         }
         currentSection = 'server';
       } else {
+        // A subtable of a server other than env and headers holds keys this parser does not model: the server is never in sync.
+        if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length > 2) unsupportedNames.add(name);
         flushCurrent();
       }
       continue;
     }
 
     if (line.startsWith('[[')) {
+      // An array of tables under a server is not modelled either.
+      const arrayName = /^\[\[mcp_servers\.([A-Za-z0-9_-]+)[.\]\s]/.exec(line)?.[1];
+      if (arrayName) unsupportedNames.add(arrayName);
       flushCurrent();
       continue;
     }
@@ -1228,6 +1233,8 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
 
     const key = parseTomlKey(rawKey);
     if (!key) {
+      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync.
+      unsupportedNames.add(currentName);
       continue;
     }
     let value = rawValueParts.join('=').trim();

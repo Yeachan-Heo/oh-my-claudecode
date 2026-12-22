@@ -85,6 +85,19 @@ describe('unified MCP registry sync', () => {
     expect(result.codexSkippedNames).toEqual([]);
   });
 
+  it.each([
+    ['a dotted key', '[mcp_servers.acme-plain]\ncommand = "acme-cmd"\nenv.EXTRA = "1"\n'],
+    ['a subtable other than env and headers', '[mcp_servers.acme-plain]\ncommand = "acme-cmd"\n\n[mcp_servers.acme-plain.env_http_headers]\nX = "1"\n'],
+    ['an array of tables under the server', '[mcp_servers.acme-plain]\ncommand = "acme-cmd"\n\n[[mcp_servers.acme-plain.tools]]\nname = "t"\n'],
+  ])('reports a manual Codex table with %s as skipped, though its modelled keys match', (_, toml) => {
+    writeFileSync(getCodexConfigPath(), toml);
+
+    const result = addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' });
+
+    expect(result.codexSkippedNames).toEqual(['acme-plain']);
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).toBe(toml);
+  });
+
   it('finds the Claude config and the manual Codex table that already hold an entry of the name', () => {
     writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { 'acme-plain': { command: 'hand-tuned' } } }));
     writeFileSync(getCodexConfigPath(), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
