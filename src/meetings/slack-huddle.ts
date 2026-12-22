@@ -59,7 +59,9 @@ export async function joinSlackHuddle(driver: PageDriver, url: string): Promise<
  * Polls after the click, as confirmJoin does for the guest flow. The huddle counts as joined once the join button has
  * stayed off the page for JOIN_SETTLE_POLLS polls with no admission text. The microphone is read on every poll of that
  * window: a huddle that turns it on is muted again, and a microphone that stays on is an error. So the result is never
- * muted: true while the microphone is on. Throws when the join button is still on the page at the timeout.
+ * muted: true while the microphone is on. The deadline applies while the join button is on the page, as in guest-join: a
+ * settle window that began before the deadline is finished, because the button may leave late. Throws at the deadline
+ * when the button is still on the page, or when no settle window has begun.
  */
 async function confirmHuddleJoin(driver: PageDriver): Promise<HuddleResult> {
   const { mic, join } = SLACK_HUDDLE_SELECTORS;
@@ -67,9 +69,10 @@ async function confirmHuddleJoin(driver: PageDriver): Promise<HuddleResult> {
   let gone = 0;
   for (;;) {
     if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'slack-admission-required' };
-    // A microphone that is not drawn yet is read again on the next poll. Only a poll that reads it muted counts toward
-    // the settle window, so a null read is never taken for muted.
-    const micOn = await readToggle(driver, mic);
+    // The microphone is read only while its control is on the page: a read of a control that is not drawn waits in the
+    // browser driver. A microphone that is not readable yet is read again on the next poll. Only a poll that reads it
+    // muted counts toward the settle window, so a null read is never taken for muted.
+    const micOn = (await driver.exists(mic.selector)) ? await readToggle(driver, mic) : null;
     if (micOn) await setToggle(driver, 'microphone', mic, false);
     // A hidden button left in the page does not count as on the page.
     if (await driver.visible(join)) {
@@ -78,7 +81,7 @@ async function confirmHuddleJoin(driver: PageDriver): Promise<HuddleResult> {
       gone = micOn === false ? gone + 1 : 0;
       if (gone >= JOIN_SETTLE_POLLS) return { status: 'joined', muted: true };
     }
-    if (Date.now() >= deadline) throw new Error('slack huddle join not confirmed before the deadline');
+    if (Date.now() >= deadline && gone === 0) throw new Error('slack huddle join not confirmed before the deadline');
     await sleep(POLL_MS);
   }
 }
