@@ -3,6 +3,7 @@
 /**
  * Skill Injector Hook (UserPromptSubmit)
  * Injects relevant learned skills into context based on prompt triggers.
+ * With OMC_TOP_OF_MIND_* set, the top-of-mind block (lib/top-of-mind.mjs) goes into the same context, first.
  * With OMC_MEDIA_UNDERSTANDING=1 it also adds the media context of the prompt (scripts/lib/media-understanding.mjs).
  *
  * STANDALONE SCRIPT - uses compiled bridge bundle from dist/hooks/skill-bridge.cjs
@@ -184,10 +185,10 @@ function formatSkillsMessage(skills, sanitize = null) {
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
 // before they are injected. The module is loaded only when the switch is on; with the switch off the text is unchanged.
-// The learned skills that match the prompt, as context text; null when none match or the prompt is empty.
-async function skillContext(data) {
+// The learned-skill descriptors that match the prompt, or '' when none match or the bridge is missing.
+async function learnedSkillsContext(data) {
   const prompt = data.prompt || '';
-  if (!prompt) return null;
+  if (!bridge || !prompt) return '';
   const directory = data.cwd || process.cwd();
 
   // Resolve session id: payload wins over env var (hook context)
@@ -206,44 +207,70 @@ async function skillContext(data) {
     } catch { /* silent - trace is best-effort */ }
   }
 
-  if (matchingSkills.length === 0) return null;
+  if (matchingSkills.length === 0) return '';
   const sanitize = await loadContextText();
   return formatSkillsMessage(matchingSkills, sanitize);
 }
 
-// Main. The media step (OMC_MEDIA_UNDERSTANDING=1) is a second source of context in this hook. Its module is loaded only
-// while the switch is on, so with the switch off this costs one environment check. Both sources are joined into one
-// additionalContext; a failing source contributes nothing, and the hook still answers.
+// Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this
+// hook reads these variables and loads nothing else.
+function topOfMindRequested() {
+  return (process.env.OMC_TOP_OF_MIND_TEXT || '').trim() !== '' ||
+    (process.env.OMC_TOP_OF_MIND_FILE || '').trim() !== '' ||
+    process.env.OMC_TOP_OF_MIND_DIRECTIVES === '1';
+}
+
+// The blocks of one additionalContext field are joined with this separator.
+const CONTEXT_SEPARATOR = '\n\n';
+
+// A failing top-of-mind block must not take the learned skills down with it.
+async function topOfMindContextFor(data, reservedChars) {
+  try {
+    const { topOfMindContext } = await import('./lib/top-of-mind.mjs');
+    return await topOfMindContext(data, reservedChars);
+  } catch (error) {
+    console.error(`[omc top-of-mind] ${error instanceof Error ? error.message : String(error)}`);
+    return '';
+  }
+}
+
+// Main
+// The media step (OMC_MEDIA_UNDERSTANDING=1) is one more source of context in this hook. Its module is loaded only while the
+// switch is on, so with the switch off this costs one environment check. A failing source contributes nothing, and the hook
+// still answers.
 async function main() {
   try {
+    const topOfMindOn = topOfMindRequested();
     const mediaOn = process.env.OMC_MEDIA_UNDERSTANDING === '1';
-    if (!bridge && !mediaOn) {
+    if (!bridge && !topOfMindOn && !mediaOn) {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
     const input = await readStdin();
-    if (!input.trim()) {
+
+    let data = {};
+    try { data = JSON.parse(input) ?? {}; } catch { /* ignore parse errors */ }
+
+    // One additionalContext: the top-of-mind block first, then the learned skills and the media context. The host caps
+    // the field, so the block gets the room that the other two leave.
+    const learned = await learnedSkillsContext(data).catch(() => '');
+    const media = (mediaOn ? await mediaContextOf(data) : null) || '';
+    const rest = [learned, media].filter(Boolean).join(CONTEXT_SEPARATOR);
+    const topOfMind = topOfMindOn
+      ? await topOfMindContextFor(data, rest ? rest.length + CONTEXT_SEPARATOR.length : 0)
+      : '';
+    const context = [topOfMind, rest].filter(Boolean).join(CONTEXT_SEPARATOR);
+    if (!context) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
-
-    let data = {};
-    try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
-
-    const skill = bridge ? await skillContext(data).catch(() => null) : null;
-    const media = mediaOn ? await mediaContextOf(data) : null;
-    const additionalContext = [skill, media].filter(Boolean).join('\n\n');
-    if (additionalContext) {
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'UserPromptSubmit',
-          additionalContext
-        }
-      }));
-    } else {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-    }
+    console.log(JSON.stringify({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        additionalContext: context
+      }
+    }));
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
