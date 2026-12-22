@@ -222,6 +222,23 @@ describe('history read of a source', () => {
     expect(stored).toHaveLength(25);
   });
 
+  it('closes conversations on the event time of a history read, so a day-long gap starts a new one', async () => {
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    });
+    const day = 24 * 60 * 60_000;
+    const source: ChatSource = {
+      id: 'slack',
+      start: async onEvent => {
+        for (let i = 0; i < 3; i += 1) onEvent(event({ id: `m${i}`, ts: T0 + i * day }));
+      },
+      stop: async () => {},
+    };
+    await runSource(source, observer, { replay: true });
+    expect(handled.map(window => window.conversation)).toEqual([1, 2, 3]);
+  });
+
   it('tries a window again when its write failed, and reports it only once written', async () => {
     const logs: string[] = [];
     const stored: string[] = [];
