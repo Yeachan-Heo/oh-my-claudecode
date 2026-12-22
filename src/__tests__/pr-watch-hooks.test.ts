@@ -127,6 +127,29 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(record()?.delivered).toHaveLength(0);
   }, 120_000);
 
+  it('UserPromptSubmit leaves the PR events pending for a headless run (sdk-cli, session-summary)', async () => {
+    const payload = JSON.stringify({ session_id: 's1', cwd: proj, prompt: 'tell me about the README' });
+    for (const entrypoint of ['sdk-cli', 'session-summary']) {
+      const result = await run(hook('keyword-detector.mjs'), { ...env, CLAUDE_CODE_ENTRYPOINT: entrypoint }, payload, 60_000);
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain('ci_failure');
+    }
+    expect(record()?.pending).toHaveLength(1);
+    expect(record()?.delivered).toHaveLength(0);
+  }, 120_000);
+
+  it('the wake hook leaves the events pending and exits 0 at once for a team worker or a headless run', async () => {
+    const scopes = [{ OMC_TEAM_WORKER: 'worker-1' }, { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }, { CLAUDE_CODE_ENTRYPOINT: 'session-summary' }];
+    for (const scope of scopes) {
+      const result = await run(hook('pr-watch-wake.mjs'), { ...env, ...scope, OMC_PR_WATCH_WAKE_MAX_MS: '20000' }, wakePayload, 30_000);
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(result.ms).toBeLessThan(10_000);
+    }
+    expect(record()?.pending).toHaveLength(1);
+    expect(record()?.delivered).toHaveLength(0);
+  }, 120_000);
+
   it('records the session own comment links only from commands that create a comment', async () => {
     const script = hook('post-tool-verifier.mjs');
     await run(script, env, bash('gh pr view 12 --json comments', `${PR_URL}#issuecomment-77\n`));
@@ -141,6 +164,9 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(record()?.postedCommentIds).not.toContain('issuecomment-81');
     await run(script, env, bash("gh api graphql -f query='mutation { addComment(input: {subjectId: \"x\", body: \"ok\"}) { commentEdge { node { url } } } }'", `${PR_URL}#issuecomment-82\n`));
     expect(record()?.postedCommentIds).toContain('issuecomment-82');
+    // A REST comment whose body contains the word graphql is still the session's own comment.
+    await run(script, env, bash("gh api repos/acme/app/issues/12/comments -f body='fix graphql query'", `${PR_URL}#issuecomment-83\n`));
+    expect(record()?.postedCommentIds).toContain('issuecomment-83');
   });
 
   it('PostToolUse wraps the event in the untrusted-data envelope when the envelope switch is on', async () => {

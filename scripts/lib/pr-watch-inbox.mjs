@@ -37,9 +37,12 @@ async function framedText(summaries) {
   return `${text}\n\n`;
 }
 
-/** The text to add to the hook output for the events this hook claims; '' when there are none. */
+/**
+ * The text to add to the hook output for the events this hook claims; '' when there are none. Every claim goes through here,
+ * so the owner check (ownsWatchEvents) covers each hook that claims, UserPromptSubmit included.
+ */
 export async function prWatchInboxText(data) {
-  if (process.env.OMC_PR_WATCH !== '1') return '';
+  if (process.env.OMC_PR_WATCH !== '1' || !ownsWatchEvents(data)) return '';
   try {
     const store = await watchStore();
     if (!store) return '';
@@ -57,7 +60,7 @@ export async function prWatchInboxText(data) {
  */
 export async function prWatchPeek(data) {
   const none = { ids: [], text: '' };
-  if (process.env.OMC_PR_WATCH !== '1') return none;
+  if (process.env.OMC_PR_WATCH !== '1' || !ownsWatchEvents(data)) return none;
   try {
     const store = await watchStore();
     if (!store) return none;
@@ -95,7 +98,8 @@ const CREATES_COMMENT = /\bgh\s+(?:pr|issue)\s+(?:comment|review)\b/;
 const API_CALL = /\bgh\s+api\b/;
 const API_METHOD = /(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)/i;
 const API_FIELD = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/;
-const GRAPHQL_ENDPOINT = /\bgh\s+api\s+(?:\S+\s+)*?graphql(?:\s|$)/;
+// The endpoint is `graphql` after options only: a flag, or a flag with its value (the value does not start with `-`).
+const GRAPHQL_ENDPOINT = /\bgh\s+api\s+(?:-{1,2}[A-Za-z][\w-]*(?:(?:=|\s+)[^\s-]\S*)?\s+)*?graphql(?:\s|$)/;
 const GRAPHQL_MUTATION = /\bmutation\b/;
 
 /** True for a command that creates a comment: a comment or review command, or a gh api call that sends a POST body. */
@@ -103,8 +107,9 @@ function createsComment(command) {
   if (typeof command !== 'string') return false;
   if (CREATES_COMMENT.test(command)) return true;
   if (!API_CALL.test(command)) return false;
-  // GraphQL is sent as POST, reads included: only a mutation creates anything.
-  if (GRAPHQL_ENDPOINT.test(command)) return GRAPHQL_MUTATION.test(command);
+  // GraphQL is sent as POST, reads included: only a mutation creates anything. Quoted text is blanked before the endpoint
+  // check, so a word inside a field value (-f body='fix graphql') is not taken for the endpoint.
+  if (GRAPHQL_ENDPOINT.test(command.replace(/'[^']*'|"[^"]*"/g, "''"))) return GRAPHQL_MUTATION.test(command);
   const method = API_METHOD.exec(command);
   if (method) return method[1].toUpperCase() === 'POST';
   return API_FIELD.test(command);

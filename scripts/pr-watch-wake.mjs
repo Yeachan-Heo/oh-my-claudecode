@@ -2,14 +2,15 @@
 /* global process, setTimeout */
 // PR watch wake: a Stop hook with asyncRewake. It waits in the background; when a watched PR bound to this session has
 // a pending event it writes the event to stderr and exits with 2, which wakes the idle session (the host passes stderr
-// to Claude as a system reminder). Off unless OMC_PR_WATCH=1. Exits 0 at its time limit, or when a newer waiter of the
-// same session takes over.
+// to Claude as a system reminder). Off unless OMC_PR_WATCH=1. Exits 0 at its time limit, when a newer waiter of the
+// same session takes over, or at once for a session that does not own the events (ownsWatchEvents).
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
+import { ownsWatchEvents } from './lib/pr-watch-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const POLL_MS = 5_000;
@@ -45,6 +46,8 @@ async function run() {
     // Without a payload the session cannot be identified; nothing to wait for.
     return 0;
   }
+  // Only the user's session is woken: a subagent, a team worker or a headless run leaves the events pending, without waiting.
+  if (!ownsWatchEvents(data)) return 0;
   const sessionId = String(data.session_id || data.sessionId || '');
   const cwd = data.cwd || process.cwd();
   const store = await import(pathToFileURL(join(HERE, '..', 'dist', 'features', 'pr-watch', 'store.js')).href);

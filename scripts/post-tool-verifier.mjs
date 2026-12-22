@@ -35,7 +35,7 @@ import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
-import { ownsWatchEvents, prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1582,9 +1582,9 @@ async function main() {
     }
 
     // PR watch: remember the session's own comment links, then add the events pending for this session. A subagent shares
-    // the session id with its parent, so its PostToolUse leaves the events for the parent session.
+    // the session id with its parent: prWatchInboxText leaves it the events (ownsWatchEvents).
     await prWatchRecordOwnComments(data);
-    const prWatchText = ownsWatchEvents(data) ? await prWatchInboxText(data) : '';
+    const prWatchText = await prWatchInboxText(data);
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const baseMessage = combineMessages(
