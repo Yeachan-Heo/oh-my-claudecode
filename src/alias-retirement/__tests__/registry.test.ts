@@ -121,12 +121,8 @@ describe('alias-retirement registry', () => {
     // Raised 120 -> 119 canonical when aside, import-session, migrate-config,
     // ui-design-qa shipped as real skill directories; additions, not alias
     // retirements.
-    // Raised 116 -> 117 canonical when session-audit shipped as a real skill
+    // Raised 116 -> 124 canonical when streamdeck-cmux shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 121 -> 120 canonical when session-audit shipped as real skill
-    // directories; additions, not alias retirements.
-    // Raised 115 -> 121 canonical when webchat shipped as real skill
-    // directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(122);
     const canonical = all.filter((s) => !s.aliasOf);

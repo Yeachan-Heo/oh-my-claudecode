@@ -23,6 +23,7 @@ import {
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1967,6 +1968,8 @@ async function main() {
       return;
     }
     stopInput = data;
+    // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
+    clearDeckEntry(data.session_id || data.sessionId);
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced

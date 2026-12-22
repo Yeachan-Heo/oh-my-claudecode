@@ -120,6 +120,7 @@
     "./skills/stacked-delivery/",
     "./skills/standup/",
     "./skills/statechart/",
+    "./skills/streamdeck-cmux/",
     "./skills/task-list/",
     "./skills/tdd/",
     "./skills/teach/",
