@@ -217,8 +217,12 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     enter(sb);
     const { loadSecretsHelper } = await loadModules();
     expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["timeout", "skipped", "skipped"]);
-    // The first name's failure is kept for 5 s, so this run does not read it again: it reads the name the last run did not reach.
-    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["timeout", "timeout", "skipped"]);
+    // Six seconds later the first name's failure has expired and is the least recently tried. Names with no entry go
+    // first, so this run reads the second name and skips the first. Without that order the first name would time out.
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 6_000);
+    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["skipped", "timeout", "skipped"]);
+    clock.mockRestore();
     expect(runs(sb.counter)).toBe(2);
   });
 
