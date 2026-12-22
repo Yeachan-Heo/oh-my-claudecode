@@ -515,6 +515,38 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.content[0].text).toContain('incomplete: false');
   });
 
+  it('lists only the names an allowed rule keeps in a root below the top, so an ignored .env stays out', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    // Every name is ignored except directories and .ts files: the probe name is ignored, yet git lists app.ts from the root.
+    writeFileSync(join(base, '.gitignore'), '*\n!*/\n!*.ts\n');
+    const src = join(base, 'src');
+    mkdirSync(src);
+    writeFileSync(join(src, 'app.ts'), 'needle ts\n');
+    writeFileSync(join(src, '.env'), 'needle secret\n');
+    registerHosts([{ name: 'prod', host: 'example.com', root: src }]);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.ts:1: needle ts');
+    expect(result.content[0].text).not.toContain('needle secret');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('walks a root that a rule ignores as a whole, so an ignored file beside a tracked one is searched', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), 'src/\n');
+    const src = join(base, 'src');
+    mkdirSync(src);
+    writeFileSync(join(src, 'tracked.txt'), 'needle tracked\n');
+    execFileSync('git', ['add', '-f', 'src/tracked.txt'], { cwd: base });
+    writeFileSync(join(src, 'cache.txt'), 'needle cache\n');
+    registerHosts([{ name: 'prod', host: 'example.com', root: src }]);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('tracked.txt:1: needle tracked');
+    expect(result.content[0].text).toContain('cache.txt:1: needle cache');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
   it('walks the files, and does not apply .gitignore, when git check-ignore fails with status 128', async () => {
     execFileSync('git', ['init', '-q'], { cwd: base });
     writeFileSync(join(base, '.gitignore'), 'node_modules/\n');
@@ -641,6 +673,20 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
         expect(result.content[0].text).toContain('incomplete: true');
       } finally {
         chmodSync(join(rootDir, 'locked'), 0o755);
+      }
+    });
+    it('reports incomplete when the root itself cannot be entered, in a git repository', async () => {
+      execFileSync('git', ['init', '-q'], { cwd: rootDir });
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      // Mode 0600 keeps the names readable but takes away the search permission, so the .git inside the root cannot be looked at.
+      chmodSync(rootDir, 0o600);
+      try {
+        const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).not.toContain('needle here');
+        expect(result.content[0].text).toContain('incomplete: true');
+      } finally {
+        chmodSync(rootDir, 0o755);
       }
     });
   });

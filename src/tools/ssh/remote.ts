@@ -347,25 +347,43 @@ def run_git(repository, cwd, args):
         return None
 
 
+def check_ignored(repository, name):
+    # check-ignore is asked about a name in the repository. It exits 0 when a rule ignores the name (a leading directory counts), 1
+    # when none does. Returns True, False, or None when git could not answer.
+    done = run_git(repository, repository, ['check-ignore', '-q', '--no-index', '--', name])
+    if done is None or done.returncode not in (0, 1):
+        return None
+    return done.returncode == 0
+
+
 def git_files(root):
     # Inside a repository, ls-files lists the files under root and honours every .gitignore from the repository's top level down
-    # to root. Outside a repository it is not run and the caller walks the tree. A root whose contents the repository ignores is
-    # walked too: the caller asked for that root, so a rule above it does not decide what is searched. Any git error walks the tree
-    # as well. Returns the names, and whether git left something out, or None when the tree is to be walked.
+    # to root. Outside a repository it is not run and the caller walks the tree. Any git error walks the tree as well. Returns the
+    # names, and whether git left something out, or None when the tree is to be walked.
     repository = git_repository(root)
     if repository is None:
         return None
+    contents_ignored = False
     if root != repository:
-        # check-ignore is asked about a name inside root, not about root itself: a rule such as /log/* ignores the contents of root
-        # without ignoring root. It exits 0 when a rule ignores the name (a leading directory counts), and 1 when none does.
-        probe = os.path.join(os.path.relpath(root, repository), IGNORE_PROBE)
-        ignored = run_git(repository, repository, ['check-ignore', '-q', '--no-index', '--', probe])
-        if ignored is None or ignored.returncode != 1:
+        relative = os.path.relpath(root, repository)
+        # A root that a rule ignores as a whole is walked: the caller asked for that root, so a rule above it does not decide what is
+        # searched, and the tracked files of an ignored root do not stand for the rest of it.
+        root_ignored = check_ignored(repository, relative)
+        if root_ignored is None or root_ignored:
+            return None
+        # A rule such as /log/* ignores the contents of root without ignoring root, so the contents are asked about through a name
+        # inside root that no file has.
+        contents_ignored = check_ignored(repository, os.path.join(relative, IGNORE_PROBE))
+        if contents_ignored is None:
             return None
     done = run_git(repository, root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
     if done is None or done.returncode != 0:
         return None
     names = [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name]
+    # When the contents are ignored and git keeps nothing in root but dot files, as with /log/* and !/log/.keep, the root is walked.
+    # When git keeps other names, as with * and !*.ts, those names are the allowed part of root and the rest stays out.
+    if contents_ignored and all(os.path.basename(name).startswith('.') for name in names):
+        return None
     # git warns on stderr and still exits 0 when it cannot open a directory under root, so the files in it are not listed.
     return names, done.stderr != b''
 
