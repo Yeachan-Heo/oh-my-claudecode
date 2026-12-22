@@ -12,6 +12,7 @@ import {
   queryControls,
   type Responder,
   resultMessage,
+  waitFor,
 } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -36,7 +37,12 @@ const respond: Responder = async function* (text: string, control: QueryControl)
   prompts.push(text);
   if (text === 'hold') {
     yield assistantText('s', 'start');
-    await gate;
+    // release() lets the turn finish; an interrupt ends it as cancelled.
+    const interrupted = await Promise.race([gate.then(() => false), control.interrupted.then(() => true)]);
+    if (interrupted) {
+      yield resultMessage('s', 'error_during_execution');
+      return;
+    }
     yield assistantText('s', 'end');
     yield resultMessage('s');
     return;
@@ -54,14 +60,20 @@ const respond: Responder = async function* (text: string, control: QueryControl)
     return;
   }
   if (text === 'ask-secret') {
+    yield { type: 'assistant', session_id: 's', message: { content: [{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'curl sk-ant-api03-abcdefghijklmnopqrstuvwxyz' } }] } };
     const verdict = await control.canUseTool('Bash', { command: 'curl sk-ant-api03-abcdefghijklmnopqrstuvwxyz' }, 'tu2');
     yield assistantText('s', String(verdict.behavior));
     yield resultMessage('s');
     return;
   }
-  if (text === 'read') {
-    const verdict = await control.canUseTool('Read', { file_path: 'a.txt' }, 'tu3');
+  if (text === 'web') {
+    const verdict = await control.canUseTool('WebFetch', { url: 'https://example.com' }, 'tu3');
     yield assistantText('s', String(verdict.behavior));
+    yield resultMessage('s');
+    return;
+  }
+  if (text === 'ask-long') {
+    await control.canUseTool('Bash', { command: `echo ${'a'.repeat(600)}` }, 'tu5');
     yield resultMessage('s');
     return;
   }
@@ -178,6 +190,12 @@ async function startRun(prompt: string): Promise<string> {
   return ((await response.json()) as Message).run_id as string;
 }
 
+/** Waits until the newest run of the first job has ended, so the next tick is not skipped. */
+async function finishLatestJobRun(): Promise<void> {
+  const listed = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+  await readEvents(listed.jobs[0].run_id as string, (text) => /event: run\.(completed|cancelled|failed)/.test(text));
+}
+
 describe('omc serve: health and models', () => {
   it('GET /health answers 200 without a token', async () => {
     const response = await fetch(`${base}/health`);
@@ -220,12 +238,15 @@ describe('omc serve: chat completions', () => {
     expect(response.status).toBe(400);
   });
 
-  it('runs read-only tools and denies the others', async () => {
-    const read = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'read' }] });
-    expect(read.choices[0].message.content).toBe('allow');
+  it('allows only Read, Grep and Glob without asking, and refuses every other tool', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
+    expect(queryControls[0].options.allowedTools).toEqual(['Read', 'Grep', 'Glob']);
 
     const bash = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
     expect(bash.choices[0].message.content).toBe('deny');
+
+    const web = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'web' }] });
+    expect(web.choices[0].message.content).toBe('deny');
   });
 
   it('streams chunks, a tool progress event and ends with [DONE]', async () => {
@@ -280,6 +301,13 @@ describe('omc serve: chat completions', () => {
 });
 
 describe('omc serve: sessions and idempotency', () => {
+  it('a named session keeps the system message of its first request, then sends only the new user message', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'system', content: 'rules' }, { role: 'user', content: 'hi' }] }, { 'X-OMC-Session-Id': 's-sys' });
+    await postJson('/v1/chat/completions', { messages: [{ role: 'system', content: 'rules' }, { role: 'user', content: 'again' }] }, { 'X-OMC-Session-Id': 's-sys' });
+
+    expect(prompts).toEqual(['system: rules\n\nuser: hi', 'again']);
+  });
+
   it('X-OMC-Session-Id continues one session and sends only the new message', async () => {
     await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] }, { 'X-OMC-Session-Id': 's1' });
     await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'again' }] }, { 'X-OMC-Session-Id': 's1' });
@@ -295,6 +323,37 @@ describe('omc serve: sessions and idempotency', () => {
 
     expect(second).toEqual(first);
     expect(queryControls).toHaveLength(1);
+    expect(prompts).toHaveLength(1);
+  });
+
+  it('the same Idempotency-Key with another body or session answers 422', async () => {
+    const headers = { 'Idempotency-Key': 'k2' };
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] }, headers);
+
+    const otherBody = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'other' }] }, headers);
+    expect(otherBody.status).toBe(422);
+    const otherSession = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] }, { ...headers, 'X-OMC-Session-Id': 's9' });
+    expect(otherSession.status).toBe(422);
+    expect(prompts).toEqual(['hi']);
+  });
+
+  it('a retry with the same key after a disconnect reads the answer of the turn that kept running', async () => {
+    const headers = { 'Idempotency-Key': 'k3' };
+    const controller = new AbortController();
+    const first = fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...AUTH, ...headers },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hold' }] }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await waitFor(() => (prompts.includes('hold') ? true : undefined), 'the hold prompt');
+    controller.abort();
+    await first;
+    release();
+
+    const second = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hold' }] }, headers);
+    expect(second.choices[0].message.content).toBe('startend');
+    expect(queryControls[0].interruptCalls).toBe(0);
     expect(prompts).toHaveLength(1);
   });
 });
@@ -314,8 +373,34 @@ describe('omc serve: responses', () => {
     const second = await postJson('/v1/responses', { input: 'again', previous_response_id: first.id });
 
     expect(second.id).not.toBe(first.id);
-    expect(queryControls).toHaveLength(1);
+    expect(queryControls).toHaveLength(2);
+    expect(queryControls[1].options.resume).toBe('s');
     expect(prompts).toEqual(['hi', 'again']);
+  });
+
+  it('a response that a later response already continued answers 409 when continued again', async () => {
+    const first = await postJson('/v1/responses', { input: 'hi' });
+    const second = await postJson('/v1/responses', { input: 'again', previous_response_id: first.id });
+
+    const stale = await post('/v1/responses', { input: 'third', previous_response_id: first.id });
+    expect(stale.status).toBe(409);
+    const latest = await post('/v1/responses', { input: 'third', previous_response_id: second.id });
+    expect(latest.status).toBe(200);
+  });
+
+  it('a client that leaves a responses turn stops it when no Idempotency-Key was sent', async () => {
+    const controller = new AbortController();
+    const request = fetch(`${base}/v1/responses`, {
+      method: 'POST',
+      headers: AUTH,
+      body: JSON.stringify({ input: 'slow' }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await waitFor(() => (prompts.includes('slow') ? true : undefined), 'the slow prompt');
+    controller.abort();
+    await request;
+
+    await waitFor(() => (queryControls[0].interruptCalls > 0 ? true : undefined), 'the interrupt');
   });
 
   it('an unknown previous_response_id answers 404', async () => {
@@ -335,7 +420,24 @@ describe('omc serve: approvals', () => {
     const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
 
     expect(requested).toContain('"preview"');
+    expect(requested).toContain('"truncated":false');
     expect(requested).not.toContain('abcdefghijklmnopqrstuvwxyz');
+  });
+
+  it('tool.start carries the tool input with its tokens redacted', async () => {
+    const runId = await startRun('ask-secret');
+    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
+
+    expect(requested).toContain('event: tool.start');
+    expect(requested).not.toContain('abcdefghijklmnopqrstuvwxyz');
+  });
+
+  it('approval.requested names the tool use and says when the input was cut', async () => {
+    const runId = await startRun('ask-long');
+    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
+
+    expect(requested).toContain('"tool_use_id":"tu5"');
+    expect(requested).toContain('"truncated":true');
   });
 
   it('no decision before the timeout denies the tool', async () => {
@@ -376,6 +478,7 @@ describe('omc serve: capabilities and jobs', () => {
 
     scheduler.advance(120_000);
     expect(queryControls).toHaveLength(1);
+    await finishLatestJobRun();
     scheduler.advance(120_000);
     expect(queryControls).toHaveLength(2);
   });
@@ -393,7 +496,62 @@ describe('omc serve: capabilities and jobs', () => {
   });
 
   it('refuses an interval that is not a whole number of seconds', async () => {
-    const response = await post('/api/jobs', { interval_seconds: 0, prompt: 'x' });
-    expect(response.status).toBe(400);
+    expect((await post('/api/jobs', { interval_seconds: 0, prompt: 'x' })).status).toBe(400);
+    expect((await post('/api/jobs', { interval_seconds: 1.5, prompt: 'x' })).status).toBe(400);
+  });
+
+  it('refuses an interval the timer cannot hold, and accepts the longest one it can', async () => {
+    expect((await post('/api/jobs', { interval_seconds: 2_147_484, prompt: 'x' })).status).toBe(400);
+    expect((await post('/api/jobs', { interval_seconds: 2_592_000, prompt: 'x' })).status).toBe(400);
+    expect((await post('/api/jobs', { interval_seconds: 2_147_483, prompt: 'x' })).status).toBe(201);
+  });
+
+  it('skips a tick while the previous run of the job is still running', async () => {
+    await post('/api/jobs', { interval_seconds: 60, prompt: 'hold' });
+
+    scheduler.advance(60_000);
+    await waitFor(() => (prompts.includes('hold') ? true : undefined), 'the hold prompt');
+    scheduler.advance(60_000);
+
+    expect(queryControls).toHaveLength(1);
+    const listed = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+    expect(listed.jobs[0].last_error).toContain('still running');
+  });
+
+  it('keeps the ids of its last ten runs and reports the newest as run_id', async () => {
+    await post('/api/jobs', { interval_seconds: 60, prompt: 'x' });
+    let firstRunId = '';
+    for (let tick = 0; tick < 11; tick++) {
+      scheduler.advance(60_000);
+      if (tick === 0) {
+        const listed = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+        firstRunId = listed.jobs[0].run_id as string;
+      }
+      await finishLatestJobRun();
+    }
+
+    const listed = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+    expect(listed.jobs[0].run_ids).toHaveLength(10);
+    expect(listed.jobs[0].run_id).toBe(listed.jobs[0].run_ids[9]);
+    expect(queryControls).toHaveLength(11);
+    expect((await fetch(`${base}/v1/runs/${firstRunId}/events`, { headers: AUTH })).status).toBe(404);
+  });
+
+  it('DELETE /api/jobs/:id stops the running run and drops the job and its runs', async () => {
+    const created = (await (await post('/api/jobs', { interval_seconds: 60, prompt: 'hold' })).json()) as Message;
+    scheduler.advance(60_000);
+    await waitFor(() => (prompts.includes('hold') ? true : undefined), 'the hold prompt');
+    const listed = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+    const runId = listed.jobs[0].run_id as string;
+
+    const deleted = await fetch(`${base}/api/jobs/${created.job_id}`, { method: 'DELETE', headers: AUTH });
+    expect(deleted.status).toBe(200);
+    expect(queryControls[0].interruptCalls).toBe(1);
+    expect(scheduler.intervals).toBe(0);
+    const after = (await (await fetch(`${base}/api/jobs`, { headers: AUTH })).json()) as Message;
+    expect(after.jobs).toEqual([]);
+    expect((await fetch(`${base}/v1/runs/${runId}/events`, { headers: AUTH })).status).toBe(404);
+    scheduler.advance(60_000);
+    expect(queryControls).toHaveLength(1);
   });
 });

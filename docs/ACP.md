@@ -92,9 +92,10 @@ OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 | POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
 | POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]` |
-| POST | `/v1/responses` | OpenAI-style response; `previous_response_id` continues its session, `conversation` names one; no streaming |
-| POST | `/api/jobs` | `{prompt, interval_seconds}` runs the prompt every interval; lives only as long as the server |
-| GET | `/api/jobs` | Jobs with `last_error` when a tick could not start |
+| POST | `/v1/responses` | OpenAI-style response; `previous_response_id` continues the conversation that answered it, `conversation` names a session as `X-OMC-Session-Id` does; no streaming |
+| POST | `/api/jobs` | `{prompt, interval_seconds}` runs the prompt every interval, at most 2147483 seconds; lives only as long as the server |
+| GET | `/api/jobs` | Jobs with `run_id` (the newest run), `run_ids` (the last 10 runs) and `last_error` when a tick was skipped or could not start |
+| DELETE | `/api/jobs/:id` | Stops the job and its running run, and drops its runs |
 
 Requests without the bearer token get 401.
 
@@ -102,12 +103,14 @@ Chat and responses requests:
 
 - A request without `X-OMC-Session-Id` gets a fresh session and folds all its messages into one prompt. The
   last message must come from the user.
-- `X-OMC-Session-Id` continues the named session and sends only the last user message.
+- `X-OMC-Session-Id` names a session on `/v1/chat/completions` (responses uses `conversation`). A live session takes only the last user message; a new one gets the folded prompt, system message included.
+- `/v1/responses` keeps an unnamed session only for its turn, and resumes the Claude session of the response that `previous_response_id` names. Only the latest response of a conversation can be continued; an older one answers 409.
 - `Idempotency-Key` on a request that is not streamed returns the stored answer of the first request with that
-  key, and starts no new run.
-- `Read`, `Grep` and `Glob` run without asking; every other tool is denied. In a stream each tool use is sent as
+  key, and starts no new run. The same key on a request with another body or session answers 422. Up to 1000 keys are kept.
+- Without the key, a client that disconnects stops its turn. With the key, the turn runs on, so a retry reads its answer.
+- `Read`, `Grep` and `Glob` run without asking; every other tool is denied without asking the client. A run (`/v1/runs`) asks the client for every other tool through the approval flow. In a stream each tool use is sent as
   `omc.tool.progress` with its name, unless `tool_progress_events` is `false`. A keep-alive comment goes out every
   10 seconds.
 
 Approval requests wait 300 seconds for a decision and are denied after that. The `approval.requested` event
-carries a 500-character preview of the input with tokens redacted.
+carries `tool_use_id`, a 500-character preview of the input with tokens redacted, and `truncated`, which is true when the preview was cut. `tool.start` carries the input with tokens redacted too.

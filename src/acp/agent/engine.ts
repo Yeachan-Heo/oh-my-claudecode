@@ -39,6 +39,8 @@ export interface AgentSessionOptions {
   cwd: string;
   /** Claude session id to continue (session/load). */
   resume?: string;
+  /** Tools the SDK runs without asking, in place of the default pre-approved set. Other tools go to canUseTool. */
+  allowedTools?: readonly string[];
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
@@ -79,7 +81,7 @@ export class AgentSession {
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
     const sdkOptions = {
       ...base,
-      allowedTools: preApprovedTools(base.allowedTools),
+      allowedTools: options.allowedTools !== undefined ? [...options.allowedTools] : preApprovedTools(base.allowedTools),
       permissionMode: 'default' as const,
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
@@ -99,6 +101,11 @@ export class AgentSession {
   /** True once the conversation has ended; every later prompt is refused. */
   get finished(): boolean {
     return this.ended !== undefined;
+  }
+
+  /** The Claude session id the SDK reported for this conversation; undefined until the first message. */
+  get sessionId(): string | undefined {
+    return this.sdkSessionId;
   }
 
   /** Sends a prompt and resolves with its stop reason when the SDK reports the result. */
