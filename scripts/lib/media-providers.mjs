@@ -1,6 +1,7 @@
 // Providers of the background media tools. An adapter has the interface { available, start, poll, download, cancel? }:
 // start sends the request and returns a handle, poll reports 'running', 'done' or 'failed', download returns where the
-// output is (a URL to fetch or a local file), and cancel stops a running request. Two adapters are built in: fal (the public
+// output is (a URL to fetch or a local file), and cancel stops a running request (it may throw; the worker records that).
+// Every call gets the attempt's `deadline`, so no request outlives it. Two adapters are built in: fal (the public
 // queue protocol: POST <base>/<model>, then status_url and response_url) and command (a configured executable that gets the
 // request as JSON on stdin and prints {"path": "<absolute file>"} on stdout). Neither runs through a shell.
 
@@ -15,9 +16,11 @@ const CONFIG_FILE_NAME = '.omc-config.json';
 
 export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
-// One HTTP request (a start, a poll or a download) may take this long, so a stalled connection cannot hang the worker.
-const HTTP_REQUEST_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
+// A finished result is downloaded even when the attempt's deadline has passed: this is the window it gets.
+export const RESULT_GRACE_MS = 60_000;
+// A cancel is sent after the attempt's deadline, so it has its own budget.
+const CANCEL_TIMEOUT_MS = 30_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command'];
 
@@ -130,18 +133,51 @@ function falKeyOf(env) {
   return (env.FAL_KEY ?? '').trim();
 }
 
-/** One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. */
-async function falRequest(url, key, body) {
+/** The time one request may take: what is left until the deadline of its attempt, never less than 1 ms. */
+function requestTimeoutMs(deadline) {
+  return Math.max(1, deadline - Date.now());
+}
+
+/** An error a retry may recover from: a network failure, a timed-out request, HTTP 429 or 5xx. Only a poll or a download is retried. */
+function transientError(message) {
+  return Object.assign(new Error(message), { transient: true });
+}
+
+/** A non-2xx reply. Only 429 and 5xx are transient. The text is the provider's own error, cut to the excerpt length. */
+function httpError(what, response, text) {
+  const transient = response.status === 429 || response.status >= 500;
+  return Object.assign(new Error(`${what} failed (${response.status})${text ? `: ${text}` : ''}`), { transient });
+}
+
+/** One request to fal answered with a 2xx response. A network failure, a timeout or a non-2xx reply throws. */
+async function falFetch(url, key, { method = 'GET', body, timeoutMs }) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
-  const response = await fetch(url, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-    body,
-    signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) throw new Error(`fal request failed (${response.status})`);
+  let response;
   try {
-    return await response.json();
+    response = await fetch(url, {
+      method,
+      headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    throw transientError(`fal request failed (${error?.cause?.code ?? error?.name ?? 'network error'})`);
+  }
+  if (!response.ok) throw httpError('fal request', response, excerpt(await response.text().catch(() => '')));
+  return response;
+}
+
+/** A fal request whose reply is JSON. A body cut short by the network is transient; a body that is not JSON is not. */
+async function falJson(url, key, options) {
+  const response = await falFetch(url, key, options);
+  let text;
+  try {
+    text = await response.text();
+  } catch {
+    throw transientError('fal reply was cut short');
+  }
+  try {
+    return JSON.parse(text);
   } catch {
     throw new Error('fal returned a reply that is not JSON');
   }
@@ -152,32 +188,51 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, config, env, deadline }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }));
+    const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+      timeoutMs: requestTimeoutMs(deadline),
+    });
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
       throw new Error('fal reply has no status_url or response_url');
     }
-    return { statusUrl: reply.status_url, responseUrl: reply.response_url };
+    return {
+      statusUrl: reply.status_url,
+      responseUrl: reply.response_url,
+      cancelUrl: typeof reply.cancel_url === 'string' ? reply.cancel_url : null,
+    };
   },
-  async poll(handle, { env }) {
-    const reply = await falRequest(handle.statusUrl, falKeyOf(env));
+  async poll(handle, { env, deadline }) {
+    const reply = await falJson(handle.statusUrl, falKeyOf(env), { timeoutMs: requestTimeoutMs(deadline) });
     if (reply.status === 'COMPLETED') return { state: 'done' };
     if (reply.status === 'IN_QUEUE' || reply.status === 'IN_PROGRESS') return { state: 'running' };
     return { state: 'failed', error: `fal status ${String(reply.status)}` };
   },
-  async download(handle, { env, kind }) {
-    const output = await falRequest(handle.responseUrl, falKeyOf(env));
+  async download(handle, { env, kind, deadline }) {
+    const output = await falJson(handle.responseUrl, falKeyOf(env), { timeoutMs: requestTimeoutMs(deadline) });
     const url = kind === 'video' ? output?.video?.url : (output?.audio?.url ?? output?.audio_file?.url);
     if (typeof url !== 'string' || !isAllowedMediaUrl(url)) throw new Error('fal output has no media URL');
     return { url };
   },
-  cancel() {},
+  async cancel(handle, { env }) {
+    if (!handle.cancelUrl) throw new Error('fal reply has no cancel_url: the request cannot be cancelled');
+    await falFetch(handle.cancelUrl, falKeyOf(env), { method: 'PUT', timeoutMs: CANCEL_TIMEOUT_MS });
+  },
 };
 
 function excerpt(text) {
   return text.trim().slice(0, ERROR_EXCERPT_CHARS);
+}
+
+/** What an attempt records about its error: the message cut to the excerpt length, with the fal key replaced. */
+export function providerMessage(error, env) {
+  let text = String(error?.message ?? '');
+  const key = falKeyOf(env);
+  if (key !== '') text = text.split(key).join('[redacted]');
+  return excerpt(text);
 }
 
 const commandAdapter = {
@@ -241,9 +296,11 @@ export function providerChain(kind, config, env, requested) {
   return [...new Set(chain)];
 }
 
-function tooLarge() {
+/** The error of an output over the limit. `location` is the URL or the file where the output is, so the job can name it. */
+function tooLarge(location, limitBytes) {
   const error = new Error('The media output is larger than the configured limit.');
   error.code = 'too_large';
+  error.oversized = { location, limitBytes };
   return error;
 }
 
@@ -257,36 +314,47 @@ function extensionOf(contentType, name) {
 /**
  * Writes the output under `destBase` plus its extension and returns the path. A URL is fetched and a local file is copied;
  * either one is refused above `maxBytes` with code too_large, and then no file is left. The write is atomic (temp, rename).
+ * Each request of a URL download gets the time left until `deadline`; a network failure is transient.
  */
-export async function saveDownload(download, destBase, maxBytes) {
+export async function saveDownload(download, destBase, maxBytes, deadline = Date.now() + DEFAULT_TIMEOUT_MS) {
   mkdirSync(dirname(destBase), { recursive: true });
   let bytes;
   let ext;
   if (download.file) {
-    if (statSync(download.file).size > maxBytes) throw tooLarge();
+    if (statSync(download.file).size > maxBytes) throw tooLarge(download.file, maxBytes);
     bytes = readFileSync(download.file);
     ext = extensionOf(undefined, download.file);
   } else {
     if (!isAllowedMediaUrl(download.url)) throw new Error('The output URL is not allowed.');
-    const response = await fetch(download.url, { signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS) });
-    if (!response.ok) throw new Error(`download failed (${response.status})`);
+    let response;
+    try {
+      response = await fetch(download.url, { signal: AbortSignal.timeout(requestTimeoutMs(deadline)) });
+    } catch (error) {
+      throw transientError(`download failed (${error?.cause?.code ?? error?.name ?? 'network error'})`);
+    }
+    if (!response.ok) throw httpError('download', response, '');
     if (Number(response.headers.get('content-length') ?? 0) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
-      throw tooLarge();
+      throw tooLarge(download.url, maxBytes);
     }
     const chunks = [];
     let total = 0;
     if (response.body) {
       const reader = response.body.getReader();
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch {
+          throw transientError('download was cut short');
+        }
+        if (chunk.done) break;
+        total += chunk.value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined);
-          throw tooLarge();
+          throw tooLarge(download.url, maxBytes);
         }
-        chunks.push(value);
+        chunks.push(chunk.value);
       }
     }
     bytes = Buffer.concat(chunks);
