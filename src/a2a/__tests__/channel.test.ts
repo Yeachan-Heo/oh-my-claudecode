@@ -74,4 +74,22 @@ describe('knock', () => {
     await done;
     expect(sends).toBe(2);
   });
+
+  it('keeps knocking when one send fails, so an unreachable peer does not end the wait', async () => {
+    let decided = false;
+    let sends = 0;
+    const done = knockUntilDecided({
+      send: async () => {
+        sends += 1;
+        if (sends === 1) throw new Error('unreachable');
+      },
+      isDecided: () => decided,
+      intervalMs: 30_000,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sends).toBe(2);
+    decided = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    await done;
+  });
 });

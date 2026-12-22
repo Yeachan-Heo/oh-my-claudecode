@@ -1596,7 +1596,7 @@ a2a_send(peer="reviewer", text="Please review PR 12")
 
 `a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
 
-Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner: `omc a2a tasks list` shows held tasks with their text, `omc a2a tasks approve <taskId>` runs the message and `omc a2a tasks reject <taskId>` cancels it. A held task carries no reply until the owner approves it. The guard and the core run on the local `claude` login: they remove the `ANTHROPIC_*` variables from their environment, so a provider key is not used. The guard fails closed. A reply the guard does not pass fails the task, and its text is never returned. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
 
 ## ACP provider keys
 
