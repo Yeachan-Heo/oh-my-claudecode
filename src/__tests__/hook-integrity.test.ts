@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +14,7 @@ import {
 } from '../../scripts/lib/hook-integrity.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
-import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from '../cli/commands/hook-integrity.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand, packagePluginRoot } from '../cli/commands/hook-integrity.js';
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). Each test builds a small plugin root in a temp dir: hooks/hooks.json registers
 // a.mjs under PreToolUse and b.mjs under PostToolUse, both run through the real scripts/run.cjs of this repository. Every hook
@@ -381,6 +381,74 @@ describe('hook integrity baseline and verification', () => {
     expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
   });
+
+  it('the built CLI bundle never runs the gate: the module entered with a CLI command as argv[2] exits 0 with no output', () => {
+    // bridge/cli.cjs has this module's own path as its entry (build-cli.mjs), so the gate must wait for its --gate flag.
+    const run = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'lib', 'hook-integrity.mjs'), 'verify'], {
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('packagePluginRoot finds the plugin above the bridge directory of the built CLI, and null when no hooks.json is above', () => {
+    const bridge = join(plugin, 'bridge');
+    mkdirSync(bridge, { recursive: true });
+    expect(packagePluginRoot(bridge)).toBe(plugin);
+    expect(packagePluginRoot(join(root, 'nothing', 'here'))).toBeNull();
+  });
+
+  it('enforce: a hook changed after a version change runs until a baseline of the new version is stored', async () => {
+    const sr = await stateRoot();
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fixture', version: '1.0.1' }));
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed in 1.0.1\n`);
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('NoBaseline');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+    expect(ensureBaseline(plugin, sr)).toEqual({ stored: true });
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('Verified');
+  });
+
+  it('enforce: a hook replaced by a symbolic link is denied and never followed, and verify reports FAIL', async () => {
+    const sr = await stateRoot();
+    storeBaseline(plugin, sr);
+    const outside = join(root, 'outside.mjs');
+    writeFileSync(outside, hookScript('ran-a-outside'));
+    unlinkSync(join(plugin, 'scripts', 'a.mjs'));
+    symlinkSync(outside, join(plugin, 'scripts', 'a.mjs'));
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(existsSync(join(marks, 'ran-a-outside'))).toBe(false);
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'scripts/a.mjs')?.state).toBe('Tampered');
+  });
+
+  it('SessionStart stores the baseline of this plugin version with the switch on, and none with it off', async () => {
+    // The baseline of the plugin root of session-start.mjs (this repository), in the state directory of this test.
+    const project = join(root, 'project');
+    mkdirSync(project);
+    expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
+    const start = (env: Record<string, string>) => spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
+      cwd: project,
+      encoding: 'utf8',
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'hook-integrity-start', cwd: project, source: 'startup' }),
+      timeout: 60000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), ...env },
+    });
+    const off = start({ OMC_STATE_DIR: join(root, 'state-off') });
+    expect(off.status).toBe(0);
+    expect(existsSync(join(root, 'state-off', 'hook-integrity'))).toBe(false);
+    const on = start({ OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' });
+    expect(on.status).toBe(0);
+    const baseline = readBaseline(await resolveOmcStateRoot(REPO_ROOT), REPO_ROOT);
+    expect(baseline?.version).toBe(JSON.parse(readFileSync(join(REPO_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version);
+    expect(Object.keys(baseline?.files ?? {})).toContain('scripts/run.cjs');
+  }, 120000);
 });
 
 describe('hook integrity baseline of a standalone hooks directory', () => {
@@ -447,5 +515,11 @@ describe('hook integrity baseline of a standalone hooks directory', () => {
     writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
     expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL lib/atomic-write.mjs');
+  });
+
+  it('omc hook-integrity verify exits 1 with a message when the directory has no hooks.json and no baseline', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(1);
+    expect(String(errors.mock.calls[0]?.[0])).toContain('nothing to verify');
   });
 });
