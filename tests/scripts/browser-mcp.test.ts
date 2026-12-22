@@ -91,6 +91,8 @@ process.on('SIGTERM', () => process.exit(0));
 
   // Fake npx: records its argv under FAKE_NPX_ID; exits at once, or when FAKE_NPX_RELEASE appears.
   writeExecutable(join(bin, 'npx'), `
+const fs = require('fs');
+const path = require('path');
 fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
 const release = process.env.FAKE_NPX_RELEASE;
 if (!release) process.exit(0);
@@ -100,7 +102,10 @@ const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }
   // Fake claude: records every call and keeps the registry of MCP names. Like the real CLI, `mcp add` refuses a name
   // that is already registered, and `mcp remove` refuses a name that is not.
   writeExecutable(join(bin, 'claude'), `
+const fs = require('fs');
+const path = require('path');
 const args = process.argv.slice(2);
+const root = process.env.FAKE_ROOT;
 fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\\n');
 const registry = path.join(root, 'claude-registry.json');
 const names = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')) : [];
@@ -1058,6 +1063,8 @@ describe('browser launcher state, leases and start failures', () => {
   it('stops a Chrome that never opens its DevTools endpoint when the start fails', async () => {
     const sb = makeSandbox({ chrome: false });
     writeExecutable(join(sb.bin, 'silent-chrome'), `
+const fs = require('fs');
+const path = require('path');
 fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'silent-pid.txt'), String(process.pid));
 setInterval(() => {}, 1000);
 `);
@@ -1080,6 +1087,8 @@ setInterval(() => {}, 1000);
   it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
     const sb = makeSandbox({ chrome: false });
     const marked = (name: string) => `
+const fs = require('fs');
+const path = require('path');
 fs.writeFileSync(path.join(process.env.FAKE_ROOT, '${name}-started.txt'), String(process.pid));
 setInterval(() => {}, 1000);
 `;
