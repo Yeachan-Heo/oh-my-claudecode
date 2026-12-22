@@ -28,7 +28,7 @@ import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
-import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.js';
+import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();
@@ -163,6 +163,18 @@ registerStandaloneShutdownHandlers({
   onShutdown: gracefulShutdown,
 });
 
+async function loadCustomToolsAtStart(): Promise<void> {
+  try {
+    await reloadCustomTools();
+  } catch (error) {
+    console.error(
+      `OMC custom tools: start-up load failed, the built-in tools stay available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+  notifyCustomToolsChanged();
+}
+
 // Start the server
 async function main() {
   const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
@@ -182,8 +194,11 @@ async function main() {
         });
       },
     });
-    await reloadCustomTools();
-    serverTools = buildAllTools();
+    // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
+    // handshake or the built-in tools. The load ends with the same notification as a reload.
+    server.oninitialized = () => {
+      void loadCustomToolsAtStart();
+    };
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);
