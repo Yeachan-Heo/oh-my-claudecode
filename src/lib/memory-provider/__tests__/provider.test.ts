@@ -3,6 +3,7 @@
  * untrusted envelope. No real service is contacted.
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,6 +90,25 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(env, project)).toBeNull();
     symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
     expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+  });
+
+  it('takes the project from the git working tree, so GIT_WORK_TREE cannot move it under a configuration in the repository', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    // Inside the repository: the project is the repository, not the src directory that GIT_WORK_TREE names.
+    const inside = writeProviderFiles(join(repo, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    vi.stubEnv('GIT_WORK_TREE', join(repo, 'src'));
+    process.chdir(repo);
+    try {
+      expect(loadProviderConfig(inside)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+      vi.unstubAllEnvs();
+    }
   });
 
   it('accepts a configuration outside the project, and a link inside the project that leads outside', () => {

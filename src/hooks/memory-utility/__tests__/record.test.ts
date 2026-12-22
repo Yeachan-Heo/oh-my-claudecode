@@ -249,11 +249,29 @@ describe('owner corrections', () => {
     expect(readObservations(root)).toEqual([]);
   });
 
-  it('records a correction that names the injected item by its full id', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the output from wiki:deploy is wrong, fix it' });
+  it('records nothing for a plain sentence or a question that only shares the page slug', () => {
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: { ...injected('wiki:test', 2), ...injected('wiki:deploy', 2) } });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the unit test is wrong, fix the expected value' });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the output of the deploy is wrong' });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'czy deploy jest nieaktualne?' });
+
+    expect(readObservations(root)).toEqual([]);
+  });
+
+  it('takes nieprawda as a correction, as it takes nieprawdziwe', () => {
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy to nieprawda' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
+  });
+
+  it('records a correction that names the injected item by its full id', () => {
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: injected('note:1700000000000', 2) });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'note:1700000000000 is wrong, fix it' });
+
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['note:1700000000000'], label: 'harmful', evidence: 'owner_correction' }),
     ]);
   });
 

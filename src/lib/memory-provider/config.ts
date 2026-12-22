@@ -10,11 +10,10 @@
  * (Apache-2.0), docs/design/direct-external-context-auto-recall.md and external-context-mem0-auto-recall.md.
  */
 
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, parse as parsePath, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, parse as parsePath, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
-import { resolveToWorktreeRoot } from '../worktree-paths.js';
 
 const MAX_FILE_BYTES = 64 * 1024;
 
@@ -110,20 +109,36 @@ function repositoryRootOf(raw: string): string {
 }
 
 /**
+ * The project of a working directory: the nearest directory above it, from its real path, that holds a .git entry, or
+ * the directory itself when there is none. The filesystem is read, not git: GIT_* variables from project settings
+ * (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass as outside it.
+ */
+function projectRootOf(cwd: string): string {
+  const start = realpathSync(cwd);
+  let dir = start;
+  while (!existsSync(join(dir, '.git'))) {
+    const parent = dirname(dir);
+    if (parent === dir) return start;
+    dir = parent;
+  }
+  return dir;
+}
+
+/**
  * The real path of the configuration file. Refused when it lies inside the project, which is the directory whose
  * settings may have named it.
  */
 function configFileOutsideProject(file: string, projectRoot: string | undefined): string {
   if (!isAbsolute(file)) throw new Error('path must be absolute');
   const real = realpathSync(file);
-  const project = realpathSync(projectRoot ?? resolveToWorktreeRoot(process.cwd()));
+  const project = projectRoot === undefined ? projectRootOf(process.cwd()) : realpathSync(projectRoot);
   if (isInsideRepository(project, real)) throw new Error('configuration must not lie inside the project');
   return real;
 }
 
 /**
  * The configuration named by the environment, or null when it is off or invalid. projectRoot is the project whose
- * settings may name the file; the default is the worktree root of the working directory.
+ * settings may name the file; the default is the nearest directory with a .git entry above the working directory.
  */
 export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ProviderConfig | null {
   const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();

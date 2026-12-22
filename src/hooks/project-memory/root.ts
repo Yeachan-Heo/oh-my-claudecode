@@ -16,3 +16,12 @@ export function resolveProjectMemoryRoot(cwd: string): string {
   if (getGitTopLevel(cwd) || findWorkspaceRoot(cwd)) return cwd;
   return findProjectRoot(cwd) ?? cwd;
 }
+
+/**
+ * Root of the memory utility data and of the recall state it reads: the git top level of `cwd`, the directory that
+ * resolveWikiRoot gives memory_feedback and wiki_query. Outside git it is resolveProjectMemoryRoot(cwd). A session in a
+ * subdirectory of a repository reads and writes the same files as its tools.
+ */
+export function resolveMemoryUtilityRoot(cwd: string): string {
+  return getGitTopLevel(cwd) ?? resolveProjectMemoryRoot(cwd);
+}

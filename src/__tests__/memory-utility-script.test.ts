@@ -1,11 +1,12 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { emptyState, writeState as writeRecallState } from '../hooks/memory-recall/state.js';
 import { observationsPath } from '../lib/memory-utility/observations.js';
+import { getSessionStateDir } from '../lib/worktree-paths.js';
 
 const PACKAGE_ROOT = process.cwd();
 const SCRIPT = join(PACKAGE_ROOT, 'scripts', 'memory-utility-posttool.mjs');
@@ -209,25 +210,43 @@ describe('scripts/memory-utility-posttool.mjs', () => {
     expect(observationRows(cwd)).toHaveLength(2);
   });
 
-  it('keeps the observations and the recall state of a hook started in a subdirectory under that subdirectory', async () => {
+  it('keeps the observations and the recall state of a hook started in a subdirectory under the git root', async () => {
     const repo = tempDir('utility-script-subdir-');
     const cwd = join(repo, 'src');
     mkdirSync(cwd);
-    await seedTestCommand(cwd);
+    await seedTestCommand(repo);
     const env = { OMC_MEMORY_UTILITY: '1' };
     const sessionId = 's-utility-subdir';
 
     expect(runHook(failedBash(cwd, sessionId, TEST_COMMAND), env).stdout.trim()).toBe(SILENT);
-    // The recall hook, started from the same subdirectory, keeps its state under that directory.
-    writeRecallState(cwd, sessionId, {
+    // The recall hook, started from the same subdirectory, keeps its state under the git root.
+    writeRecallState(repo, sessionId, {
       ...emptyState(),
       turn: 1,
       injected: { 'wiki:deploy': { turn: 1, sha256: 'a'.repeat(64), preview: 'Deploy notes.' } },
     });
     expect(runHook(bash(cwd, sessionId, TEST_COMMAND, 'ok'), env).stdout.trim()).toBe(SILENT);
 
-    expect(observationRows(cwd).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
-    expect(existsSync(observationsPath(repo))).toBe(false);
+    expect(observationRows(repo).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+    expect(existsSync(observationsPath(cwd))).toBe(false);
+  });
+
+  it('writes no state while another process holds its lock, and records once the lock is free', async () => {
+    const cwd = tempDir('utility-script-lock-');
+    await seedTestCommand(cwd);
+    const env = { OMC_MEMORY_UTILITY: '1' };
+    const sessionId = 's-utility-lock';
+    const statePath = join(getSessionStateDir(sessionId, cwd), 'memory-utility.json');
+    mkdirSync(dirname(statePath), { recursive: true });
+    // A fresh lock held by this live process: the hook waits for it, gives up, and writes nothing.
+    writeFileSync(`${statePath}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+
+    expect(runHook(failedBash(cwd, sessionId, TEST_COMMAND), env).stdout.trim()).toBe(SILENT);
+    expect(existsSync(statePath)).toBe(false);
+
+    rmSync(`${statePath}.lock`);
+    expect(runHook(failedBash(cwd, sessionId, TEST_COMMAND), env).stdout.trim()).toBe(SILENT);
+    expect(existsSync(statePath)).toBe(true);
   });
 
   it('keeps every item that parallel hooks recall', async () => {

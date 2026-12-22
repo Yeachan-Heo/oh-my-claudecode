@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { buildAllTools } from '../../mcp/tool-registry.js';
@@ -8,6 +8,8 @@ import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { readObservations } from '../../lib/memory-utility/observations.js';
 import { memoryFeedbackTool } from '../memory-utility-tools.js';
 import { wikiAddTool } from '../wiki-tools.js';
+import { resolveMemoryUtilityRoot } from '../../hooks/project-memory/root.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
 
 describe('memory_feedback', () => {
   let root: string;
@@ -90,6 +92,16 @@ describe('memory_feedback', () => {
 
     expect(result.isError).toBe(true);
     expect(readObservations(root)).toEqual([]);
+  });
+
+  it('reads a verdict given from a subdirectory at the root that the recall hook and the CLI read', async () => {
+    await addDeployPage();
+    const sub = join(root, 'src');
+    mkdirSync(sub);
+    const result = await memoryFeedbackTool.handler({ id: 'wiki:deploy', verdict: 'outdated', workingDirectory: sub });
+
+    expect(result.isError).toBeUndefined();
+    expect(utilityEffects(resolveMemoryUtilityRoot(sub)).get('wiki:deploy')?.attenuated).toBe(true);
   });
 
   it('takes wiki:deploy.md as the same item as wiki:deploy', async () => {

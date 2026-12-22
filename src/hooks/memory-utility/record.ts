@@ -48,13 +48,15 @@ const RECALL_TOOL = /(?:^|__)(wiki_read|wiki_query|wiki_claims)$/;
 /**
  * A correction in the owner's words (Polish and English). A word that only starts like one (nieprawdopodobne) is not.
  */
-const CORRECTION = /nieaktualn\p{L}*|nieprawdziw\p{L}*|outdated|not (?:true|correct|accurate)|is wrong/iu;
+const CORRECTION = /nieaktualn\p{L}*|nieprawd(?:a(?!\p{L})|ziw\p{L}*)|outdated|not (?:true|correct|accurate)|is wrong/iu;
 /** A verdict names a memory item: a wiki page, a note, a directive or a claim. */
 const MEMORY_ITEM_ID = /^(wiki|note|directive|claim):\S+$/;
 const FEEDBACK_VERDICTS: readonly string[] = ['helpful', 'harmful', 'outdated'];
 /** A character that ends a word: anything but a letter, a digit, an underscore or a hyphen. */
 const EDGE = '[^\\p{L}\\p{N}_-]';
 const COPULA = '(?:jest|są|sa|is|are|to|be)';
+/** A sentence that asks: a question mark, or czy, if, whether. A question names an item without correcting it. */
+const QUESTION = new RegExp(`\\?|(?:^|${EDGE})(?:czy|if|whether)(?=$|${EDGE})`, 'iu');
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -225,16 +227,19 @@ export async function recordPostTool(root: string, event: PostToolEvent): Promis
 }
 
 /**
- * Whether a prompt names an injected item: its full id (wiki:deploy) in a sentence with a correction phrase, or for a
- * wiki page its slug right before a correction phrase ("deploy jest nieaktualne"). Every name is a whole word.
+ * Whether a prompt corrects an injected item: its full id (wiki:deploy) in a stating sentence with a correction phrase,
+ * or for a wiki page its slug as the subject of a sentence with a correction phrase ("deploy jest nieaktualne", "strona
+ * deploy jest nieaktualna"). A slug inside another phrase ("the unit test is wrong") names nothing, and a question never
+ * corrects. Every name is a whole word.
  */
 function namesItem(prompt: string, id: string): boolean {
   const named = new RegExp(`(?:^|${EDGE})${escapeRegExp(id)}(?=$|${EDGE})`, 'iu');
-  const slugAdjacent = id.startsWith('wiki:')
-    ? new RegExp(`(?:^|${EDGE})${escapeRegExp(id.slice('wiki:'.length))}(?:\\s+${COPULA})?\\s+(?:${CORRECTION.source})`, 'iu')
+  const slugSubject = id.startsWith('wiki:')
+    ? new RegExp(`^\\s*(?:(?:strona|wiki|notatka)\\s+)?${escapeRegExp(id.slice('wiki:'.length))}(?:\\s+${COPULA})?\\s+(?:${CORRECTION.source})`, 'iu')
     : null;
-  return prompt.split(/[.!?;\n]+/).some(sentence =>
-    (named.test(sentence) && CORRECTION.test(sentence)) || (slugAdjacent?.test(sentence) ?? false));
+  // A split point after each mark keeps the mark in its sentence, so a question is recognised by its question mark.
+  return prompt.split(/(?<=[.!?;\n])/).some(sentence => !QUESTION.test(sentence) &&
+    ((named.test(sentence) && CORRECTION.test(sentence)) || (slugSubject?.test(sentence) ?? false)));
 }
 
 /**
