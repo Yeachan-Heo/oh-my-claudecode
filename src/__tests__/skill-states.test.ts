@@ -189,6 +189,11 @@ describe('bundled skill names (bundledSkillTable)', () => {
     expect(table.invoked.has('plan')).toBe(false);
   });
 
+  it('answers to the directory name only under the bundled namespace: oh-my-claudecode:plan is omc-plan, bare plan is the native command', () => {
+    expect(bundledSkillKey('oh-my-claudecode:plan')).toBe('omc-plan');
+    expect(bundledSkillKey('plan')).toBeNull();
+  });
+
   it('maps an alias to the registered name of its skill', () => {
     expect(bundledSkillTable().invoked.get('psm')).toBe('project-session-manager');
     expect(bundledSkillKey('oh-my-claudecode:psm')).toBe('project-session-manager');
@@ -230,6 +235,11 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
     writeFileSync(join(cwd, '.claude', 'commands', 'tdd.md'), '# my own tdd command\n');
     expect(denialOf(runSkillCall(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');
     expect(runExpansion(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).toBe('');
+  });
+
+  it('denies a disabled skill under its directory name in the bundled namespace', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['omc-plan'] } });
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
   });
 
   it('lets an enabled skill and an unlisted skill through', () => {

@@ -106,6 +106,7 @@ function skillNamesOf(content) {
 // its aliases, lowercase) to its registered name. The first claim of a name wins, and skillify is read first, as in the registry.
 export function bundledSkillTable(skillsDirs = DEFAULT_SKILLS_DIRS) {
   const invoked = new Map();
+  const directories = new Map();
   for (const dir of skillsDirs) {
     let entries;
     try {
@@ -129,13 +130,15 @@ export function bundledSkillTable(skillsDirs = DEFAULT_SKILLS_DIRS) {
         continue;
       }
       const primary = toSafeSkillName(names.primary || entry.name).toLowerCase();
+      const directory = entry.name.toLowerCase();
+      if (!directories.has(directory)) directories.set(directory, primary);
       for (const candidate of [primary, ...names.aliases.map(toSafeSkillName)]) {
         const key = candidate.toLowerCase();
         if (!invoked.has(key)) invoked.set(key, primary);
       }
     }
   }
-  return { primaries: [...new Set(invoked.values())].sort(), invoked };
+  return { primaries: [...new Set(invoked.values())].sort(), invoked, directories };
 }
 
 // The state key of a Skill tool input or a typed command when it names a bundled skill: the registered name of that skill, else null.
@@ -145,7 +148,8 @@ export function bundledSkillTable(skillsDirs = DEFAULT_SKILLS_DIRS) {
 export function bundledSkillKey(raw, options = {}) {
   const parsed = parseSkillName(raw);
   if (!parsed) return null;
-  const primary = bundledSkillTable(options.skillsDirs ?? DEFAULT_SKILLS_DIRS).invoked.get(parsed.name);
+  const table = bundledSkillTable(options.skillsDirs ?? DEFAULT_SKILLS_DIRS);
+  const primary = table.invoked.get(parsed.name) ?? (parsed.namespaced ? table.directories.get(parsed.name) : undefined);
   if (!primary) return null;
   if (parsed.namespaced) return primary;
   return ownSkillOrCommandExists(parsed.name, options) ? null : primary;
