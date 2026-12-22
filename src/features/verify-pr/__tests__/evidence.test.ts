@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { renderEvidence, renderTerminalDetails, resolveAssetsTarget } from '../evidence.js';
+import { renderEvidence, resolveAssetsTarget } from '../evidence.js';
 import { installFakeTools, prependPath, readGhCalls, setGhRules } from './fakes.js';
 
 let root: string;
@@ -55,23 +55,6 @@ describe('verify-pr evidence', () => {
     expect(resolveAssetsTarget({})).toBeUndefined();
   });
 
-  it('puts terminal output in a details block as plain text without ANSI sequences', () => {
-    const block = renderTerminalDetails('exec-1.log', '\u001b[31mFAIL\u001b[0m case one\n');
-    expect(block).toContain('<details>');
-    expect(block).toContain('FAIL case one');
-    expect(block).not.toContain('\u001b');
-  });
-
-  it('keeps terminal output inside a fence that no line of the output can close', () => {
-    const block = renderTerminalDetails('exec-1.log', 'ok\n```\n</details>\n![x](https://evil.example/p.png)\n');
-    expect(block.endsWith('\n````\n</details>\n')).toBe(true);
-  });
-
-  it('escapes HTML and mention characters in the summary name', () => {
-    const block = renderTerminalDetails('<a href="x">@org/maintainers</a>', 'ok\n');
-    expect(block).toContain('<summary>&lt;a href="x"&gt;&#64;org/maintainers&lt;/a&gt;</summary>');
-  });
-
   it('skips PNG names outside [A-Za-z0-9._-] and uploads nothing for them', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000002');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
@@ -102,17 +85,6 @@ describe('verify-pr evidence', () => {
     expect(readGhCalls(binDir)).toEqual([]);
     expect(markdown).toContain('01-ab.png');
     expect(markdown).not.toContain('![');
-  });
-
-  it('fences output that holds a run of five backticks in a six-backtick fence, with the output unchanged', () => {
-    const block = renderTerminalDetails('exec-2.log', 'before\n`````\nafter\n');
-    expect(block.endsWith('\n``````\n</details>\n')).toBe(true);
-    expect(block).toContain('\n`````\nafter\n');
-  });
-
-  it('renders output with very many backtick runs without throwing', () => {
-    const block = renderTerminalDetails('big', 'a`'.repeat(500_000));
-    expect(block.endsWith('\n```\n</details>\n')).toBe(true);
   });
 
   it('keeps the safe PNG names with a target and without one, and counts the skipped name', () => {

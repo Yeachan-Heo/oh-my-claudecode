@@ -1,8 +1,7 @@
 /**
  * Evidence for a verify-pr comment. `publish` calls `renderEvidence`: PNG files from the round's evidence/ directory are
  * uploaded through the Contents API to the assets repository and linked; without a target only their names appear.
- * `renderTerminalDetails` formats terminal output as a <details> block (ANSI sequences removed); `publish` does not
- * call it, so terminal output stays out of the comment.
+ * Terminal output stays out of the comment.
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -23,21 +22,7 @@ export function resolveAssetsTarget(env: NodeJS.ProcessEnv = process.env): Asset
   return { repo: assertRepo(repo), branch };
 }
 
-const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
-
 const SAFE_PNG_NAME = /^[A-Za-z0-9._-]+\.png$/;
-const SUMMARY_ESCAPES: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '@': '&#64;' };
-
-/** Terminal output as a collapsed block of plain text. The fence is longer than any backtick run in the output. */
-export function renderTerminalDetails(name: string, output: string): string {
-  const text = output.replace(ANSI, '').replace(/\n+$/, '');
-  // A loop, not Math.max(...runs): spreading one argument per run overflows the call stack on very large output.
-  let longestRun = 0;
-  for (const run of text.match(/`+/g) ?? []) longestRun = Math.max(longestRun, run.length);
-  const fence = '`'.repeat(Math.max(3, longestRun + 1));
-  const summary = name.replace(/[<>&@]/g, (char) => SUMMARY_ESCAPES[char]);
-  return `<details>\n<summary>${summary}</summary>\n\n${fence}text\n${text}\n${fence}\n</details>\n`;
-}
 
 function pngFiles(roundDir: string): string[] {
   const dir = join(roundDir, 'evidence');
