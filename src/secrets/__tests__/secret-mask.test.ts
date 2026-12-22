@@ -38,6 +38,11 @@ describe('the masking literals', () => {
     expect(maskSecretLiterals(text, literals)).toBe('raw [REDACTED] b64 [REDACTED] hex [REDACTED] keep this');
   });
 
+  it('holds the JSON-escaped form of a value with a quote, as a tool response carries it', () => {
+    const quoted = { name: 'Q_KEY', kind: 'env', value: 'pa"ss-value', allowedHosts: [], updatedAt: '' };
+    expect(secretMaskLiterals([quoted])).toContain('pa\"ss-value');
+  });
+
   it('replaces in one pass, so a short literal inside an inserted mask does not corrupt it', () => {
     expect(maskSecretLiterals('REDA CTED', ['REDA', 'CTED'])).toBe('[REDACTED] [REDACTED]');
   });
@@ -53,10 +58,10 @@ describe('the masking literals', () => {
 });
 
 describe('PostToolUse with secrets stored', () => {
-  function postHook(toolResponse: Record<string, unknown>, enable: boolean): Record<string, unknown> {
+  function postHook(toolResponse: unknown, enable: boolean, payload: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}): Record<string, unknown> {
     const raw = execFileSync('node', [POST], {
       cwd: home,
-      input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'env' }, tool_response: toolResponse, session_id: 'sess-mask', cwd: home }),
+      input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'env' }, tool_response: toolResponse, session_id: 'sess-mask', cwd: home, ...payload }),
       encoding: 'utf8',
       env: {
         ...(process.env as Record<string, string>),
@@ -69,6 +74,7 @@ describe('PostToolUse with secrets stored', () => {
         OMC_SKIP_HOOKS: '',
         OMC_REDACT_TOOL_OUTPUT: '',
         OMC_ENABLE_TOOLS: enable ? 'secrets' : '',
+        ...extraEnv,
       },
       timeout: 20_000,
     });
@@ -83,6 +89,14 @@ describe('PostToolUse with secrets stored', () => {
     expect(replaced.stderr).toBe('warning kept');
     expect(replaced.interrupted).toBe(false);
     expect(replaced.isImage).toBe(false);
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a value before the summary of a TaskOutput is cut, so no part of it reaches the model', () => {
+    const out = postHook(`${'a'.repeat(330)}${VALUE}${'b'.repeat(20)}`, true, { tool_name: 'TaskOutput', tool_input: { task_id: 't1' } });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('[REDACTED]');
+    expect(context).not.toContain('sk-mask-va');
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 

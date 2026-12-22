@@ -1,5 +1,5 @@
 // Masking of stored secret values in tool output (OMC_ENABLE_TOOLS=secrets): the value and its base64, base64url, hex and
-// URL-encoded forms are replaced with [REDACTED]. The literals are the input of the PostToolUse redaction (tool-output-redact.mjs).
+// URL-encoded and JSON-escaped forms are replaced with [REDACTED]. The literals are the input of the PostToolUse redaction (tool-output-redact.mjs).
 // A value shorter than four characters is not masked: it would match ordinary text.
 
 import { Buffer } from 'node:buffer';
@@ -17,7 +17,8 @@ export function secretMaskLiterals(entries) {
     const value = entry.value;
     if (typeof value !== 'string' || value.length < MIN_LENGTH) continue;
     const bytes = Buffer.from(value, 'utf8');
-    for (const form of [value, bytes.toString('base64'), bytes.toString('base64url'), bytes.toString('hex'), encodeURIComponent(value)]) {
+    // The JSON-escaped form: a tool response is JSON text, where a quote or a backslash in the value is written escaped.
+    for (const form of [value, bytes.toString('base64'), bytes.toString('base64url'), bytes.toString('hex'), encodeURIComponent(value), JSON.stringify(value).slice(1, -1)]) {
       if (form.length >= MIN_LENGTH) forms.add(form);
     }
   }

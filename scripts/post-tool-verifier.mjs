@@ -1414,7 +1414,11 @@ async function main() {
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteSuccess(rawResponse, toolName);
     const structuredWriteFailure =
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
-    const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
+    // is no longer a literal. The analysis and the messages read only this masked text.
+    const secretLiterals = await loadSecretLiterals();
+    const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
@@ -1571,7 +1575,7 @@ async function main() {
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
         wasTruncated,
-        rawLength: toolOutput.length,
+        rawLength: rawOutput.length,
         structuredWriteSuccess,
         structuredWriteFailure,
         toolInput,
@@ -1602,7 +1606,7 @@ async function main() {
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
       ),
-      { contentRules, literals: await loadSecretLiterals() },
+      { contentRules, literals: secretLiterals },
     );
 
     const response = { continue: true };
