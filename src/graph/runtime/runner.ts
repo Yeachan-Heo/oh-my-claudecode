@@ -38,6 +38,9 @@ import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import { computeJournalFingerprint, FileJournal } from "./journal.js";
+import { journalProductLookup } from "./products.js";
+import { evaluateWhen, parseWhenExpression, WHEN_SKIP_SUMMARY } from "../when.js";
+import type { ProductLookup } from "../when.js";
 import { FileOwnershipFence } from "./fence.js";
 import { FileProjectionStore } from "./store.js";
 import {
@@ -63,6 +66,8 @@ import type {
   RuntimeProgressEvent,
 } from "./types.js";
 import type {
+  GraphAgentNode,
+  GraphCommandNode,
   GraphCommittedTransition,
   GraphEdge,
   GraphHumanAnswer,
@@ -244,6 +249,40 @@ function nextCohortId(
 
 function tokenIdFor(cohortId: string, index: number): string {
   return `${cohortId}-tok${index}`;
+}
+
+/**
+ * How a `when` condition gates one attempt. `skip` means the executor is not
+ * called; `unavailable` marks a condition whose product facts could not be read.
+ * A node without a condition always runs.
+ */
+function whenGate(
+  node: GraphAgentNode | GraphCommandNode,
+  lookup: ProductLookup,
+): { readonly skip: boolean; readonly unavailable: boolean } {
+  if (node.when === undefined) {
+    return { skip: false, unavailable: false };
+  }
+  const value = evaluateWhen(parseWhenExpression(node.when), lookup);
+  if (value === "unavailable") {
+    return {
+      skip: (node.on_unavailable ?? "run") === "skip",
+      unavailable: true,
+    };
+  }
+  return { skip: value === 0, unavailable: false };
+}
+
+/** The result of a skipped attempt: a succeeded transition with no evidence. */
+function skippedOutput(
+  node: GraphAgentNode | GraphCommandNode,
+): NodeExecutionOutput {
+  return {
+    outcome: "succeeded",
+    output_summary: WHEN_SKIP_SUMMARY,
+    evidence_refs: [],
+    ...(node.skip_route !== undefined && { route: node.skip_route }),
+  };
 }
 
 function nextActivationIdFor(
@@ -977,19 +1016,24 @@ export async function runGraph(
       };
       const transitionId = transitionIdFor(candidate.activation_id, attemptNo);
       const executor = findExecutor(node.id);
+      const gate = whenGate(node, journalProductLookup(runDirHandle));
       emit({
         type: "activation_started",
         node_id: node.id,
         attempt_no: attemptNo,
+        ...(gate.unavailable && { when: "unavailable" as const }),
+        ...(gate.skip && { skipped: true as const }),
       });
+      const skipped = gate.skip ? skippedOutput(node) : undefined;
       const entry: InflightExecution = {
         activationId: candidate.activation_id,
         nodeId: node.id,
         attemptNo,
         attemptId,
         transitionId,
-        promise: Promise.resolve().then(() =>
-          executor.execute(context).then(
+        promise: Promise.resolve()
+          .then(() => skipped ?? executor.execute(context))
+          .then(
             (output) => {
               entry.settled = output;
             },
@@ -997,7 +1041,6 @@ export async function runGraph(
               entry.settled = "threw";
             },
           ),
-        ),
       };
       inflight.push(entry);
       return true;

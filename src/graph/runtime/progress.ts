@@ -35,8 +35,14 @@ export function renderProgressEvent(event: RuntimeProgressEvent): string {
       return `[run] ${event.run_id} — ${event.goal}`;
     case "replayed":
       return `[replay] ${event.records} record(s) @ epoch ${event.epoch}`;
-    case "activation_started":
-      return `[node] ${event.node_id} attempt #${event.attempt_no} started`;
+    case "activation_started": {
+      const notes = [
+        event.when === "unavailable" ? "when unavailable" : undefined,
+        event.skipped ? "skipped by when" : undefined,
+      ].filter((note): note is string => note !== undefined);
+      const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+      return `[node] ${event.node_id} attempt #${event.attempt_no} started${suffix}`;
+    }
     case "node_result":
       return `[${OUTCOME_TAGS[event.outcome]}] ${event.node_id}`;
     case "run_ended":

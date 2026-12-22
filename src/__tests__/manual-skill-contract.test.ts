@@ -12,6 +12,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'compress-file', maxBytes: 6000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'graph-design', maxBytes: 8000 },
@@ -69,6 +70,14 @@ describe('manual skill contract', () => {
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
+
+  it('compress-file is a manual skill, so the contract checks apply to it', () => {
+    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
+  });
+
+  it('compress-file is routed from the skill map', () => {
+    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
 });
 
 describe('actions-audit --report-only and decision log', () => {
