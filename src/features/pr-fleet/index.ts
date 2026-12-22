@@ -110,6 +110,8 @@ export interface FleetEntry {
   generation?: string;
   /** True after a rearm recorded its intent but before its final registry write landed; the next record finishes it. */
   rearmPending?: boolean;
+  /** When the rearm recorded its intent. A needs-human label that GitHub dates after this is a newer stop, not the one rearmed. */
+  rearmIntentAt?: string;
   /** GitHub's time for the comment that announced this stop, when the stop was imported from another state root. */
   notifiedAt?: string | null;
   /** True once this PR's escalation label was applied on GitHub, so a missing label means it was removed elsewhere. */
@@ -138,6 +140,7 @@ const fleetEntrySchema = z.object({
   escalationApplied: z.boolean().optional(),
   generation: z.string().optional(),
   rearmPending: z.boolean().optional(),
+  rearmIntentAt: z.string().datetime().optional(),
   notifiedAt: z.string().datetime().nullable().optional(),
   labelApplied: z.boolean().optional(),
   restoreTakeover: z.boolean().optional(),
@@ -160,7 +163,11 @@ export function canonicalRepo(repo: string): string {
   let name: string | undefined;
   if (parts.length === 2) {
     [owner, name] = parts;
-    host = resolveDefaultGhHost();
+    try {
+      host = resolveDefaultGhHost(process.cwd(), true);
+    } catch (error) {
+      throw new FleetError(`cannot read gh's hosts.yml for "${repo}" (${(error as Error).message}): set GH_HOST or pass HOST/OWNER/REPO`);
+    }
     if (!host) throw new FleetError(`cannot resolve gh's default host for "${repo}": set GH_HOST or pass HOST/OWNER/REPO`);
   } else if (parts.length === 3) {
     [host, owner, name] = parts;
@@ -298,10 +305,17 @@ function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () =
 }
 
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
+/** The gh call as a short name for diagnostics (`api graphql`, `pr edit`); a --hostname pair is not part of the call. */
+function ghCallName(args: string[]): string {
+  const at = args.indexOf('--hostname');
+  const call = at === -1 ? args : [...args.slice(0, at), ...args.slice(at + 2)];
+  return call.slice(0, 2).join(' ');
+}
+
 function run(ctx: FleetContext, args: string[]): string {
   const result = ctx.gh(args);
   if (result.status !== 0) {
-    throw new FleetError(`gh ${args.slice(0, 2).join(' ')} failed:\n${result.stderr.trim().slice(0, 400)}`);
+    throw new FleetError(`gh ${ghCallName(args)} failed:\n${result.stderr.trim().slice(0, 400)}`);
   }
   return result.stdout;
 }
@@ -413,13 +427,8 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   const key = prKey(input.repo, input.pr);
   const stored = readFleetState(ctx.stateDir).prs[key];
   if (stored?.rearmPending) {
-    // A label that is back on the PR was added after the interrupted rearm, or the removal never ran: adopt the stop
-    // instead of clearing one this record cannot account for. Only a clean label-free PR resumes the rearm.
-    if (readPrLabels(ctx, input.repo, input.pr).has(FLEET_NEEDS_HUMAN_LABEL)) {
-      return adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
-    }
-    applyRearmLabels(ctx, input.repo, input.pr);
-    storeRearmed(ctx, key, stored, ctx.now);
+    const adopted = finishRearmIntent(ctx, key, stored);
+    if (adopted) return adopted;
   } else {
     // GitHub carries the shared truth across state roots: the remote label and comment outrank this root's counters.
     const labels = readPrLabels(ctx, input.repo, input.pr);
@@ -551,7 +560,34 @@ interface GhFleetPrNode {
 }
 
 interface GhFleetPrPage {
-  data?: { repository?: { pullRequests?: { nodes?: GhFleetPrNode[] } } };
+  data?: { repository?: { pullRequests?: { nodes?: GhFleetPrNode[]; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } } | null };
+  errors?: Array<{ message?: string }>;
+}
+
+/**
+ * The nodes of every page. A GraphQL error, a response without the connection, a next page without a cursor, or a
+ * repeated cursor is a failed listing, not an empty one: a sweep acting on a partial fleet would release the wrong PRs.
+ */
+function fleetPrNodes(pages: GhFleetPrPage[], repo: string, label: string): GhFleetPrNode[] {
+  const what = `pr list ${repo} (${label})`;
+  if (pages.length === 0) throw new FleetError(`${what}: gh returned no pages`);
+  const seenCursors = new Set<string>();
+  const nodes: GhFleetPrNode[] = [];
+  for (const page of pages) {
+    if (page.errors && page.errors.length > 0) {
+      throw new FleetError(`${what}: GraphQL error: ${page.errors.map((error) => error.message ?? 'unknown').join('; ').slice(0, 400)}`);
+    }
+    const connection = page.data?.repository?.pullRequests;
+    if (!connection?.nodes) throw new FleetError(`${what}: response has no pullRequests connection`);
+    if (connection.pageInfo?.hasNextPage) {
+      const cursor = connection.pageInfo.endCursor;
+      if (!cursor) throw new FleetError(`${what}: next page without endCursor`);
+      if (seenCursors.has(cursor)) throw new FleetError(`${what}: pagination cursor repeated`);
+      seenCursors.add(cursor);
+    }
+    nodes.push(...connection.nodes);
+  }
+  return nodes;
 }
 
 /**
@@ -617,7 +653,7 @@ function listPrNodes(ctx: FleetContext, repo: string, label: string): GhFleetPrN
     run(ctx, ['api', '--hostname', host, 'graphql', '--paginate', '--slurp', '-f', `query=${fleetPrQuery(label)}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
     `pr list ${repo} (${label})`,
   );
-  return pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
+  return fleetPrNodes(pages, repo, label);
 }
 
 /** The numbers of the open PRs carrying `label`: a label read that must not stop at one page. */
@@ -685,6 +721,8 @@ export function sweepFleetPrs(ctx: FleetContext, input: string): SweepOutcome[] 
   const outcomes: SweepOutcome[] = [];
   // A release that was interrupted left its restoration intent on disk; finish those first, they are not listed.
   const { restored, busy } = finishInterruptedReleases(ctx, repo, outcomes);
+  // An interrupted rearm or escalation is finished before the candidates are read; those PRs are not released in this run.
+  for (const pr of finishPendingStops(ctx, repo, outcomes)) busy.add(pr);
   const state = readFleetState(ctx.stateDir);
   const listed = listTakeoverPrs(ctx, repo);
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
@@ -700,7 +738,7 @@ export function sweepFleetPrs(ctx: FleetContext, input: string): SweepOutcome[] 
   let released = 0;
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
-    // Already reported with the interrupted releases; its restoration intent stays on disk for the next sweep.
+    // Reported above (busy lock, failed recovery, or an interrupted release): not released in this run.
     if (busy.has(candidate.pr)) continue;
     if (restored.has(candidate.pr)) {
       outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'an interrupted release was restored; the next sweep releases it' });
@@ -778,19 +816,25 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
 
-/** When the current omc:needs-human label was applied, from the issue timeline: GitHub's date for this stop. */
-function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): number | null {
+/** The needs-human label events of the PR's timeline, oldest first, with GitHub's times. */
+function needsHumanEvents(ctx: FleetContext, repo: string, pr: number): Array<{ event: 'labeled' | 'unlabeled'; at: number }> {
   const { host, owner, name } = splitRepo(repo);
   const pages = parseJson<Array<Array<{ event?: string; label?: { name?: string }; created_at?: string }>>>(
     run(ctx, ['api', '--hostname', host, '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
     `pr timeline ${repo}#${pr}`,
   );
-  const times = pages
+  return pages
     .flat()
-    .filter((event) => event.event === 'labeled' && event.label?.name === FLEET_NEEDS_HUMAN_LABEL)
-    .map((event) => Date.parse(event.created_at ?? ''))
-    .filter((ms) => Number.isFinite(ms));
-  return times.length > 0 ? Math.max(...times) : null;
+    .filter((event) => event.label?.name === FLEET_NEEDS_HUMAN_LABEL && (event.event === 'labeled' || event.event === 'unlabeled'))
+    .map((event) => ({ event: event.event as 'labeled' | 'unlabeled', at: Date.parse(event.created_at ?? '') }))
+    .filter((event) => Number.isFinite(event.at))
+    .sort((a, b) => a.at - b.at);
+}
+
+/** When the current omc:needs-human label was applied, from the issue timeline: GitHub's date for this stop. */
+function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): number | null {
+  const labeled = needsHumanEvents(ctx, repo, pr).filter((event) => event.event === 'labeled');
+  return labeled.length > 0 ? labeled[labeled.length - 1].at : null;
 }
 
 /** True when GitHub's timeline shows needs-human added and then removed at or after `since`. */
@@ -844,7 +888,7 @@ function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
  * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
  * sweep's own list cannot find it, and the registry is the only record that it still needs one.
  * An entry whose PR lock is held by another process is skipped and reported like a failed candidate; its intent stays
- * on disk and the other entries still run. Any other error stops the sweep.
+ * on disk and the other entries still run. A FleetError is reported the same way; any other error stops the sweep.
  */
 function finishInterruptedReleases(
   ctx: FleetContext,
@@ -867,12 +911,43 @@ function finishInterruptedReleases(
         restored.add(current.pr);
       });
     } catch (error) {
-      if (!(error instanceof FleetLockBusyError)) throw error;
+      if (!(error instanceof FleetError)) throw error;
       busy.add(entry.pr);
       outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });
     }
   }
   return { restored, busy };
+}
+
+/**
+ * Finishes what an interrupted run left half-done on a PR: a rearm whose intent is on disk, and an escalation whose label
+ * or comment never completed. Each PR runs under its own lock. A PR that fails or whose lock is busy is reported like a
+ * failed candidate. Every PR listed here is held, so this run never releases it; the next sweep retries it.
+ */
+function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutcome[]): Set<number> {
+  const requested = repo.toLowerCase();
+  const pending = Object.values(readFleetState(ctx.stateDir).prs).filter(
+    (entry) => entry.repo.toLowerCase() === requested
+      && (entry.rearmPending === true || (entry.needsHumanAt !== null && entry.escalationApplied === false)),
+  );
+  const held = new Set<number>();
+  for (const entry of pending) {
+    held.add(entry.pr);
+    try {
+      withPrLock(ctx, entry.repo, entry.pr, () => {
+        // Re-read under the PR lock: another process may have finished this entry meanwhile.
+        const key = prKey(entry.repo, entry.pr);
+        const current = readFleetState(ctx.stateDir).prs[key];
+        if (current?.rearmPending === true) finishRearmIntent(ctx, key, current);
+        const next = readFleetState(ctx.stateDir).prs[key];
+        if (next && next.needsHumanAt !== null && next.escalationApplied === false) applyEscalation(ctx, key, next, true);
+      });
+    } catch (error) {
+      if (!(error instanceof FleetError)) throw error;
+      outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+    }
+  }
+  return held;
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
@@ -929,6 +1004,31 @@ function applyRearmLabels(ctx: FleetContext, repo: string, pr: number): void {
   }
 }
 
+/**
+ * Finishes a rearm whose intent is on disk. When GitHub shows a newer stop, that stop is adopted and returned and the
+ * rearm is not replayed over it. Otherwise the rearm's labels are applied and the armed entry is stored.
+ */
+function finishRearmIntent(ctx: FleetContext, key: string, entry: FleetEntry): FleetEntry | undefined {
+  if (readPrLabels(ctx, entry.repo, entry.pr).has(FLEET_NEEDS_HUMAN_LABEL) && stopLabelIsNewer(ctx, entry)) {
+    return adoptRemoteEscalation(ctx, key, entry.repo, entry.pr, ctx.now);
+  }
+  applyRearmLabels(ctx, entry.repo, entry.pr);
+  storeRearmed(ctx, key, entry, ctx.now);
+  return undefined;
+}
+
+/**
+ * Only asked while the stop label is on the PR. The label is the stop this rearm clears when GitHub's timeline ends with
+ * its application at or before the rearm's intent. A timeline ending in a removal, an application after the intent, or
+ * no events at all means the label came back later: that stop is newer and is adopted.
+ */
+function stopLabelIsNewer(ctx: FleetContext, entry: FleetEntry): boolean {
+  if (!entry.rearmIntentAt) return true;
+  const events = needsHumanEvents(ctx, entry.repo, entry.pr);
+  const last = events[events.length - 1];
+  return last === undefined || last.event !== 'labeled' || last.at > Date.parse(entry.rearmIntentAt);
+}
+
 /** Stores the armed entry a rearm leaves behind: counts reset, escalation cleared, a new generation. */
 function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: number): FleetEntry {
   // An interrupted release's restore intent is the PR's only record that omc:takeover must come back: finish that
@@ -979,7 +1079,7 @@ export function rearmFleetPr(ctx: FleetContext, input: string, pr: number): Flee
     // Persist the intent first: if the final write fails, the next record finishes the rearm, or adopts a stop that
     // landed on the PR meanwhile.
     updateFleetState(ctx, (state) => {
-      state.prs[key] = { ...state.prs[key], rearmPending: true };
+      state.prs[key] = { ...state.prs[key], rearmPending: true, rearmIntentAt: iso(ctx.now) };
     });
     applyRearmLabels(ctx, repo, pr);
 

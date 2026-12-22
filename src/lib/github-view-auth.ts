@@ -28,10 +28,12 @@ function ghConfigDir(cwd: string): string {
   return join(homedir(), '.config', 'gh');
 }
 
-function readHostsFile(cwd: string): string | undefined {
+function readHostsFile(cwd: string, strict = false): string | undefined {
   try {
     return readFileSync(join(ghConfigDir(cwd), 'hosts.yml'), 'utf8');
-  } catch {
+  } catch (error) {
+    // A missing file is an empty configuration; other read errors surface only to a caller that asked for strictness.
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
 }
@@ -277,11 +279,12 @@ function defaultGhHost(hosts: string[]): string {
 
 /**
  * gh's default host from GH_HOST and hosts.yml under cwd. Undefined when hosts.yml has a form this reader does not
- * support, so the caller refuses to guess a host.
+ * support, so the caller refuses to guess a host. With strictRead, a hosts.yml that exists but cannot be read throws
+ * instead of counting as absent.
  */
-export function resolveDefaultGhHost(cwd = process.cwd()): string | undefined {
+export function resolveDefaultGhHost(cwd = process.cwd(), strictRead = false): string | undefined {
   if (process.env.GH_HOST) return defaultGhHost([]);
-  const hostsFile = readHostsFile(cwd);
+  const hostsFile = readHostsFile(cwd, strictRead);
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   return configured === undefined ? undefined : defaultGhHost(configured);
 }

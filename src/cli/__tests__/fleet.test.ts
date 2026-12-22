@@ -139,7 +139,7 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'api' && args[1] === 'graphql'
+      stdout: args[0] === 'api' && args.includes('graphql')
         ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
           ? []
           : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
@@ -150,13 +150,13 @@ describe('omc fleet', () => {
     await run('list', '--repo', 'o/r', '--json');
 
     expect(process.exitCode).toBeUndefined();
-    expect(JSON.parse(logs[0])).toEqual([{ repo: 'o/r', pr: 5, title: 'Fix', state: 'idle' }]);
+    expect(JSON.parse(logs[0])).toEqual([{ repo: 'github.com/o/r', pr: 5, title: 'Fix', state: 'idle' }]);
   });
 
   it('resolves the repository from gh when list has no --repo', async () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => {
-      if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
+      if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r","url":"https://github.com/o/r"}', stderr: '' };
       const nodes = (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
         ? []
         : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }];
@@ -170,7 +170,7 @@ describe('omc fleet', () => {
     await run('list');
 
     expect(logs).toEqual(['github.com/o/r#5\tidle\tFix']);
-    expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
+    expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner,url']);
   });
 
   it('reports an empty sweep and releases nothing when no takeover is stopped', async () => {
@@ -183,7 +183,7 @@ describe('omc fleet', () => {
 
     await run('sweep', '--repo', 'o/r');
 
-    expect(logs).toEqual(['no takeover to release in o/r']);
+    expect(logs).toEqual(['no takeover to release in github.com/o/r']);
     expect(process.exitCode).toBeUndefined();
   });
 

@@ -11,6 +11,7 @@ import {
   FLEET_NEEDS_HUMAN_LABEL,
   FLEET_TAKEOVER_LABEL,
   FleetError,
+  canonicalRepo,
   fleetEnabled,
   listFleetPrs,
   NEEDS_HUMAN_MARKER,
@@ -630,8 +631,8 @@ describe('PR fleet rearm', () => {
     expect(held).not.toBeNull();
     try {
       const ctx = { ...ctxWith(fake.runner), prLockTimeoutMs: 50 };
-      expect(() => rearmFleetPr(ctx, 'o/r', 12)).toThrow(/another omc fleet process is changing o\/r#12/);
-      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 2, verdict: 'progress' })).toThrow(/another omc fleet process is changing o\/r#12/);
+      expect(() => rearmFleetPr(ctx, 'o/r', 12)).toThrow(/another omc fleet process is changing github\.com\/o\/r#12/);
+      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 2, verdict: 'progress' })).toThrow(/another omc fleet process is changing github\.com\/o\/r#12/);
     } finally {
       releaseFileLockSync(held!);
     }
@@ -727,7 +728,7 @@ describe('PR fleet rearm', () => {
   });
 
   it('refuses a PR with no fleet record', () => {
-    expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
+    expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for github\.com\/o\/r#99/);
   });
 });
 
@@ -754,7 +755,7 @@ describe('PR fleet list', () => {
       Object.entries(prs).map(([key, value]) => [
         key,
         {
-          repo: 'o/r',
+          repo: key.slice(0, key.lastIndexOf('#')),
           pr: Number(key.split('#')[1]),
           rounds: 2,
           lastRound: 2,
@@ -785,9 +786,10 @@ describe('PR fleet list', () => {
    * label query, as `--slurp` prints them.
    */
   function pagedRunner(pages: unknown[][], seen: string[][] = [], needsHuman: unknown[][] = [[]]): GhRunner {
-    return (args) => {
+    return (rawArgs) => {
+      const args = withoutHostname(rawArgs);
       seen.push(args);
-      if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r' }), stderr: '' };
+      if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r', url: 'https://github.com/o/r' }), stderr: '' };
       if (args[0] === 'api' && args[1] === 'graphql') {
         const query = args.find((arg) => arg.startsWith('query=')) ?? '';
         const pagesToServe = query.includes(FLEET_NEEDS_HUMAN_LABEL) ? needsHuman : pages;
@@ -872,13 +874,13 @@ describe('PR fleet list', () => {
 
   it('refuses a --repo that is not owner/name instead of querying gh', () => {
     const seen: string[][] = [];
-    expect(() => listFleetPrs(ctxWith(listRunner([], seen)), 'o/r/extra')).toThrow(/owner\/name/);
+    expect(() => listFleetPrs(ctxWith(listRunner([], seen)), 'a/b/c/d')).toThrow(/OWNER\/REPO/);
     expect(seen).toEqual([]);
   });
 
   it('reads the current repository when --repo is not given', () => {
     const seen: string[][] = [];
-    expect(resolveFleetRepo(ctxWith(listRunner([], seen)))).toBe('o/r');
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)))).toBe('github.com/o/r');
     expect(resolveFleetRepo(ctxWith(listRunner([], seen)), 'x/y')).toBe('x/y');
     expect(seen).toHaveLength(1);
   });
@@ -904,8 +906,8 @@ describe('PR fleet sweep', () => {
     mkdirSync(stateDir, { recursive: true });
     const prs: Record<string, unknown> = {};
     for (const [pr, days] of Object.entries(stopped)) {
-      prs[`o/r#${pr}`] = {
-        repo: 'o/r',
+      prs[`github.com/o/r#${pr}`] = {
+        repo: 'github.com/o/r',
         pr: Number(pr),
         rounds: 8,
         lastRound: 8,
@@ -933,7 +935,8 @@ describe('PR fleet sweep', () => {
     escalatedAt: Map<number, string> = new Map(),
   ): GhRunner {
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
-    return (args) => {
+    return (rawArgs) => {
+      const args = withoutHostname(rawArgs);
       log.push(args);
       const [cmd, sub] = args;
       if (cmd === 'api' && sub === 'graphql') {
@@ -1041,7 +1044,7 @@ describe('PR fleet sweep', () => {
     let rearmed = false;
     const runner: GhRunner = (args) => {
       // The rearm lands while this sweep is listing: the candidate is stale by the time its lock is taken.
-      if (!rearmed && args[0] === 'api' && args[1] === 'graphql') {
+      if (!rearmed && args[0] === 'api' && args.includes('graphql')) {
         rearmed = true;
         const path = join(stateDir, 'pr-fleet.json');
         const state = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
@@ -1241,7 +1244,8 @@ describe('PR fleet sweep', () => {
     ]);
     const log: string[][] = [];
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
-    const runner: GhRunner = (args) => {
+    const runner: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
       log.push(args);
       const repoArg = args.includes('--repo') ? args[args.indexOf('--repo') + 1] : '';
       if (args[0] === 'api' && args[1] === 'graphql') {
@@ -1344,7 +1348,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const path = join(stateDir, 'pr-fleet.json');
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['github.com/o/r#9'] = {
-      repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+      repo: 'github.com/o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
       takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, releasedAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
@@ -1367,14 +1371,15 @@ describe('PR fleet registry under concurrent writers', () => {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
       'github.com/o/r#7': {
-        repo: 'o/r', pr: 7, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        repo: 'github.com/o/r', pr: 7, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
         takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(),
         needsHumanAt: new Date(NOW - 4 * DAY).toISOString(), releasedAt: null,
       },
     } }));
     const labels = [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }];
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
-    const runner: GhRunner = (args) => {
+    const runner: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
       if (args[0] === 'api' && args[1] === 'graphql') {
         return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7' }] } } } }]));
       }
@@ -1687,5 +1692,313 @@ describe('PR fleet registry integrity and effects lock', () => {
         : fake.runner(args);
 
     expect(rearmFleetPr(ctxWith(missing), 'o/r', 12)).toMatchObject({ takeover: true, needsHumanAt: null });
+  });
+});
+
+describe('PR fleet recovery of interrupted effects', () => {
+  const T0 = 1_800_000_000_000;
+  const DAY = 24 * 3600_000;
+  const PR_REPO = 'github.com/o/r';
+  const KEY = 'github.com/o/r#12';
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-recovery-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const iso = (ms: number): string => new Date(ms).toISOString();
+  const isRemoveNeeds = (a: string[]): boolean => a.includes('--remove-label') && a.includes(FLEET_NEEDS_HUMAN_LABEL);
+  const isAddNeeds = (a: string[]): boolean => a.includes('--add-label') && a.includes(FLEET_NEEDS_HUMAN_LABEL);
+  const isAddTakeover = (a: string[]): boolean => a.includes('--add-label') && a.includes(FLEET_TAKEOVER_LABEL);
+  const isComment = (a: string[]): boolean => a[0] === 'pr' && a[1] === 'comment';
+
+  function ctxAt(gh: GhRunner, now: number, extra: Partial<FleetContext> = {}): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now, enabled: true, ...extra };
+  }
+
+  function registry(pr = 12) {
+    return readFleetState(stateDir).prs[`${PR_REPO}#${pr}`];
+  }
+
+  /** Fails the gh calls that `match` selects; every other call goes to `base`. */
+  function failWhere(base: GhRunner, match: (args: string[]) => boolean): GhRunner {
+    return (rawArgs) => (match(withoutHostname(rawArgs)) ? { status: 1, stdout: '', stderr: 'HTTP 500: Server Error' } : base(rawArgs));
+  }
+
+  /** The fake plus the GraphQL listing that sweep and list read; the listed PRs follow the live labels. */
+  function withListing(fake: ReturnType<typeof fakeGh>): GhRunner {
+    return (rawArgs) => {
+      const args = withoutHostname(rawArgs);
+      if (args[0] !== 'api' || args[1] !== 'graphql') return fake.runner(rawArgs);
+      const query = args.find((arg) => arg.startsWith('query=')) ?? '';
+      const label = query.includes(FLEET_NEEDS_HUMAN_LABEL) ? FLEET_NEEDS_HUMAN_LABEL : FLEET_TAKEOVER_LABEL;
+      const nodes = [...fake.labels.entries()]
+        .filter(([, set]) => set.has(label))
+        .map(([number]) => ({ number, title: `PR ${number}`, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [] } }));
+      return { status: 0, stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes } } } }]), stderr: '' };
+    };
+  }
+
+  /** Three failed rounds in a row: babysit stops on the PR at `at`, and the escalation completes. */
+  function stop(gh: GhRunner, pr: number, at: number): void {
+    for (let round = 1; round <= 3; round++) {
+      recordFleetRound(ctxAt(gh, at), { repo: PR_REPO, pr, round, verdict: 'failed' });
+    }
+  }
+
+  /** A rearm that wrote its intent and then failed on the gh call that `failing` selects. */
+  function interruptedRearm(fake: ReturnType<typeof fakeGh>, at: number, failing: (args: string[]) => boolean): void {
+    expect(() => rearmFleetPr(ctxAt(failWhere(withListing(fake), failing), at), PR_REPO, 12)).toThrow(/gh pr edit failed/);
+  }
+
+  it.each<[string, (args: string[]) => boolean]>([
+    ['the needs-human removal', isRemoveNeeds],
+    ['the takeover restore', isAddTakeover],
+  ])('finishes a rearm that failed on %s when GitHub dates the stop label before the rearm intent', (_name, failing) => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, failing);
+    expect(registry()).toMatchObject({ rearmPending: true, needsHumanAt: iso(T0) });
+    expect(registry().rearmIntentAt).toBe(iso(at));
+
+    at = T0 + 120_000;
+    const entry = recordFleetRound(ctxAt(fake.runner, at), { repo: PR_REPO, pr: 12, round: 1, verdict: 'progress' });
+    expect(entry).toMatchObject({ rearmPending: false, rounds: 1, needsHumanAt: null, takeover: true });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
+  it('adopts a stop that GitHub labels again after a failed rearm instead of finishing the rearm', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, isRemoveNeeds);
+    // Another state root removed the stop label and applied it again after the rearm's intent.
+    at = T0 + 90_000;
+    fake.runner(['pr', 'edit', '12', '--repo', PR_REPO, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+    at = T0 + 100_000;
+    fake.runner(['pr', 'edit', '12', '--repo', PR_REPO, '--add-label', FLEET_NEEDS_HUMAN_LABEL]);
+    at = T0 + 120_000;
+
+    const entry = recordFleetRound(ctxAt(fake.runner, at), { repo: PR_REPO, pr: 12, round: 1, verdict: 'progress' });
+    expect(entry).toMatchObject({ rearmPending: false, needsHumanAt: iso(at) });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('finishes a stop whose takeover label landed before its registry write failed', () => {
+    const fake = fakeGh(() => T0);
+    mkdirSync(stateDir, { recursive: true });
+    const held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+    expect(held).not.toBeNull();
+    try {
+      expect(() =>
+        recordFleetRound({ ...ctxAt(fake.runner, T0), stateLockTimeoutMs: 20 }, { repo: PR_REPO, pr: 12, round: 1, verdict: 'progress' }),
+      ).toThrow('Failed to acquire file lock');
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    // The takeover label is on GitHub, but no registry entry was written for it.
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    expect(registry()).toBeUndefined();
+
+    recordFleetRound(ctxAt(fake.runner, T0 + 1000), { repo: PR_REPO, pr: 12, round: 2, verdict: 'progress' });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    expect(registry()).toMatchObject({ rounds: 1, lastRound: 2, takeover: true });
+  });
+
+  it('finishes a pending rearm during a sweep even when both labels are gone, and does not release the PR', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, isRemoveNeeds);
+    // The removal left the PR with no fleet label at all.
+    fake.labels.set(12, new Set());
+
+    const outcomes = sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+    expect(outcomes).toEqual([]);
+    expect(registry()).toMatchObject({ rearmPending: false, needsHumanAt: null, takeover: true });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    expect((fake.comments.get(12) ?? []).some((c) => c.body.includes(AUTO_RELEASE_MARKER))).toBe(false);
+  });
+
+  it('reconciles a pending rearm during a sweep instead of auto-releasing the PR', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, isRemoveNeeds);
+
+    const outcomes = sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+    expect(outcomes).toEqual([]);
+    expect(registry()).toMatchObject({ rearmPending: false, needsHumanAt: null, takeover: true });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    expect((fake.comments.get(12) ?? []).some((c) => c.body.includes(AUTO_RELEASE_MARKER))).toBe(false);
+  });
+
+  it('keeps a pending rearm that failed in a sweep, does not release the PR, and finishes it on the next sweep', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, isRemoveNeeds);
+
+    const first = sweepFleetPrs(ctxAt(failWhere(withListing(fake), isRemoveNeeds), T0 + 4 * DAY), PR_REPO);
+    expect(first).toEqual([expect.objectContaining({ pr: 12, action: 'skipped', reason: expect.stringContaining('gh pr edit failed') })]);
+    expect(registry()).toMatchObject({ rearmPending: true, needsHumanAt: iso(T0) });
+    expect((fake.comments.get(12) ?? []).some((c) => c.body.includes(AUTO_RELEASE_MARKER))).toBe(false);
+
+    const second = sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+    expect(second).toEqual([]);
+    expect(registry()).toMatchObject({ rearmPending: false, needsHumanAt: null });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
+  it('finishes an escalation that failed before its label, without releasing the PR in that sweep', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 1, verdict: 'failed' });
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 2, verdict: 'failed' });
+    expect(() =>
+      recordFleetRound(ctxAt(failWhere(withListing(fake), isAddNeeds), T0), { repo: PR_REPO, pr: 12, round: 3, verdict: 'failed' }),
+    ).toThrow(/gh pr edit failed/);
+    expect(registry()).toMatchObject({ needsHumanAt: iso(T0), escalationApplied: false });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+
+    at = T0 + 4 * DAY;
+    const outcomes = sweepFleetPrs(ctxAt(withListing(fake), at), PR_REPO);
+    expect(outcomes.filter((o) => o.action === 'released')).toEqual([]);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(registry()).toMatchObject({ escalationApplied: true, labelApplied: true, needsHumanAt: iso(T0) });
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+  });
+
+  it('posts a failed escalation comment once, when a later sweep retries it', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 1, verdict: 'failed' });
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 2, verdict: 'failed' });
+    expect(() =>
+      recordFleetRound(ctxAt(failWhere(withListing(fake), isComment), T0), { repo: PR_REPO, pr: 12, round: 3, verdict: 'failed' }),
+    ).toThrow(/gh pr comment failed/);
+    expect(registry()).toMatchObject({ escalationApplied: false, labelApplied: true, needsHumanAt: iso(T0) });
+
+    at = T0 + 4 * DAY;
+    const failedSweep = sweepFleetPrs(ctxAt(failWhere(withListing(fake), isComment), at), PR_REPO);
+    expect(failedSweep).toEqual([expect.objectContaining({ pr: 12, action: 'skipped' })]);
+    expect(registry()).toMatchObject({ escalationApplied: false, needsHumanAt: iso(T0) });
+
+    const outcomes = sweepFleetPrs(ctxAt(withListing(fake), at), PR_REPO);
+    expect(outcomes.filter((o) => o.action === 'released')).toEqual([]);
+    expect(registry()).toMatchObject({ escalationApplied: true });
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+  });
+
+  const page = (cursor: string | null, hasNextPage = true) => ({
+    data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage, endCursor: cursor } } } },
+  });
+
+  it.each<[string, unknown[], RegExp]>([
+    ['a GraphQL error', [{ errors: [{ message: 'Something went wrong' }] }], /GraphQL error: Something went wrong/],
+    ['no pullRequests connection', [{ data: { repository: null } }], /no pullRequests connection/],
+    ['a next page without an end cursor', [page(null)], /next page without endCursor/],
+    ['a repeated pagination cursor', [page('c1'), page('c1')], /pagination cursor repeated/],
+  ])('fails the listing on %s instead of returning a partial fleet', (_name, pages, message) => {
+    const runner: GhRunner = () => ({ status: 0, stdout: JSON.stringify(pages), stderr: '' });
+    expect(() => listFleetPrs(ctxAt(runner, T0), PR_REPO)).toThrow(FleetError);
+    expect(() => listFleetPrs(ctxAt(runner, T0), PR_REPO)).toThrow(message);
+  });
+
+  it('fails the sweep without touching labels when a later listing page errors', () => {
+    const fake = fakeGh(() => T0);
+    stop(fake.runner, 12, T0);
+    const pagedError: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
+      if (args[0] !== 'api' || args[1] !== 'graphql') return fake.runner(rawArgs);
+      const first = { data: { repository: { pullRequests: { nodes: [{ number: 12, title: 'PR 12' }], pageInfo: { hasNextPage: true, endCursor: 'c1' } } } } };
+      return { status: 0, stdout: JSON.stringify([first, { errors: [{ message: 'Something went wrong' }] }]), stderr: '' };
+    };
+    const before = fake.calls.length;
+
+    expect(() => sweepFleetPrs(ctxAt(pagedError, T0 + 4 * DAY), PR_REPO)).toThrow(/GraphQL error: Something went wrong/);
+    expect(fake.calls.slice(before).filter((c) => c[0] === 'pr' && (c[1] === 'edit' || c[1] === 'comment'))).toEqual([]);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+  });
+
+  it('reports a PR whose release fails and still releases the other stopped PRs', () => {
+    const fake = fakeGh(() => T0);
+    stop(fake.runner, 12, T0);
+    stop(fake.runner, 13, T0);
+    const commentOn12 = failWhere(withListing(fake), (a) => isComment(a) && a[2] === '12');
+
+    const outcomes = sweepFleetPrs(ctxAt(commentOn12, T0 + 4 * DAY), PR_REPO);
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pr: 12, action: 'skipped' }),
+      expect.objectContaining({ pr: 13, action: 'released' }),
+    ]));
+    expect(registry(13)).toMatchObject({ takeover: false, releasedAt: iso(T0 + 4 * DAY) });
+  });
+
+  it('refuses an unqualified repository when hosts.yml cannot be read, instead of assuming github.com', () => {
+    const config = join(root, 'gh');
+    // A directory where hosts.yml should be: it exists, but it cannot be read as a file.
+    mkdirSync(join(config, 'hosts.yml'), { recursive: true });
+    const saved = { dir: process.env.GH_CONFIG_DIR, host: process.env.GH_HOST };
+    process.env.GH_CONFIG_DIR = config;
+    delete process.env.GH_HOST;
+    try {
+      expect(() => canonicalRepo('o/r')).toThrow(FleetError);
+      expect(() => canonicalRepo('o/r')).toThrow(/hosts\.yml/);
+      expect(canonicalRepo('github.com/O/R')).toBe(PR_REPO);
+    } finally {
+      if (saved.dir === undefined) delete process.env.GH_CONFIG_DIR;
+      else process.env.GH_CONFIG_DIR = saved.dir;
+      if (saved.host === undefined) delete process.env.GH_HOST;
+      else process.env.GH_HOST = saved.host;
+    }
+  });
+
+  it('rearms a PR recorded under another repository casing into the same registry key', () => {
+    const fake = fakeGh(() => T0);
+    for (let round = 1; round <= 3; round++) {
+      recordFleetRound(ctxAt(fake.runner, T0), { repo: 'github.com/O/R', pr: 12, round, verdict: 'failed' });
+    }
+    const entry = rearmFleetPr(ctxAt(fake.runner, T0 + 60_000), 'github.com/o/r', 12);
+    expect(entry).toMatchObject({ repo: PR_REPO, takeover: true, needsHumanAt: null, rounds: 0 });
+    expect(Object.keys(readFleetState(stateDir).prs)).toEqual([KEY]);
+  });
+
+  it('refuses a registry entry that lacks a required field before any gh call', () => {
+    mkdirSync(stateDir, { recursive: true });
+    const entry = { repo: PR_REPO, pr: 12, lastRound: 0, lastVerdict: 'progress', consecutiveFailures: 0, takeover: true, armedAt: iso(T0), needsHumanAt: null, releasedAt: null };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: { [KEY]: entry } }));
+    const fake = fakeGh(() => T0);
+
+    expect(() => recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 1, verdict: 'progress' })).toThrow(/cannot read .*pr-fleet\.json/);
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('keeps an orphaned escalation pending while its retry fails, and finishes it on a later record', () => {
+    const fake = fakeGh(() => T0);
+    const addFails = failWhere(withListing(fake), isAddNeeds);
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 1, verdict: 'failed' });
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 2, verdict: 'failed' });
+    expect(() => recordFleetRound(ctxAt(addFails, T0), { repo: PR_REPO, pr: 12, round: 3, verdict: 'failed' })).toThrow(/gh pr edit failed/);
+    expect(() => recordFleetRound(ctxAt(addFails, T0), { repo: PR_REPO, pr: 12, round: 4, verdict: 'failed' })).toThrow(/gh pr edit failed/);
+    expect(registry()).toMatchObject({ needsHumanAt: iso(T0), escalationApplied: false });
+
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 5, verdict: 'progress' });
+    expect(registry()).toMatchObject({ needsHumanAt: iso(T0), escalationApplied: true });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
   });
 });
