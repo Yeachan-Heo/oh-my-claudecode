@@ -175,6 +175,7 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
     const { hook, point, input } = CASES[0];
     await runHook(context, hook, input(context.cwd), point);
     const [line] = await waitForPointLines(context, point);
-    expect(Object.keys(line)).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'durationMs', 'model']);
+    // The resolver row also carries the answer's confidence (jev-resolve.mjs writes it with the answer).
+    expect(Object.keys(line).sort()).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs', 'model'].sort());
   }, 60_000);
 });
