@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -400,6 +400,64 @@ describe('protected secrets through the egress proxy', () => {
       expect(result.status).toBe(0);
     } finally {
       await proxy.close();
+    }
+  });
+
+  it('gives each run the roots of its own NODE_EXTRA_CA_CERTS when two proxies run at once', async () => {
+    const otherKey = join(work, 'other-root.key');
+    const otherPem = join(work, 'other-root.pem');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', otherKey,
+      '-out', otherPem, '-days', '1', '-subj', '/CN=other root', '-addext', 'basicConstraints=critical,CA:TRUE'], { stdio: 'ignore' });
+    const otherCert = readFileSync(otherPem, 'utf8');
+    const extraA = join(work, 'extra-run-a.pem');
+    const extraB = join(work, 'extra-run-b.pem');
+    writeFileSync(extraA, serverCert);
+    writeFileSync(extraB, otherCert);
+    process.env.NODE_EXTRA_CA_CERTS = extraA;
+    const first = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    process.env.NODE_EXTRA_CA_CERTS = extraB;
+    const second = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    try {
+      expect(second.env.NODE_EXTRA_CA_CERTS).not.toBe(first.env.NODE_EXTRA_CA_CERTS);
+      const firstBundle = readFileSync(first.env.NODE_EXTRA_CA_CERTS as string, 'utf8');
+      const secondBundle = readFileSync(second.env.NODE_EXTRA_CA_CERTS as string, 'utf8');
+      expect(firstBundle).toContain(serverCert.trimEnd());
+      expect(firstBundle).not.toContain(otherCert.trimEnd());
+      expect(secondBundle).toContain(otherCert.trimEnd());
+      expect(secondBundle).not.toContain(serverCert.trimEnd());
+      const firstSees = await runNode(TLS_CLIENT, { ...process.env, ...first.env, PORT: String(httpsPort) });
+      const secondSees = await runNode(TLS_CLIENT, { ...process.env, ...second.env, PORT: String(httpsPort) });
+      expect(firstSees.stdout).toBe('trusted\n');
+      expect(secondSees.stdout).toMatch(/^error: /);
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+
+  it('removes the bundle of a closed run when a later run starts, and keeps the bundle of a run still open', async () => {
+    const extraA = join(work, 'extra-prune-a.pem');
+    const extraB = join(work, 'extra-prune-b.pem');
+    const extraC = join(work, 'extra-prune-c.pem');
+    writeFileSync(extraA, serverCert);
+    writeFileSync(extraB, `${serverCert}${serverCert}`);
+    writeFileSync(extraC, `${serverCert}${serverCert}${serverCert}`);
+    process.env.NODE_EXTRA_CA_CERTS = extraA;
+    const closed = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    const closedBundle = closed.env.NODE_EXTRA_CA_CERTS as string;
+    process.env.NODE_EXTRA_CA_CERTS = extraB;
+    const open = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    const openBundle = open.env.NODE_EXTRA_CA_CERTS as string;
+    await closed.close();
+    process.env.NODE_EXTRA_CA_CERTS = extraC;
+    const later = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    try {
+      expect(existsSync(closedBundle)).toBe(false);
+      expect(existsSync(openBundle)).toBe(true);
+      expect(existsSync(later.env.NODE_EXTRA_CA_CERTS as string)).toBe(true);
+    } finally {
+      await open.close();
+      await later.close();
     }
   });
 

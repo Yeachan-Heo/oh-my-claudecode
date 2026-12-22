@@ -14,7 +14,7 @@ export interface EgressSession {
 export function placeholderOf(name: string): string;
 export function caDirOf(dir?: string): string;
 export function diagnoseProxy(dir?: string): ProxyDiagnosis;
-export function ensureCa(dir?: string): { ca: string; key: string; pem: string; bundle: string; system: string; extra: string };
+export function ensureCa(dir?: string): { ca: string; key: string; pem: string; bundle: string; system: string; extra: string; ref: string };
 export function startEgressProxy(options: {
   dir?: string;
   names: readonly string[];

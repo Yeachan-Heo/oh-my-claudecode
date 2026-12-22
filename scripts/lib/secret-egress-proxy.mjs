@@ -9,13 +9,13 @@
 
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { TLSSocket } from 'node:tls';
 import { SecretError, loadEntries, secretsDir, withLock } from './secret-store.mjs';
@@ -39,6 +39,9 @@ const canonicalHost = (name) => name.toLowerCase().replace(/\.$/, '');
 // The characters a certificate's DNS name may carry: letters, digits, `_`, `.` and `-`, up to 253. Anything else (a comma, a dollar
 // sign, a space, a line break) would change the extension file that openssl reads, so such a name gets no certificate.
 const LEAF_NAME = /^[a-z0-9_.-]{1,253}$/;
+// The bundle a command gets is named by the SHA-256 of its text; a run records the bundle it uses in a reference file of its own.
+const BUNDLE_FILE = /^bundle-[0-9a-f]{64}\.pem$/;
+const RUN_REF = /^run-(\d+)-[0-9a-f]+\.ref$/;
 
 function parentProxiesSet(env = process.env) {
   return PARENT_PROXY_VARS.filter((name) => env[name]?.trim());
@@ -56,7 +59,7 @@ export function caDirOf(dir = secretsDir()) {
 
 function caPaths(dir) {
   const ca = caDirOf(dir);
-  return { ca, key: join(ca, 'ca.key'), pem: join(ca, 'ca.pem'), bundle: join(ca, 'bundle.pem') };
+  return { ca, key: join(ca, 'ca.key'), pem: join(ca, 'ca.pem') };
 }
 
 function systemBundle() {
@@ -111,23 +114,64 @@ function createCa(paths) {
 }
 
 /**
- * Makes the local CA (once) and the bundle the command gets: the system roots, the local CA and the NODE_EXTRA_CA_CERTS roots. The CA key is mode 0600. Two proxies that start
- * together on a first use share one CA: creation is under a lock, and the bundle is replaced by a rename, so a running command
- * never reads a half-written file. Throws a SecretError that names the missing tool when openssl or the system bundle is absent.
+ * Makes the local CA (once) and the bundle the command gets: the system roots, the local CA and the NODE_EXTRA_CA_CERTS roots. The CA key is
+ * mode 0600. The bundle is named by the SHA-256 of its text, so a run with other roots writes another file and never changes the file of a
+ * running command. The run's reference file names its bundle until close(); the sweep here removes the bundles no live run names. Work is
+ * under the CA lock, so two proxies that start together on a first use share one CA. Throws a SecretError that names the missing tool when
+ * openssl or the system bundle is absent.
  */
 export function ensureCa(dir = secretsDir()) {
   const paths = caPaths(dir);
   mkdirSync(paths.ca, { recursive: true, mode: 0o700 });
-  withLock(join(paths.ca, 'ca.lock'), () => {
+  return withLock(join(paths.ca, 'ca.lock'), () => {
     if (!existsSync(paths.pem) || !existsSync(paths.key)) createCa(paths);
+    const roots = systemBundle();
+    if (!roots) throw new SecretError('no system CA bundle found: protected secrets need one (omc secret proxy doctor)');
+    const extra = extraCaOf();
+    const text = `${pemEnd(readFileSync(roots, 'utf8'))}${pemEnd(readFileSync(paths.pem, 'utf8'))}${extra}`;
+    const bundle = join(paths.ca, `bundle-${createHash('sha256').update(text).digest('hex')}.pem`);
+    const tmp = `${bundle}.${process.pid}.tmp`;
+    writeFileSync(tmp, text, { mode: 0o600 });
+    renameSync(tmp, bundle);
+    const ref = join(paths.ca, `run-${process.pid}-${randomBytes(8).toString('hex')}.ref`);
+    writeFileSync(ref, `${basename(bundle)}\n`, { mode: 0o600 });
+    pruneBundles(paths.ca);
+    return { ...paths, bundle, system: roots, extra, ref };
   });
-  const roots = systemBundle();
-  if (!roots) throw new SecretError('no system CA bundle found: protected secrets need one (omc secret proxy doctor)');
-  const extra = extraCaOf();
-  const tmp = `${paths.bundle}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${pemEnd(readFileSync(roots, 'utf8'))}${pemEnd(readFileSync(paths.pem, 'utf8'))}${extra}`, { mode: 0o600 });
-  renameSync(tmp, paths.bundle);
-  return { ...paths, system: roots, extra };
+}
+
+// Whether a process runs. EPERM means it runs as another user, which still counts.
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+// Removes the bundles that no live run names, the reference files of runs whose process is gone, and the temporary files of writes
+// that died. The legacy bundle.pem of earlier versions is not named by any run and is left alone: a command of an earlier version may
+// still read it. Callers hold the CA lock.
+function pruneBundles(ca) {
+  const names = readdirSync(ca);
+  const inUse = new Set();
+  for (const name of names) {
+    const run = RUN_REF.exec(name);
+    if (!run) continue;
+    if (!processAlive(Number(run[1]))) {
+      rmSync(join(ca, name), { force: true });
+      continue;
+    }
+    try {
+      inUse.add(readFileSync(join(ca, name), 'utf8').trim());
+    } catch {
+      // The run closed after the listing: its bundle is no longer needed.
+    }
+  }
+  for (const name of names) {
+    if ((BUNDLE_FILE.test(name) && !inUse.has(name)) || name.endsWith('.tmp')) rmSync(join(ca, name), { force: true });
+  }
 }
 
 // A leaf certificate for one host, signed by the local CA. Made with openssl in a private temporary directory.
@@ -418,6 +462,7 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     port,
     env,
     close: () => new Promise((resolveClose) => {
+      rmSync(paths.ref, { force: true });
       tunnels.close();
       proxy.close(() => resolveClose());
       proxy.closeAllConnections?.();
