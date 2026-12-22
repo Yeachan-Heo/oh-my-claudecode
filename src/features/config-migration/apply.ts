@@ -4,7 +4,9 @@ import { basename, dirname, join } from 'path';
 
 import {
   extractClaudeMcpRegistry,
+  findExistingUnifiedMcpRegistryPath,
   getClaudeMcpConfigPath,
+  getUnifiedMcpRegistryPath,
   readUnifiedMcpRegistryStrict,
   syncUnifiedMcpRegistryTargets,
   writeUnifiedMcpRegistry,
@@ -92,12 +94,14 @@ interface Manifest {
   scope: MigrationScope;
   servers: ServerRecord[];
   files: FileRecord[];
+  /** Hash of the registry file as apply left it, when apply created that file. Null when the file existed before apply. */
+  registryCreatedSha256?: string | null;
 }
 
 export interface RollbackRefusal {
   target: string;
   name?: string;
-  reason: 'changed-since-apply';
+  reason: 'changed-since-apply' | 'restore-not-verified';
 }
 
 export interface RollbackResult {
@@ -237,14 +241,18 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     projectTarget = { path, before, mode: modeOf(path), doc, beforeEntries };
   }
 
+  // Without a registry file the registry is empty before apply. The servers ~/.claude.json holds are not registry entries then,
+  // so they are neither recorded as such nor left in the registry by rollback. The file read below still derives them, for the write.
+  const registryExisted = findExistingUnifiedMcpRegistryPath() !== undefined;
   const userBefore = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
+  const registryBeforeOf = (name: string): UnifiedMcpRegistryEntry | null => (registryExisted ? ownEntry(userBefore, name) : null);
   const claudeUserBefore = userItems.length > 0 ? readClaudeUserServersRawStrict() : {};
   for (const item of userItems) {
     const name = item.name ?? '';
     entriesBefore.push({
       scope: 'user',
       name,
-      entry: ownEntry(userBefore, name),
+      entry: registryBeforeOf(name),
       claudeEntry: Object.hasOwn(claudeUserBefore, name) ? claudeUserBefore[name] : null,
     });
   }
@@ -279,6 +287,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const servers: ServerRecord[] = [];
   const files: FileRecord[] = [];
   const written: AppliedItem[] = [];
+  let createdRegistrySha256: string | null = null;
   const manifestOf = (): Manifest => ({
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     id,
@@ -287,6 +296,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     scope: plan.scope,
     servers,
     files,
+    registryCreatedSha256: createdRegistrySha256,
   });
 
   try {
@@ -320,11 +330,12 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       for (const item of userItems) {
         const name = item.name ?? '';
         setOwnEntry(next, name, item.entry);
-        const before = ownEntry(userBefore, name);
+        const before = registryBeforeOf(name);
         servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       writeUnifiedMcpRegistry(next);
       syncUnifiedMcpRegistryTargets({});
+      if (!registryExisted) createdRegistrySha256 = sha256Text(readFileSync(getUnifiedMcpRegistryPath()));
       for (const item of userItems) written.push(toApplied(item));
     }
 
@@ -471,21 +482,86 @@ function restoreClaudeUserEntry(name: string, target: unknown): void {
   atomicWriteJsonSync(path, next);
 }
 
+/** The outcome of putting one user record's ~/.claude.json entry back: unchanged when it already held the pre-apply value. */
+type ClaudeRestore = 'unchanged' | 'restored' | 'refused';
+
 /**
- * Undoes the user-scope records. The registry entry goes back to its pre-apply value or is removed; sync then derives
- * ~/.claude.json from the registry, and each server's raw ~/.claude.json entry is put back as it was before apply. A record
- * whose registry entry is already at its pre-apply value is settled. Its ~/.claude.json entry is put back only while that
- * file still holds what the pre-apply registry derives, so a rollback that failed part-way can be retried.
+ * Puts one server's raw ~/.claude.json entry back to its value before apply. The file is written only while it holds what
+ * apply wrote or what the pre-apply registry derives; anything else is refused. The value is read back after the write, so a
+ * restore that did not land is refused too.
+ */
+function restoreUserClaudeEntry(record: ServerRecord, claudeBefore: unknown, result: RollbackResult): ClaudeRestore {
+  const target = getClaudeMcpConfigPath();
+  const raw = readClaudeUserServersRawStrict();
+  const current = Object.hasOwn(raw, record.name) ? raw[record.name] : null;
+  if (JSON.stringify(current) === JSON.stringify(claudeBefore)) return 'unchanged';
+  const now = ownEntry(extractClaudeMcpRegistry({ mcpServers: raw }), record.name);
+  const hash = now ? sha256Entry(now) : null;
+  if (hash !== record.sha256After && hash !== record.sha256Before) {
+    result.refused.push({ target, name: record.name, reason: 'changed-since-apply' });
+    return 'refused';
+  }
+  restoreClaudeUserEntry(record.name, claudeBefore);
+  const back = readClaudeUserServersRawStrict();
+  const landed = Object.hasOwn(back, record.name) ? back[record.name] : null;
+  if (JSON.stringify(landed) !== JSON.stringify(claudeBefore)) {
+    result.refused.push({ target, name: record.name, reason: 'restore-not-verified' });
+    return 'refused';
+  }
+  return 'restored';
+}
+
+/**
+ * Settles one user record once its ~/.claude.json entry is back. A record whose restore was refused stays in the manifest.
+ * `undone` is set when the registry entry was undone by this rollback, so the record is reported even if ~/.claude.json
+ * already held the pre-apply value.
+ */
+function settleUserRecord(
+  record: ServerRecord,
+  entriesBefore: EntryBefore[],
+  result: RollbackResult,
+  settled: Set<string>,
+  undone: boolean,
+): void {
+  const before = userBeforeOf(entriesBefore, record.name);
+  const restore = restoreUserClaudeEntry(record, before?.claudeEntry ?? null, result);
+  if (restore === 'refused') return;
+  if (undone || restore === 'restored') {
+    if ((before?.entry ?? null) !== null || (before?.claudeEntry ?? null) !== null) {
+      result.reverted.push(record.name);
+    } else {
+      result.removed.push(record.name);
+    }
+  }
+  settled.add(serverKey(record));
+}
+
+/**
+ * Undoes the user-scope records. The registry entry goes back to its pre-apply value or is removed; each server's raw
+ * ~/.claude.json entry is put back as it was before apply. A record whose registry entry is already at its pre-apply value
+ * is settled once its ~/.claude.json entry is back, so a rollback that failed part-way can be retried. When apply created the
+ * registry file and nothing has written it since, the file goes away, which is its state before apply.
  */
 function rollbackUserServers(
   records: ServerRecord[],
   entriesBefore: EntryBefore[],
   result: RollbackResult,
   settled: Set<string>,
+  createdRegistrySha256: string | null,
 ): void {
+  const registryPath = getUnifiedMcpRegistryPath();
+  if (
+    createdRegistrySha256 !== null
+    && existsSync(registryPath)
+    && sha256Text(readFileSync(registryPath)) === createdRegistrySha256
+  ) {
+    for (const record of records) settleUserRecord(record, entriesBefore, result, settled, true);
+    if (records.every(record => settled.has(serverKey(record)))) rmSync(registryPath, { force: true });
+    return;
+  }
+
   const registry = readUnifiedMcpRegistryStrict();
   const next: UnifiedMcpRegistry = { ...registry };
-  // Settled only after the writes below, as for the project file.
   const undone: ServerRecord[] = [];
   const atBefore: ServerRecord[] = [];
 
@@ -494,18 +570,11 @@ function rollbackUserServers(
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
       undone.push(record);
-      const before = userBeforeOf(entriesBefore, record.name);
-      const registryBefore = before?.entry ?? null;
-      const claudeBefore = before?.claudeEntry ?? null;
+      const registryBefore = userBeforeOf(entriesBefore, record.name)?.entry ?? null;
       if (registryBefore !== null) {
         setOwnEntry(next, record.name, registryBefore);
       } else {
         delete next[record.name];
-      }
-      if (registryBefore !== null || claudeBefore !== null) {
-        result.reverted.push(record.name);
-      } else {
-        result.removed.push(record.name);
       }
     } else if (hash === record.sha256Before) {
       atBefore.push(record);
@@ -518,18 +587,8 @@ function rollbackUserServers(
     writeUnifiedMcpRegistry(next);
     syncUnifiedMcpRegistryTargets({});
   }
-
-  for (const record of undone) {
-    restoreClaudeUserEntry(record.name, userBeforeOf(entriesBefore, record.name)?.claudeEntry ?? null);
-  }
-  const claudeNow = extractClaudeMcpRegistry({ mcpServers: readClaudeUserServersRawStrict() });
-  for (const record of atBefore) {
-    const now = ownEntry(claudeNow, record.name);
-    if ((now ? sha256Entry(now) : null) === record.sha256Before) {
-      restoreClaudeUserEntry(record.name, userBeforeOf(entriesBefore, record.name)?.claudeEntry ?? null);
-    }
-  }
-  for (const record of [...undone, ...atBefore]) settled.add(serverKey(record));
+  for (const record of undone) settleUserRecord(record, entriesBefore, result, settled, true);
+  for (const record of atBefore) settleUserRecord(record, entriesBefore, result, settled, false);
 }
 
 /**
@@ -614,7 +673,7 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
 
     const userRecords = manifest.servers.filter(server => server.scope === 'user');
     if (userRecords.length > 0) {
-      rollbackUserServers(userRecords, entriesBefore, result, settledServers);
+      rollbackUserServers(userRecords, entriesBefore, result, settledServers, manifest.registryCreatedSha256 ?? null);
     }
   } catch (error) {
     try {

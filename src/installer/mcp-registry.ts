@@ -1411,7 +1411,7 @@ function isReadableJsonFile(path: string): boolean {
 }
 
 // The same first-existing lookup that loadOrBootstrapRegistry uses, so sync and inspect read the same file.
-function findExistingUnifiedMcpRegistryPath(): string | undefined {
+export function findExistingUnifiedMcpRegistryPath(): string | undefined {
   return getUnifiedMcpRegistryPathCandidates().find(candidate => existsSync(candidate));
 }
 

@@ -41,6 +41,8 @@ function maskValue(flag: string, value: string): string {
   if (HEADER_FLAG.test(flag) || SECRET_OPTION.test(flag)) return MASKED_VALUE;
   const pair = /^([^=]+)=([\s\S]*)$/.exec(value);
   if (pair && SECRET_OPTION.test(pair[1])) return `${pair[1]}=${MASKED_VALUE}`;
+  // A url under any key (`DATABASE_URL=postgresql://user:pass@host`) loses its userinfo, as a bare url does.
+  if (pair && URL_ARG.test(pair[2])) return `${pair[1]}=${maskUrl(pair[2])}`;
   return value;
 }
 
@@ -62,6 +64,10 @@ function maskArgs(args: string[]): string[] {
     const pair = /^([^=]+)=([\s\S]*)$/.exec(arg);
     if (pair && SECRET_OPTION.test(pair[1])) {
       masked.push(`${pair[1]}=${MASKED_VALUE}`);
+      continue;
+    }
+    if (pair && URL_ARG.test(pair[2])) {
+      masked.push(`${pair[1]}=${maskUrl(pair[2])}`);
       continue;
     }
     masked.push(arg);

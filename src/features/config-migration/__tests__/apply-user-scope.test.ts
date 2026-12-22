@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -49,7 +49,8 @@ describe('config migration user scope', () => {
 
     expect(result.refused).toEqual([]);
     expect(result.removed).toEqual(['alpha']);
-    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
+    // The registry file did not exist before apply, so rollback removes the one apply created.
+    expect(existsSync(registryPath)).toBe(false);
   });
 
   it('marks a user server that ~/.claude.json holds with other content as a conflict, and apply without overwrite leaves it', () => {
@@ -124,5 +125,65 @@ describe('config migration user scope', () => {
 
     expect(() => buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot })).toThrow();
     expect(readFileSync(registryPath, 'utf-8')).toBe(corrupt);
+  });
+
+  it('puts the pre-apply ~/.claude.json entry back when a rollback that failed on a broken file is retried', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const raw = { command: 'own-alpha', cwd: '/work/alpha' };
+    const claudePath = join(testRoot, '.claude.json');
+    writeFileSync(claudePath, JSON.stringify({ mcpServers: { alpha: raw } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id, manifestPath } = applyMigrationPlan(plan, { overwrite: true });
+    const applied = readFileSync(claudePath, 'utf-8');
+
+    writeFileSync(claudePath, '{ "mcpServers": ,, }\n');
+    expect(() => rollbackMigration(id, testRoot)).toThrow();
+    expect(existsSync(manifestPath)).toBe(true);
+
+    writeFileSync(claudePath, applied);
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toEqual(raw);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ other: { command: 'other-bin' } });
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('leaves no registry file and no registry entry for a server only ~/.claude.json held, when no registry file existed before apply', () => {
+    const raw = { command: 'own-alpha', cwd: '/work/alpha', headersHelper: '/work/headers.sh' };
+    const claudePath = join(testRoot, '.claude.json');
+    writeFileSync(claudePath, JSON.stringify({ mcpServers: { alpha: raw } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+    expect(existsSync(registryPath)).toBe(true);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toEqual(raw);
+  });
+
+  it('names in reverted a server the user removed from both files, which rollback puts back', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const raw = { command: 'own-alpha', cwd: '/work/alpha' };
+    const claudePath = join(testRoot, '.claude.json');
+    writeFileSync(claudePath, JSON.stringify({ mcpServers: { alpha: raw } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    writeFileSync(claudePath, JSON.stringify({ mcpServers: {} }));
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toEqual(raw);
   });
 });
