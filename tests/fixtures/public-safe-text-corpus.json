@@ -83,6 +83,20 @@
     ],
     "UNC_PATH": ["\\\\","fileserver","\\","share\\notes.txt"],
     "IDIOM": ["[", "\\\\", "s", "\\\\", "S]*?"],
+    "AWS_KEY_ID": ["AKIA", "IOSFODNN7", "EXAMPLE"],
+    "AWS_ASIA_KEY_ID": ["ASIA", "IOSFODNN7", "EXAMPLE"],
+    "GITHUB_PAT": ["github", "_pat_", "11AAAAAAA0", "abcdefghijklmnop"],
+    "SK_ANT_KEY": ["sk-ant-", "api03-", "abcdefghijklmnopqrstuv"],
+    "SK_PROJ_KEY": ["sk-proj-", "abcdefghijklmnopqrstuv"],
+    "NPM_TOKEN": ["npm_", "abcdefghijklmnopqrst1234"],
+    "JWT": ["eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".", "dozjgNryP4J3", "jVmNHl0w5N"],
+    "URL_CREDENTIALS": ["https://", "uzytkownik", ":", "haslo", "@"],
+    "AWS_SECRET_ACCESS_LINE": ["aws_secret", "_access_key=", "wJalrXUtnFEMI/", "K7MDENG"],
+    "API_KEY": ["API", "_KEY"],
+    "API_KEY_VALUE": ["0123456789", "abcdef0123456789abcdef"],
+    "AK_VALUE": ["AB12", "cd34EF"],
+    "SK_VALUE": ["Xk9", "2mQpLw"],
+    "TOKEN_VALUE": ["ya29.a0AfH6", "SMBxyz123"],
     "GITLAB_PAT": ["glpat", "-Ab12Cd34Ef56Gh78Ij90"],
     "HF_TOKEN_VALUE": ["hf", "_abcdefghijklmnopqrstuvwxyz012345"],
     "DB_PREFIX": ["DB", "_"],
@@ -370,6 +384,76 @@
     {
       "id": "prefixed_token_assignment_gitlab",
       "template": "GITLAB_{TOKEN}={GITLAB_PAT}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "github_pat_unlabeled",
+      "template": "carry {GITHUB_PAT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_access_key_id_unlabeled",
+      "template": "carry {AWS_KEY_ID} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_session_key_id_unlabeled",
+      "template": "carry {AWS_ASIA_KEY_ID} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "anthropic_key_unlabeled",
+      "template": "carry {SK_ANT_KEY} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "openai_project_key_unlabeled",
+      "template": "carry {SK_PROJ_KEY} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "npm_token_unlabeled",
+      "template": "carry {NPM_TOKEN} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "jwt_unlabeled",
+      "template": "carry {JWT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "url_userinfo_unlabeled",
+      "template": "clone {URL_CREDENTIALS}git.example.test/repo",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_secret_access_key_assignment",
+      "template": "{AWS_SECRET_ACCESS_LINE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "openai_api_key_assignment",
+      "template": "OPENAI_{API_KEY}={API_KEY_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "ak_assignment_colon",
+      "template": "ak: {AK_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "sk_assignment_equals",
+      "template": "sk = {SK_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "access_token_assignment",
+      "template": "access_token={TOKEN_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "refresh_token_assignment_colon",
+      "template": "refresh_token: {TOKEN_VALUE}",
       "shape": "assignment_punctuation"
     },
     {

@@ -60,7 +60,6 @@ const SECRET_LIKE = new RegExp(
     String.raw`\b(?:ak|sk)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` +
     `(?:${PROVIDER_TOKEN})|` +
-    String.raw`(?:access|refresh)[_-]?token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
     String.raw`token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE})`,
