@@ -24,6 +24,7 @@ import { telegramTools } from './telegram-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
