@@ -341,7 +341,9 @@ describe('research_exec', () => {
   it('stops the interpreter when one reply passes 16 MiB, records an error cell and starts a new interpreter next', async () => {
     await start('run-1');
     const pid = pidOf(await exec('import os\nprint(os.getpid())'));
-    const result = await exec("print('x' * (17 * 1024 * 1024))");
+    // The runner clips stdout, stderr, the message and the traceback of a reply, so a long print never gets past the limit.
+    // The exception name is the one text of a reply that is not clipped, so it carries the 17 MiB here.
+    const result = await exec("raise type('n' * (17 * 1024 * 1024), (Exception,), {})()");
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('the interpreter was stopped');
     expect(readNotebook().cells.at(-1)?.outputs).toEqual([
