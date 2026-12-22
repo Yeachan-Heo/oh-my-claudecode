@@ -240,12 +240,12 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
     throw new Error('Invalid omcRoot: must be a non-empty path');
   }
   const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
-  if (options.fileName !== undefined
-    && (options.fileName.trim() !== options.fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(options.fileName))) {
-    throw new Error(`Invalid session state filename: ${options.fileName}`);
-  }
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
+  if ((options.fileName !== undefined || options.omcRoot !== undefined)
+    && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))) {
+    throw new Error(`Invalid session state filename: ${fileName}`);
+  }
   const legacy = join(omcRoot, 'state', fileName);
   if (!sessionId) {
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
