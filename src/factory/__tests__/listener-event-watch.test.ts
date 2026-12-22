@@ -97,6 +97,36 @@ describe('factory listener with OMC_EVENT_WATCH=1', () => {
     expect(calls).toEqual([]);
   });
 
+  it('answers GitHub before the notification finishes', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const cfg = config();
+    const server = await startListener(cfg, {
+      audit: () => {},
+      emitWatch: () => new Promise<boolean>(() => {}),
+    });
+    servers.push(server);
+    expect(await post((server.address() as AddressInfo).port, PR_BODY, sign(PR_BODY))).toBe(204);
+  });
+
+  it('forwards nothing for a repository outside the whitelist', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const { port } = await start();
+    const body = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: 'x/other' },
+      pull_request: { number: 7, state: 'closed', merged: true, title: 'Other repo' },
+    });
+    expect(await post(port, body, sign(body))).toBe(204);
+    expect(calls).toEqual([]);
+  });
+
+  it('answers 204 through the default notification sink when no emitWatch is injected', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const server = await startListener(config(), { audit: () => {} });
+    servers.push(server);
+    expect(await post((server.address() as AddressInfo).port, PR_BODY, sign(PR_BODY))).toBe(204);
+  });
+
   it('forwards nothing when OMC_EVENT_WATCH is not 1', async () => {
     delete process.env.OMC_EVENT_WATCH;
     const { port } = await start();

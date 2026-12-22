@@ -372,10 +372,6 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, config: 
     return;
   }
 
-  if (process.env.OMC_EVENT_WATCH === '1') {
-    await forwardWatchEvent(req.headers['x-github-event'], event, config, deps);
-  }
-
   // A body carrying check_suite is a CI check-run webhook; everything else is
   // tracker issue intake.
   const result = hasCheckSuite(event)
@@ -383,6 +379,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, config: 
     : processEvent(event, config, deps);
   res.writeHead(result.status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(result));
+  if (process.env.OMC_EVENT_WATCH === '1') {
+    // Answered first: a slow notification platform must not hold GitHub's delivery open.
+    void forwardWatchEvent(req.headers['x-github-event'], event, config, deps);
+  }
 }
 
 /**
