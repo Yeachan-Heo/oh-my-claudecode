@@ -305,7 +305,7 @@ function numberOption(value: string | undefined, fallback: number, min: number, 
 }
 
 /** The refusal of a checkpoint below the retained window: code 2 and the window as one JSON line on stderr. */
-const windowRefused = (window: { since: number; floor: number; head: number }): TasksResult => ({
+const windowRefused = (window: { since: number; floor: number | null; head: number }): TasksResult => ({
   code: 2,
   stdout: '',
   stderr: JSON.stringify({ code: 'events_journal_truncated', since: window.since, floor: window.floor, head: window.head }),

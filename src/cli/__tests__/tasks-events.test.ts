@@ -32,7 +32,8 @@ const save = (n: number, processEnv = env()) =>
 const events = (argv: string[], options: Partial<TasksOptions> = {}) =>
   tasksCommand(['events', ...argv], { cwd: CWD, processEnv: env(), ...options });
 
-const seqsOf = (lines: string[]) => lines.map((line) => JSON.parse(line).seq);
+// Each chunk of the output is a batch of records: one JSON line per record, so a chunk is split on its newlines.
+const seqsOf = (chunks: string[]) => chunks.flatMap((chunk) => chunk.split('\n')).filter((line) => line !== '').map((line) => JSON.parse(line).seq);
 
 beforeAll(() => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-tasks-events-'));
@@ -186,7 +187,9 @@ describe('omc tasks events', () => {
   });
 
   it('follows a backlog of more records than one batch without waiting a second between full batches', async () => {
-    const since = L.readJournal(0, 1, env()).floor - 1;
+    const retained = L.readJournal(0, 1, env());
+    if (retained.floor === null) throw new Error('a pruned journal is read with its listing');
+    const since = retained.floor - 1;
     const expected = L.readJournal(Math.max(since, 0), 1000, env()).records.length;
     expect(expected).toBeGreaterThanOrEqual(3);
     const stdin = new PassThrough();

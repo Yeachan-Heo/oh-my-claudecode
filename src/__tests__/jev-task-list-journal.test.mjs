@@ -308,10 +308,18 @@ describe('retention of the event journal', () => {
 
     expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 3, records: [{ seq: 1 }, { seq: 2 }, { seq: 3 }] });
     expect(L.readJournal(0, 100, environment).hole).toBeUndefined();
-    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, since: 3, head: 3, records: [] });
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, since: 3, head: 5, records: [] });
 
     seedJournal(c, 5, [1, 2, 3, 4, 5]);
     expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5]);
+  });
+
+  it('moves the head up to the last record read when journal/seq lags behind it (seq=4, records 1 to 5)', () => {
+    const c = fresh();
+    seedJournal(c, 4, [1, 2, 3, 4, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(4, 100, environment)).toMatchObject({ truncated: false, since: 4, head: 5, records: [{ seq: 5 }] });
   });
 
   it('reports a number at or below the head that is missing as a hole, not as a write in flight (seq=5)', () => {
