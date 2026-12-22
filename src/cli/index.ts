@@ -2257,6 +2257,8 @@ compressCmd
   .command('simulate <file>')
   .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
   .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
 Examples:
   $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
   $ omc compress simulate page.html --tool WebFetch --json
