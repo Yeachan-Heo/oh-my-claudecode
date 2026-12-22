@@ -27,6 +27,9 @@ const RECALLED_ITEMS = 3;
 const ITEM_CHARS = 220;
 const POINTER_BYTES = 300;
 const CHANGES_BYTES = 600;
+/** Byte caps of one changed item's id and of its before and after text: any one change fits the block alone. */
+const CHANGE_ID_BYTES = 120;
+const CHANGE_TEXT_BYTES = 160;
 const PRECOMPACT_CHARS = 1500;
 const HINT_CHARS = 200;
 const LABEL_INDEX_CHARS = 4000;
@@ -35,6 +38,18 @@ const CHANGES_HEADER = 'Long-term memories recalled earlier in this conversation
 /** The first `count` code points of the text. */
 export function cpSlice(text: string, count: number): string {
   return Array.from(text).slice(0, count).join('');
+}
+
+/** The longest prefix of the text, cut at a code point, that is at most `bytes` bytes in UTF-8. */
+export function cpSliceBytes(text: string, bytes: number): string {
+  let out = '';
+  let used = 0;
+  for (const char of text) {
+    used += Buffer.byteLength(char, 'utf8');
+    if (used > bytes) break;
+    out += char;
+  }
+  return out;
 }
 
 // The envelope tags of the recall hook and of the host. A stored text that contains one would end the envelope early.
@@ -92,15 +107,16 @@ export function pointerBlock(items: PointerItem[]): string {
 function renderChanges(changes: ChangeItem[]): string {
   const removed = changes.filter(change => change.removed);
   const updated = changes.filter(change => !change.removed);
+  const idOf = (change: ChangeItem): string => cpSliceBytes(oneLine(change.id), CHANGE_ID_BYTES);
   const out: string[] = [];
   if (removed.length > 0) {
-    out.push('No longer in memory (deleted, invalidated, or expired):', ...removed.map(change => `- ${oneLine(change.id)}`));
+    out.push('No longer in memory (deleted, invalidated, or expired):', ...removed.map(change => `- ${idOf(change)}`));
   }
   for (const change of updated) {
     out.push(
-      `- Updated: ${oneLine(change.id)}`,
-      `  Recalled as: ${cpSlice(oneLine(change.before ?? ''), 220)}`,
-      `  Now: ${cpSlice(oneLine(change.after ?? ''), 220)}`,
+      `- Updated: ${idOf(change)}`,
+      `  Recalled as: ${cpSliceBytes(oneLine(change.before ?? ''), CHANGE_TEXT_BYTES)}`,
+      `  Now: ${cpSliceBytes(oneLine(change.after ?? ''), CHANGE_TEXT_BYTES)}`,
     );
   }
   if (out.length === 0) return '';
@@ -108,18 +124,21 @@ function renderChanges(changes: ChangeItem[]): string {
 }
 
 /**
- * How many of the changes, in order, fit the reminder block within 600 bytes. A change that does not fit ends the
- * list: the caller updates its record only for the changes returned here, so the rest is reported on a later turn.
+ * The items, in order, whose changes fit the reminder block within 600 bytes. An item that does not fit is left out and
+ * the next ones are still tried. The caller updates its record only for the items returned here, so a left-out change is
+ * reported on a later turn, once the earlier ones are cleared. Each change fits the block alone (see the byte caps).
  */
-export function changesFitCount(changes: ChangeItem[]): number {
-  let count = 0;
-  while (count < changes.length && bytesOf(renderChanges(changes.slice(0, count + 1))) <= CHANGES_BYTES) count += 1;
-  return count;
+export function keepChangesFit<T>(items: T[], change: (item: T) => ChangeItem): T[] {
+  const kept: T[] = [];
+  for (const item of items) {
+    if (bytesOf(renderChanges([...kept, item].map(change))) <= CHANGES_BYTES) kept.push(item);
+  }
+  return kept;
 }
 
 /** The reminder about items that changed or went away since they were recalled, within 600 bytes. */
 export function changesBlock(changes: ChangeItem[]): string {
-  return renderChanges(changes.slice(0, changesFitCount(changes)));
+  return renderChanges(keepChangesFit(changes, change => change));
 }
 
 /** The list for the summary before a compaction: id and preview of each item injected in the session, within 1500 characters. */
