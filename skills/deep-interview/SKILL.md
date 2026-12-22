@@ -120,22 +120,6 @@ When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversat
 - No ambiguity score is measured in this mode, so the Phase 5 question reads `Your spec is ready.` without the `(ambiguity: {score}%)` clause, and option 5 reads `Continue interviewing to improve clarity` without the `(current: {score}%)` clause.
 - Then continue with Phase 5 as usual.
 
-## Crystallize Mode (`--crystallize`)
-
-When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversation so far instead of interviewing.
-- Phase 0 still runs first and emits the threshold line. Do not skip it.
-- Phase 4 metadata in this mode: `- Rounds: 0`, `- Status: CRYSTALLIZED`, and no `Final Ambiguity Score` line. The Final_Checklist items about rounds, ambiguity scores, challenge agents, topology, ontology, and the threshold-state, interview-completion and state-cleanup checklist items do not apply here: no interview state is written.
-- Skip Phase 1 through Phase 3: no brownfield exploration, no Round 0, no questions, no ambiguity scoring. Go to Phase 4 with the conversation as the source.
-- The Phase 4 metadata adds `- Source: conversation`. Add an `## Open Assumptions` section: each point the conversation did not settle, with the default you will use.
-- Approval: show the spec path and a short summary, then ask with AskUserQuestion (`Approve spec` / `Revise spec`). Silence or a plain-text "ok" is not approval.
-- Only after Approve: `state_write(mode="spec-approval", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>"})`. Pass only the path: the tool computes the hash of the file itself and refuses a relative path or a file it cannot read. The approval has its own state, so the Phase 5 release write below does not erase it.
-- Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval". Approve the changed spec again to proceed, or clear the approval with the state clearing call for mode `spec-approval` that the refusal message names, passing `session_id=<current_session_id>`.
-- The hook checks only `Skill()` calls the model makes; a keyword trigger or a command the user types does not pass through it.
-- The gate guards against accidental edits to an approved spec. It does not stop the model from re-approving an edited spec, so an approval is only as strong as the Approve answer.
-- If a blocking quality gate (spec-template.md, step 3) rejects the crystallized spec, revise the spec from the conversation and repeat the Approval step above; Phase 2 is not re-entered.
-- No ambiguity score is measured in this mode, so the Phase 5 question reads `Your spec is ready.` without the `(ambiguity: {score}%)` clause, and option 5 reads `Continue interviewing to improve clarity` without the `(current: {score}%)` clause.
-- Then continue with Phase 5 as usual.
-
 ## Phase 1: Initialize
 
 1. **Parse the user's idea** from `{{ARGUMENTS}}`
