@@ -7,7 +7,18 @@
  * by an owner probe; a page that differs fails with the name of the missing control.
  */
 
-import { setToggle, type PageDriver, type Toggle } from './browser.js';
+import {
+  JOIN_CONFIRM_TIMEOUT_MS,
+  JOIN_SETTLE_POLLS,
+  PAGE_READY_TIMEOUT_MS,
+  POLL_MS,
+  pollUntil,
+  setToggle,
+  sleep,
+  waitForControl,
+  type PageDriver,
+  type Toggle,
+} from './browser.js';
 
 export type GuestProvider = 'teams' | 'zoom';
 
@@ -53,7 +64,7 @@ export const GUEST_SELECTORS: Record<GuestProvider, GuestSelectors> = {
 
 const CAPTCHA_TEXT = /captcha|verify you are human|not a robot/i;
 const VERIFICATION_TEXT = /verification code|verify it'?s you/i;
-const ADMISSION_TEXT = /let you in|waiting room|lobby|will admit|waiting for the host/i;
+const ADMISSION_TEXT = /let you in|waiting room|lobby|will admit|wait(?:ing)? for the host/i;
 
 export interface GuestJoinOptions {
   url: string;
@@ -63,14 +74,6 @@ export interface GuestJoinOptions {
   /** How long the flow waits after the click for the join to settle. */
   confirmTimeoutMs?: number;
 }
-
-const JOIN_CONFIRM_TIMEOUT_MS = 20_000;
-const JOIN_POLL_MS = 500;
-/**
- * Polls in a row with the join button gone and no admission or blocking state before the join counts as done. About six
- * seconds at JOIN_POLL_MS, so a lobby that shows a few seconds after the click is still read.
- */
-const JOIN_SETTLE_POLLS = 12;
 
 /** A state before the form that the person must handle, or null when the form can be filled. */
 async function blockingState(driver: PageDriver, selectors: GuestSelectors): Promise<ManualAction | null> {
@@ -86,13 +89,18 @@ async function blockingState(driver: PageDriver, selectors: GuestSelectors): Pro
 export async function joinAsGuest(driver: PageDriver, provider: GuestProvider, options: GuestJoinOptions): Promise<JoinResult> {
   const selectors = GUEST_SELECTORS[provider];
   await driver.goto(options.url);
+  // The client draws the pre-join page after it loads: wait for the form or for a state the person must handle.
+  await pollUntil(
+    async () => (await driver.exists(selectors.name)) || (await blockingState(driver, selectors)) !== null,
+    PAGE_READY_TIMEOUT_MS,
+  );
   const blocked = await blockingState(driver, selectors);
   if (blocked) return { status: 'manual', manualAction: blocked };
   if (!(await driver.exists(selectors.name))) throw new Error(`${provider} join form not found: no name field`);
   await driver.fill(selectors.name, options.name);
   await setToggle(driver, 'camera', selectors.camera, false);
   await setToggle(driver, 'microphone', selectors.mic, options.mic === 'on');
-  if (!(await driver.exists(selectors.join))) throw new Error(`${provider} join form not found: no join button`);
+  if (!(await waitForControl(driver, selectors.join))) throw new Error(`${provider} join form not found: no join button`);
   await driver.click(selectors.join);
   return confirmJoin(driver, provider, selectors, options.confirmTimeoutMs ?? JOIN_CONFIRM_TIMEOUT_MS);
 }
@@ -125,6 +133,6 @@ async function confirmJoin(
       gone += 1;
       if (gone >= JOIN_SETTLE_POLLS) return { status: 'joined' };
     }
-    await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS));
+    await sleep(POLL_MS);
   }
 }

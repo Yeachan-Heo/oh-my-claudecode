@@ -1,25 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import { SLACK_HUDDLE_SELECTORS, joinSlackHuddle } from '../slack-huddle.js';
-import { FakePage } from './fake-page.js';
+import { FakePage, runFlow, useFakeClock } from './fake-page.js';
+
+useFakeClock();
 
 const SLACK = SLACK_HUDDLE_SELECTORS;
+const HUDDLE = 'https://app.slack.example/huddle/1';
+
+/** Clicking join takes the button off the page, as the client does when the huddle is joined. */
+function leaveOnJoin(page: FakePage): void {
+  delete page.elements[SLACK.join];
+}
 
 describe('joinSlackHuddle', () => {
   it('without a login in the dedicated profile returns slack-login-required and does not join', async () => {
     const page = new FakePage({ [SLACK.login]: {}, [SLACK.join]: {} });
-    expect(await joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).toEqual({
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({
       status: 'manual',
       manualAction: 'slack-login-required',
     });
     expect(page.clicks).toEqual([]);
   });
 
-  it('after login joins with the microphone muted: mute first, then join', async () => {
+  it('after login mutes the microphone, joins, and reports muted once the join button has left the page', async () => {
     const page = new FakePage({
       [SLACK.mic.selector]: { pressed: false },
-      [SLACK.join]: {},
+      [SLACK.join]: { onClick: leaveOnJoin },
     });
-    expect(await joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).toEqual({
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({
       status: 'joined',
       muted: true,
     });
@@ -27,28 +35,87 @@ describe('joinSlackHuddle', () => {
     expect(page.clicks).toEqual([SLACK.mic.selector, SLACK.join]);
   });
 
+  it('waits for the controls the client draws after the page loads', async () => {
+    const page = new FakePage({ [SLACK.join]: { onClick: leaveOnJoin } });
+    page.later(3, (p) => {
+      p.elements[SLACK.mic.selector] = { pressed: false };
+    });
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({ status: 'joined', muted: true });
+    expect(page.clicks).toEqual([SLACK.mic.selector, SLACK.join]);
+  });
+
+  it('does not report joined while the join button stays on the page', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: true },
+      [SLACK.join]: {},
+    });
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/not confirmed/);
+  });
+
   it('returns slack-admission-required when the huddle waits for admission', async () => {
     const page = new FakePage({
       [SLACK.mic.selector]: { pressed: true },
       [SLACK.join]: { onClick: (p) => (p.bodyText = 'Waiting to be admitted: ask to join') },
     });
-    expect(await joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).toEqual({
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({
       status: 'manual',
       manualAction: 'slack-admission-required',
     });
   });
 
-  it('refuses to report the join as muted when the huddle turns the microphone on after the join', async () => {
+  it('returns slack-admission-required for an admission text that shows a moment after the join click', async () => {
     const page = new FakePage({
-      [SLACK.mic.selector]: { pressed: false },
-      [SLACK.join]: { onClick: (p) => (p.elements[SLACK.mic.selector].pressed = false) },
+      [SLACK.mic.selector]: { pressed: true },
+      [SLACK.join]: {
+        onClick: (p) => {
+          p.later(3, (q) => {
+            q.bodyText = 'Waiting to be admitted: ask to join';
+          });
+        },
+      },
     });
-    await expect(joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).rejects.toThrow(/not muted/);
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({
+      status: 'manual',
+      manualAction: 'slack-admission-required',
+    });
   });
 
-  it('refuses to join when the microphone stays on after the mute click', async () => {
+  it('mutes the microphone again when the huddle turns it on a moment after the join', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: false },
+      [SLACK.join]: {
+        onClick: (p) => {
+          leaveOnJoin(p);
+          p.later(4, (q) => {
+            q.elements[SLACK.mic.selector].pressed = false;
+          });
+        },
+      },
+    });
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({ status: 'joined', muted: true });
+    expect(page.elements[SLACK.mic.selector].pressed).toBe(true);
+    expect(page.clicks).toEqual([SLACK.mic.selector, SLACK.join, SLACK.mic.selector]);
+  });
+
+  it('refuses to report joined when the microphone turned on after the join does not mute', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: true, stuck: true },
+      [SLACK.join]: {
+        onClick: (p) => {
+          leaveOnJoin(p);
+          p.later(4, (q) => {
+            q.elements[SLACK.mic.selector].pressed = false;
+          });
+        },
+      },
+    });
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/microphone did not change/);
+    expect(page.clicks).toEqual([SLACK.join, SLACK.mic.selector]);
+  });
+
+  it('refuses to join when the microphone state is not readable', async () => {
     const page = new FakePage({ [SLACK.mic.selector]: {}, [SLACK.join]: {} });
-    await expect(joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).rejects.toThrow(/microphone/);
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/microphone/);
     expect(page.clicks).not.toContain(SLACK.join);
   });
 });
