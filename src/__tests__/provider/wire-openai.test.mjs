@@ -850,6 +850,104 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 60000);
 
+  // The content blocks of an Anthropic event list: per index the start block, the joined input_json fragments and the
+  // positions of its start and stop events in the list.
+  function blocksOf(events) {
+    const blocks = new Map();
+    events.forEach((e, at) => {
+      const d = e.data;
+      if (e.event === 'content_block_start') blocks.set(d.index, { block: d.content, args: '', start: at, stop: -1 });
+      if (e.event === 'content_block_delta' && d.delta.type === 'input_json_delta') blocks.get(d.index).args += d.delta.partial_json;
+      if (e.event === 'content_block_stop') blocks.get(d.index).stop = at;
+    });
+    return blocks;
+  }
+
+  it('two tool calls in one JSON answer keep their own names, arguments and ids', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'c2',
+      choices: [{ message: { role: 'assistant', content: null, tool_calls: [
+        { id: 'call_a', type: 'function', function: { name: 'read_a', arguments: '{"p":1}' } },
+        { id: 'call_b', type: 'function', function: { name: 'read_b', arguments: '{"q":2}' } },
+      ] }, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 2, completion_tokens: 1 },
+    }));
+    const c = newCase('parallel-json');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      const [a, b] = reply.json().content;
+      expect(a).toMatchObject({ type: 'tool_use', name: 'read_a', input: { p: 1 } });
+      expect(b).toMatchObject({ type: 'tool_use', name: 'read_b', input: { q: 2 } });
+      expect(a.id).not.toBe(b.id);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('two tool calls in one chat stream with interleaved fragments: each block keeps its arguments and id, and the second starts after the first stops', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c3', choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'read_a', arguments: '{"p":' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c3', choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_b', type: 'function', function: { name: 'read_b', arguments: '{"q":' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c3', choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '1}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c3', choices: [{ delta: { tool_calls: [{ index: 1, function: { arguments: '2}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c3', choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      res.end('data: [DONE]\n\n');
+    });
+    const c = newCase('parallel-chat-stream');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      const events = sseEvents(reply.text);
+      const blocks = blocksOf(events);
+      const a = blocks.get(0);
+      const b = blocks.get(1);
+      expect(a.block).toMatchObject({ type: 'tool_use', name: 'read_a' });
+      expect(b.block).toMatchObject({ type: 'tool_use', name: 'read_b' });
+      expect(a.block.id).not.toBe(b.block.id);
+      expect(JSON.parse(a.args)).toEqual({ p: 1 });
+      expect(JSON.parse(b.args)).toEqual({ q: 2 });
+      expect(b.start).toBeGreaterThan(a.stop);
+      expect(events.at(-1).event).toBe('message_stop');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('two function calls in one responses stream with interleaved fragments: each block keeps its arguments and id, and the second starts after the first stops', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_a', name: 'read_a' } });
+      chunk(res, { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'call_b', name: 'read_b' } });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"p":' });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"q":' });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 0, delta: '1}' });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '2}' });
+      chunk(res, { type: 'response.completed', response: { id: 'resp_p', status: 'completed', output: [], usage: { input_tokens: 2, output_tokens: 1 } } });
+      res.end();
+    });
+    const c = newCase('parallel-responses-stream');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...respUser, stream: true });
+      const events = sseEvents(reply.text);
+      const blocks = blocksOf(events);
+      const a = blocks.get(0);
+      const b = blocks.get(1);
+      expect(a.block).toMatchObject({ type: 'tool_use', name: 'read_a' });
+      expect(b.block).toMatchObject({ type: 'tool_use', name: 'read_b' });
+      expect(a.block.id).not.toBe(b.block.id);
+      expect(JSON.parse(a.args)).toEqual({ p: 1 });
+      expect(JSON.parse(b.args)).toEqual({ q: 2 });
+      expect(b.start).toBeGreaterThan(a.stop);
+      expect(events.at(-1).event).toBe('message_stop');
+    } finally {
+      await c.stop();
+    }
+  });
+
   it('a gzip-encoded stream of a translated request is refused with 502 instead of being read as text', async () => {
     const fake = await fakeProvider((rec, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
