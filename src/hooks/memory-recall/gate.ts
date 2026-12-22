@@ -61,7 +61,9 @@ const QUERY_CHARS = 512;
 const SCAN_CHARS = 4096;
 const FENCED_CODE = /```[\s\S]*?```/g;
 // `name=value`, `name: value` and `"name": "value"` where the name says it holds a secret. The name part is short and bounded.
-const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)["']?\s*[=:]\s*["']?[^\s"',}]+/gi;
+// A quoted value runs to its closing quote, so commas, braces and spaces inside it are part of the secret. An unquoted
+// value runs to whitespace.
+const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
 // `--password x`, `--token=x` as a command-line option.
 const SECRET_OPTION = /(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:=|\s+)\S+/gi;
 // The password of a URL: `scheme://user:password@host`.

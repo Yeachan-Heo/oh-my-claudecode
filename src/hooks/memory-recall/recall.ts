@@ -9,7 +9,7 @@
 import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
 import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
-import { changesBlock, changesFitCount, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
+import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
@@ -50,6 +50,8 @@ const HINT_WINDOW_MS = 10 * 60 * 1000;
 const HINTS_PER_WINDOW = 2;
 const JUDGE_BREAK_TIMEOUTS = 3;
 const JUDGE_BREAK_MS = 10 * 60 * 1000;
+/** Time kept back from the caller's deadline, so a judge answer is recorded before the caller gives up. */
+const JUDGE_RESERVE_MS = 300;
 /** The id of the one text the judge writes from several wiki hits in summarize mode. */
 const SUMMARY_ID = 'summary:judge';
 
@@ -78,10 +80,13 @@ function dedupedFreeRecently(state: RecallState, id: string): boolean {
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
 
-/** Milliseconds one judge or hint call may take: at most JUDGE_TIMEOUT_MS, and none once the deadline has passed. */
+/**
+ * Milliseconds one judge or hint call may take: at most JUDGE_TIMEOUT_MS, and none once the deadline minus the reserve
+ * has passed.
+ */
 function judgeBudget(deadline: number | undefined): number {
   if (deadline === undefined) return JUDGE_TIMEOUT_MS;
-  return Math.max(0, Math.min(JUDGE_TIMEOUT_MS, deadline - Date.now()));
+  return Math.max(0, Math.min(JUDGE_TIMEOUT_MS, deadline - JUDGE_RESERVE_MS - Date.now()));
 }
 
 /**
@@ -254,7 +259,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const items = [...approvedItems, ...freeItems].slice(0, MAX_ITEMS);
   // Only the items and reminders that fit the blocks are shown, so only they are recorded.
   const shown = recalledItemsFit(items);
-  const shownReminders = reminding.slice(0, changesFitCount(reminding.map(reminder => reminder.change)));
+  const shownReminders = keepChangesFit(reminding, reminder => reminder.change);
   const changesText = changesBlock(shownReminders.map(reminder => reminder.change));
   const itemsBlock = shown.length > 0 ? recalledBlock(shown) : pointerBlock(pointers);
   const seenBefore = state.seen;
@@ -274,8 +279,12 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     return { mode, context: null };
   }
 
-  // A result that arrives after the caller gave up is not injected, so it is not recorded either.
-  if (input.deadline !== undefined && Date.now() > input.deadline) return { mode, context: null };
+  // A result that arrives after the caller gave up is not injected, so its items are not recorded as injected and stay
+  // eligible on the next turn. The judge breaker still counts a timeout that happened, so only its fields are saved.
+  if (input.deadline !== undefined && Date.now() > input.deadline) {
+    writeState(input.root, input.sessionId, { ...stored, judgeTimeouts: state.judgeTimeouts, judgeOffUntil: state.judgeOffUntil });
+    return { mode, context: null };
+  }
 
   for (const reminder of shownReminders) reminder.apply();
   for (const item of shown) {
