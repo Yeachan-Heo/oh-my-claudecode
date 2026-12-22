@@ -58,7 +58,8 @@ describe("notify() presence gate and profile choice", () => {
     const home = mkdtempSync(join(tmpdir(), "omc-presence-gate-"));
     vi.stubEnv("HOME", home);
     vi.stubEnv("USERPROFILE", home);
-    for (const key of PRESENCE_KEYS) vi.stubEnv(key, "");
+    // Unset, not empty: presenceSkipEvents reads an empty OMC_PRESENCE_SKIP_EVENTS as "skip nothing" (?? keeps "").
+    for (const key of PRESENCE_KEYS) vi.stubEnv(key, undefined);
     mockGetNotificationConfig.mockReset();
     mockGetNotificationConfig.mockReturnValue(DISCORD_CONFIG);
     fetchMock.mockClear();
@@ -97,6 +98,17 @@ describe("notify() presence gate and profile choice", () => {
   it("sends session-idle when presence is unknown", async () => {
     vi.stubEnv("OMC_PRESENCE_GATE", "1");
     vi.stubEnv("OMC_PRESENCE_CMD", "false");
+
+    const result = await notify("session-idle", { sessionId: "s1" });
+
+    expect(result).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips nothing when OMC_PRESENCE_SKIP_EVENTS is an explicit empty list", async () => {
+    vi.stubEnv("OMC_PRESENCE_GATE", "1");
+    vi.stubEnv("OMC_PRESENCE_CMD", "echo 3");
+    vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "");
 
     const result = await notify("session-idle", { sessionId: "s1" });
 
