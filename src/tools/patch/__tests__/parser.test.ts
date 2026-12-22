@@ -107,4 +107,62 @@ describe('parsePatch', () => {
     const big = `+${'x'.repeat(1024 * 1024)}`;
     expect(() => parsePatch([BEGIN, '*** Add File: big.txt', big, END].join('\n'))).toThrow(/1 MiB/);
   });
+
+  it('does not read blank lines before a file header or End Patch as context', () => {
+    const input = [
+      BEGIN,
+      '*** Update File: a.txt',
+      '@@',
+      '-x',
+      '+y',
+      '',
+      '*** Update File: b.txt',
+      '@@',
+      '-p',
+      '+q',
+      '',
+      END,
+    ].join('\n');
+    const ops = parsePatch(input);
+    expect(ops.map((op) => (op.kind === 'update' ? op.hunks[0].lines.length : -1))).toEqual([2, 2]);
+  });
+
+  it('reads a long run of blank lines inside a hunk once, as context, in well under a second', () => {
+    const blanks = 200_000;
+    const input = [BEGIN, '*** Update File: f.txt', '@@', '-x', ...Array(blanks).fill(''), '+y', END].join('\n');
+    const started = Date.now();
+    const [op] = parsePatch(input);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(op.kind === 'update' && op.hunks[0].lines.length).toBe(blanks + 2);
+  });
+
+  it('refuses text after End Patch', () => {
+    expect(() => parsePatch([BEGIN, '*** Delete File: a.txt', END, 'trailing'].join('\n'))).toThrow(/text after/);
+  });
+
+  it('refuses End of File before any hunk', () => {
+    expect(() => parsePatch([BEGIN, '*** Update File: f.txt', '*** End of File', '@@', '-x', '+y', END].join('\n'))).toThrow(
+      /before any hunk/,
+    );
+  });
+
+  it('refuses a hunk line after End of File until a new @@', () => {
+    const input = [BEGIN, '*** Update File: f.txt', '@@', '-x', '+y', '*** End of File', '-z', END].join('\n');
+    expect(() => parsePatch(input)).toThrow(/after "\*\*\* End of File"/);
+  });
+
+  it('refuses an empty hunk, an @@ directly before End Patch', () => {
+    expect(() => parsePatch([BEGIN, '*** Update File: f.txt', '@@', END].join('\n'))).toThrow(/hunk has no lines/);
+  });
+
+  it('reads a file header with no space, or a tab, after its colon', () => {
+    expect(parsePatch([BEGIN, '*** Add File:x', '+a', END].join('\n'))).toEqual([{ kind: 'add', path: 'x', lines: ['a'] }]);
+    expect(parsePatch([BEGIN, '*** Delete File:\tx', END].join('\n'))).toEqual([{ kind: 'delete', path: 'x' }]);
+    expect(parsePatch([BEGIN, '*** Update File:\tx', '@@', '-a', '+b', END].join('\n'))).toMatchObject([{ kind: 'update', path: 'x' }]);
+  });
+
+  it('parses a CRLF patch like the LF patch', () => {
+    const lf = [BEGIN, '*** Update File: f.txt', '@@ def f():', '-a', '+b', '*** Delete File: g.txt', END, ''].join('\n');
+    expect(parsePatch(lf.replace(/\n/g, '\r\n'))).toEqual(parsePatch(lf));
+  });
 });

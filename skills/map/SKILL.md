@@ -95,6 +95,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
 | The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only, needs `OMC_CONNECTORS=1` |
 
 ## Rules
 

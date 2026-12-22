@@ -27,6 +27,7 @@ const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_ATTEMPTS = 3;
 const PROBE_RETRY_MS = 500;
 const EXIT_TIMEOUT_MS = 10_000;
+const KILL_TIMEOUT_MS = 3_000;
 
 /** A process is alive when kill -0 succeeds and it is not a zombie (Linux reports zombies to kill -0). */
 export function isAlive(pid) {
@@ -76,6 +77,18 @@ export function ownsPid(pid, recorded) {
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
+/** Carry the configured query parameters onto a discovered WebSocket endpoint that does not repeat them. */
+function preserveEndpointQuery(discoveredUrl, configuredUrl) {
+  const configured = new URL(configuredUrl);
+  if (configured.search === '') return discoveredUrl;
+  const target = new URL(discoveredUrl);
+  const discoveredKeys = new Set(target.searchParams.keys());
+  for (const [key, value] of configured.searchParams) {
+    if (!discoveredKeys.has(key)) target.searchParams.append(key, value);
+  }
+  return target.href;
+}
+
 /** GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. */
 async function discoverWebSocket(base) {
   const versionUrl = new URL(base);
@@ -84,14 +97,14 @@ async function discoverWebSocket(base) {
   try {
     response = await fetch(versionUrl, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
   } catch (error) {
-    throw new Error(`cannot reach ${redactUrl(versionUrl.href)}: ${error.cause?.code ?? error.message}`);
+    throw new Error(`cannot reach ${redactUrl(versionUrl.href)}: ${redactUrl(error.cause?.code ?? error.message)}`);
   }
   if (!response.ok) throw new Error(`${redactUrl(versionUrl.href)} answered HTTP ${response.status}`);
   const body = await response.json();
   if (typeof body.webSocketDebuggerUrl !== 'string') {
     throw new Error(`${redactUrl(versionUrl.href)} has no webSocketDebuggerUrl`);
   }
-  return body.webSocketDebuggerUrl;
+  return preserveEndpointQuery(body.webSocketDebuggerUrl, base);
 }
 
 /**
@@ -128,8 +141,17 @@ function readState(stateRoot, profileName) {
 function writeState(stateRoot, profileName, state) {
   const path = statePath(stateRoot, profileName);
   const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  renameSync(temp, path);
+  try {
+    writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    renameSync(temp, path);
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Keep the write error; a stray temp file is not the failure to report.
+    }
+    throw error;
+  }
 }
 
 function leaseDir(stateRoot, profileName) {
@@ -187,10 +209,7 @@ async function withLock(lockPath, fn, timeoutMs = LOCK_TIMEOUT_MS) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const judged = staleOwnerOf(lockPath);
-      if (judged !== null) {
-        clearStaleLock(lockPath, judged);
-        continue;
-      }
+      if (judged !== null && clearStaleLock(lockPath, judged)) continue;
       if (Date.now() > deadline) throw new Error(`browser profile lock is held: ${lockPath}`);
       await sleep(50);
     }
@@ -235,36 +254,110 @@ function staleOwnerOf(lockPath) {
   return ownsPid(pid, start === '' ? null : start) ? null : owner;
 }
 
-/**
- * Removes a lock that `staleOwnerOf` judged stale; `judged` is the owner text it judged. The lock is renamed to a unique
- * name first, so the removal never reaches a lock that another waiter created after the judgement. The renamed directory
- * is removed only while it is still the judged lock: the same owner text and, for a lock without an owner, an mtime that
- * is still older than the stale limit. Any other directory was a fresh lock, and it goes back.
- */
-export function clearStaleLock(lockPath, judged) {
+function directoryIdentity(path) {
+  try {
+    const stats = statSync(path, { bigint: true });
+    return stats.isDirectory() ? { dev: stats.dev, ino: stats.ino } : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameDirectoryIdentity(left, right) {
+  return left !== null && right !== null && left.dev === right.dev && left.ino === right.ino;
+}
+
+function tryCreateDirectoryLock(path) {
+  try {
+    mkdirSync(path);
+  } catch {
+    return false;
+  }
+  try {
+    writeFileSync(join(path, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+  } catch {
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // The failed owner write cannot leave a lock this process claims.
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Moves a stale directory aside after re-checking its exact identity and owner, then removes it. */
+function evictStaleDirectory(lockPath, judged) {
+  const before = directoryIdentity(lockPath);
+  const owner = readOwner(lockPath);
+  const after = directoryIdentity(lockPath);
+  if (
+    before === null ||
+    after === null ||
+    !sameDirectoryIdentity(before, after) ||
+    owner !== judged ||
+    staleOwnerOf(lockPath) !== judged
+  ) {
+    return false;
+  }
   const aside = `${lockPath}.stale-${process.pid}-${Date.now()}`;
   try {
     renameSync(lockPath, aside);
   } catch {
-    return;
+    return false;
   }
-  const stillJudged = readOwner(aside) === judged && (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
+  const stillJudged =
+    sameDirectoryIdentity(directoryIdentity(aside), before) &&
+    readOwner(aside) === judged &&
+    (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
   if (!stillJudged) {
     try {
       renameSync(aside, lockPath);
     } catch {
       // The path was taken again; the renamed directory stays aside and is never read as a lock.
     }
-    return;
+    return false;
   }
   rmSync(aside, { recursive: true, force: true });
+  return true;
+}
+
+/**
+ * Removes a lock that `staleOwnerOf` judged stale; `judged` is the owner text it judged. Stale eviction is serialized by
+ * an adjacent reaper lock, so another reaper cannot rename a replacement live lock away. While the reaper lock is held,
+ * the main lock path exists until it is removed; a waiter can create a new lock only after the removal, and the reaper
+ * never touches the path again. The renamed directory is removed only while it is still the judged lock: the same
+ * directory identity, owner text, and (for a lock without an owner) stale age. Any other directory goes back.
+ */
+export function clearStaleLock(lockPath, judged) {
+  const reapPath = `${lockPath}.reap`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (tryCreateDirectoryLock(reapPath)) {
+      try {
+        return evictStaleDirectory(lockPath, judged);
+      } finally {
+        rmSync(reapPath, { recursive: true, force: true });
+      }
+    }
+    const reapJudged = staleOwnerOf(reapPath);
+    if (reapJudged === null || !evictStaleDirectory(reapPath, reapJudged)) return false;
+  }
+  return false;
+}
+
+/** A child that exited by code or by signal. Node sets exactly one of exitCode and signalCode when it has exited. */
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 async function waitForVersion(base, child, startErrors, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (startErrors.length > 0) throw startErrors[0];
-    if (child.exitCode !== null) throw new Error('Chrome exited before its DevTools endpoint came up');
+    if (hasExited(child)) {
+      const how = child.signalCode !== null ? `killed by ${child.signalCode}` : `exit code ${child.exitCode}`;
+      throw new Error(`Chrome exited before its DevTools endpoint came up (${how})`);
+    }
     try {
       return await discoverWebSocket(base);
     } catch (error) {
@@ -308,8 +401,8 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
   try {
     webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors, timeoutMs);
   } catch (error) {
-    // A Chrome that never answered holds the user-data-dir and no state record points to it: stop it here.
-    if (child.exitCode === null) stopPid(child.pid);
+    // A Chrome that never answered holds the user-data-dir and no state record points to it: stop it here, and wait.
+    if (!hasExited(child)) await stopAndWait(child.pid);
     throw error;
   }
   return { chromePid: child.pid, chromeStart, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
@@ -337,23 +430,35 @@ async function managedReusable(state, stateRoot, profileName) {
         'stop those sessions first',
     );
   }
-  stopPid(state.chromePid);
-  await waitForExit(state.chromePid);
+  await stopAndWait(state.chromePid);
   return false;
 }
 
-function stopPid(pid) {
+function signalPid(pid, signal) {
   try {
-    process.kill(pid, 'SIGTERM');
+    process.kill(pid, signal);
   } catch {
     // Already gone.
   }
 }
 
-/** Waits until `pid` has exited, for up to `timeoutMs`, so a replacement Chrome does not start on its data directory. */
-async function waitForExit(pid, timeoutMs = EXIT_TIMEOUT_MS) {
+/** Waits until `pid` has exited, for up to `timeoutMs`. Returns whether it has. */
+async function waitForExit(pid, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (isAlive(pid) && Date.now() < deadline) await sleep(50);
+  return !isAlive(pid);
+}
+
+/**
+ * Stops a Chrome and returns once it has exited: SIGTERM, then SIGKILL when it has not left within EXIT_TIMEOUT_MS. Throws when
+ * it is still alive after SIGKILL, so no replacement starts on a data directory the old process still holds.
+ */
+async function stopAndWait(pid) {
+  signalPid(pid, 'SIGTERM');
+  if (await waitForExit(pid, EXIT_TIMEOUT_MS)) return;
+  signalPid(pid, 'SIGKILL');
+  if (await waitForExit(pid, KILL_TIMEOUT_MS)) return;
+  throw new Error(`Chrome ${pid} did not exit after SIGKILL; stop it by hand before starting this profile again`);
 }
 
 /**
@@ -376,6 +481,7 @@ export async function acquireBrowser({
       return { wsEndpoint, chromePid: null };
     }
     let state = readState(stateRoot, profile.name);
+    let startedChrome = false;
     if (!(await managedReusable(state, stateRoot, profile.name))) {
       // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
       // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
@@ -384,9 +490,28 @@ export async function acquireBrowser({
         () => startChrome(profile, env, stateRoot, startTimeoutMs),
         lockTimeoutMs,
       );
-      writeState(stateRoot, profile.name, state);
+      startedChrome = true;
     }
-    writeLease(stateRoot, profile.name, ownerPid);
+    let stateWritten = false;
+    try {
+      if (startedChrome) {
+        writeState(stateRoot, profile.name, state);
+        stateWritten = true;
+      }
+      writeLease(stateRoot, profile.name, ownerPid);
+    } catch (error) {
+      if (startedChrome) {
+        try {
+          await stopAndWait(state.chromePid);
+        } catch (cleanupError) {
+          const original = error instanceof Error ? error.message : String(error);
+          const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          throw new Error(`${original}; failed to stop newly started Chrome ${state.chromePid}: ${detail}`, { cause: error });
+        }
+        if (stateWritten) rmSync(statePath(stateRoot, profile.name), { force: true });
+      }
+      throw error;
+    }
     return { wsEndpoint: state.webSocketDebuggerUrl, chromePid: state.chromePid };
   }, lockTimeoutMs);
 }
@@ -400,10 +525,8 @@ export async function releaseBrowser({ profile, ownerPid }) {
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      if (ownsPid(state?.chromePid, state?.chromeStart)) {
-        stopPid(state.chromePid);
-        await waitForExit(state.chromePid);
-      }
+      // The state record stays when the Chrome cannot be stopped: it is the only pointer to that process.
+      if (ownsPid(state?.chromePid, state?.chromeStart)) await stopAndWait(state.chromePid);
       rmSync(statePath(stateRoot, profile.name), { force: true });
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });

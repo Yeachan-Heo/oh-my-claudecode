@@ -10,10 +10,37 @@
 export const DIALOG_TIMEOUT_MS = 300_000;
 // A browser that does not answer the attach within this time is not guarded: the launcher must not wait on it forever.
 export const ATTACH_TIMEOUT_MS = 10_000;
+// A peer that stops answering WebSocket close frames must not block launcher cleanup indefinitely.
+export const CLOSE_TIMEOUT_MS = 1_000;
 
 function defaultSchedule(fn, ms) {
   const timer = setTimeout(fn, ms);
   return () => clearTimeout(timer);
+}
+
+/** Release the transport behind a socket that ignored the close deadline. */
+function forceReleaseSocket(socket) {
+  if (typeof socket.terminate === 'function') {
+    try {
+      socket.terminate();
+    } catch {
+      // Fall through to the transport handles below.
+    }
+  }
+  for (const symbol of Object.getOwnPropertySymbols(socket)) {
+    const description = symbol.description;
+    if (description !== 'response' && description !== 'controller') continue;
+    const value = socket[symbol];
+    for (const candidate of [value?.socket, value?.connection, value?.connection?.socket]) {
+      if (candidate === null || candidate === undefined || typeof candidate.destroy !== 'function') continue;
+      try {
+        if (typeof candidate.unref === 'function') candidate.unref();
+        candidate.destroy();
+      } catch {
+        // Best effort: the caller may also terminate the launcher after cleanup.
+      }
+    }
+  }
 }
 
 /**
@@ -36,8 +63,10 @@ export async function startDialogGuard({
   policy = 'must_respond',
   timeoutMs = DIALOG_TIMEOUT_MS,
   attachTimeoutMs = ATTACH_TIMEOUT_MS,
+  closeTimeoutMs = CLOSE_TIMEOUT_MS,
   schedule = defaultSchedule,
   WebSocketImpl,
+  signal,
   onFailure = () => {},
 }) {
   const Socket = WebSocketImpl ?? socketClass();
@@ -49,14 +78,27 @@ export async function startDialogGuard({
     let attached = false;
     let closing = false;
     let onClosed = null;
+    let closePromise = null;
+    const detachSignal = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const failStart = (error) => {
+      clearTimeout(attachTimer);
+      detachSignal();
+      rejectStart(error);
+    };
+    const onAbort = () => {
+      if (!attached) failStart(new Error('dialog guard start cancelled'));
+      if (socket.readyState !== Socket.CLOSED) socket.close();
+    };
     const attachTimer = setTimeout(() => {
       failStart(new Error(`dialog guard did not attach within ${attachTimeoutMs} ms`));
       socket.close();
     }, attachTimeoutMs);
-    const failStart = (error) => {
-      clearTimeout(attachTimer);
-      rejectStart(error);
-    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const send = (method, params, sessionId) => {
       const message = { id: nextId++, method, params };
@@ -65,17 +107,37 @@ export async function startDialogGuard({
     };
     const answer = (sessionId, accept) => send('Page.handleJavaScriptDialog', { accept }, sessionId);
 
-    const close = () => new Promise((resolveClose) => {
-      closing = true;
-      for (const cancel of timers.values()) cancel();
-      timers.clear();
-      if (socket.readyState === Socket.CLOSED) {
-        resolveClose();
-        return;
-      }
-      onClosed = () => resolveClose();
-      socket.close();
-    });
+    const close = () => {
+      if (closePromise !== null) return closePromise;
+      closePromise = new Promise((resolveClose) => {
+        closing = true;
+        for (const cancel of timers.values()) cancel();
+        timers.clear();
+        if (socket.readyState === Socket.CLOSED) {
+          resolveClose();
+          return;
+        }
+        let settled = false;
+        let cancelCloseTimer = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (cancelCloseTimer) cancelCloseTimer();
+          resolveClose();
+        };
+        cancelCloseTimer = schedule(() => {
+          forceReleaseSocket(socket);
+          finish();
+        }, closeTimeoutMs);
+        onClosed = finish;
+        try {
+          socket.close();
+        } catch {
+          finish();
+        }
+      });
+      return closePromise;
+    };
 
     socket.addEventListener('open', () => {
       attachId = nextId;
@@ -113,6 +175,7 @@ export async function startDialogGuard({
           }
           attached = true;
           clearTimeout(attachTimer);
+          detachSignal();
           resolveStart({ close });
         }
         return;

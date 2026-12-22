@@ -2,9 +2,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import process from 'process';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   main,
   pivotCandidates,
@@ -534,6 +535,35 @@ describe('recover-page CLI refusal', () => {
 });
 
 describe('recover-page CLI', () => {
+  it('the installer hook templates do not read OMC_PAGE_RECOVERY, as the docs say (plugin hooks only)', () => {
+    const templates = join(dirname(SCRIPT), '..', 'templates');
+    const hits = readdirSync(templates, { recursive: true })
+      .map(String)
+      .filter((name) => statSync(join(templates, name)).isFile())
+      .filter((name) => readFileSync(join(templates, name), 'utf8').includes('OMC_PAGE_RECOVERY'));
+    expect(hits).toEqual([]);
+  });
+
+  it('runs as the entry when the script path goes through a symlinked directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'recover-page-link-'));
+    try {
+      const link = join(dir, 'linked');
+      symlinkSync(dirname(SCRIPT), link);
+      const run = spawnSync(process.execPath, [join(link, 'recover-page.mjs'), 'https://ex.com/a?token=x'], { encoding: 'utf-8', timeout: 20_000 });
+      // main ran, so the refusal is printed and exit is 2; before the fix the script exited 0 with no output.
+      expect(run.status, run.stderr).toBe(2);
+      expect(run.stderr).toMatch(/refused.*query/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('imported with no script path (node -e), the module loads and runs nothing', () => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(pathToFileURL(SCRIPT).href)};`], { encoding: 'utf-8', timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
   it('exits 2 for a URL that is not http or https, without any request', () => {
     const run = spawnSync(process.execPath, [SCRIPT, 'ftp://ex.com/a'], { encoding: 'utf-8' });
 

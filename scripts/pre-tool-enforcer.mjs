@@ -47,7 +47,9 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
@@ -3204,10 +3206,14 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-// The headers the patch parser reads (src/tools/patch/parser.ts): the path follows the colon, and a space after it is optional.
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/gm;
+// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text;
+// apply_patch_undo names only a record id, so the planner guard refuses it rather than trying to read its targets.
+const PATCH_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit)$/;
+const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
+// The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
+// the first colon. Lines are split on LF after CRLF becomes LF, as the parser splits them; a lone CR, U+2028 or U+2029 is part of
+// the path, as it is for the parser, so the guard and the writer resolve the same text.
+const PATCH_HEADERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
@@ -3291,6 +3297,30 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
+// Built-in writers resolve relative paths against the hook cwd. The patch and text tools resolve them against the writer's
+// project root (the Git top-level), which can differ when Claude runs from a subdirectory.
+const writeGuardProjectRoots = new Map();
+function writeGuardCwd(toolName, data, directory) {
+  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  if (!PATCH_WRITE_TOOL.test(toolName)) return cwd;
+  if (writeGuardProjectRoots.has(cwd)) return writeGuardProjectRoots.get(cwd);
+  let root = cwd;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
+    }).trim();
+    if (top !== '') root = top;
+  } catch {
+    // Not a Git checkout: resolve as the hook cwd does, as the writer falls back to its working directory.
+  }
+  writeGuardProjectRoots.set(cwd, root);
+  return root;
+}
+
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
 function reviewRecordsGuardOn(env = process.env) {
   return env.OMC_ULTRAGOAL_STRICT_GATE === '1'
@@ -3300,7 +3330,7 @@ function reviewRecordsGuardOn(env = process.env) {
 
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   if (!reviewRecordsGuardOn() || !isWriteTool(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = writeGuardCwd(toolName, data, directory);
   const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
@@ -3317,7 +3347,7 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
 // The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
 function writeTargetPaths(toolName, data, directory) {
   if (!isWriteTool(toolName)) return [];
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = writeGuardCwd(toolName, data, directory);
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
@@ -3360,13 +3390,49 @@ function patchInputs(data) {
 // Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
 function patchWriteTargets(data) {
   return patchInputs(data)
-    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].map((match) => match[1].trim()))
+    .flatMap((text) => text.replace(/\r\n/g, '\n').split('\n'))
+    .filter((line) => PATCH_HEADERS.some((header) => line.startsWith(header)))
+    .map((line) => line.slice(line.indexOf(':') + 1).trim())
     .filter((path) => path !== '');
 }
 
 // Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
 function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
+}
+
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+async function evaluateTddGuard(toolName, data, directory) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  try {
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    if (!TDD_WRITE_TOOLS.has(toolName)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const rel = relativeWritePath(data, cwd);
+    if (rel === null || !isGuardedSource(rel)) return null;
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rel, data, state });
+    }
+    if (refusal === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+    };
+  } catch { return null; }
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3383,11 +3449,29 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      const id = [data?.tool_input, data?.toolInput]
+        .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.id === 'string')
+        .map((input) => input.id)[0] ?? '';
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        agent_type: agentType.slice(0, 200),
+        path: id.slice(0, 300),
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN WRITE GUARD] The planner cannot undo patches; it may write only Markdown files under ${PLAN_WRITE_DIR}/.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
     const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
     if (filePaths.length === 0 && !unnamedPatch) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
     const allowed = deniedPath === undefined && !unnamedPatch;
     const filePath = deniedPath ?? filePaths[0] ?? '';
@@ -3533,9 +3617,26 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        point: 'plan-phase-write-guard',
+        agent_type: null,
+        mode,
+        path: '',
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN PHASE WRITE GUARD] ${mode} planning is active in this session, so apply_patch_undo is refused. Code changes wait until the user approves them and the work moves to an execution mode. To stop planning, the user runs /oh-my-claudecode:cancel.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);
     const deniedPath = filePaths.find((candidate) => !omcWritePathAllowed(candidate, roots, cwd));
     if (deniedPath === undefined) return null;
@@ -3616,6 +3717,21 @@ async function main() {
     await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
+
+    // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
+    // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
+    const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
+    if (effectGuard) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: effectGuard.reason,
+        },
+      }, data);
+      return;
+    }
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
@@ -3736,6 +3852,7 @@ async function main() {
       }, data);
       return;
     }
+
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
@@ -3750,6 +3867,14 @@ async function main() {
     const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
     if (acpRunDeny) {
       emitPreToolUseOutput(acpRunDeny, data);
+      return;
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
       return;
     }
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory

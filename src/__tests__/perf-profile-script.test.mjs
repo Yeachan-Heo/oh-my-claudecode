@@ -72,6 +72,14 @@ describe('summarizeProfile: speedscope sampled', () => {
     ]);
   });
 
+  it('treats omitted sampled weights as one per sample', () => {
+    const fixture = speedscopeSampled({ samples: [[0, 1], [0, 1]], endValue: 2 });
+    delete fixture.profiles[0].weights;
+    const result = summarizeProfile(fixture, { top: 15 });
+    expect(result.profiles[0].observed_weight_ms).toBe(2);
+    expect(result.profiles[0].self_hotspots[0]).toMatchObject({ name: 'parse', self_ms: 2 });
+  });
+
   it('counts a recursive frame once per stack observation', () => {
     // Stack [main, main, parse]: main appears twice but is one observation.
     const result = summarizeProfile(
@@ -137,15 +145,117 @@ describe('summarizeProfile: V8 CPU profile', () => {
     timeDeltas: [10000, 5000],
   };
 
-  it('converts microsecond time deltas to milliseconds', () => {
+  it('converts microsecond time deltas to milliseconds, charging each sample the time to the next one', () => {
     const result = summarizeProfile(cpuprofile, { top: 15 });
     const [profile] = result.profiles;
 
     expect(result.format).toBe('v8-cpu');
-    expect(profile.observed_weight_ms).toBe(15);
+    // The sample at 10 ms runs to the sample at 15 ms (5 ms). The interval from startTime to the first sample is not a stack.
+    expect(profile.observed_weight_ms).toBe(5);
     expect(profile.self_hotspots).toEqual([
-      { name: 'work', file: 'file:///app.js', line: 5, self_ms: 15, inclusive_ms: 15 },
+      { name: 'work', file: 'file:///app.js', line: 5, self_ms: 5, inclusive_ms: 5 },
     ]);
+  });
+
+  it('accepts a negative time delta and never moves a timestamp backwards', () => {
+    const profile = { ...cpuprofile, samples: [2, 2, 2], timeDeltas: [10000, -3000, 5000], endTime: 20000 };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    // Timestamps: 10 ms, 10 ms (the backward step is floored), 15 ms; the last sample runs to endTime (5 ms).
+    expect(observed.observed_weight_ms).toBe(10);
+    expect(observed.self_hotspots[0].self_ms).toBe(10);
+  });
+
+  it('accepts negative gaps whose raw timestamps fit the declared duration', () => {
+    const profile = { ...cpuprofile, samples: [2, 2, 2], timeDeltas: [10000, -3000, 5000], endTime: 12000 };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    // Raw times: 10 ms, 7 ms, 12 ms; projected times never move back: 10 ms, 10 ms, 12 ms.
+    expect(observed.observed_weight_ms).toBe(2);
+    expect(observed.self_hotspots[0].self_ms).toBe(2);
+  });
+
+  it('interns identical V8 call frames across call-tree nodes before ranking hotspots', () => {
+    const sharedFrame = { functionName: 'sharedWork', url: 'file:///app.js', lineNumber: 9 };
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: 'file:///app.js', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: sharedFrame, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: 'file:///app.js', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: sharedFrame, children: [] },
+        { id: 6, callFrame: { functionName: 'unrelatedHot', url: 'file:///app.js', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 72000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 30000, 20000, 20000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 1 }).profiles;
+    expect(observed.self_hotspots).toEqual([
+      { name: 'sharedWork', file: 'file:///app.js', line: 10, self_ms: 40, inclusive_ms: 40 },
+    ]);
+  });
+
+  it('keeps V8 call frames from different scripts separate when interning', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: '', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: { functionName: 'run', url: '', lineNumber: 9, columnNumber: 11, scriptId: '11' }, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: '', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: { functionName: 'run', url: '', lineNumber: 9, columnNumber: 11, scriptId: '12' }, children: [] },
+        { id: 6, callFrame: { functionName: 'otherHot', url: '', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 36000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 15000, 10000, 9000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 1 }).profiles;
+    expect(observed.self_hotspots.map((row) => row.name)).toEqual(['otherHot']);
+    const [all] = summarizeProfile(profile, { top: 3 }).profiles;
+    expect(all.self_hotspots.map((row) => row.name)).toEqual(['otherHot', 'run', 'run']);
+    expect(all.self_hotspots[1]).toMatchObject({ name: 'run', scriptId: '11', self_ms: 10 });
+    expect(all.self_hotspots[2]).toMatchObject({ name: 'run', scriptId: '12', self_ms: 9 });
+  });
+
+  it('keeps V8 call frames at different columns separate when interning', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: 'file:///app.js', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: { functionName: 'run', url: 'file:///app.js', lineNumber: 9, columnNumber: 11 }, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: 'file:///app.js', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: { functionName: 'run', url: 'file:///app.js', lineNumber: 9, columnNumber: 131 }, children: [] },
+        { id: 6, callFrame: { functionName: 'otherHot', url: 'file:///app.js', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 36000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 15000, 10000, 9000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 3 }).profiles;
+    expect(observed.self_hotspots.map((row) => row.name)).toEqual(['otherHot', 'run', 'run']);
+    expect(observed.self_hotspots[1]).toMatchObject({ name: 'run', line: 10, column: 12, self_ms: 10 });
+    expect(observed.self_hotspots[2]).toMatchObject({ name: 'run', line: 10, column: 132, self_ms: 9 });
+  });
+
+  it('charges a long gap to the sample before it, as Chrome DevTools does', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 3] },
+        { id: 2, callFrame: { functionName: 'before-gap', url: '', lineNumber: -1 }, children: [] },
+        { id: 3, callFrame: { functionName: 'after-gap', url: '', lineNumber: -1 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 50110,
+      samples: [2, 3],
+      timeDeltas: [100, 50000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    expect(observed.self_hotspots[0].name).toBe('before-gap');
+    expect(observed.self_hotspots[0].self_ms).toBeCloseTo(50, 9);
+    expect(observed.self_hotspots[1].name).toBe('after-gap');
+    expect(observed.self_hotspots[1].self_ms).toBeCloseTo(0.01, 9);
   });
 
   it('rejects an object that is neither Speedscope nor V8 CPU JSON', () => {

@@ -12,8 +12,8 @@
  * scripts/lib/browser-profiles.mjs).
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { lstatSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import {
@@ -72,6 +72,10 @@ async function chooseProfile(options, env, cwd) {
   return selectProfile(await readBrowserProfiles(cwd, env), name);
 }
 
+function signalExitCode(signal) {
+  return signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
+}
+
 async function runSession({ profile, env }) {
   // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
   const npx = resolveNpx({ env });
@@ -80,32 +84,58 @@ async function runSession({ profile, env }) {
     return 1;
   }
   const ownerPid = process.ppid;
-  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+  let acquired = false;
+  let guard = null;
+  let child = null;
+  let requestedSignal = null;
+  const controller = new AbortController();
+  const onSignal = (signal) => {
+    if (requestedSignal !== null) return;
+    requestedSignal = signal;
+    if (child !== null) child.kill(signal);
+    else controller.abort();
+  };
+  const onSigint = () => onSignal('SIGINT');
+  const onSigterm = () => onSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+    acquired = true;
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-  const guard = await startDialogGuard({
-    wsUrl: wsEndpoint,
-    policy: profile.dialogPolicy,
-    onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
-  }).catch((error) => {
-    console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
-    return null;
-  });
-
-  const child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
-  const forward = (signal) => () => child.kill(signal);
-  process.on('SIGINT', forward('SIGINT'));
-  process.on('SIGTERM', forward('SIGTERM'));
-  const code = await new Promise((resolveExit) => {
-    child.on('error', (error) => {
-      console.error(`omc-browser: cannot start npx: ${error.message}`);
-      resolveExit(1);
+    guard = await startDialogGuard({
+      wsUrl: wsEndpoint,
+      policy: profile.dialogPolicy,
+      signal: controller.signal,
+      onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+    }).catch((error) => {
+      if (requestedSignal === null) {
+        console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
+      }
+      return null;
     });
-    child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
-  });
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-  if (guard) await guard.close();
-  await releaseBrowser({ profile, ownerPid });
-  return code;
+    child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
+    const code = await new Promise((resolveExit) => {
+      child.on('error', (error) => {
+        console.error(`omc-browser: cannot start npx: ${error.message}`);
+        resolveExit(1);
+      });
+      child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
+    });
+    return code;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    const guardClosed = guard ? guard.close() : Promise.resolve();
+    try {
+      if (acquired) await releaseBrowser({ profile, ownerPid });
+    } finally {
+      await guardClosed;
+    }
+  }
 }
 
 // Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
@@ -250,15 +280,50 @@ export async function main(argv, {
   throw new Error('usage: browser-mcp.mjs <run|enable|disable|doctor> [--profile <name>] [--deep]');
 }
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
-if (invokedDirectly) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked plugin or script
+// directory on the path is still the entry. A process with no script path (node -e importing this file) is not the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === SCRIPT_PATH;
+  } catch {
+    return false;
+  }
+}
+
+function exitAfterCleanup(code) {
+  process.exitCode = code;
+  let pending = 2;
+  let finished = false;
+  let fallback;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (fallback !== undefined) clearTimeout(fallback);
+    process.exit(code);
+  };
+  const markFlushed = () => {
+    pending -= 1;
+    if (pending === 0) finish();
+  };
+  fallback = setTimeout(finish, 500);
+  try {
+    process.stdout.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+  try {
+    process.stderr.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+}
+
+if (isCliEntry()) {
   main(process.argv.slice(2)).then(
-    (code) => {
-      process.exitCode = code;
-    },
+    (code) => exitAfterCleanup(code),
     (error) => {
       console.error(`omc-browser: ${error.message}`);
-      process.exitCode = 1;
+      exitAfterCleanup(1);
     },
   );
 }

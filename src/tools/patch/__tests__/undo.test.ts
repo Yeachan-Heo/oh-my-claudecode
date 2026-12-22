@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { spawnSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   chmodSync,
@@ -94,6 +95,39 @@ describe('undoPatch after the files were edited again', () => {
     expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/a\.txt/);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('hello\nmore\n');
   });
+
+  it('refuses to remove an added file edited between the preflight and the restoration', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) writeFileSync(join(root, 'a.txt'), 'edited after preflight\n');
+      return target;
+    };
+
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/Refusing to undo patch/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('edited after preflight\n');
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
+  it('refuses to overwrite an updated file edited between the preflight and the restoration', () => {
+    const { id } = applyPatch(
+      patch(['*** Update File: src/app.py', '@@', '-print("Hi")', '+print("Hello")']),
+      { root, undoDir, resolve: resolver },
+    );
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) writeFileSync(join(root, 'src', 'app.py'), 'edited after preflight\n');
+      return target;
+    };
+
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/Refusing to undo patch/);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('edited after preflight\n');
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
 });
 
 describe('undoPatch', () => {
@@ -134,6 +168,30 @@ describe('undoPatch', () => {
     expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o750);
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a FIFO target without blocking', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    rmSync(join(root, 'a.txt'));
+    expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+    expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/not a regular file/);
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a regular target replaced by a FIFO before the later re-read', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) {
+        rmSync(join(root, 'a.txt'));
+        expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+      }
+      return target;
+    };
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/not a regular file/);
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
   it('refuses an id that names no record', () => {
     expect(() => undoPatch(undoDir, '00000000-0000-4000-8000-000000000000', resolver)).toThrow(
       'No patch record with id',
@@ -152,9 +210,9 @@ describe('undoPatch', () => {
 
   // Each manifest below is valid except for the one field under test, so the 'is damaged' reason is that field's.
   const RECORD = '11111111-1111-4111-8111-111111111111';
-  function writeRecord(manifest: unknown): void {
+  function writeRecord(manifest: Record<string, unknown>): void {
     mkdirSync(join(undoDir, RECORD), { recursive: true });
-    writeFileSync(join(undoDir, RECORD, 'manifest.json'), JSON.stringify(manifest));
+    writeFileSync(join(undoDir, RECORD, 'manifest.json'), JSON.stringify({ version: 1, root, ...manifest }));
   }
 
   it('refuses a record whose manifest names a copy outside the record', () => {

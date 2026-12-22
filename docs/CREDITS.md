@@ -28,6 +28,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |
 | `interrogate` skill | idea | pstack interrogate | adversarial multi-reviewer panel re-expressed on OMC agents and providers |
 | `pr-program` skill | port | [loopx](https://github.com/loopx-project/loopx) `skills/loopx-pr-program` (Apache-2.0): `scripts/diff_snapshot.py`, `references/snapshot-contract.md` | snapshot delta and completeness rules ported to Node; `gh pr list` as the only source |
+| `connectors` skill and `omc connectors` | port | [loopx](https://github.com/loopx-project/loopx) `capabilities/value_connectors` (Apache-2.0): route table, brief, signal card and publish gate; [Agent-Reach](https://github.com/Panniantong/agent-reach) (MIT): `doctor --json` envelope and channel statuses | route boundaries, evidence-card schema and publish-gate rules ported to TypeScript; GitHub is read through `gh api` GET only |
 | `babysit` skill | idea | pstack babysit | PR watch-and-fix loop; merge authority stays with the human |
 | `models` skill | idea | pstack setup-pstack | setup wizard for OMC's existing `team.roleRouting` plus panel-diversity guidance |
 | `create-formal-verification-skill` skill | idea | pstack create-formal-verification-skill | TLA+/Lean/Kani selection method and one-property-per-skill discipline |

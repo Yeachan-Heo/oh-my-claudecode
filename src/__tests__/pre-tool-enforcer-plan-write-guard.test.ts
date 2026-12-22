@@ -131,6 +131,20 @@ describe('planner write guard and the patch and text writers', () => {
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
   });
 
+  it('denies apply_patch_undo from the planner', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', { input: { id: '00000000-0000-4000-8000-000000000000' } });
+    expect(verdictOf(call)).toBe('deny');
+    expect(reasonOf(call)).toContain('cannot undo patches');
+  });
+
+  it('allows apply_patch_undo from an unguarded agent', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', {
+      agentType: 'oh-my-claudecode:executor',
+      input: { id: '00000000-0000-4000-8000-000000000000' },
+    });
+    expect(verdictOf(call)).toBe('allow');
+  });
+
   it('denies text_edit from the planner on a source file', () => {
     expect(verdictOf(callTool('mcp__t__text_edit', 'src/a.js'))).toBe('deny');
   });
@@ -152,6 +166,23 @@ describe('planner write guard and the patch and text writers', () => {
 
   it('denies apply_patch from the planner when its patch text names no file the guard can read', () => {
     const input = { input: ['*** Begin Patch', '*** Add File:', '+x', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner through a Move to header that leaves the plan directory', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '*** Move to: src/a.ts', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner through a Delete File header that names a source file', () => {
+    // The plan file is named first, so only the Delete File header can deny the call.
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '@@', '-x', '+y', '*** Delete File: src/a.js', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it.each(['\r', '\u2028', '\u2029'])('denies a planner header whose path holds a line break character %j that the parser keeps', (separator) => {
+    // The parser keeps this character in the path, and resolves `.omc/plans/a.md<sep>/../../../src/x.js` to src/x.js.
+    const input = { input: ['*** Begin Patch', `*** Add File: .omc/plans/a.md${separator}/../../../src/x.js`, '+evil', '*** End Patch'].join('\n') };
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
   });
 

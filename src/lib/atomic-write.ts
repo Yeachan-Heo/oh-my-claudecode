@@ -568,6 +568,8 @@ export interface UserFileSnapshot {
 /** Test seam for races between the pre-publication checks and the rename. */
 export interface UserFileReplaceTestHooks {
   readonly beforeTargetRecheck?: () => void;
+  /** Mode bits for the published file; defaults to the mode of the file being replaced. */
+  readonly mode?: number;
 }
 
 /** `rename` errors that mean Windows refused to replace a file another process holds open. */
@@ -669,7 +671,7 @@ export function atomicReplaceUserFileSync(
     throw new Error(`target was modified after it was read: ${target}`);
   }
 
-  const mode = Number(stats.mode) & 0o7777;
+  const mode = testHooks?.mode ?? (Number(stats.mode) & 0o7777);
   const uid = Number(stats.uid);
   const gid = Number(stats.gid);
   let renameReached = false;
@@ -704,6 +706,7 @@ export function atomicReplaceUserFileSync(
       throw error;
     }
     writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
+    if (testHooks?.mode !== undefined) fsSync.chmodSync(target, testHooks.mode);
     return { fallback: true };
   }
   return { fallback: false };

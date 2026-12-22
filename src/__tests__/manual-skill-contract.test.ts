@@ -13,11 +13,14 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'co-change', maxBytes: 6000 },
   { name: 'code-wiki', maxBytes: 8000 },
   { name: 'compress-file', maxBytes: 6000 },
+  { name: 'connectors', maxBytes: 2048 },
+  { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'repo-health', maxBytes: 6000 },
   { name: 'screenpipe', maxBytes: 4096 },
+  { name: 'webchat', maxBytes: 1400 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;

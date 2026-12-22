@@ -56,7 +56,7 @@ function checkInside(file: string, root: string, abs: string): void {
     throw new PatchError(`Path is outside the project root: ${file}`);
   }
   if (rel.split(sep).some((part) => part.toLowerCase() === '.git')) {
-    throw new PatchError(`Path is inside .git, which a patch does not edit: ${file}`);
+    throw new PatchError(`Path is inside .git, which the patch and text tools do not edit: ${file}`);
   }
 }
 
