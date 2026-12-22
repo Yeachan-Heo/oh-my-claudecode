@@ -108,7 +108,8 @@ export function recordRound(options: RecordOptions): RecordResult {
     if (earlier !== undefined) {
       // The profile of a recorded review stays: a save without one keeps the recorded profile.
       const profile = review.profile ?? earlier.profile;
-      if (profile === earlier.profile) throw new Error(`this review is already recorded as round ${earlier.round}`);
+      // Nothing to add when the profile is the recorded one, or when neither review has one.
+      if (profile === undefined || profile === earlier.profile) throw new Error(`this review is already recorded as round ${earlier.round}`);
       return updateRoundProfile(previous, earlier, profile, options.cwd);
     }
     const round = previous.round + 1;

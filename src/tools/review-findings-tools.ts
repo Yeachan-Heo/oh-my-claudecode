@@ -78,28 +78,35 @@ export type FindingInput = z.infer<typeof findingSchema>;
 /** The finding fields without the direction and baseline axes: the shape offered while OMC_REVIEW_ROUNDS is not 1. */
 const findingSchemaWithoutAxes = findingSchema.omit({ direction: true, baseline: true });
 
-/** The report_findings input. The direction and baseline axes are offered only while OMC_REVIEW_ROUNDS=1 is set. */
-function reportFindingsShape(roundsOn: boolean) {
-  return {
-    level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
-    session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
-    ...(roundsOn
-      ? {
-          head: z
-            .string()
-            .regex(HEAD_SHA_PATTERN)
-            .optional()
-            .describe('Required while OMC_REVIEW_ROUNDS=1: the head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
-          profile: z
-            .enum(REVIEW_PROFILES)
-            .optional()
-            .describe('docs-nav when the diff only relabels one navigation file (rounds classify prints it); full for any other change. A clean docs-nav review is COMMENT, never APPROVE. A profile saved for a head stays when a later call for that head omits it.'),
-        }
-      : {}),
-    findings: z
-      .array(roundsOn ? findingSchema : findingSchemaWithoutAxes)
-      .describe('The complete list. An empty array means nothing was found.'),
-  };
+const REPORT_FINDINGS_LIST = 'The complete list. An empty array means nothing was found.';
+
+/** The report_findings input while OMC_REVIEW_ROUNDS=1 is set: head and profile, and the direction and baseline axes of each finding. */
+const reportFindingsRoundsSchema = z.object({
+  level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
+  session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
+  head: z
+    .string()
+    .regex(HEAD_SHA_PATTERN)
+    .optional()
+    .describe('Required while OMC_REVIEW_ROUNDS=1: the head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
+  profile: z
+    .enum(REVIEW_PROFILES)
+    .optional()
+    .describe('docs-nav when the diff only relabels one navigation file (rounds classify prints it); full for any other change. A clean docs-nav review is COMMENT, never APPROVE. A profile saved for a head stays when a later call for that head omits it.'),
+  findings: z.array(findingSchema).describe(REPORT_FINDINGS_LIST),
+});
+
+/** The report_findings input while OMC_REVIEW_ROUNDS is not 1: no head and profile, and findings without the axes. */
+const reportFindingsPlainSchema = reportFindingsRoundsSchema.omit({ head: true, profile: true }).extend({
+  findings: z.array(findingSchemaWithoutAxes).describe(REPORT_FINDINGS_LIST),
+});
+
+/** The report_findings input, typed from the schema that carries every field. */
+type ReportFindingsInput = z.infer<typeof reportFindingsRoundsSchema>;
+
+/** The schema of the report_findings input, read on each call so it follows OMC_REVIEW_ROUNDS. */
+function reportFindingsSchema(roundsOn: boolean) {
+  return roundsOn ? reportFindingsRoundsSchema : reportFindingsPlainSchema;
 }
 
 export interface StoredFinding {
@@ -336,32 +343,33 @@ function savedProfileOfHead(reviewId: string, head: string): ReviewProfile | und
 }
 
 async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
-  const parsed = z.object(reportFindingsShape(roundsEnabled())).safeParse(args ?? {});
+  const parsed = reportFindingsSchema(roundsEnabled()).safeParse(args ?? {});
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
-  if (roundsEnabled() && parsed.data.head === undefined) {
+  const input: ReportFindingsInput = parsed.data;
+  if (roundsEnabled() && input.head === undefined) {
     return fail(
       'head is required while OMC_REVIEW_ROUNDS=1: pass head, the head commit SHA of the pull request this review covers (the head.sha field of GET repos/<owner>/<repo>/pulls/<n>).',
     );
   }
   // The server keeps the id of the session it started in, which stays the same after /clear. A reviewer that knows its session
   // passes it as `session`, and the findings are saved under that id.
-  const reviewId = parsed.data.session ?? process.env.CLAUDE_CODE_SESSION_ID;
-  const explicitSession = parsed.data.session !== undefined;
+  const reviewId = input.session ?? process.env.CLAUDE_CODE_SESSION_ID;
+  const explicitSession = input.session !== undefined;
   if (reviewId === undefined || !REVIEW_ID_PATTERN.test(reviewId)) {
     return fail('report_findings needs a session id: pass session, or start the server with CLAUDE_CODE_SESSION_ID set. The id is a file name: letters, digits, dots, dashes and underscores.');
   }
-  const problem = checkFindings(parsed.data.findings);
+  const problem = checkFindings(input.findings);
   if (problem !== undefined) return fail(problem);
 
-  const head = parsed.data.head;
-  const profile = parsed.data.profile ?? (head === undefined ? undefined : savedProfileOfHead(reviewId, head));
-  const findings = sortFindings(parsed.data.findings.map(storeFinding));
+  const head = input.head;
+  const profile = input.profile ?? (head === undefined ? undefined : savedProfileOfHead(reviewId, head));
+  const findings = sortFindings(input.findings.map(storeFinding));
   const review: StoredReview = {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
-    ...(parsed.data.level ? { level: parsed.data.level } : {}),
+    ...(input.level ? { level: input.level } : {}),
     ...(head ? { head } : {}),
     ...(profile ? { profile } : {}),
     updatedAt: new Date().toISOString(),
@@ -381,7 +389,7 @@ export const reportFindingsTool = {
     'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
   /** Read on each access, so the schema offered to the agent follows OMC_REVIEW_ROUNDS. */
   get schema() {
-    return reportFindingsShape(roundsEnabled());
+    return reportFindingsSchema(roundsEnabled()).shape;
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (args: unknown) => reportFindingsHandler(args),
