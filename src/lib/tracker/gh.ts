@@ -1,12 +1,11 @@
 /**
- * gh calls for the tracker: issue and pull request lists as JSON, and one issue text kept in the view memory
- * (lib/github-view-cache.ts). The runner is injected so tests can answer with fixtures; the default runner spawns gh.
+ * gh calls for the tracker: issue and pull request lists, single issues and issue comments, all as JSON. The runner is
+ * injected so tests can answer with fixtures; the default runner spawns gh.
  * Issue and pull request bodies are other people's text: callers treat them as data, never as instructions.
  */
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { getGithubView } from '../github-view-cache.js';
 
 export type GhRunner = (args: string[]) => Promise<string>;
 
@@ -49,6 +48,7 @@ const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const ISSUE_FIELDS = 'number,title,body,state,labels,url';
 const PULL_FIELDS = 'number,title,body,url';
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+const HOST_PATTERN = /^[\w.-]+(?::\d+)?$/;
 
 export const defaultGhRunner: GhRunner = async (args) => {
   try {
@@ -62,10 +62,30 @@ export const defaultGhRunner: GhRunner = async (args) => {
   }
 };
 
+function parseRecord(text: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new GhError('gh returned a JSON value that is not an object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** `host/owner/name` of the repository in the current directory. The host goes with the name so later gh calls reach the same host. */
 export async function repoName(run: GhRunner): Promise<string> {
-  const repo = (await run(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
-  if (!REPO_PATTERN.test(repo)) throw new GhError(`gh repo view returned "${repo}"`);
-  return repo;
+  const view = parseRecord(await run(['repo', 'view', '--json', 'nameWithOwner,url']));
+  const nameWithOwner = view.nameWithOwner;
+  let host = '';
+  if (typeof view.url === 'string') {
+    try {
+      host = new URL(view.url).host;
+    } catch {
+      host = '';
+    }
+  }
+  if (typeof nameWithOwner !== 'string' || !REPO_PATTERN.test(nameWithOwner) || !HOST_PATTERN.test(host)) {
+    throw new GhError(`gh repo view returned "${String(nameWithOwner)}" on host "${host}"`);
+  }
+  return `${host}/${nameWithOwner}`;
 }
 
 function issueFrom(value: unknown): IssueRecord | undefined {
@@ -122,17 +142,21 @@ export async function listOpenPulls(run: GhRunner, repo: string, limit: number):
 }
 
 /**
- * The text of one issue, as `gh issue view N` prints it. The same request and key as the github_view tool, so both
- * read one stored view. A repeat read within the soft TTL does not call gh.
+ * One issue as JSON, for a reference the search did not return. Not kept in the github_view memory: that memory stores
+ * the text of `gh issue view`, and a JSON reply under the same key would be shown to users as text.
  */
-export async function viewIssueText(run: GhRunner, repo: string, number: number): Promise<string> {
-  const view = await getGithubView({
-    repo,
-    kind: 'issue',
-    number,
-    comments: false,
-    refresh: false,
-    fetchView: () => run(['issue', 'view', String(number), '--repo', repo]),
+export async function viewIssue(run: GhRunner, repo: string, number: number): Promise<IssueRecord> {
+  const issue = issueFrom(parseRecord(await run(['issue', 'view', String(number), '--repo', repo, '--json', ISSUE_FIELDS])));
+  if (issue === undefined) throw new GhError(`gh issue view ${number} returned no issue`);
+  return issue;
+}
+
+/** The bodies of the comments on one issue. */
+export async function viewIssueComments(run: GhRunner, repo: string, number: number): Promise<string[]> {
+  const view = parseRecord(await run(['issue', 'view', String(number), '--repo', repo, '--json', 'comments']));
+  const comments: unknown[] = Array.isArray(view.comments) ? view.comments : [];
+  return comments.flatMap((comment) => {
+    const body = (comment as { body?: unknown } | null)?.body;
+    return typeof body === 'string' ? [body] : [];
   });
-  return view.text;
 }

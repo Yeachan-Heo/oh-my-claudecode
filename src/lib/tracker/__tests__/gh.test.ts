@@ -8,7 +8,8 @@ import {
   defaultGhRunner,
   listIssues,
   repoName,
-  viewIssueText,
+  viewIssue,
+  viewIssueComments,
   type GhRunner,
 } from '../gh.js';
 
@@ -33,7 +34,7 @@ describe('tracker gh wrapper', () => {
     dir = mkdtempSync(join(tmpdir(), 'omc-tracker-gh-'));
     saved = {};
     for (const key of ENV_KEYS) saved[key] = process.env[key];
-    // No real gh hosts file and no real token: the view memory stays off unless a test sets a token.
+    // No real gh hosts file, so no test reads a user's gh configuration.
     setEnv({ GH_CONFIG_DIR: join(dir, 'no-gh-config') });
   });
 
@@ -90,9 +91,19 @@ describe('tracker gh wrapper', () => {
     ]);
   });
 
-  it('accepts only an owner/name repository from gh repo view', async () => {
-    expect(await repoName(async () => 'o/r\n')).toBe('o/r');
-    await expect(repoName(async () => 'not a repo\n')).rejects.toBeInstanceOf(GhError);
+  it('names the repository with its host, so later gh calls reach the same host', async () => {
+    const enterprise = async () => JSON.stringify({ nameWithOwner: 'o/r', url: 'https://ghe.example.com/o/r' });
+
+    expect(await repoName(enterprise)).toBe('ghe.example.com/o/r');
+    expect(await repoName(async () => JSON.stringify({ nameWithOwner: 'o/r', url: 'https://github.com/o/r' }))).toBe(
+      'github.com/o/r',
+    );
+  });
+
+  it('refuses a repository name that is not owner/name', async () => {
+    const bad = async () => JSON.stringify({ nameWithOwner: 'not a repo', url: 'https://github.com/x' });
+
+    await expect(repoName(bad)).rejects.toBeInstanceOf(GhError);
   });
 
   it('reports a missing gh binary as GhMissingError with the install hint', async () => {
@@ -114,19 +125,40 @@ describe('tracker gh wrapper', () => {
     await expect(failure).rejects.toThrow('auth required');
   });
 
-  it('reads one issue text through the view memory: a second read does not call gh', async () => {
-    setEnv({ GH_TOKEN: 'fake-token-for-tests', CLAUDE_PLUGIN_DATA: join(dir, 'plugin-data') });
-    let fetches = 0;
+  it('reads one issue as JSON with gh issue view, with the fields the tracker needs', async () => {
+    const calls: string[][] = [];
     const run: GhRunner = async (args) => {
-      fetches += 1;
-      return `Upload fails\n${args.join(' ')}\n`;
+      calls.push(args);
+      return JSON.stringify({
+        number: 7,
+        title: 'Upload fails',
+        body: 'at src/upload/client.py:10',
+        state: 'OPEN',
+        labels: [{ name: 'bug' }],
+        url: 'https://github.com/o/r/issues/7',
+      });
     };
 
-    const first = await viewIssueText(run, 'o/r', 7);
-    const second = await viewIssueText(run, 'o/r', 7);
+    const issue = await viewIssue(run, 'github.com/o/r', 7);
 
-    expect(fetches).toBe(1);
-    expect(second).toBe(first);
-    expect(first).toContain('issue view 7');
+    expect(calls[0]).toEqual(['issue', 'view', '7', '--repo', 'github.com/o/r', '--json', 'number,title,body,state,labels,url']);
+    expect(issue).toEqual({
+      number: 7,
+      title: 'Upload fails',
+      body: 'at src/upload/client.py:10',
+      state: 'OPEN',
+      labels: ['bug'],
+      url: 'https://github.com/o/r/issues/7',
+    });
+  });
+
+  it('refuses a gh issue view reply that is not an issue', async () => {
+    await expect(viewIssue(async () => '{"title": "no number"}', 'o/r', 7)).rejects.toBeInstanceOf(GhError);
+  });
+
+  it('reads the comment bodies of one issue', async () => {
+    const run: GhRunner = async () => JSON.stringify({ comments: [{ body: 'Duplicate of #3' }, { author: 'x' }] });
+
+    expect(await viewIssueComments(run, 'o/r', 7)).toEqual(['Duplicate of #3']);
   });
 });
