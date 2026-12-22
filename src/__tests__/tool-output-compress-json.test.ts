@@ -135,6 +135,10 @@ describe('compressToolOutput: JSON cuts', () => {
     ['result', { result: 'failed' }],
     ['errors', { errors: ['disk full'] }],
     ['error', { error: 'timeout' }],
+    ['level fatal', { level: 'fatal' }],
+    ['severity CRITICAL', { severity: 'CRITICAL' }],
+    ['level crit', { level: 'crit' }],
+    ['levelname ERROR', { levelname: 'ERROR' }],
   ])('keeps an item whose %s names an error, from the middle of a list', (_key, fields) => {
     const rows: Array<Record<string, unknown>> = Array.from({ length: 60 }, (_, i) => ({ id: i, msg: `${'m'.repeat(300)} ${i}`, level: 'info' }));
     rows[30] = { id: 30, msg: `${'m'.repeat(300)} 30`, ...fields };

@@ -25,7 +25,10 @@ const MAX_ITEMS = 15;
 const OUTLIER_SIGMA = 2;
 const ERROR_KEY = /error|fail|status/i;
 const ERROR_VALUE = /error|fail|panic/i;
-const ERROR_NAMED_KEY = /^(level|severity|state|conclusion|result)$/i;
+const ERROR_NAMED_KEY = /^(state|conclusion|result)$/i;
+// A level key names a severity, so its fatal and critical values count as errors too.
+const LEVEL_KEY = /^(level|levelname|severity)$/i;
+const LEVEL_VALUE = /error|fail|panic|fatal|crit/i;
 const ERROR_KEY_ONLY = /^(errors?|err)$/i;
 const JSON_STRING = /"(?:[^"\\]|\\.)*"/g;
 const NUMBER_TOKEN = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
@@ -116,6 +119,7 @@ function isErrorItem(item) {
   return Object.entries(item).some(
     ([key, value]) =>
       ((ERROR_KEY.test(key) || ERROR_NAMED_KEY.test(key)) && typeof value === 'string' && ERROR_VALUE.test(value)) ||
+      (LEVEL_KEY.test(key) && typeof value === 'string' && LEVEL_VALUE.test(value)) ||
       (ERROR_KEY_ONLY.test(key) && present(value)),
   );
 }
