@@ -87,6 +87,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | An API needs review against its rules | `api-design`; types, boundaries and state: `architect` |
 | User-facing strings need a clarity review | `string-review` |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
