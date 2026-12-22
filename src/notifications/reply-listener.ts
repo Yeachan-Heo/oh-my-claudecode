@@ -1284,6 +1284,7 @@ export async function pollDiscord(
       content: string;
       message_reference?: { message_id: string };
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
+      mentions?: Array<{ id: string }>;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1312,6 +1313,8 @@ export async function pollDiscord(
             text: msg.content,
             // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
             replyToBot: msg.referenced_message?.author.id === botId,
+            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
             sentAt: discordSentAt(msg.id),
           },
           config,

@@ -638,6 +638,33 @@ describe("chat routes on Discord", () => {
     expect(sendToPane).toHaveBeenCalledWith("%51", expect.stringContaining("discord reply text"), true);
   });
 
+  it("injects a message that mentions the bot account, with no mentionPatterns", async () => {
+    stubDiscord("804", [
+      { ...discordMessage("804", snowflakeAt(Date.now()), `<@${DISCORD_BOT}> run tests`), mentions: [{ id: DISCORD_BOT, username: "omc", bot: true }] },
+    ]);
+    const config = discordConfig("804", "%53", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%53", expect.stringContaining("run tests"), true);
+  });
+
+  it("does not count a mention of another account as a mention", async () => {
+    stubDiscord("805", [
+      { ...discordMessage("805", snowflakeAt(Date.now()), `<@${DISCORD_OTHER_BOT}> run tests`), mentions: [{ id: DISCORD_OTHER_BOT, username: "other", bot: true }] },
+    ]);
+    const config = discordConfig("805", "%54", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
   it("does not route a message sent before the daemon started, and advances the cursor past it", async () => {
     const oldId = snowflakeAt(Date.now() - 60_000);
     stubDiscord("803", [discordMessage("803", oldId, "old text", { id: "7", authorId: DISCORD_BOT })]);
