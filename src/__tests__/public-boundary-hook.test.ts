@@ -214,6 +214,8 @@ describe('public boundary guard: git push', () => {
   // Each push test starts from the same base commit, with the default configuration and the origin address.
   beforeEach(() => {
     git(['reset', '-q', '--hard', base]);
+    git(['clean', '-fdq']);
+    git(['checkout', '-q', branch]);
     git(['update-ref', `refs/remotes/origin/${branch}`, base]);
     git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
     writeConfig({});
@@ -311,6 +313,8 @@ describe('public boundary guard: an invalid publicBoundary section', () => {
 describe('public boundary guard: gh flags, unreadable text, shell forms and push ranges', () => {
   beforeEach(() => {
     git(['reset', '-q', '--hard', base]);
+    git(['clean', '-fdq']);
+    git(['checkout', '-q', branch]);
     git(['update-ref', `refs/remotes/origin/${branch}`, base]);
     git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
     writeConfig({});
@@ -329,6 +333,11 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
 
   it('allows a review whose --comment is a switch and whose body is clean', () => {
     expect(reasonOf(bash('gh pr review 5 --comment --body "see docs"'))).toBeNull();
+  });
+
+  it('reads the value of -p in gh issue create and gh pr create, which is --project', () => {
+    expect(reasonOf(bash('gh issue create -p "log in /home/ala/proj" --title t'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr create -p "log in /home/ala/proj" --title t'))).toContain('local_path');
   });
 
   it('reads the body file of a short-flag cluster (-dF file)', () => {
@@ -510,10 +519,29 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
   });
 
   it('refuses a push whose commits cannot be read', () => {
-    commitNotes('clean\n');
+    commitNotes('clean\nsecond line\n');
     const head = git(['rev-parse', 'HEAD']).trim();
     rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('refuses a push after a rebase --continue on a detached HEAD, which has no upstream', () => {
+    git(['checkout', '-q', '--detach']);
+    try {
+      expect(reasonOf(bash('git rebase --continue && git push'))).toContain('a commit or a branch change comes before this push');
+    } finally {
+      git(['checkout', '-q', branch]);
+    }
+  });
+
+  it('refuses a push after a commit on a branch without an upstream, and allows a bare push there', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('a commit or a branch change comes before this push');
+      expect(reasonOf(bash('git push'))).toBeNull();
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
   });
 
   it('reads a push behind time and its option', () => {
@@ -549,9 +577,18 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('in the same command');
   });
 
-  it('refuses a bare push after a switch or a rebase onto a named branch, whatever the upstream is', () => {
+  it('refuses a bare push after a switch or a rebase that names a branch, whatever the upstream is', () => {
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
-    expect(reasonOf(bash('git switch -q main && git push'))).toContain('in the same command');
-    expect(reasonOf(bash('git rebase main && git push'))).toContain('in the same command');
+    expect(reasonOf(bash('git switch -q main && git push'))).toContain('a branch change comes before this bare push');
+    expect(reasonOf(bash('git rebase upstream main && git push'))).toContain('a branch change comes before this bare push');
+    expect(reasonOf(bash('git rebase --root main && git push'))).toContain('a branch change comes before this bare push');
+  });
+
+  it('reads git rebase <upstream> as a commit, so the upstream decides a bare push after it', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git rebase main && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --onto main -X ours origin && git push'))).toBeNull();
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git rebase -X ours --onto main origin && git push'))).toContain('a commit or a branch change comes before this push');
   });
 });
