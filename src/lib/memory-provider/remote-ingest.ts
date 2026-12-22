@@ -11,7 +11,7 @@
  * single envelopes, 429 waits Retry-After): claude-mem (Apache-2.0), cowork/PRO-ENDPOINT-SPEC.md, section 1.
  */
 
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
@@ -19,7 +19,7 @@ import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../file-lock.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync, type FileLockHandle } from '../file-lock.js';
 import { getOmcRoot, getWorktreeRoot } from '../worktree-paths.js';
 
 /** Each payload field, in bytes, after the masking. */
@@ -36,7 +36,10 @@ const MIN_NEXT_BATCH_MS = 500;
 const LOCK_STALE_MS = 5000;
 /** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
 const MAX_SPOOL_ENVELOPES = 500;
-/** dropped.jsonl keeps its newest rows only: refused envelopes with their body and reason, pauses, and the cap of the spool. */
+/**
+ * dropped.jsonl keeps this many rows. When it is full, the rows without a body (pauses, the cap of the spool) go first, so a
+ * refused envelope with its body stays until no row without one is left.
+ */
 const DROPPED_ROWS = 500;
 /** Refusals in a row with no envelope accepted between them stop the send. The refusals then stay in the spool. */
 const REFUSALS_BEFORE_PAUSE = 3;
@@ -152,15 +155,38 @@ function writeSpool(root: string, lines: string[]): void {
 }
 
 /**
- * Appends rows to dropped.jsonl, keeping the newest DROPPED_ROWS. The rows hold envelopes, so the file is replaced atomically,
- * and the atomic write makes it private (0600).
+ * A row holds an envelope when it records a refused one, and then that envelope is in no other file. JSON.stringify writes no
+ * space after the colon, and a quote inside a string is escaped, so this key cannot occur inside any other value of a row.
+ */
+function hasBody(line: string): boolean {
+  return line.includes('"envelope":');
+}
+
+/**
+ * Keeps DROPPED_ROWS lines. Over the cap, the rows without a body go first, oldest first (the new ones among them); only when
+ * none is left, the oldest rows with a body go. So a row without a body never pushes out a refused envelope.
+ */
+function capRows(lines: string[]): string[] {
+  const excess = lines.length - DROPPED_ROWS;
+  if (excess <= 0) return lines;
+  const removed = new Set<number>();
+  lines.forEach((line, i) => {
+    if (removed.size < excess && !hasBody(line)) removed.add(i);
+  });
+  for (let i = 0; removed.size < excess; i++) removed.add(i);
+  return lines.filter((_, i) => !removed.has(i));
+}
+
+/**
+ * Appends rows to dropped.jsonl, capped by capRows. The rows hold envelopes, so the file is replaced atomically, and the atomic
+ * write makes it private (0600). Caller holds the spool lock.
  */
 function appendRows(root: string, rows: Record<string, unknown>[]): void {
   if (rows.length === 0) return;
   mkdirSync(remoteDirOf(root), { recursive: true });
   const path = join(remoteDirOf(root), 'dropped.jsonl');
   const kept = existsSync(path) ? readFileSync(path, 'utf-8').split('\n').filter(line => line.trim() !== '') : [];
-  const lines = [...kept, ...rows.map(row => JSON.stringify(row))].slice(-DROPPED_ROWS);
+  const lines = capRows([...kept, ...rows.map(row => JSON.stringify(row))]);
   atomicWriteFileSync(path, `${lines.join('\n')}\n`);
 }
 
@@ -185,14 +211,14 @@ function queueEnvelope(root: string, line: string): void {
 }
 
 /**
- * Moves the inbox into the spool, oldest first. Caller holds the spool lock. Returns how many of the oldest envelopes
- * the cap dropped from the head of the spool.
+ * Moves the inbox into the spool, oldest first. The cap drops the oldest envelopes of the head, with a row of their count.
+ * Caller holds the spool lock.
  */
-function mergeInbox(root: string): number {
+function mergeInbox(root: string): void {
   const dir = inboxDirOf(root);
-  if (!existsSync(dir)) return 0;
+  if (!existsSync(dir)) return;
   const files = readdirSync(dir).filter(name => name.endsWith('.jsonl')).sort();
-  if (files.length === 0) return 0;
+  if (files.length === 0) return;
   const lines = readSpool(root);
   for (const file of files) {
     lines.push(...readFileSync(join(dir, file), 'utf-8').split('\n').filter(line => line.trim() !== ''));
@@ -204,7 +230,12 @@ function mergeInbox(root: string): number {
   }
   writeSpool(root, lines);
   for (const file of files) rmSync(join(dir, file), { force: true });
-  return trimmed;
+}
+
+/** A refused envelope that stays at the head of the spool: the hash of its line, and the status it was refused with. */
+interface Held {
+  sha: string;
+  status: number;
 }
 
 interface RemoteState {
@@ -214,8 +245,8 @@ interface RemoteState {
   pauseS: number;
   /** Refusals in a row since the last accepted envelope, over all calls. */
   refusals: number;
-  /** The statuses (400, 422 or 413) of the refused envelopes that stay at the head of the spool, oldest first. */
-  held: number[];
+  /** The refused envelopes that stay at the head of the spool, oldest first. A line is held by its hash, never by its position. */
+  held: Held[];
 }
 
 function readRemoteState(root: string): RemoteState {
@@ -223,16 +254,43 @@ function readRemoteState(root: string): RemoteState {
   const fresh: RemoteState = { retryAfter: 0, pauseS: 0, refusals: 0, held: [] };
   if (!existsSync(path)) return fresh;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<RemoteState>;
+    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
     return {
       retryAfter: typeof parsed.retryAfter === 'number' ? parsed.retryAfter : 0,
       pauseS: typeof parsed.pauseS === 'number' ? parsed.pauseS : 0,
       refusals: typeof parsed.refusals === 'number' ? parsed.refusals : 0,
-      held: Array.isArray(parsed.held) ? parsed.held.filter(status => typeof status === 'number') : [],
+      held: Array.isArray(parsed.held) ? parsed.held.filter(isHeld) : [],
     };
   } catch {
     return fresh;
   }
+}
+
+function isHeld(value: unknown): value is Held {
+  if (typeof value !== 'object' || value === null) return false;
+  const { sha, status } = value as Record<string, unknown>;
+  return typeof sha === 'string' && typeof status === 'number';
+}
+
+function lineSha(line: string): string {
+  return createHash('sha256').update(line).digest('hex');
+}
+
+/**
+ * The held head of the spool: the leading lines whose hash the state holds, with their statuses. A line is held by its hash alone,
+ * never by its position. A state left behind by a crash, by the cap or by an edit by hand names lines that are gone; the lines
+ * that are left are held only when the state names them.
+ */
+function heldHead(lines: string[], held: Held[]): Held[] {
+  const statusOf = new Map<string, number>(held.map((entry): [string, number] => [entry.sha, entry.status]));
+  const head: Held[] = [];
+  for (const line of lines) {
+    const sha = lineSha(line);
+    const status = statusOf.get(sha);
+    if (status === undefined) break;
+    head.push({ sha, status });
+  }
+  return head;
 }
 
 function writeRemoteState(root: string, state: RemoteState): void {
@@ -329,15 +387,16 @@ function settle(root: string, state: RemoteState, pending: string[], start: numb
     envelope: envelopeValue(line),
   });
   const rows: Record<string, unknown>[] = [];
-  if (last >= 0) state.held.forEach((status, i) => rows.push(refused(pending[i], status)));
+  if (last >= 0) state.held.forEach((entry, i) => rows.push(refused(pending[i], entry.status)));
   for (let i = 0; i < removed; i++) if (verdicts[i] !== 202) rows.push(refused(batch[i], verdicts[i]));
-  // The rows first: a crash between the two writes repeats no envelope and loses none.
+  // The rows first, so a crash between the two writes loses no envelope. It leaves the spool as it was: the envelopes of this batch,
+  // the accepted ones too, are sent again, and the rows of the refused ones are written twice.
   appendRows(root, rows);
-  const kept = paused ? verdicts.slice(last + 1) : [];
   const keptLines = paused ? batch.slice(last + 1, verdicts.length) : [];
+  const kept: Held[] = keptLines.map((line, i) => ({ sha: lineSha(line), status: verdicts[last + 1 + i] }));
   const head = last >= 0 ? [] : pending.slice(0, start);
   writeSpool(root, [...head, ...keptLines, ...pending.slice(start + verdicts.length)]);
-  state.held = [...(last >= 0 ? [] : state.held), ...kept];
+  state.held = last >= 0 ? kept : [...state.held, ...kept];
   if (last >= 0) state.pauseS = 0;
 }
 
@@ -350,9 +409,8 @@ function settle(root: string, state: RemoteState, pending: string[], start: numb
 export async function flushRemoteSpool(root: string, config: RemoteIngestConfig, now: number, fetchImpl: typeof fetch, deadline: number): Promise<void> {
   const state = readRemoteState(root);
   const before = JSON.stringify(state);
-  state.held = state.held.slice(mergeInbox(root));
-  // The held head cannot be longer than the spool: a spool edited or removed by hand resets it.
-  if (state.held.length > readSpool(root).length) state.held = [];
+  mergeInbox(root);
+  state.held = heldHead(readSpool(root), state.held);
   const run: Run = { refusals: state.refusals };
   if (state.retryAfter <= now) {
     let lastBatchMs = 0;
@@ -387,6 +445,13 @@ export async function flushRemoteSpool(root: string, config: RemoteIngestConfig,
   if (JSON.stringify(state) !== before) writeRemoteState(root, state);
 }
 
+function acquireSpoolLock(root: string, deadline: number): FileLockHandle | null {
+  return acquireFileLockSync(lockPathFor(remoteSpoolPath(root)), {
+    timeoutMs: Math.max(0, deadline - Date.now()),
+    staleLockMs: LOCK_STALE_MS,
+  });
+}
+
 /**
  * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
  * Off-record sessions and an envelope over ENVELOPE_BYTES write nothing. Never throws.
@@ -412,14 +477,20 @@ export async function captureRemoteEvent(input: {
     if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
-      appendRows(root, [{ ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' }]);
+      // Every row of dropped.jsonl is written under the spool lock. Without the lock in time the row is not written; the envelope
+      // is dropped either way.
+      const rowLock = acquireSpoolLock(root, deadline);
+      if (rowLock !== null) {
+        try {
+          appendRows(root, [{ ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' }]);
+        } finally {
+          releaseFileLockSync(rowLock);
+        }
+      }
       return;
     }
     queueEnvelope(root, line);
-    const lock = acquireFileLockSync(lockPathFor(remoteSpoolPath(root)), {
-      timeoutMs: Math.max(0, deadline - Date.now()),
-      staleLockMs: LOCK_STALE_MS,
-    });
+    const lock = acquireSpoolLock(root, deadline);
     // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
     if (lock === null) return;
     try {

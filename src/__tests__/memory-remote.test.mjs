@@ -1,5 +1,6 @@
 /* global Buffer, Response, URL, clearTimeout, process, setTimeout */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -127,6 +128,11 @@ function spoolLines(cwd) {
   const path = bridge.remoteSpoolPath(cwd);
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf-8').split('\n').filter(line => line.trim() !== '');
+}
+
+// The hash by which the spool state names a line.
+function lineSha(line) {
+  return createHash('sha256').update(line).digest('hex');
 }
 
 // The untrusted envelope line that SessionStart adds to additionalContext.
@@ -410,24 +416,28 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(dropped).not.toContain('"envelope"');
   });
 
-  it('drops a refused envelope at once, with its body and reason, although the budget ends before any envelope is accepted', async () => {
-    const server = await startServer((request) => ({
-      status: request.body.includes('"tool_use_id":"pre-bad"') ? 400 : 202,
-      body: '{}',
-      delayMs: 300,
-    }));
+  it('drops a refused envelope at once, with its body and reason, although the send stops before any envelope is accepted', async () => {
+    // The service refuses pre-bad with 400 and fails every other request, as a request cut off by the budget does. A failed
+    // request stops the send; no clock is involved.
+    let serviceDown = true;
+    const fetchImpl = async (_url, init) => {
+      if (init.body.includes('"tool_use_id":"pre-bad"')) return new Response('{}', { status: 400 });
+      if (serviceDown) throw new TypeError('fetch failed');
+      return new Response('{"accepted":1}', { status: 202 });
+    };
     const cwd = tempDir('remote-first-bad-');
     const spool = bridge.remoteSpoolPath(cwd);
     mkdirSync(dirname(spool), { recursive: true });
     writeFileSync(spool, `${Array.from({ length: 20 }, (_, i) => preEnvelope(cwd, i === 0 ? 'pre-bad' : `pre-${i - 1}`)).join('\n')}\n`);
-    const env = ingestEnv(server.url);
-    await runObservation(bashPayload(cwd, 'ingest-first', 'tu-first-new', 'echo new'), env);
+    const env = ingestEnv('http://127.0.0.1:9');
+    await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-first', 'tu-first-new', 'echo new'), root: cwd, env, fetchImpl });
     const dropped = readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8').trim().split('\n').map(line => JSON.parse(line));
     expect(dropped).toHaveLength(1);
     expect(dropped[0]).toMatchObject({ reason: 'rejected', http_status: 400, envelope: { payload: { tool_use_id: 'pre-bad' } } });
     expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).not.toContain('pre-bad');
     // The next call starts with the envelopes that are left, so the rest is sent.
-    await runObservation(bashPayload(cwd, 'ingest-first', 'tu-first-later', 'echo later'), env);
+    serviceDown = false;
+    await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-first', 'tu-first-later', 'echo later'), root: cwd, env, fetchImpl });
     expect(spoolLines(cwd)).toEqual([]);
   });
 
@@ -443,7 +453,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(server.requests.length).toBeLessThanOrEqual(8);
     expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).toEqual([...Array.from({ length: 20 }, (_, i) => `pre-${i}`), 'tu-pause']);
     const state = JSON.parse(readFileSync(join(dirname(spool), 'state.json'), 'utf-8'));
-    expect(state.held).toEqual([400, 400, 400]);
+    expect(state.held.map(entry => entry.status)).toEqual([400, 400, 400]);
+    expect(state.held.map(entry => entry.sha)).toEqual(spoolLines(cwd).slice(0, 3).map(lineSha));
     expect(state.retryAfter).toBeGreaterThan(Date.now());
     const sent = server.requests.length;
     await runObservation(bashPayload(cwd, 'ingest-pause', 'tu-pause-2', 'echo again'), env);
@@ -451,12 +462,177 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8')).toContain('"event":"remote_paused"');
   });
 
+  it('carries the refusals in a row from one call to the next: the third one pauses the send', async () => {
+    const cwd = tempDir('remote-carry-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    const env = ingestEnv('http://127.0.0.1:9');
+    const bodies = [];
+    const fetchImpl = async (_url, init) => {
+      bodies.push(init.body);
+      return new Response('{}', { status: 400 });
+    };
+    const now = Date.parse('2026-12-22T10:00:00Z');
+    for (const id of ['carry-1', 'carry-2', 'carry-3']) {
+      await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-carry', id, `echo ${id}`), root: cwd, env, now, fetchImpl });
+    }
+    // One request per call: the first two refusals leave the spool at once, the third one stops the send and stays at its head.
+    expect(bodies).toHaveLength(3);
+    expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['carry-3']);
+    const state = JSON.parse(readFileSync(join(dirname(spool), 'state.json'), 'utf-8'));
+    expect(state.held.map(entry => entry.status)).toEqual([400]);
+    expect(state.held.map(entry => entry.sha)).toEqual(spoolLines(cwd).map(lineSha));
+    expect(state.retryAfter).toBe(now + 60_000);
+    // Nothing is sent before the pause ends.
+    await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-carry', 'carry-4', 'echo carry-4'), root: cwd, env, now: now + 59_999, fetchImpl });
+    expect(bodies).toHaveLength(3);
+  });
+
+  it('doubles the pause at each stop with no envelope accepted between, and stops at 900 s', async () => {
+    const cwd = tempDir('remote-double-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    const env = ingestEnv('http://127.0.0.1:9');
+    const fetchImpl = async () => new Response('{}', { status: 400 });
+    let now = Date.parse('2026-12-22T10:00:00Z');
+    for (const id of ['double-1', 'double-2']) {
+      await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-double', id, 'echo d'), root: cwd, env, now, fetchImpl });
+    }
+    const pauses = [];
+    // The third refusal pauses for 60 s; each call from the end of the pause is refused again, so each one doubles the pause.
+    for (let i = 0; i < 6; i++) {
+      await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-double', `double-${i + 3}`, 'echo d'), root: cwd, env, now, fetchImpl });
+      const state = JSON.parse(readFileSync(join(dirname(spool), 'state.json'), 'utf-8'));
+      pauses.push(state.pauseS);
+      expect(state.retryAfter).toBe(now + state.pauseS * 1000);
+      now = state.retryAfter;
+    }
+    expect(pauses).toEqual([60, 120, 240, 480, 900, 900]);
+  });
+
+  it('a state left behind by a killed hook names lines that are gone, so the new envelopes are sent and none is held', async () => {
+    const cwd = tempDir('remote-stale-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    // The held lines were settled and left the spool; the hook was killed before its state was written.
+    const settled = [0, 1, 2].map(i => preEnvelope(cwd, `settled-${i}`));
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 0, held: settled.map(line => ({ sha: lineSha(line), status: 400 })) }));
+    writeFileSync(spool, `${[0, 1].map(i => preEnvelope(cwd, `new-${i}`)).join('\n')}\n`);
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-stale', 'new-2', 'echo new'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch.map(envelope => envelope.payload.tool_use_id));
+        return new Response('{"accepted":3}', { status: 202 });
+      },
+    });
+    expect(sent).toEqual(['new-0', 'new-1', 'new-2']);
+    expect(spoolLines(cwd)).toEqual([]);
+    expect(existsSync(join(dirname(spool), 'dropped.jsonl'))).toBe(false);
+  });
+
+  it('after the refused lines are removed by hand, the lines left are sent, not held by their position', async () => {
+    const cwd = tempDir('remote-edited-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    const bad = [0, 1, 2].map(i => preEnvelope(cwd, `bad-${i}`));
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: bad.map(line => ({ sha: lineSha(line), status: 400 })) }));
+    writeFileSync(spool, `${Array.from({ length: 50 }, (_, i) => preEnvelope(cwd, `good-${i}`)).join('\n')}\n`);
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-edited', 'good-50', 'echo good'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch.map(envelope => envelope.payload.tool_use_id));
+        return new Response('{"accepted":1}', { status: 202 });
+      },
+    });
+    expect(sent).toEqual([...Array.from({ length: 50 }, (_, i) => `good-${i}`), 'good-50']);
+    expect(spoolLines(cwd)).toEqual([]);
+    expect(existsSync(join(dirname(spool), 'dropped.jsonl'))).toBe(false);
+  });
+
+  it('a cap applied by a killed hook that the state does not record: the lines still held stay held, the next ones are sent', async () => {
+    const cwd = tempDir('remote-trimmed-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    const held = [0, 1, 2].map(i => preEnvelope(cwd, `trim-${i}`));
+    // The state still names trim-0, which the cap removed from the head of the spool before the state was written.
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: held.map(line => ({ sha: lineSha(line), status: 400 })) }));
+    writeFileSync(spool, `${[...held.slice(1), ...Array.from({ length: 497 }, (_, i) => preEnvelope(cwd, `ok-${i}`))].join('\n')}\n`);
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-trimmed', 'ok-new', 'echo new'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch.map(envelope => envelope.payload.tool_use_id));
+        return new Response('{"accepted":1}', { status: 202 });
+      },
+    });
+    expect(sent).toEqual([...Array.from({ length: 497 }, (_, i) => `ok-${i}`), 'ok-new']);
+    // The two lines still held are settled by the first 202, with their body and reason; trim-0 has no row.
+    const rows = readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.map(row => row.envelope.payload.tool_use_id)).toEqual(['trim-1', 'trim-2']);
+    expect(rows.every(row => row.reason === 'rejected' && row.http_status === 400)).toBe(true);
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('writes the row of an oversize envelope only under the spool lock, and releases the lock', async () => {
+    const cwd = tempDir('remote-oversize-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    const dropped = join(dirname(spool), 'dropped.jsonl');
+    mkdirSync(dirname(spool), { recursive: true });
+    // A fresh lock file of another holder: the spool lock stays busy until the capture budget ends.
+    writeFileSync(`${spool}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    const oversize = bashPayload(cwd, 'oversize-'.padEnd(260 * 1024, 'x'), 'tu-oversize', 'echo big');
+    const env = ingestEnv('http://127.0.0.1:9');
+    const fetchImpl = async () => new Response('{}', { status: 202 });
+    await bridge.captureRemoteEvent({ payload: oversize, root: cwd, env, fetchImpl });
+    expect(existsSync(dropped)).toBe(false);
+    rmSync(`${spool}.lock`, { force: true });
+    await bridge.captureRemoteEvent({ payload: oversize, root: cwd, env, fetchImpl });
+    const rows = readFileSync(dropped, 'utf-8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ event: 'remote_dropped', reason: 'oversize' });
+    expect(existsSync(`${spool}.lock`)).toBe(false);
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('over the cap, rows without a body go first, so the row that records a refused envelope stays', async () => {
+    const cwd = tempDir('remote-cap-body-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    const dropped = join(dirname(spool), 'dropped.jsonl');
+    mkdirSync(dirname(spool), { recursive: true });
+    const refusal = { ts: '2026-12-22T10:00:00.000Z', event: 'remote_dropped', reason: 'rejected', http_status: 400, envelope: { payload: { tool_use_id: 'kept-refusal' } } };
+    const trimmed = Array.from({ length: 499 }, (_, i) => JSON.stringify({ ts: '2026-12-22T10:00:00.000Z', event: 'remote_dropped', reason: 'spool_full', count: i + 1 }));
+    writeFileSync(dropped, `${[JSON.stringify(refusal), ...trimmed].join('\n')}\n`);
+    // A full spool: this call trims one envelope and writes its row. The state holds a pause, so nothing is sent.
+    const now = Date.parse('2026-12-22T10:00:00Z');
+    writeFileSync(spool, `${Array.from({ length: 500 }, (_, i) => preEnvelope(cwd, `full-${i}`)).join('\n')}\n`);
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: now + 3_600_000, pauseS: 900, refusals: 3, held: [] }));
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-cap-body', 'tu-cap-body', 'echo cap'),
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      now,
+      fetchImpl: async () => { sent.push(1); return new Response('{}', { status: 202 }); },
+    });
+    expect(sent).toEqual([]);
+    const rows = readFileSync(dropped, 'utf-8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toHaveLength(500);
+    expect(rows.filter(row => row.envelope).map(row => row.envelope.payload.tool_use_id)).toEqual(['kept-refusal']);
+    expect(rows[rows.length - 1].reason).toBe('spool_full');
+  });
+
   it('after the pause, an accepted envelope settles the refusals held at the head of the spool, with their body and reason', async () => {
     const cwd = tempDir('remote-resume-');
     const spool = bridge.remoteSpoolPath(cwd);
     mkdirSync(dirname(spool), { recursive: true });
     writeFileSync(spool, `${[0, 1, 2, 3].map(i => preEnvelope(cwd, `pre-${i}`)).join('\n')}\n`);
-    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: [400, 400, 400] }));
+    writeFileSync(join(dirname(spool), 'state.json'), JSON.stringify({ retryAfter: 0, pauseS: 60, refusals: 3, held: [0, 1, 2].map(i => ({ sha: lineSha(preEnvelope(cwd, `pre-${i}`)), status: 400 })) }));
     await bridge.captureRemoteEvent({
       payload: bashPayload(cwd, 'ingest-resume', 'tu-resume', 'echo resume'),
       root: cwd,
