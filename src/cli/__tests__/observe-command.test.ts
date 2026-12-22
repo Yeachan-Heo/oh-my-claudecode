@@ -55,6 +55,21 @@ describe('omc observe slack add options', () => {
       sourcesFile: join(getOmcRoot(root), 'observer', 'slack.json'),
     });
   });
+
+  it('refuses --dry-run or --root given before `slack add`, and saves nothing', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      for (const parentArgs of [['--dry-run'], ['--root', root]]) {
+        process.exitCode = undefined;
+        await observeCommand().parseAsync([...parentArgs, 'slack', 'add', '--name', 'Eng', '--channel', 'C1', '--members-notified'], { from: 'user' });
+        expect(process.exitCode).toBe(2);
+      }
+      expect(runSlackAdd).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
 });
 
 describe('omc observe refusals before any read or network call (06.6)', () => {
