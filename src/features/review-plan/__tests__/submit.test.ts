@@ -373,6 +373,24 @@ describe('omc review submit', () => {
     expect(callsMatching(calls, '--method PUT')).toHaveLength(1);
   });
 
+  it('reuses a REQUEST CHANGES review that is still the verdict on this head', async () => {
+    const posted = review(8, 'CHANGES_REQUESTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ verdict: 'REQUEST CHANGES', hub: hubWith({ reviews: [posted] }) });
+
+    expect(result).toMatchObject({ posted: false, reused: true, reviewId: 8, event: 'REQUEST_CHANGES' });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+  });
+
+  it('posts an APPROVE review when the posted REQUEST CHANGES review on this head has the same report', async () => {
+    const posted = review(8, 'CHANGES_REQUESTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ verdict: 'APPROVE', hub: hubWith({ reviews: [posted] }) });
+
+    expect(result).toMatchObject({ posted: true, reused: false, reviewId: NEW_REVIEW_ID, event: 'APPROVE' });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+    expect(JSON.parse(callsMatching(calls, '--method POST')[0].input ?? '{}')).toMatchObject({ event: 'APPROVE' });
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
   it('does not reuse a pending draft with the same report', async () => {
     const draft = review(8, 'PENDING', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
     const { result, calls } = await run({ hub: hubWith({ reviews: [R1, draft] }) });

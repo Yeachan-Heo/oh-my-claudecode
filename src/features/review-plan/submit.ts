@@ -24,8 +24,12 @@ const PR_FILES_LIMIT = 3000;
 const LEDGER_AT_END = /<!-- omc-review-ledger (\{[^\n]*\}) -->$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DRY_RUN_PREVIEW_LINES = 10;
-/** Review states of a review that is on the pull request; a pending draft is not published and is never reused. */
-const POSTED_STATES = new Set(['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED']);
+/** The state that GitHub gives a review posted with each event; a pending draft has another state and is never reused. */
+const STATE_BY_EVENT: Record<ReviewEvent, string> = {
+  APPROVE: 'APPROVED',
+  REQUEST_CHANGES: 'CHANGES_REQUESTED',
+  COMMENT: 'COMMENTED',
+};
 
 export type ReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
@@ -287,11 +291,11 @@ function nextRound(reviews: Reviews, login: string): number {
   return highest + 1;
 }
 
-/** The id of the account's review that already holds this report on this head, if one is published. */
-function findPostedReview(reviews: Reviews, login: string, headSha: string, report: string): number | undefined {
+/** The id of the account's review that already holds this report on this head with this event, if one is published. */
+function findPostedReview(reviews: Reviews, login: string, headSha: string, report: string, event: ReviewEvent): number | undefined {
   return reviews.find(
     (review) =>
-      POSTED_STATES.has(review.state) &&
+      review.state === STATE_BY_EVENT[event] &&
       review.user?.login.toLowerCase() === login &&
       ledgerOf(review.body ?? '')?.head === headSha &&
       reportOf(review.body ?? '') === report,
@@ -410,7 +414,7 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   const dismissalsEligible = event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
 
   const round = options.round ?? nextRound(reviews, login);
-  const reusedId = findPostedReview(reviews, login, headSha, report);
+  const reusedId = findPostedReview(reviews, login, headSha, report, event);
   let reviewId: number | undefined = reusedId;
   if (reusedId === undefined && !options.dryRun) {
     const marker = `<!-- omc-review-ledger ${JSON.stringify({ round, head: headSha })} -->`;
