@@ -106,9 +106,10 @@ function listAll(run, path, what, maxPages) {
   return { items, truncated: true };
 }
 
-// Whether a login has write, maintain or admin permission on the repository. A failed lookup counts as no permission,
-// so the gate holds instead of trusting the reviewer.
-function hasWriteAccess(run, owner, name) {
+// Whether a login has write, maintain or admin permission on the repository. A 404 is a certain no: the login is not a
+// collaborator of the repository. Any other failed or unreadable answer is unknown: the login goes into `unknown`, the
+// gate holds on it, and the review of that login still counts nowhere, so no rule is decided by a guess.
+function hasWriteAccess(run, owner, name, unknown) {
   const cache = new Map();
   return (login) => {
     if (!cache.has(login)) {
@@ -120,6 +121,11 @@ function hasWriteAccess(run, owner, name) {
         } catch {
           permission = undefined;
         }
+        if (typeof permission !== 'string') unknown.add(login);
+      } else if (/HTTP 404\b/.test(reply.stderr ?? '')) {
+        permission = undefined;
+      } else {
+        unknown.add(login);
       }
       cache.set(login, WRITE_PERMISSIONS.has(permission));
     }
@@ -155,7 +161,8 @@ export function decide({ run, ledger, config = {}, args }) {
   const owner = repo.owner.login;
   const name = repo.name;
 
-  const hasWrite = hasWriteAccess(run, owner, name);
+  const unknownPermissions = new Set();
+  const hasWrite = hasWriteAccess(run, owner, name, unknownPermissions);
   const isWriter = (review) => WRITE_ASSOCIATIONS.has(review.author_association)
     && review.user?.login !== undefined && hasWrite(review.user.login);
   const reviews = listAll(run, `repos/${owner}/${name}/pulls/${pr}/reviews`, 'gh api reviews', REVIEWS_MAX_PAGES);
@@ -177,6 +184,8 @@ export function decide({ run, ledger, config = {}, args }) {
   }
   const requestsChanges = [...newestState.values()].some((review) => review.state === 'CHANGES_REQUESTED');
   if (view.reviewDecision === 'CHANGES_REQUESTED' || requestsChanges) reasons.push('changes_requested');
+  // A writer whose permission could not be read may be the one who decides a rule: the gate holds until the lookup answers.
+  if (unknownPermissions.size > 0) reasons.push('permission_unknown');
   const lastGate = gateReviews.at(-1);
   const recordedBase = lastGate ? /base: ([0-9a-f]{40})/.exec(lastGate.body)?.[1] : undefined;
   if (recordedBase !== undefined && recordedBase !== view.baseRefOid) reasons.push('base_moved');

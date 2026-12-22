@@ -13,7 +13,7 @@ const SHA = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
 const BASE = 'c'.repeat(40);
 
-type Reply = { code: number; stdout: string };
+type Reply = { code: number; stdout: string; stderr?: string };
 type Run = (file: string, args: string[]) => Reply;
 
 function ok(value: unknown): Reply {
@@ -67,6 +67,15 @@ function world(overrides: {
     [process.execPath]: ok({ verdict: 'accepted' }),
     ...overrides.table,
   });
+}
+
+// The world, except that the permission lookup of one login fails with `stderr`.
+function permissionFails(login: string, stderr: string, overrides: Parameters<typeof world>[0] = {}): Run {
+  const answer = world(overrides);
+  return (file, args) => {
+    if ([file, ...args].join(' ') === `gh api repos/o/r/collaborators/${login}/permission`) return { code: 1, stdout: '', stderr };
+    return answer(file, args);
+  };
 }
 
 const VERIFIED = { ts: '2026-12-18T10:00:00Z', kind: 'verify', ref: '12', sha: SHA, verdict: 'unit-test-verified', evidence: 'npm test' };
@@ -201,6 +210,57 @@ describe('merge gate decide', () => {
     expect(decide({ run: readOnly, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('no_review_on_head');
     const failed = world({ table: { 'gh api repos/o/r/collaborators/': { code: 1, stdout: '' } } });
     expect(decide({ run: failed, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('no_review_on_head');
+  });
+
+  it('holds when the permission lookup of the gate decision author fails, so a base that moved is not hidden', () => {
+    const gateReview = {
+      commit_id: SHA,
+      state: 'COMMENTED',
+      body: `omc-merge-gate decision\nbase: ${OTHER}`,
+      user: { login: 'maintainer' },
+      author_association: 'OWNER',
+    };
+    const result = decide({
+      run: permissionFails('maintainer', 'error connecting to api.github.com', { reviews: [REVIEWER_APPROVAL, gateReview] }),
+      ledger: [VERIFIED],
+      config: {},
+      args: { pr: '12' },
+    });
+    expect(result.decision).toBe('hold');
+    expect(result.reasons).toContain('permission_unknown');
+  });
+
+  it('holds when the permission lookup of the reviewer who requested changes fails, so the request is not hidden', () => {
+    const request = { ...REVIEWER_APPROVAL, user: { login: 'requester' }, state: 'CHANGES_REQUESTED', body: 'fix it' };
+    const result = decide({
+      run: permissionFails('requester', 'error connecting to api.github.com', {
+        reviews: [REVIEWER_APPROVAL, request],
+        table: { 'gh pr view': ok(pullRequest({ reviewDecision: '' })) },
+      }),
+      ledger: [VERIFIED],
+      config: {},
+      args: { pr: '12' },
+    });
+    expect(result.decision).toBe('hold');
+    expect(result.reasons).toContain('permission_unknown');
+  });
+
+  it('takes a 404 from the permission lookup as a certain no: that login is not a writer and the merge is not held by it', () => {
+    const gateReview = {
+      commit_id: SHA,
+      state: 'COMMENTED',
+      body: `omc-merge-gate decision\nbase: ${OTHER}`,
+      user: { login: 'maintainer' },
+      author_association: 'OWNER',
+    };
+    const result = decide({
+      run: permissionFails('maintainer', 'gh: Not Found (HTTP 404)', { reviews: [REVIEWER_APPROVAL, gateReview] }),
+      ledger: [VERIFIED],
+      config: {},
+      args: { pr: '12' },
+    });
+    expect(result.reasons).toEqual([]);
+    expect(result.decision).toBe('merge_ok');
   });
 
   it('holds when a reviewer has requested changes', () => {
@@ -417,6 +477,7 @@ describe('merge gate main', () => {
   it('exits 2 on an argument it does not know', async () => {
     expect(await main(['12', '--squash'], { run: world(), env: {}, config: {}, ledger: [VERIFIED] })).toBe(2);
   });
+
 
   it('refuses a .omc/merge-gate.json with an unknown merge method before any merge', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
