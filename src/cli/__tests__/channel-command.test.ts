@@ -4,6 +4,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelCommand } from '../commands/channel.js';
 
+// The bundle is looked up beside a module directory: the test points it at its own temporary directory, so the
+// result does not depend on whether the package has been built.
+const bundle = vi.hoisted(() => ({ dir: '' }));
+vi.mock('../../mcp/channel-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../mcp/channel-config.js')>();
+  return { ...actual, channelServerEntry: (sources: readonly string[]) => actual.channelServerEntry(sources, bundle.dir) };
+});
+
 interface ChannelConfig {
   mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
 }
@@ -18,6 +26,8 @@ describe('omc channel', () => {
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     mkdirSync(join(dir, 'empty'));
+    writeFileSync(join(dir, 'channel-mcp.cjs'), '');
+    bundle.dir = dir;
     argvFile = join(dir, 'argv.txt');
     // The fake claude writes its arguments, one per line, to ARGV_OUT.
     writeFileSync(join(bin, 'claude'), '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$ARGV_OUT"\n', { mode: 0o755 });
@@ -52,13 +62,12 @@ describe('omc channel', () => {
     await channelCommand().parseAsync(['launch', '--sources', 'fake', '--', '--model', 'sonnet'], { from: 'user' });
 
     const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
-    expect(argv.slice(0, 4)).toEqual([
+    expect(argv.slice(0, 3)).toEqual([
       '--mcp-config',
       expect.any(String),
-      '--dangerously-load-development-channels',
-      'server:omc-channel',
+      '--dangerously-load-development-channels=server:omc-channel',
     ]);
-    expect(argv.slice(4)).toEqual(['--model', 'sonnet']);
+    expect(argv.slice(3)).toEqual(['--model', 'sonnet']);
 
     const configPath = argv[1];
     expect(statSync(configPath).mode & 0o777).toBe(0o600);
@@ -68,6 +77,35 @@ describe('omc channel', () => {
       args: [expect.stringMatching(/channel-mcp\.cjs$/)],
       env: { OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'fake' },
     });
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('passes a prompt given after -- to claude as its own argument, not as a channel server', async () => {
+    process.env.OMC_CHANNEL = '1';
+    await channelCommand().parseAsync(['launch', '--sources', 'fake', '--', 'napraw testy'], { from: 'user' });
+    const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
+    expect(argv.slice(3)).toEqual(['napraw testy']);
+  });
+
+  it('starts claude through cmd.exe on Windows, where the npm install is claude.cmd', async () => {
+    process.env.OMC_CHANNEL = '1';
+    // cmd.exe is replaced by a shell script that records its arguments; the platform is switched to win32 for the call.
+    const comspec = join(dir, 'fake-cmd.sh');
+    writeFileSync(comspec, '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$ARGV_OUT"\n', { mode: 0o755 });
+    process.env.COMSPEC = comspec;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      await channelCommand().parseAsync(['launch', '--sources', 'fake', '--', '--model', 'sonnet'], { from: 'user' });
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      delete process.env.COMSPEC;
+    }
+
+    const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
+    expect(argv.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(argv[3]).toMatch(/^claude --mcp-config /);
+    expect(argv[3]).toContain(' --dangerously-load-development-channels=server:omc-channel --model sonnet');
     expect(process.exitCode).toBe(0);
   });
 

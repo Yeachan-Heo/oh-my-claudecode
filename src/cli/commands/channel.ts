@@ -5,6 +5,7 @@ import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { CHANNEL_SERVER_NAME, type ChannelServerEntry, channelServerEntry } from '../../mcp/channel-config.js';
 import { parseChannelSourceList } from '../../mcp/channel-sources.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 const DEFAULT_SOURCES = 'inbox';
 
@@ -46,23 +47,37 @@ function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
   const config = mcpConfig(options.sources);
   if (config === null) return;
   const configPath = writeMcpConfig(config);
-  const result = spawnSync(
-    'claude',
-    [
-      '--mcp-config',
-      configPath,
-      '--dangerously-load-development-channels',
-      `server:${CHANNEL_SERVER_NAME}`,
-      ...claudeArgs,
-    ],
-    { stdio: 'inherit' },
-  );
+  // The flag takes its value after '=': claude reads a space-separated value as a list of servers, which would take the arguments after it.
+  const result = spawnClaude([
+    '--mcp-config',
+    configPath,
+    `--dangerously-load-development-channels=server:${CHANNEL_SERVER_NAME}`,
+    ...claudeArgs,
+  ]);
   if (result.error) {
     console.error(`Cannot start claude: ${result.error.message}`);
     process.exitCode = 1;
     return;
   }
+  if (process.platform === 'win32' && result.status === 9009) {
+    console.error('Cannot start claude: claude is not in PATH.');
+    process.exitCode = 1;
+    return;
+  }
   process.exitCode = result.status ?? 1;
+}
+
+/**
+ * Starts claude. On Windows the npm install is claude.cmd, which spawnSync cannot run without a shell, so the
+ * command goes through cmd.exe as runClaudeDirect in launch.ts does.
+ */
+function spawnClaude(args: string[]): ReturnType<typeof spawnSync> {
+  if (process.platform === 'win32') {
+    const comspec = process.env.COMSPEC || 'cmd.exe';
+    const commandLine = ['claude', ...args].map(quoteForCmd).join(' ');
+    return spawnSync(comspec, ['/d', '/s', '/c', commandLine], { stdio: 'inherit', windowsVerbatimArguments: true });
+  }
+  return spawnSync('claude', args, { stdio: 'inherit' });
 }
 
 function runPrintConfig(options: ChannelOptions): void {

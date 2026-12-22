@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { PendingChannelStore } from '../channel-pending.js';
 import { createChannelServer } from '../channel-server.js';
 import { planChannelSources, sourceInstructions, startChannelSources } from '../channel-runtime.js';
 import { registerChannelSource } from '../channel-sources.js';
@@ -20,6 +21,21 @@ beforeAll(() => {
     },
     { durable: true, singleton: true, trusted: true },
   );
+});
+
+describe('PendingChannelStore', () => {
+  it('keeps one pending entry per event id: a repeated append is refused and nothing is redelivered twice', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-pending-dedupe-'));
+    try {
+      const store = new PendingChannelStore(dir);
+      const event = { eventId: 'durable-fake:e1', content: 'deploy finished', meta: { kind: 'note' } };
+      expect(store.append(event)).toBe(true);
+      expect(store.append(event)).toBe(false);
+      expect(store.takeForRedelivery().map((row) => row.eventId)).toEqual(['durable-fake:e1']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {

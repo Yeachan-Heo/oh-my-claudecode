@@ -125,7 +125,8 @@ export function startChannelSources(
         // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
         // name, so two sources that use the same id do not share an entry.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
-        store.append({ eventId, content: event.content, meta });
+        // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
+        if (!store.append({ eventId, content: event.content, meta })) return true;
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },

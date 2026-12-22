@@ -13,7 +13,9 @@ import {
   CHANNEL_CONTENT_MAX_BYTES,
   createChannelServer,
   deliverChannelInbox,
+  pollChannelInbox,
   runChannelServer,
+  type RunChannelServerOptions,
 } from '../channel-server.js';
 
 // A rename of the test can be made to fail, as a locked file or a read-only directory would.
@@ -40,14 +42,39 @@ function errno(code: string): NodeJS.ErrnoException {
   return Object.assign(new Error(`${code}: test`), { code });
 }
 
-/** A server whose send stays pending until the test resolves it; connect succeeds. */
+/** A server whose send stays pending until the test resolves it; connect succeeds and the client's initialized follows at once. */
 function pendingServer() {
   const sent: Array<() => void> = [];
   const server = {
-    connect: async () => undefined,
+    connect: async function (this: { oninitialized?: () => void }) {
+      this.oninitialized?.();
+    },
     notification: () => new Promise<void>((resolve) => sent.push(resolve)),
   } as unknown as Server;
   return { server, sent };
+}
+
+/** Runs the server with the inbox polled from the client's initialized notification, as channel-server-main does. */
+function serveInbox(
+  server: Server,
+  inbox: string,
+  transport: RunChannelServerOptions['transport'],
+  processRef: RunChannelServerOptions['processRef'],
+) {
+  const polling = new AbortController();
+  let polled: Promise<void> = Promise.resolve();
+  return runChannelServer({
+    server,
+    transport,
+    processRef,
+    onInitialized: () => {
+      polled = pollChannelInbox(server, inbox, polling.signal, 10);
+    },
+    onShutdown: () => {
+      polling.abort();
+      return polled;
+    },
+  });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -240,13 +267,7 @@ describe('omc-channel server', () => {
     };
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({
-      server,
-      transport: serverTransport,
-      inboxDir: inbox,
-      pollIntervalMs: 10,
-      processRef,
-    });
+    const stopped = serveInbox(server, inbox, serverTransport, processRef);
     await client.connect(clientTransport);
 
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
@@ -301,7 +322,7 @@ describe('omc-channel server', () => {
     const { server, sent } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = serveInbox(server, inbox, {} as never, processRef);
     await waitFor(() => sent.length === 1);
 
     processRef.stdin.emit('end');
@@ -341,7 +362,7 @@ describe('omc-channel server', () => {
     const { server } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = serveInbox(server, inbox, {} as never, processRef);
     await sleep(50);
 
     const started = Date.now();
@@ -350,4 +371,38 @@ describe('omc-channel server', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
     expect(readdirSync(inbox).some((name) => name.includes('.claim'))).toBe(true);
   }, 10_000);
+
+  it('starts the sources only after the client has initialized', async () => {
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    let initialized = 0;
+    const stopped = runChannelServer({
+      server,
+      transport: serverTransport,
+      processRef,
+      onInitialized: () => {
+        initialized += 1;
+      },
+    });
+    await sleep(50);
+    expect(initialized).toBe(0);
+
+    await client.connect(clientTransport);
+    await waitFor(() => initialized === 1);
+
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+  });
+
+  it('tells the model that inbox messages are AI comments the user wrote', async () => {
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    expect(client.getInstructions()).toContain('Inbox messages are AI comments the user wrote in their files');
+    await client.close();
+  });
 });

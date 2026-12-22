@@ -31,8 +31,8 @@ async function main(): Promise<void> {
   await runChannelServer({
     server,
     transport: new StdioServerTransport(),
-    // The sources start once the server is connected: their events are sent as they come.
-    onConnected: () => {
+    // The sources start once the client has sent notifications/initialized: before that it does not listen for events.
+    onInitialized: () => {
       runtime = startChannelSources(server, plan, {
         allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
       });
