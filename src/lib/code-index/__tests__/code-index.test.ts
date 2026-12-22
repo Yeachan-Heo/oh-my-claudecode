@@ -200,6 +200,20 @@ describe('regressions of review round 2', () => {
     }
   });
 
+  it('code_callers and code_impact keep a caller written on the line of one of two definitions', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
+      'src/service.ts': 'export class Service {\n  remove(id: string): void { new Store().remove(id); }\n}\n',
+    });
+    try {
+      const callers = callersOf(repo, repoDb, 'remove').data.callers;
+      expect(callers).toContainEqual(expect.objectContaining({ kind: 'def', path: 'src/service.ts', name: 'remove' }));
+      expect(impactOf(repo, repoDb, 'remove', 1).data.nodes.map((node) => node.path)).toContain('src/service.ts');
+    } finally {
+      repoDb.close();
+    }
+  });
+
   it('code_callees keeps a call written on the line of a definition with two definitions', async () => {
     const { repo, repoDb } = await indexedRepo({
       'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',

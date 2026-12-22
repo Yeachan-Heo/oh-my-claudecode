@@ -83,28 +83,35 @@ function definitionSites(defs: ChunkRow[]): Set<string> {
 }
 
 /**
- * The references in the bodies of `defs` that may be calls. The name on a definition's own line is that definition, so one
- * occurrence of `name` on each definition line is left out, and a call written on that line stays. With one definition,
- * every occurrence of `name` is left out, recursion included.
+ * The references that may be calls of `name`, out of `refs`. A reference to another name stays. The name on a definition's
+ * own line is that definition, so one occurrence of `name` on each definition line is left out, and a call written on that
+ * line stays. With one definition, every occurrence of `name` on its lines is left out, recursion included.
  */
-function callRefsOf(db: Database, name: string, defs: ChunkRow[]): RefRow[] {
+function referencesOutsideDefinitions(refs: RefRow[], name: string, defs: ChunkRow[]): RefRow[] {
   const sites = definitionSites(defs);
   const leftOut = new Set<string>();
-  const calls: RefRow[] = [];
+  return refs.filter((ref) => {
+    const site = `${ref.path}:${ref.line}`;
+    if (ref.name !== name || !sites.has(site)) return true;
+    if (defs.length > 1 && leftOut.has(site)) return true;
+    leftOut.add(site);
+    return false;
+  });
+}
+
+/**
+ * The references in the bodies of `defs` that may be calls. The name on a definition's own line is that definition, so one
+ * occurrence of `name` on each definition line is left out, and a call written on that line stays. With one definition,
+ * every occurrence of `name` is left out, recursion included. Limitation: the match is by name, so with two or more
+ * definitions a parameter named like the method, on a definition line, counts as a call of it: in
+ * `set value(value: string) { this.v = value; }` the parameter `value` is a call of `value`.
+ */
+function callRefsOf(db: Database, name: string, defs: ChunkRow[]): RefRow[] {
+  const refs: RefRow[] = [];
   for (const def of defs) {
-    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      if (ref.name === name) {
-        if (defs.length === 1) continue;
-        const site = `${ref.path}:${ref.line}`;
-        if (sites.has(site) && !leftOut.has(site)) {
-          leftOut.add(site);
-          continue;
-        }
-      }
-      calls.push(ref);
-    }
+    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) refs.push(ref);
   }
-  return calls;
+  return referencesOutsideDefinitions(refs, name, defs);
 }
 
 /** The Markdown heading above a line (the line itself included), or null. */
@@ -137,10 +144,8 @@ export function callersOf(root: string, db: Database, name: string): GraphAnswer
   documented_in: DocRef[];
 }> {
   const defs = defsNamed(db, name);
-  const sites = definitionSites(defs);
   const nodes = new Map<string, GraphNode>();
-  for (const ref of refsNamed(db, name)) {
-    if (sites.has(`${ref.path}:${ref.line}`)) continue;
+  for (const ref of referencesOutsideDefinitions(refsNamed(db, name), name, defs)) {
     const owner = enclosingDef(db, ref.path, ref.line);
     // With one definition of the name, a call from inside it is a recursion. A method of the same name that delegates to
     // another definition is a caller.
@@ -190,9 +195,8 @@ export function impactOf(root: string, db: Database, name: string, depth: number
   for (let level = 1; level <= maxDepth && frontier.length > 0; level++) {
     const next: string[] = [];
     for (const symbol of frontier) {
-      const sites = definitionSites(defsNamed(db, symbol));
-      for (const ref of refsNamed(db, symbol)) {
-        if (sites.has(`${ref.path}:${ref.line}`)) continue;
+      const defs = defsNamed(db, symbol);
+      for (const ref of referencesOutsideDefinitions(refsNamed(db, symbol), symbol, defs)) {
         if (!firstLineOfFile.has(ref.path)) firstLineOfFile.set(ref.path, ref.line);
         const owner = enclosingDef(db, ref.path, ref.line);
         if (owner === null || owner.name === symbol) continue;
@@ -220,11 +224,9 @@ export function impactOf(root: string, db: Database, name: string, depth: number
 
 /** The test files that refer to `name` directly, or reach it within two steps. */
 export function testsFor(root: string, db: Database, name: string): GraphAnswer<{ tests: string[] }> {
-  const sites = definitionSites(defsNamed(db, name));
+  const defs = defsNamed(db, name);
   const files = new Set<string>();
-  for (const ref of refsNamed(db, name)) {
-    if (!sites.has(`${ref.path}:${ref.line}`)) files.add(ref.path);
-  }
+  for (const ref of referencesOutsideDefinitions(refsNamed(db, name), name, defs)) files.add(ref.path);
   for (const node of impactOf(root, db, name, 2).data.nodes) files.add(node.path);
   return {
     op: 'code_tests_for',
@@ -438,9 +440,9 @@ export function diagramOf(db: Database, name: string, depth: number): string {
   for (let level = 1; level <= maxDepth && frontier.length > 0; level++) {
     const next: string[] = [];
     for (const symbol of frontier) {
-      const sites = definitionSites(defsNamed(db, symbol));
-      for (const ref of refsNamed(db, symbol)) {
-        if (sites.has(`${ref.path}:${ref.line}`)) continue;
+      const symbolDefs = defsNamed(db, symbol);
+      const sites = definitionSites(symbolDefs);
+      for (const ref of referencesOutsideDefinitions(refsNamed(db, symbol), symbol, symbolDefs)) {
         const owner = enclosingDef(db, ref.path, ref.line);
         if (owner === null || owner.name === null || (owner.name === symbol && sites.size === 1)) continue;
         addEdge(callerEdges, owner.name, symbol);
