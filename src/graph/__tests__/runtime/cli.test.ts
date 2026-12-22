@@ -499,7 +499,8 @@ describe('graphCommand target wiring', () => {
     expect(mocks.runGraph).toHaveBeenCalledTimes(1);
     const [, optionsArg] = mocks.runGraph.mock.calls[0] as [SealedGraphDescriptor, RunOptions];
     const [commandExecutor, agentExecutor] = optionsArg.executors as unknown as Array<Record<string, unknown>>;
-    const workspace = join(runsRoot, 'run-cli-target', 'workspace');
+    const revision = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const workspace = join(runsRoot, 'run-cli-target', `workspace-${revision}`);
     expect(existsSync(join(workspace, 'hello.txt'))).toBe(true);
     expect((commandExecutor!.target as { name: string }).name).toBe('box');
     expect(agentExecutor!.cwd).toBe(workspace);
