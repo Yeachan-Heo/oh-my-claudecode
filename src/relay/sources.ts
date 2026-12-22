@@ -193,6 +193,11 @@ function saveCursors(file: string, cursors: Cursors): void {
   writeSecureJson(file, cursors);
 }
 
+/** Writes one cursor onto the file as it is now: the other source may have moved its own cursor during a long poll. */
+function updateCursor<K extends keyof Cursors>(file: string, key: K, value: NonNullable<Cursors[K]>): void {
+  saveCursors(file, { ...readCursors(file), [key]: value });
+}
+
 function sleepFor(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
@@ -218,7 +223,7 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           fetchImpl: options.fetchImpl,
         });
         for (const record of result.records) buffer.append(record);
-        if (result.nextOffset !== (cursors.telegram ?? 0)) saveCursors(cursorFile, { ...cursors, telegram: result.nextOffset });
+        if (result.nextOffset !== (cursors.telegram ?? 0)) updateCursor(cursorFile, "telegram", result.nextOffset);
       }),
     );
   }
@@ -235,7 +240,7 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           fetchImpl: options.fetchImpl,
         });
         for (const record of result.records) buffer.append(record);
-        if (result.lastId !== (cursors.discord ?? "0")) saveCursors(cursorFile, { ...cursors, discord: result.lastId });
+        if (result.lastId !== (cursors.discord ?? "0")) updateCursor(cursorFile, "discord", result.lastId);
         await sleepFor(IDLE_MS, signal);
       }),
     );

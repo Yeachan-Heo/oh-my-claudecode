@@ -3,7 +3,71 @@
  * and Slack Socket Mode envelopes. Every record carries the id of the message it replies to.
  */
 import { describe, expect, it, vi } from "vitest";
-import { handleSlackEnvelope, pollDiscord, pollTelegram, telegramRecord, discordRecord } from "../sources.js";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DiscordBotNotificationConfig, TelegramNotificationConfig } from "../../notifications/types.js";
+import { createInboundBuffer } from "../inbound-buffer.js";
+import { handleSlackEnvelope, pollDiscord, pollTelegram, runPlatformSources, telegramRecord, discordRecord } from "../sources.js";
+
+describe("source cursors", () => {
+  it("keeps the Discord cursor when the Telegram loop saves after its long poll", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-sources-"));
+    const cursorFile = join(dir, "source-cursors.json");
+    const readCursorFile = (): Record<string, unknown> => JSON.parse(readFileSync(cursorFile, "utf-8")) as Record<string, unknown>;
+    const telegramUpdate = {
+      update_id: 5,
+      message: { message_id: 9, chat: { id: 42 }, from: { id: 7, username: "alice" }, text: "yes", reply_to_message: { message_id: 77 } },
+    };
+    const discordMessage = {
+      id: "900",
+      channel_id: "c1",
+      content: "ok",
+      author: { id: "u1", username: "bob" },
+      message_reference: { message_id: "700" },
+    };
+    let releaseTelegram: () => void = () => {};
+    const telegramGate = new Promise<void>((resolve) => {
+      releaseTelegram = resolve;
+    });
+    let telegramCalls = 0;
+    let discordCalls = 0;
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      if (String(input).includes("api.telegram.org")) {
+        telegramCalls += 1;
+        if (telegramCalls === 1) {
+          await telegramGate;
+          return new Response(JSON.stringify({ ok: true, result: [telegramUpdate] }), { status: 200 });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+      }
+      discordCalls += 1;
+      return new Response(JSON.stringify(discordCalls === 1 ? [discordMessage] : []), { status: 200 });
+    });
+    const controller = new AbortController();
+    const running = runPlatformSources({
+      telegram: { enabled: true, botToken: ["123", "abc"].join(":"), chatId: "42" } as TelegramNotificationConfig,
+      discord: { enabled: true, botToken: "bot-token", channelId: "c1" } as DiscordBotNotificationConfig,
+      buffer: createInboundBuffer(join(dir, "inbound.jsonl")),
+      cursorFile,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    try {
+      await vi.waitFor(() => expect(readCursorFile()).toMatchObject({ discord: "900" }));
+      releaseTelegram();
+      await vi.waitFor(() => expect(readCursorFile()).toMatchObject({ telegram: 6 }));
+      expect(readCursorFile()).toEqual({ telegram: 6, discord: "900" });
+    } finally {
+      releaseTelegram();
+      controller.abort();
+      await running;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("telegram records", () => {
   it("maps a text reply to a registered message", () => {
