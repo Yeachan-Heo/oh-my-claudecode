@@ -20,6 +20,8 @@ const DEFAULT_SERVER_URL = "https://ntfy.sh";
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Statuses after which the subscription is not retried: the token or the topic is wrong. */
 const STOP_STATUSES = new Set([401, 404]);
+/** A publish request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface NtfySettings {
   serverUrl: string;
@@ -94,7 +96,7 @@ export async function sendNtfy(
     };
     if (settings.markdown) headers["X-Markdown"] = "yes";
     try {
-      const response = await fetchImpl(url, { method: "POST", headers, body: part });
+      const response = await fetchImpl(url, { method: "POST", headers, body: part, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
       if (!response.ok) {
         return { platform: "ntfy", success: false, error: `ntfy publish failed: HTTP ${response.status}` };
       }
@@ -127,7 +129,7 @@ export interface NtfyInboundOptions {
 }
 
 /** Read newline-delimited JSON from the stream and hand each "message" event to onMessage. */
-/** Read the JSON lines of a subscription; cursor.since follows the id of each event, so a reconnect resumes after it. */
+/** Read the JSON lines of a subscription; cursor.since follows the id of each message, so a reconnect resumes after it. */
 async function readEvents(
   body: ReadableStream<Uint8Array>,
   settings: NtfySettings,
@@ -153,7 +155,8 @@ async function readEvents(
       } catch {
         continue;
       }
-      if (typeof event.id === "string") cursor.since = event.id;
+      // Only a message moves the cursor. open and keepalive carry ids that are not messages; ntfy replays the topic's cache for an unknown id.
+      if (event.event === "message" && typeof event.id === "string") cursor.since = event.id;
       if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
       if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;
       onMessage({
