@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -115,10 +115,10 @@ describe('session recovery records', () => {
   it('with the switch off, SessionStart clears the host of an existing record and writes no new file', () => {
     const { home, project, sessionDir } = sandbox();
     mkdirSync(sessionDir, { recursive: true });
-    writeFileSync(join(sessionDir, 'recover.json'), JSON.stringify({ cwd: project, bootTime: 1, hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: 'm', pidNamespace: 'pid:[1]' }));
+    writeFileSync(join(sessionDir, 'recover.json'), JSON.stringify({ cwd: project, bootTime: 1, hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: 'm', hostname: 'h', pidNamespace: 'pid:[1]' }));
     runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home, { OMC_RECOVER: '' });
     const record = JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8'));
-    expect(record).toMatchObject({ cwd: project, bootTime: 1, hostPid: null, hostStart: null, machineId: null, pidNamespace: null });
+    expect(record).toMatchObject({ cwd: project, bootTime: 1, hostPid: null, hostStart: null, machineId: null, hostname: null, pidNamespace: null });
     expect(existsSync(join(home, '.omc', 'recover', 'projects.jsonl'))).toBe(false);
   });
 
@@ -143,6 +143,14 @@ describe('session recovery records', () => {
     expect(saved()).toBe(join(home, '.claude'));
   });
 
+  it('does not save a config dir that is a link to ~/.claude', () => {
+    const { home, project, sessionDir } = sandbox();
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    symlinkSync(join(home, '.claude'), join(home, 'claude-link'), 'dir');
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup', transcript_path: join(project, 'x.jsonl') }, home, { CLAUDE_CONFIG_DIR: '', OMC_CLAUDE_CONFIG_DIR: join(home, 'claude-link') });
+    expect(JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8')).configDir).toBeNull();
+  });
+
   it('takes the config dir from the last /projects/ of the transcript path', () => {
     const { home, project, sessionDir } = sandbox();
     runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup', transcript_path: '/srv/projects/u/.claude/projects/-work/s1.jsonl' }, home, { CLAUDE_CONFIG_DIR: '', OMC_CLAUDE_CONFIG_DIR: '' });
@@ -153,7 +161,7 @@ describe('session recovery records', () => {
     const { home, project, sessionDir } = sandbox();
     runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home);
     const record = JSON.parse(readFileSync(join(sessionDir, 'recover.json'), 'utf-8'));
-    expect(record).toMatchObject({ machineId: expect.any(String), pidNamespace: readlinkSync('/proc/self/ns/pid') });
+    expect(record).toMatchObject({ machineId: expect.any(String), hostname: expect.any(String), pidNamespace: readlinkSync('/proc/self/ns/pid') });
   });
 });
 
@@ -197,7 +205,7 @@ describe('claude host process', () => {
       process.env.TZ = 'Pacific/Kiritimati';
       const other = lib.processInfo(process.pid);
       expect(other?.start).toBe(plain?.start);
-      expect(lib.hostAlive({ hostPid: process.pid, hostStart: plain?.start, machineId: lib.machineIdNow() }, lib.processInfo)).toBe(true);
+      expect(lib.hostAlive({ hostPid: process.pid, hostStart: plain?.start, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() }, lib.processInfo)).toBe(true);
     } finally {
       for (const key of Object.keys(saved) as (keyof typeof saved)[]) {
         if (saved[key] === undefined) delete process.env[key];
@@ -208,7 +216,7 @@ describe('claude host process', () => {
 
   it.skipIf(process.platform !== 'linux')('hostAlive is null for a record from another pid namespace: its pid says nothing about this process table', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), pidNamespace: 'pid:[0]' };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow(), pidNamespace: 'pid:[0]' };
     expect(lib.hostAlive(record, () => null)).toBeNull();
   });
 
@@ -251,7 +259,7 @@ describe('claude host process', () => {
 
   it('hostAlive is false only with proof: the process is gone, or its pid belongs to another process', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     expect(lib.hostAlive({ bootTime: 1 })).toBe(null);
     expect(lib.hostAlive(record, () => null)).toBe(false);
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'claude' }))).toBe(true);
@@ -261,7 +269,7 @@ describe('claude host process', () => {
 
   it('hostAlive tolerates a start time one second off, which a clock step gives', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:01 2026', args: 'bash' }))).toBe(true);
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 08:59:59 2026', args: 'bash' }))).toBe(true);
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:30 2026', args: 'bash' }))).toBe(false);
@@ -269,21 +277,34 @@ describe('claude host process', () => {
 
   it('hostAlive is never false for a claude host at the recorded pid, whatever its start time', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: '/root/.local/share/claude/versions/2.1.353 --resume abc' }))).toBe(true);
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: '/root/.claude/remote/ccd-cli/2.1.354-1fe26167134f --output-format stream-json' }))).toBe(true);
   });
 
   it('hostAlive is false when the recorded pid now runs another program that started at another time', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 11:30:00 2026', args: '/usr/bin/vim notes.md' }))).toBe(false);
   });
 
   it('hostAlive is null, not false, when a start time does not read', async () => {
     const lib = await loadLib();
-    expect(lib.hostAlive({ hostPid: 77, hostStart: 'HOST', machineId: lib.machineIdNow() }, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'bash' }))).toBe(null);
-    expect(lib.hostAlive({ hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() }, () => ({ ppid: 1, start: 'Dienstag', args: 'bash' }))).toBe(null);
+    expect(lib.hostAlive({ hostPid: 77, hostStart: 'HOST', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() }, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'bash' }))).toBe(null);
+    expect(lib.hostAlive({ hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() }, () => ({ ppid: 1, start: 'Dienstag', args: 'bash' }))).toBe(null);
+  });
+
+  it('hostAlive is null for a record from another host name, whatever the boot time', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: 'omc-other-host', bootTime: lib.bootTimeNow() };
+    expect(lib.hostAlive(record, () => null)).toBeNull();
+    expect(lib.hostAlive({ ...record, bootTime: lib.bootTimeNow() - 3600 }, () => null)).toBeNull();
+  });
+
+  it('hostAlive is null for a record without a host name, even when its machine id and boot time match', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow() };
+    expect(lib.hostAlive(record, () => null)).toBeNull();
   });
 
   it('hostAlive is null for a record without a machine id, whatever the process table says', async () => {
@@ -293,13 +314,13 @@ describe('claude host process', () => {
 
   it.skipIf(process.platform !== 'linux')('hostAlive reads a record of a restarted container: same machine, other boot, other pid namespace', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), bootTime: lib.bootTimeNow() - 3600, pidNamespace: 'pid:[0]' };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow(), bootTime: lib.bootTimeNow() - 3600, pidNamespace: 'pid:[0]' };
     expect(lib.hostAlive(record, () => null)).toBe(false);
   });
 
   it.skipIf(process.platform !== 'linux')('hostAlive still treats another pid namespace of the same boot as foreign', async () => {
     const lib = await loadLib();
-    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), bootTime: lib.bootTimeNow(), pidNamespace: 'pid:[0]' };
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow(), bootTime: lib.bootTimeNow(), pidNamespace: 'pid:[0]' };
     expect(lib.hostAlive(record, () => null)).toBeNull();
   });
 

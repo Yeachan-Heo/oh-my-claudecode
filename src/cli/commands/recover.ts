@@ -7,6 +7,7 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
@@ -16,7 +17,6 @@ import {
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
@@ -64,7 +64,7 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
 }
 
 /**
- * The plugin folder of the saved config directory (of the omc process when none is saved) is found again by the host; any other saved
+ * The plugin folder of the saved config directory (the default one when none is saved) is found again by the host; any other saved
  * plugin root is passed explicitly.
  */
 /** The path with its links resolved; a path that does not exist is only resolved. */
@@ -76,11 +76,11 @@ function realOrResolved(path: string): string {
   }
 }
 
-/** Both paths are compared with their links resolved: `omc launch` links the plugins folder of its config dir into the host's. */
+/** Both paths are compared as written and with their links resolved: `omc launch` links the plugins folder of its config dir into the host's. */
 export function isHostPluginDir(root: string, configDir: string | null): boolean {
-  const hostPlugins = realOrResolved(join(configDir ?? getClaudeConfigDir(), 'plugins'));
-  const target = realOrResolved(root);
-  return target === hostPlugins || target.startsWith(`${hostPlugins}${sep}`);
+  const hostPlugins = join(configDir ?? join(homedir(), '.claude'), 'plugins');
+  const within = (target: string, dir: string): boolean => target === dir || target.startsWith(`${dir}${sep}`);
+  return within(resolve(root), resolve(hostPlugins)) || within(realOrResolved(root), realOrResolved(hostPlugins));
 }
 
 function sessionName(sid: string): string {
@@ -129,7 +129,8 @@ function resumeOne(
   // OMC_RECOVER=1 in the tmux session: the resumed session records its host again, so the next interruption can be found.
   const tmuxEnv: Record<string, string> = { OMC_RECOVER: '1' };
   if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
-  const command = buildTmuxShellCommandWithEnv('claude', argv, tmuxEnv);
+  // Without a saved config dir the session uses ~/.claude: a CLAUDE_CONFIG_DIR inherited from the tmux server or from omc is removed.
+  const command = buildTmuxShellCommandWithEnv('claude', argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
   if (options.dryRun) {
     out(`${sid}: ${command}`);
     return 0;

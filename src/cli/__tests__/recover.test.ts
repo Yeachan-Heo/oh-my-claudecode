@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isHostPluginDir, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
-import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
+import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
 const roots: string[] = [];
@@ -22,6 +22,38 @@ interface Fixture {
 }
 
 describe('isHostPluginDir', () => {
+  it.skipIf(process.platform === 'win32')('matches a plugin root whose link leads out of the plugins folder, by the path as written', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-recover-plugin-link-'));
+    try {
+      const host = join(base, 'home', '.claude');
+      mkdirSync(join(base, 'dev', 'oh-my-claudecode', '4.5.4'), { recursive: true });
+      mkdirSync(join(host, 'plugins', 'cache', 'omc'), { recursive: true });
+      symlinkSync(join(base, 'dev', 'oh-my-claudecode'), join(host, 'plugins', 'cache', 'omc', 'oh-my-claudecode'), 'dir');
+      expect(isHostPluginDir(join(host, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.5.4'), host)).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('with no saved config dir the plugins folder is the one under the home folder, not the CLAUDE_CONFIG_DIR of omc', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-recover-plugin-home-'));
+    const savedHome = process.env.HOME;
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    try {
+      const pluginRoot = join(base, 'home', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.5.4');
+      mkdirSync(pluginRoot, { recursive: true });
+      process.env.HOME = join(base, 'home');
+      process.env.CLAUDE_CONFIG_DIR = join(base, 'other-config');
+      expect(isHostPluginDir(pluginRoot, null)).toBe(true);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('matches a plugin root in a plugins folder that a config dir links to the host one', () => {
     const base = mkdtempSync(join(tmpdir(), 'omc-recover-plugin-dir-'));
     try {
@@ -99,6 +131,7 @@ function sessionRow(
     hostPid: 4242,
     hostStart: 'HOST',
     machineId: machineIdNow(),
+    hostname: hostnameNow(),
     ...record,
   }));
 }
@@ -291,6 +324,22 @@ describe('omc recover', () => {
     expect(code).toBe(0);
     expect(calls(f)).toHaveLength(0);
     expect(io.lines.join('\n')).toContain("'--resume' 'abc'");
+  });
+
+  it('resume without a saved config dir removes CLAUDE_CONFIG_DIR from the environment of omc', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(f.project, 'other-config');
+    try {
+      const io = captured();
+      const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, dryRun: true }, io.out);
+      expect(code).toBe(0);
+      expect(io.lines.join('\n')).toContain("'-u' 'CLAUDE_CONFIG_DIR'");
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = saved;
+    }
   });
 
   it('auto needs OMC_RECOVER=1 and resumes only the boot-changed sessions', async () => {

@@ -2,6 +2,7 @@ export interface RecoverRecord {
   cwd?: unknown;
   transcript_path?: unknown;
   bootTime?: unknown;
+  hostname?: unknown;
   permission_mode?: unknown;
   model?: unknown;
   pluginRoot?: unknown;
@@ -23,6 +24,7 @@ export function recoverEnabled(env?: Record<string, string | undefined>): boolea
 export function globalStateRoot(env?: Record<string, string | undefined>): string;
 export function bootTimeNow(): number;
 export const BOOT_CHANGE_TOLERANCE_SECONDS: number;
+export function hostnameNow(): string;
 export function machineIdNow(): string;
 export function isSafeSessionId(sid: unknown): sid is string;
 export function sessionDir(omcRoot: string, sid: string): string;

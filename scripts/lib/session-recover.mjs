@@ -6,7 +6,7 @@
  * - <omcRoot>/state/sessions/<sid>/recover.json: where the session ran and how it was started.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { homedir, hostname, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
@@ -182,7 +182,7 @@ function hostOrNull(lookup) {
 /**
  * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
  * pid now belongs to another process (a start time that differs beyond the tolerance). A claude host at the recorded pid
- * is never false. Null when no host was recorded, the record has no machine id or comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
+ * is never false. Null when no host was recorded, the record has no machine id or host name, or comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
  */
 export function hostAlive(record, lookup = processInfo) {
   if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
@@ -214,6 +214,11 @@ export function machineIdNow() {
   return hostname();
 }
 
+/** The host name of this process. With the machine id it names the machine a record comes from. */
+export function hostnameNow() {
+  return hostname();
+}
+
 /** The pid namespace of this process (Linux). A container has its own: its pids name other processes outside it. Null elsewhere. */
 export function pidNamespaceNow() {
   try {
@@ -225,11 +230,12 @@ export function pidNamespaceNow() {
 
 /**
  * A record that may come from another machine or pid namespace: its host pid says nothing about this process table. A record
- * without a machine id is one too. After a restart (same machine, other boot time) a container may have a new pid namespace,
+ * without a machine id or host name, or with another one of either, is one too. After a restart (same machine id and host name, other boot time) a container may have a new pid namespace,
  * so the namespace is not compared then, and the host start time decides.
  */
 function foreignHost(record) {
   if (typeof record.machineId !== 'string' || record.machineId !== machineIdNow()) return true;
+  if (typeof record.hostname !== 'string' || record.hostname !== hostnameNow()) return true;
   if (bootChanged(record)) return false;
   const namespace = pidNamespaceNow();
   return typeof record.pidNamespace === 'string' && namespace !== null && record.pidNamespace !== namespace;
@@ -254,8 +260,22 @@ function configDirOfTranscript(transcriptPath) {
 function configDirToSave(env, transcriptPath) {
   if (env.CLAUDE_CONFIG_DIR) return env.CLAUDE_CONFIG_DIR;
   const derived = env.OMC_CLAUDE_CONFIG_DIR || configDirOfTranscript(transcriptPath);
-  if (!derived || resolve(derived) === join(homedir(), '.claude')) return null;
+  if (!derived || sameDir(derived, join(homedir(), '.claude'))) return null;
   return derived;
+}
+
+/** The path with its links resolved; a path that does not exist is only resolved. */
+function realOrResolved(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Two paths name the same directory when their links resolve to the same path. */
+function sameDir(a, b) {
+  return realOrResolved(a) === realOrResolved(b);
 }
 
 /**
@@ -265,7 +285,7 @@ function configDirToSave(env, transcriptPath) {
 function forgetHostOfRecord(omcRoot, sid) {
   const record = readRecoverRecord(omcRoot, sid);
   if (!record) return;
-  const forgotten = { ...record, hostPid: null, hostStart: null, machineId: null, pidNamespace: null };
+  const forgotten = { ...record, hostPid: null, hostStart: null, machineId: null, hostname: null, pidNamespace: null };
   writeFileSync(recoverRecordPath(omcRoot, sid), `${JSON.stringify(forgotten, null, 2)}\n`, 'utf8');
 }
 
@@ -288,6 +308,7 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
     configDir: configDirToSave(env, data.transcript_path),
     machineId: machineIdNow(),
+    hostname: hostnameNow(),
     pidNamespace: pidNamespaceNow(),
     hostPid: host?.pid ?? null,
     hostStart: host?.start ?? null,

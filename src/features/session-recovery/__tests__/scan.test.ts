@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { machineIdNow } from '../../../../scripts/lib/session-recover.mjs';
+import { hostnameNow, machineIdNow } from '../../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, scanRecoverableSessions } from '../scan.js';
 
 const roots: string[] = [];
@@ -53,6 +53,7 @@ function writeRecord(f: Fixture, sid: string, record: Record<string, unknown>): 
     hostPid: 4242,
     hostStart: HOST_START,
     machineId: machineIdNow(),
+    hostname: hostnameNow(),
     ...record,
   }));
 }
