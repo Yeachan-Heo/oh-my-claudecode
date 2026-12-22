@@ -991,6 +991,11 @@ function followRemoteRearm(ctx: FleetContext, key: string, stored: FleetEntry, l
     rearmed = labelWasRemovedSince(ctx, stored.repo, stored.pr, since);
   }
   if (!rearmed) return false;
+  // A rearm that only removed omc:needs-human leaves the PR without omc:takeover: list and sweep need it back.
+  if (!labels.has(FLEET_TAKEOVER_LABEL)) {
+    ensureFleetLabels(ctx, stored.repo);
+    editLabel(ctx, stored.repo, stored.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  }
   storeRearmed(ctx, key, stored, ctx.now);
   return true;
 }

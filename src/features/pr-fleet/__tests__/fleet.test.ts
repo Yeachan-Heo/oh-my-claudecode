@@ -2097,6 +2097,20 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(registry()).toMatchObject({ escalationApplied: false, needsHumanAt: null });
   });
 
+  it('restores omc:takeover when a rearm follows a release that a person finished by removing omc:needs-human', () => {
+    const fake = fakeGh(() => T0);
+    stop(fake.runner, 12, T0);
+    sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_NEEDS_HUMAN_LABEL]));
+    // The release removed omc:takeover; a person now removes omc:needs-human, so the PR carries no fleet label.
+    fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+
+    const entry = recordFleetRound(ctxAt(fake.runner, T0 + 5 * DAY), { repo: PR_REPO, pr: 12, round: 1, verdict: 'progress' });
+
+    expect(entry).toMatchObject({ takeover: true, needsHumanAt: null });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
   it('fails the sweep without touching labels when a later listing page errors', () => {
     const fake = fakeGh(() => T0);
     stop(fake.runner, 12, T0);
