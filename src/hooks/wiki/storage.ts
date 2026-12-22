@@ -355,7 +355,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f) && !isSchemaFile(wikiDir, f))
+    .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
     .sort();
 }
 
@@ -567,8 +567,6 @@ export function titleToSlug(title: string): string {
     .normalize('NFC');
   const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
   if (!mixed && base.length <= MAX_SLUG_LENGTH && !RESERVED_FILES.has(`${base}.md`)) {
-    // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
-    {
     // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
     return base === 'schema' ? `schema-${hashTitle(base)}.md` : `${base}.md`;
   }
