@@ -67,8 +67,8 @@ else if (first === 'issue' && second === 'create') out('https://github.com/acme/
 else if (first === 'pr' && second === 'view' && args.includes('headRefOid')) out((process.env.FAKE_GH_HEAD || 'abc123') + '\\n');
 else if (first === 'pr' && second === 'view' && args.includes('--json')) out('{"title":"T","state":"OPEN"}\\n');
 else if (first === 'issue' && second === 'view') out('Issue ' + args[2] + '\\nbody\\n');
-else if (first === 'repo' && second === 'view') out('{"nameWithOwner":"acme/widgets","url":"https://github.com/acme/widgets"}\n');
-else if (first === 'pr' || first === 'issue') out('ok\n');
+else if (first === 'repo' && second === 'view') out('{"nameWithOwner":"acme/widgets","url":"https://github.com/acme/widgets"}\\n');
+else if (first === 'pr' || first === 'issue') out('ok\\n');
 else { process.stderr.write('gh: unexpected call\\n'); process.exit(1); }
 `;
 
