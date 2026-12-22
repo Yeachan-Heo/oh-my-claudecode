@@ -376,7 +376,7 @@ export async function renderWhatsAppCloudMedia(
   return renderDeferredMedia(message, {
     allowed: options.allowed ?? ((senderId) => senderAllowed("whatsapp-cloud", senderId, env)),
     enabled: channelMediaEnabled(env),
-    folder: join(inboxDir, message.messageId.replace(/[^A-Za-z0-9_.-]/g, "_")),
+    folder: join(inboxDir, message.messageId.replace(/[^A-Za-z0-9_-]/g, "_")),
     maxBytes: options.maxBytes ?? mediaLimitBytes(getReplyConfig()?.mediaMaxMb),
     download: (file, dest, maxBytes) => downloadWhatsAppMedia(file, dest, maxBytes, settings, fetchImpl),
     transcribe:

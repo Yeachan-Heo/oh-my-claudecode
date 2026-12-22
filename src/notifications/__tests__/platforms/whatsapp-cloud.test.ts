@@ -415,6 +415,22 @@ describe("whatsapp-cloud media (T5)", () => {
     expect(rendered).toBe(false);
     expect(fake.calls).toHaveLength(0);
   });
+
+  it("keeps a message id of two dots inside the inbox, not in its parent", async () => {
+    const parent = join(dir, "dot-parent");
+    const [message] = parsed(envelope([imageMessage(OWNER, "..")]));
+    const fake = mediaFetch();
+    const rendered = await renderWhatsAppCloudMedia(message, {
+      env: mediaEnv,
+      fetchImpl: fake.fetch,
+      inboxDir: join(parent, "inbox"),
+      maxBytes: 1024 * 1024,
+      allowed: gate,
+    });
+    expect(rendered).toBe(true);
+    expect(existsSync(join(parent, ".rendered.json"))).toBe(false);
+    expect(existsSync(join(parent, "inbox", "__", ".rendered.json"))).toBe(true);
+  });
 });
 
 describe("whatsapp-cloud adapter startInbound (T5)", () => {
@@ -436,7 +452,7 @@ describe("whatsapp-cloud adapter startInbound (T5)", () => {
     delete process.env.OMC_WHATSAPP_CLOUD_APP_SECRET;
     const logs: string[] = [];
     const received: InboundMessage[] = [];
-    await whatsAppCloudAdapter.startInbound(
+    await whatsAppCloudAdapter.startInbound!(
       (message) => {
         received.push(message);
       },
@@ -456,7 +472,7 @@ describe("whatsapp-cloud adapter startInbound (T5)", () => {
     const listening = new Promise<number>((resolve) => {
       bound = resolve;
     });
-    const started = whatsAppCloudAdapter.startInbound(
+    const started = whatsAppCloudAdapter.startInbound!(
       (message) => {
         received.push(message);
       },
