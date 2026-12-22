@@ -952,8 +952,8 @@ function withoutRedirections(args) {
 // star (`*`, `**`, `?*`, `*?`) or `[!/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
 // with `**` (`**/*`) names every path too; without glob magic `**/*` matches only the paths with a slash, so it passes. A `..` above the top
 // is dropped as well: the directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so
-// `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here: the caller
-// decides what an empty word from a substitution means.
+// `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here, so a word that a
+// substitution leaves empty is never the whole tree.
 const ONE_SEGMENT_EVERY_PATH = /^(?:\[!\/\])?[*?]*\*[*?]*$/;
 function namesWholeTree(pathspec) {
   if (pathspec === '') return false;
@@ -1070,16 +1070,13 @@ function destructiveLabel(tokens, topLevel = false) {
               !(index > 0 && valueOptions.has(args[index - 1])),
           )
         : pathspecArgs;
-    // An empty word is a substitution (or a quoted empty string) the guard cannot read. After `--`, and in restore, it is a pathspec and may
-    // name the whole tree. Before `--` a checkout takes it as the tree-ish (`git checkout $(git rev-parse HEAD)`), which is not judged.
-    const emptyNamesTree = separator !== -1 || subcommand === 'restore';
-    const names = (pathspec) => (pathspec === '' ? emptyNamesTree : namesWholeTree(pathspec));
+    // An empty word is a substitution (or a quoted empty string) the guard cannot read: it names nothing, in checkout and restore alike.
     // After `--` exclude magic only takes paths out of the positive pathspecs (`-- src ':!src/gen'` narrows src). Without `--`, or when no
     // positive pathspec is named, git checks out every path but the excluded ones, so exclude magic is refused.
     const refused =
       separator === -1
-        ? pathspecs.some((pathspec) => excludesPath(pathspec) || names(pathspec))
-        : pathspecs.filter((pathspec) => !excludesPath(pathspec)).some(names) ||
+        ? pathspecs.some((pathspec) => excludesPath(pathspec) || namesWholeTree(pathspec))
+        : pathspecs.filter((pathspec) => !excludesPath(pathspec)).some(namesWholeTree) ||
           (pathspecs.every(excludesPath) && pathspecs.length > 0);
     if (refused) {
       return subcommand === 'checkout' ? LABELS.checkout : LABELS.restore;

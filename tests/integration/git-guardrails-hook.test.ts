@@ -273,7 +273,7 @@ describe('git-guardrails hook', () => {
     ['git restore>/dev/null --source=HEAD :/', 'git restore . (working-tree discard)'],
     ["bash -c 'git restore :/'", 'git restore . (working-tree discard)'],
     // Whole-tree spellings added in review: the magic `:/:` (a trailing colon ends the short magic), stars and question marks with a star,
-    // `[!/]*`, and `**/*` under glob magic. An empty word after `--`, or any empty word in restore, is a pathspec that may name the tree.
+    // `[!/]*`, and `**/*` under glob magic.
     ["git checkout ':/:'", 'git checkout . (working-tree discard)'],
     ["git checkout -- ':/:'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '?*'", 'git checkout . (working-tree discard)'],
@@ -282,11 +282,8 @@ describe('git-guardrails hook', () => {
     ["git checkout -- ':(glob)**/*'", 'git checkout . (working-tree discard)'],
     ["git restore -- ':(glob)**/*'", 'git restore . (working-tree discard)'],
     ["git restore '?*'", 'git restore . (working-tree discard)'],
-    ['git checkout -- $(git rev-parse HEAD)', 'git checkout . (working-tree discard)'],
-    ['git checkout -- "$(git rev-parse HEAD)"', 'git checkout . (working-tree discard)'],
-    ['git restore $(git rev-parse HEAD)', 'git restore . (working-tree discard)'],
-    ['git restore "$(git rev-parse HEAD)"', 'git restore . (working-tree discard)'],
     ['git checkout . $(git rev-parse HEAD)', 'git checkout . (working-tree discard)'],
+    ['git restore . $(git diff --name-only)', 'git restore . (working-tree discard)'],
     // Hook bypass: commit and push with --no-verify (or -n on commit, also in a cluster). A push with the flag is blocked by its own label.
     ['git commit --no-verify -m "msg"', 'git commit --no-verify'],
     ['git commit -m "msg" --no-verify', 'git commit --no-verify'],
@@ -1077,12 +1074,16 @@ describe('git-guardrails hook', () => {
     'git restore --source HEAD src/file.ts',
     'git restore -s HEAD ./src/file.ts',
     "bash -c 'git checkout ./src/file.ts'",
-    // Substitutions before `--` in checkout: the guard cannot read what they print, and they are not judged as pathspecs.
+    // Substitutions: the guard cannot read what they print, so the empty word they leave names nothing, before `--` in checkout, after `--`, and in restore.
     'git checkout $(git merge-base HEAD main)',
     'git checkout "$(git describe --tags --abbrev=0)"',
     'git checkout -b fix/x $(git rev-parse HEAD)',
     'git checkout $(git symbolic-ref --short HEAD)',
     'git checkout main $(true)',
+    'git checkout -- $(git diff --name-only)',
+    'git checkout -- "$(git diff --name-only)"',
+    'git restore $(git diff --name-only)',
+    'git restore "$(git diff --name-only)"',
     // Exclude magic next to a positive pathspec after `--` narrows that pathspec; it does not name the tree.
     "git checkout -- src ':!src/gen'",
     "git checkout main -- src ':(exclude)src/x'",
