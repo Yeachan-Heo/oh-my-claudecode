@@ -6,7 +6,9 @@ import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
+  createMinimalDaemonEnv,
   deliverRoutedMessages,
+  takeAgentCredentials,
   pollDiscord,
   resetBotIdentitiesForTests,
   pollTelegram,
@@ -134,6 +136,36 @@ beforeEach(() => {
 afterEach(() => {
   if (originalRoutes === undefined) delete process.env.OMC_REPLY_ROUTES;
   else process.env.OMC_REPLY_ROUTES = originalRoutes;
+});
+
+describe("provider credentials of the X agent", () => {
+  const KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+  const saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+
+  beforeEach(() => {
+    for (const key of KEYS) process.env[key] = `value-of-${key}`;
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  it("gives the daemon the credentials only when reply.x is enabled", () => {
+    const off = createMinimalDaemonEnv(false);
+    const on = createMinimalDaemonEnv(true);
+    for (const key of KEYS) {
+      expect(off[key]).toBeUndefined();
+      expect(on[key]).toBe(`value-of-${key}`);
+    }
+  });
+
+  it("takes the credentials out of the daemon's environment, so no other child inherits them", () => {
+    expect(takeAgentCredentials()).toEqual(Object.fromEntries(KEYS.map((key) => [key, `value-of-${key}`])));
+    for (const key of KEYS) expect(process.env[key]).toBeUndefined();
+  });
 });
 
 describe("chat routes in the reply listener", () => {

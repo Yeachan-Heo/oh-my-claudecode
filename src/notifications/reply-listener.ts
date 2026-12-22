@@ -69,7 +69,7 @@ import { pollXMentions } from "./x-poll.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
-import { parseMentionAllowedMentions } from "./config.js";
+import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -147,6 +147,27 @@ const DAEMON_ENV_ALLOWLIST = [
   "COMSPEC",
 ] as const;
 
+/**
+ * Provider credentials the X agent needs to run `claude`. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon.
+ */
+const AGENT_CREDENTIAL_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export function takeAgentCredentials(): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const key of AGENT_CREDENTIAL_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) credentials[key] = value;
+    delete process.env[key];
+  }
+  return credentials;
+}
+
 /** Default paths */
 const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
@@ -223,11 +244,17 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  // The provider credentials reach the daemon only for its X agent, so only when reply.x is enabled.
+  if (xEnabled) {
+    for (const key of AGENT_CREDENTIAL_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   }
   // Forward OMC_* env vars so the daemon can call getNotificationConfig()
@@ -709,7 +736,7 @@ export async function deliverRoutedMessages(
  * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
  * a failed poll is logged without the token and retried at the next interval.
  */
-function startXPolling(x: XReplyConfig): void {
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
   let polling = false;
   const poll = async (): Promise<void> => {
     if (polling) return;
@@ -725,6 +752,7 @@ function startXPolling(x: XReplyConfig): void {
         log,
         stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
         ownerCwd: homedir(),
+        agentCredentials,
         claudeCommand: "claude",
         now: () => new Date(),
       });
@@ -1945,6 +1973,7 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -1952,7 +1981,7 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
-  if (config.x) startXPolling(config.x);
+  if (config.x) startXPolling(config.x, agentCredentials);
 
   const state = readDaemonState() || {
     isRunning: true,
@@ -2250,7 +2279,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv()),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
     });
 
     child.unref();

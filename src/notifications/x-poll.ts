@@ -33,6 +33,8 @@ export interface XPollOptions {
   ownerCwd: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
+  /** Provider credentials of the agent runs, taken from the daemon's environment; no other child gets them */
+  agentCredentials?: Record<string, string>;
   now: () => Date;
   /** Receives why an agent run failed. The daemon's stdout and stderr are discarded, so this is the only record. */
   log: (message: string) => void;
@@ -210,9 +212,10 @@ function neutralize(prompt: string): string {
  * cannot log in without them. The variables that send its requests to another address (base URLs, custom headers) go,
  * so the credentials are not sent anywhere the owner did not set.
  */
-function isolatedEnv(): NodeJS.ProcessEnv {
+function isolatedEnv(credentials: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...credentials,
     DISABLE_OMC: "1",
     CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1",
     CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
@@ -282,7 +285,7 @@ async function runAgent(
     // The directory is removed after the run: the run sees no project files and leaves nothing behind.
     const cwd = mkdtempSync(join(tmpdir(), "omc-x-isolated-"));
     try {
-      const run = await callClaude(options.claudeCommand, ISOLATED_ARGS, isolatedEnv(), cwd, neutralize(prompt));
+      const run = await callClaude(options.claudeCommand, ISOLATED_ARGS, isolatedEnv(options.agentCredentials ?? {}), cwd, neutralize(prompt));
       return answerOf(run, options.log) ?? "";
     } finally {
       rmSync(cwd, { recursive: true, force: true });
@@ -292,7 +295,7 @@ async function runAgent(
   const sessionId = known ?? randomUUID();
   state.sessions[authorId] = sessionId;
   const sessionArgs = known === undefined ? ["--session-id", sessionId] : ["--resume", sessionId];
-  const run = await callClaude(options.claudeCommand, ["-p", "--output-format", "json", ...sessionArgs], undefined, options.ownerCwd, prompt);
+  const run = await callClaude(options.claudeCommand, ["-p", "--output-format", "json", ...sessionArgs], { ...process.env, ...options.agentCredentials }, options.ownerCwd, prompt);
   const answer = answerOf(run, options.log);
   // A failed run drops the stored session: a session that never started, or one that cannot be resumed, would fail
   // every later mention of this author.
