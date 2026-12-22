@@ -3302,7 +3302,7 @@ function planWritePathAllowed(filePath, cwd) {
 // catalog module stays unloaded while none of them exists.
 function toolPolicySwitchFileExists(cwd) {
   // The project switch files sit in the project root, an ancestor of cwd, so every ancestor is checked (a superset of the root).
-  for (let dir = cwd; ; dir = join(dir, '..')) {
+  for (let dir = resolve(cwd); ; dir = join(dir, '..')) {
     if (existsSync(join(dir, '.omc', 'tool-policies.json')) || existsSync(join(dir, '.omc', 'tool-policies.local.json'))) return true;
     if (join(dir, '..') === dir) break;
   }

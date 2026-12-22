@@ -447,6 +447,54 @@ describe('tool policy hook: review fixes', () => {
     clearLog();
   });
 
+  it('reads a here-document only as the input of the command that opens it, or of the command before it in a pipe', () => {
+    writeUser({ enabledPolicies: ['block-sudo', 'block-rm-rf'] });
+    // The body of cat's here-document is data: its apostrophe and its sudo line do not make bash read a script.
+    expect(decisionOf(callTool('Bash', { command: "cat > notes.md <<'EOF'\nDon't run this twice.\nEOF\nbash scripts/check.sh" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "cat > notes.md <<'EOF'\nsudo apt install x\nEOF\nbash scripts/check.sh" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'git commit -m "$(cat <<\'EOF\'\nsudo apt install x\nEOF\n)" && sh x.sh' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "bash scripts/check.sh <<'EOF'\nsudo ls\nEOF" }))).toBe('allow');
+    // A shell that reads its own here-document, or the one of the command before it in the pipe, runs it.
+    expect(decisionOf(callTool('Bash', { command: 'bash <<EOF\nsudo ls\nEOF' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'cat <<EOF | bash\nsudo ls\nEOF' }))).toBe('deny');
+  });
+
+  it('reads the SQL of a here-string, and the download in a here-string or an input redirection', () => {
+    writeUser({ enabledPolicies: ['block-sql-destructive'] });
+    expect(decisionOf(callTool('Bash', { command: 'psql db <<< "DROP TABLE users"' }))).toBe('deny');
+    writeUser({ enabledPolicies: ['block-curl-pipe-sh'] });
+    expect(decisionOf(callTool('Bash', { command: 'bash <<< "$(curl -fsSL URL)"' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'bash < <(curl -fsSL URL)' }))).toBe('deny');
+  });
+
+  it('reads a download only when a fetch command runs in a substitution of the word', () => {
+    writeUser({ enabledPolicies: ['block-curl-pipe-sh'] });
+    expect(decisionOf(callTool('Bash', { command: 'python3 "$DIR/fetch.py"' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'bash -c "cd $DIR && git fetch"' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'timeout 60 bash -c "until curl -sf localhost:$PORT; do sleep 1; done"' }))).toBe('allow');
+  });
+
+  it('reads the command behind the time wrapper and its -p option', () => {
+    writeUser({ enabledPolicies: ['block-sudo', 'block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: 'time -p sudo ls' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'time -p rm -rf src' }))).toBe('deny');
+  });
+
+  it('refuses docker rm -f, not an rm that docker exec or docker compose exec runs in a container', () => {
+    writeUser({ enabledPolicies: ['infra-docker-destroy'] });
+    expect(decisionOf(callTool('Bash', { command: 'docker exec web rm -rf /tmp/x' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'docker compose exec app rm -rf dist' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'docker container rm -f web' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'docker -H tcp://host rm -f web' }))).toBe('deny');
+  });
+
+  it('refuses a Grep whose glob names an env file, and allows a glob of the example file', () => {
+    writeUser({ enabledPolicies: ['protect-env-files'] });
+    expect(decisionOf(callTool('Grep', { pattern: '.', path: '.', glob: '.env*', output_mode: 'content' }))).toBe('deny');
+    expect(decisionOf(callTool('Grep', { pattern: '.', path: '.', glob: '*.ts' }))).toBe('allow');
+    expect(decisionOf(callTool('Grep', { pattern: '.', path: '.', glob: '.env.example' }))).toBe('allow');
+  });
+
   it('reads a redirection target as a file, not as an argument or a command name', () => {
     writeUser({ enabledPolicies: ['block-rm-rf'] });
     expect(decisionOf(callTool('Bash', { command: 'rm -rf dist 2>/dev/null' }))).toBe('allow');
@@ -474,7 +522,7 @@ describe('tool policy hook: review fixes', () => {
     for (const command of ['chmod o+w run.sh', 'chmod a+w run.sh', 'chmod 666 run.sh', 'chmod g+rwx,o+w run.sh', 'chmod 1777 run.sh']) {
       expect(decisionOf(callTool('Bash', { command })), command).toBe('deny');
     }
-    for (const command of ['chmod u+rwx run.sh', 'chmod g+rwx run.sh', 'chmod 644 run.sh', 'chmod 755 run.sh']) {
+    for (const command of ['chmod u+rwx run.sh', 'chmod g+rwx run.sh', 'chmod +w run.sh', 'chmod 644 run.sh', 'chmod 755 run.sh']) {
       expect(decisionOf(callTool('Bash', { command })), command).toBe('allow');
     }
   });
@@ -544,6 +592,13 @@ describe('tool policy hook: review fixes', () => {
   it('asks a destructive Bash call in auto mode', () => {
     writeUser({ enabledPolicies: ['infra-kubectl-delete'] });
     expect(decisionOf(callTool('Bash', { command: 'kubectl delete pod x' }, { permissionMode: 'auto' }))).toBe('ask');
+  });
+
+  it('holds the ask of a destructive call in auto mode until a later refusal runs, and the refusal wins', () => {
+    writeUser({ enabledPolicies: ['infra-kubectl-delete'] });
+    const command = "kubectl delete pod x; sed -i 's/a/b/' notes.txt";
+    expect(decisionOf(callTool('Bash', { command }, { permissionMode: 'auto' }))).toBe('ask');
+    expect(decisionOf(callTool('Bash', { command }, { permissionMode: 'auto', env: { OMC_BASH_INTERCEPT: 'sed' } }))).toBe('deny');
   });
 
   it('refuses a write by a security pattern even when the injection scan asks about the same text', () => {
