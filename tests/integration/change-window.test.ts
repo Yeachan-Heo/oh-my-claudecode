@@ -655,6 +655,23 @@ describe('change window clock', () => {
 });
 
 describe('SessionStart advisory', () => {
+  it('the SessionStart hook shows the advisory only with OMC_CHANGE_WINDOW=1', () => {
+    const repo = makeRepo();
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    setNow(INSIDE);
+    const home = mkdtempSync(join(tmpdir(), 'change-window-home-'));
+    dirs.push(home);
+    const sessionStart = (switchValue: string) => spawnSync(process.execPath, [join(process.cwd(), 'scripts', 'session-start.mjs')], {
+      cwd: repo,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'change-window-start', cwd: repo, source: 'startup' }),
+      encoding: 'utf8',
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, 'config'), OMC_STATE_DIR: join(home, 'omc-state'), OMC_CHANGE_WINDOW: switchValue },
+      timeout: 60_000,
+    });
+    expect(sessionStart('1').stdout).toContain('CHANGE WINDOW');
+    expect(sessionStart('').stdout).not.toContain('CHANGE WINDOW');
+  }, 120_000);
+
   it('is silent unless OMC_CHANGE_WINDOW=1, and then names the next eligible instant', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
