@@ -289,7 +289,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const id = directiveId(newDirective);
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{
@@ -342,7 +342,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
         }
 
         memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{
