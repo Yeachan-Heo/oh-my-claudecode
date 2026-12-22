@@ -133,6 +133,14 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import {
+  presenceGateEnabled,
+  presenceProfileForState,
+  presenceProfilesConfigured,
+  presenceSkipEvents,
+  readPresence,
+  type PresenceReading,
+} from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 
@@ -185,7 +193,16 @@ export async function notify(
       }
     }
 
-    const config = getNotificationConfig(data.profileName);
+    // Presence is read at most once per call, and only when a switch needs it.
+    let presenceReading: Promise<PresenceReading> | undefined;
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
+
+    let profileName = data.profileName;
+    if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
+      profileName = presenceProfileForState((await currentPresence()).state);
+    }
+
+    const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
@@ -206,6 +223,17 @@ export async function notify(
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
+    }
+
+    // Presence gate: while the user is at the terminal, skip the listed events.
+    if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
+      const reading = await currentPresence();
+      if (reading.state === "active") {
+        console.warn(
+          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
+        );
+        return null;
+      }
     }
 
     // Get tmux pane ID
