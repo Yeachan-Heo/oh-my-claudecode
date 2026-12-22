@@ -133,6 +133,68 @@ describe('omc session archive, archived, restore', () => {
     expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(false);
   });
 
+  it('brings subagent transcripts back with restore after --move', () => {
+    writeTranscript(SESSION, 25);
+    const subDir = join(projectDir, SESSION, 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    const sub = join(subDir, 'agent-a1.jsonl');
+    writeFileSync(sub, 'sub\n');
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    utimesSync(sub, old, old);
+    const subBefore = readFileSync(sub);
+
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(sub)).toBe(false);
+
+    expect(sessionRestoreCommand(SESSION, {}, logger())).toBe(0);
+    expect(readFileSync(sub).equals(subBefore)).toBe(true);
+  });
+
+  it('refuses --move while a subagent transcript changed within the last 10 minutes', () => {
+    const original = writeTranscript(SESSION, 25);
+    mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
+    const sub = join(projectDir, SESSION, 'subagents', 'agent-a1.jsonl');
+    writeFileSync(sub, 'sub\n');
+
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(2);
+    expect(existsSync(original)).toBe(true);
+    expect(existsSync(sub)).toBe(true);
+  });
+
+  it('keeps the longer archive when the same session comes back shorter, and archives a longer copy that extends it', () => {
+    const original = writeTranscript(SESSION, 25, 'first');
+    const first = readFileSync(original);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+
+    // The session was written again under the same id, shorter than the archived one.
+    writeFileSync(original, 'short\n');
+    expect(sessionArchiveCommand([SESSION], {}, logger())).not.toBe(0);
+    const gz = join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`);
+    expect(gunzipSync(readFileSync(gz)).equals(first)).toBe(true);
+    const meta = JSON.parse(readFileSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`), 'utf-8')) as { sha256: string };
+    expect(meta.sha256).toBe(sha256(first));
+
+    // A transcript that starts with the archived bytes is archived again.
+    const longer = Buffer.concat([first, Buffer.from('more\n')]);
+    writeFileSync(original, longer);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+    expect(gunzipSync(readFileSync(gz)).equals(longer)).toBe(true);
+  });
+
+  it('keeps the subagent entries of an earlier archive when their files have gone', () => {
+    writeTranscript(SESSION, 25);
+    mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
+    const sub = join(projectDir, SESSION, 'subagents', 'agent-a1.jsonl');
+    writeFileSync(sub, 'sub\n');
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+
+    // The subagent transcript was moved away by the host; the archive of the main transcript is written again.
+    rmSync(sub);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+    expect(listArchives()[0].subagents.map((item) => item.name)).toEqual(['agent-a1.jsonl']);
+    expect(existsSync(join(archiveDir, PROJECT, SESSION, 'subagents', 'agent-a1.jsonl.gz'))).toBe(true);
+  });
+
   it('archives subagent transcripts next to the session', () => {
     writeTranscript(SESSION, 25);
     mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
@@ -228,6 +290,33 @@ describe('omc session search --include-archived', () => {
   });
 });
 
+describe('omc session prune removes every copy of a session', () => {
+  it('deletes the archive files and the unpacked copy made by open', () => {
+    writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+    expect(sessionOpenCommand(SESSION, logger())).toBe(0);
+    const opened = join(archiveDir, 'open', `${SESSION}.jsonl`);
+    expect(existsSync(opened)).toBe(true);
+
+    expect(sessionPruneCommand({ keepDays: 0, maxEntries: 0, yes: true }, logger())).toBe(0);
+    expect(existsSync(opened)).toBe(false);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(false);
+    expect(listArchives()).toHaveLength(0);
+  });
+});
+
+describe('omc session search with a live and an archived copy', () => {
+  it('counts a session that is both on disk and in the archive once', async () => {
+    writeTranscript(SESSION, 25, 'needle');
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+
+    const live = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd() });
+    const both = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd(), includeArchived: true });
+    expect(live.totalMatches).toBeGreaterThan(0);
+    expect(both.totalMatches).toBe(live.totalMatches);
+  });
+});
+
 describe('omc session prune', () => {
   it('plans deletions by archivedAt and deletes only with --yes', () => {
     writeTranscript(SESSION, 25);
@@ -281,6 +370,21 @@ describe('session archive hook', () => {
 
     expect(runSessionArchiveHook()).toMatchObject({ archived: 1 });
     expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 0 });
+  });
+
+  it('archives again a transcript that grew since the last run', () => {
+    writeSettings(30);
+    const file = writeTranscript(SESSION, 25);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '1');
+    expect(runSessionArchiveHook()).toMatchObject({ archived: 1 });
+
+    const grown = Buffer.concat([readFileSync(file), Buffer.from('more\n')]);
+    writeFileSync(file, grown);
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    utimesSync(file, old, old);
+
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 1, errors: [] });
+    expect(gunzipSync(readFileSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).equals(grown)).toBe(true);
   });
 
   it('does nothing without the switch', () => {

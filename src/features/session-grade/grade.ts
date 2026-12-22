@@ -1,18 +1,22 @@
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, statSync } from 'fs';
-import { join } from 'path';
-import { readTranscript, type TranscriptRead } from '../../../scripts/lib/transcript-reader.mjs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { basename, dirname, join } from 'path';
+import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { runGraders, type GraderOutcome, type Grader } from './graders.js';
+import { runGraders, type GradeSource, type GraderOutcome, type Grader } from './graders.js';
 
 // The grading rules follow loom's guide docs/guides/grade-runs-from-ci.md (Apache-2.0): a verdict is stored per
 // session, the same verdict again changes nothing, another verdict replaces the stored one, and a session that is
 // still open is skipped.
 //
 // A grade record per session lives at <omc root>/grades/<session id>.json. It holds the last graders run
-// (with the SHA-256 of the transcript and of the grader file) and the last external verdict (CI).
-// A transcript changed within the active window is skipped: the session may still be running.
+// (with the SHA-256 of the session and of the grader file) and the last external verdict (CI).
+// A session is its main transcript and the subagent transcripts beside it (<session>/subagents/agent-*.jsonl).
+// A session changed within the active window is skipped: it may still be running.
 export const DEFAULT_ACTIVE_WINDOW_SECONDS = 120;
+
+// Version of the grader rules. A record stored by other rules holds results the current rules would not give, so it is graded again.
+export const GRADER_RULES_VERSION = 2;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
@@ -24,6 +28,7 @@ export interface SessionRef {
 export interface StoredGraders {
   transcriptSha256: string;
   gradersSha256: string;
+  rules: number;
   passed: boolean;
   results: GraderOutcome[];
   gradedAt: string;
@@ -88,19 +93,49 @@ function writeGradeRecord(gradesDir: string, record: GradeRecord): void {
   atomicWriteJsonSync(recordPath(gradesDir, record.sessionId), record);
 }
 
-function isActive(file: string, timing: GradeTiming): boolean {
-  return timing.now - statSync(file).mtimeMs < timing.activeWindowSeconds * 1000;
+// The main transcript first, then the subagent transcripts of the session in name order.
+function sessionFilesOf(file: string): string[] {
+  const dir = join(dirname(file), basename(file, '.jsonl'), 'subagents');
+  const subagents = existsSync(dir)
+    ? readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /^agent-.*\.jsonl$/.test(entry.name))
+      .map((entry) => join(dir, entry.name))
+      .sort()
+    : [];
+  return [file, ...subagents];
 }
 
-function sha256Of(content: Buffer | string): string {
-  return createHash('sha256').update(content).digest('hex');
+// The session is active while any of its files changed within the window.
+function isActive(files: string[], timing: GradeTiming): boolean {
+  const newest = Math.max(...files.map((file) => statSync(file).mtimeMs));
+  return timing.now - newest < timing.activeWindowSeconds * 1000;
 }
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Runs the graders on one session. The record is written only when the transcript or the graders differ from the stored run.
+interface SessionRead {
+  source: GradeSource;
+  sha256: string;
+}
+
+// Reads the main transcript and its subagent transcripts. The hash covers the bytes of all of them, so a change in any file is graded again.
+async function readSession(files: string[]): Promise<SessionRead> {
+  const reads = await Promise.all(files.map((file, index) => readTranscript(file, { agent: index === 0 ? null : basename(file, '.jsonl') })));
+  const digest = createHash('sha256');
+  for (const file of files) digest.update(readFileSync(file));
+  return {
+    source: {
+      entries: reads.flatMap((read) => read.entries),
+      lastAssistantText: reads[0].lastAssistantText,
+      filesTouched: [...new Set(reads.flatMap((read) => read.filesTouched))],
+    },
+    sha256: digest.digest('hex'),
+  };
+}
+
+// Runs the graders on one session. The record is written only when the session or the graders differ from the stored run.
 export async function gradeWithGraders(
   ref: SessionRef,
   graders: Grader[],
@@ -110,35 +145,46 @@ export async function gradeWithGraders(
 ): Promise<SessionGradeResult> {
   const { sessionId, file } = ref;
 
-  let transcript: TranscriptRead;
-  let raw: Buffer;
+  let session: SessionRead;
   try {
-    // The file can disappear between the listing and this check (a cleanup of the host): that is unreadable, not a crash.
-    if (isActive(file, timing)) return { sessionId, status: 'skipped_active' };
-    transcript = await readTranscript(file);
-    raw = readFileSync(file);
+    const files = sessionFilesOf(file);
+    // A file can disappear between the listing and this check (a cleanup of the host): that is unreadable, not a crash.
+    if (isActive(files, timing)) return { sessionId, status: 'skipped_active' };
+    session = await readSession(files);
   } catch (error) {
     return { sessionId, status: 'unreadable', message: messageOf(error) };
   }
 
-  const transcriptSha256 = sha256Of(raw);
   const record = readGradeRecord(gradesDir, sessionId);
   const stored = record.graders;
-  if (stored && stored.transcriptSha256 === transcriptSha256 && stored.gradersSha256 === gradersSha256) {
+  if (
+    stored &&
+    stored.transcriptSha256 === session.sha256 &&
+    stored.gradersSha256 === gradersSha256 &&
+    stored.rules === GRADER_RULES_VERSION
+  ) {
     return { sessionId, status: 'unchanged', passed: stored.passed, graders: stored.results };
   }
 
   let results: GraderOutcome[];
   try {
-    results = runGraders(graders, transcript);
+    results = runGraders(graders, session.source);
   } catch (error) {
     // A grader that could not run leaves no record: the session stays ungraded and the next run tries again.
     return { sessionId, status: 'unreadable', message: messageOf(error) };
   }
   const passed = results.every((result) => result.passed);
+  // The record is read again before it is written: an external verdict stored while the graders ran must survive.
   writeGradeRecord(gradesDir, {
-    ...record,
-    graders: { transcriptSha256, gradersSha256, passed, results, gradedAt: new Date(timing.now).toISOString() },
+    ...readGradeRecord(gradesDir, sessionId),
+    graders: {
+      transcriptSha256: session.sha256,
+      gradersSha256,
+      rules: GRADER_RULES_VERSION,
+      passed,
+      results,
+      gradedAt: new Date(timing.now).toISOString(),
+    },
   });
   return { sessionId, status: 'graded', passed, graders: results };
 }
@@ -160,7 +206,7 @@ export function recordExternalGrade(
   const { sessionId, file } = ref;
   let active: boolean;
   try {
-    active = isActive(file, timing);
+    active = isActive(sessionFilesOf(file), timing);
   } catch (error) {
     return { sessionId, status: 'unreadable', message: messageOf(error) };
   }
