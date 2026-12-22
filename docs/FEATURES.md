@@ -10,8 +10,9 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
-8. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
-9. [Effect Journal](#effect-journal)
+8. [PR Fleet](#pr-fleet)
+9. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
+10. [Effect Journal](#effect-journal)
 
 ---
 
@@ -650,6 +651,59 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 - A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
 - The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
 ---
+---
+
+## PR Fleet
+
+Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+
+### Configuration
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
+| `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+
+### State
+
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `HOST/OWNER/REPO#pr` (`prKey`, with `github.com` as the default or `GH_HOST`-resolved host). The loader validates the registry and every entry with Zod and requires each registry key to equal `HOST/OWNER/REPO#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
+
+### API
+
+```typescript
+import {
+  FLEET_NEEDS_HUMAN_LABEL, // 'omc:needs-human'
+  FLEET_TAKEOVER_LABEL,    // 'omc:takeover'
+  NEEDS_HUMAN_MARKER,      // '<!-- omc-fleet needs-human -->'
+  FleetError,
+  fleetEnabled,
+  prKey,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  rearmFleetPr,
+} from './features/pr-fleet/index.js';
+
+const ctx: FleetContext = { stateDir, gh, settings: readFleetSettings(env), enabled: fleetEnabled(env), now: Date.now() };
+const entry = recordFleetRound(ctx, { repo: 'owner/repo', pr: 12, round: 1, verdict: 'progress' });
+const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
+```
+
+- `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armId`, `armedAt`, `needsHumanAt`, `escalationPendingAt` and `rearmPendingAt`.
+- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPendingAt` before editing labels, removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`/`rearmPendingAt`, and sets a new `armId` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
+
+### Escalation rules
+
+- Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` plus an arm key (`<!-- omc-fleet arm:<armId> -->`), only when this arm has no marker comment yet (legacy marker comments without an arm key fall back to the `armedAt` timestamp).
+- The round and a pending escalation marker (`escalationPendingAt`) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `needsHumanAt` is set only once the label and comment effects complete.
+- A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
+- After a rearm, the new `armId` makes marker comments from the old arm no longer count even if timestamps overlap, so the next escalation posts a fresh comment.
+
+---
+
 ## Effect Journal
 
 One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process

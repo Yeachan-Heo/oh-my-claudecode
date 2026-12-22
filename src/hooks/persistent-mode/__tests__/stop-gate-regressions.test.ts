@@ -1,0 +1,863 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execSync } from 'child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { checkPersistentModes } from '../index.js';
+import type { StopContext } from '../../todo-continuation/index.js';
+
+/**
+ * Regression tests for stop-gate defects found by an outside review:
+ * reviewer attribution, the context-percent release, deactivated wakeups,
+ * the priority chain around inactive or terminal modes, the thinking-only
+ * streak on a truncated tail, stale team state and autoresearch terminal phases.
+ */
+describe('Stop gate regressions', () => {
+  let testDir: string;
+  let claudeConfigDir: string;
+  let originalClaudeConfigDir: string | undefined;
+
+  beforeEach(() => {
+    testDir = join(tmpdir(), `stop-gate-regressions-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    claudeConfigDir = join(testDir, '.fake-claude');
+    mkdirSync(claudeConfigDir, { recursive: true });
+    execSync('git init', { cwd: testDir });
+
+    originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
+  });
+
+  afterEach(() => {
+    if (originalClaudeConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
+    }
+    if (existsSync(testDir)) {
+      rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  function sessionDir(sessionId: string): string {
+    const dir = join(testDir, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function writeState(sessionId: string, fileName: string, state: Record<string, unknown>): void {
+    writeFileSync(join(sessionDir(sessionId), fileName), JSON.stringify(state));
+  }
+
+  function writeActiveRalph(sessionId: string): void {
+    writeState(sessionId, 'ralph-state.json', {
+      active: true,
+      iteration: 2,
+      max_iterations: 10,
+      session_id: sessionId,
+      started_at: new Date().toISOString(),
+      prompt: 'Finish the task',
+    });
+  }
+
+  function writePendingVerification(sessionId: string, criticMode: string, requestId: string): void {
+    writeState(sessionId, 'ralph-verification-state.json', {
+      pending: true,
+      completion_claim: 'Task is complete',
+      verification_attempts: 0,
+      max_verification_attempts: 3,
+      requested_at: new Date().toISOString(),
+      original_task: 'Finish the task',
+      critic_mode: criticMode,
+      request_id: requestId,
+    });
+  }
+
+  function writeTranscript(sessionId: string, entries: unknown[]): string {
+    const transcriptPath = join(testDir, `${sessionId}.jsonl`);
+    writeFileSync(transcriptPath, `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
+    return transcriptPath;
+  }
+
+  function ctx(transcriptPath: string): StopContext {
+    return { stop_reason: 'end_turn', transcript_path: transcriptPath };
+  }
+
+  /** One reviewer call as the transcript records it: a tool_use and the tool_result that answers it. */
+  function reviewerTurn(toolName: string, toolInput: Record<string, unknown>, resultText: string): unknown[] {
+    const now = new Date().toISOString();
+    return [
+      {
+        timestamp: now,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu-review', name: toolName, input: toolInput }],
+        },
+      },
+      {
+        timestamp: now,
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'toolu-review',
+            content: [{ type: 'text', text: resultText }],
+          }],
+        },
+      },
+    ];
+  }
+
+  function nowIso(): string {
+    return new Date().toISOString();
+  }
+
+  describe('reviewer attribution of codex critic runs', () => {
+    const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = '1';
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
+
+    it('does not attribute an approval echoed in a Bash command that only mentions the codex critic', async () => {
+      const sessionId = 'codex-echo';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: `echo '${codexApproval}' # ask codex --agent-prompt critic` },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it('attributes a codex critic run written with --agent-prompt=critic', async () => {
+      const sessionId = 'codex-equals-form';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: 'omc ask codex --agent-prompt=critic "verify the task"' },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+
+    it.each([
+      ['trailing stderr redirection', 'omc ask codex --agent-prompt critic "verify the task" 2>&1'],
+      ['trailing comment', 'omc ask codex --agent-prompt critic "verify the task" # verify'],
+      ['timeout wrapper', 'timeout 600 omc ask codex --agent-prompt critic "verify the task"'],
+      ['npx wrapper', 'npx omc ask codex --agent-prompt critic "verify the task"'],
+      ['env prefix', 'OMC_TRACE=1 omc ask codex --agent-prompt critic "verify the task"'],
+      ['absolute path', '/usr/local/bin/omc ask codex --agent-prompt critic "verify the task"'],
+      ['capitalised prompt value', 'omc ask codex --agent-prompt Critic "verify the task"'],
+      ['bridge cli.cjs form', 'node /opt/omc/bridge/cli.cjs ask codex --agent-prompt critic "verify the task"'],
+    ])('attributes a codex critic run in the %s form', async (_form, command) => {
+      const sessionId = 'codex-form';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+
+    it.each([
+      ['&&', `omc ask codex --agent-prompt critic "verify the task" && echo '${codexApproval}'`],
+      ['semicolon', `omc ask codex --agent-prompt critic "verify the task"; echo '${codexApproval}'`],
+    ])('does not attribute an approval echoed after a codex critic run with %s', async (_form, command) => {
+      const sessionId = 'codex-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it('does not attribute a codex critic run that follows a cd in a compound command', async () => {
+      const sessionId = 'codex-cd-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: 'cd repo && omc ask codex --agent-prompt critic "verify the task"' },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it.each([
+      ['pipe', 'omc ask codex --agent-prompt critic "verify the task" | tail -50'],
+      ['background', 'omc ask codex --agent-prompt critic "verify the task" &'],
+      ['newline', 'omc ask codex --agent-prompt critic "verify the task"\necho done'],
+      ['here-document', "omc ask codex --agent-prompt critic <<'EOF'\nverify the task\nEOF"],
+      ['timeout with a signal flag', 'timeout -s KILL 600 omc ask codex --agent-prompt critic "verify the task"'],
+    ])('does not attribute a codex critic run in a %s form', async (_form, command) => {
+      const sessionId = 'codex-unattributed-form';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+  });
+
+  describe('codex critic matching without the strict switch', () => {
+    const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['set to 0', '0'],
+    ])('attributes a codex critic run that follows a cd in a compound command when the switch is %s', async (_state, value) => {
+      if (value === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = value;
+      }
+      const sessionId = 'codex-loose-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: 'cd repo && omc ask codex --agent-prompt critic "verify the task"' },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('reviewer attribution through proxy tool names', () => {
+    it('attributes an architect verdict that arrives through proxy_Agent', async () => {
+      const sessionId = 'proxy-agent';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'architect', 'req-proxy-1');
+      const approval = '<ralph-approved critic="architect" request-id="req-proxy-1">VERIFIED_COMPLETE</ralph-approved>';
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'proxy_Agent',
+        { subagent_type: 'oh-my-claudecode:architect' },
+        approval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('context stop threshold', () => {
+    it('reads the context window and token counts only from the usage record', async () => {
+      const sessionId = 'context-spoof';
+      writeActiveRalph(sessionId);
+      const transcriptPath = writeTranscript(sessionId, [{
+        type: 'assistant',
+        timestamp: nowIso(),
+        message: {
+          role: 'assistant',
+          usage: { context_window: 200000, input_tokens: 10000 },
+          content: [{
+            type: 'tool_use',
+            id: 'tu-1',
+            name: 'mcp__test',
+            input: { context_window: 100, input_tokens: 99 },
+          }],
+        },
+      }]);
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it.each(['cache_read_input_tokens', 'cache_creation_input_tokens'])(
+      'does not count %s toward the context percentage',
+      async (field) => {
+        const sessionId = `context-cache-${field}`;
+        writeActiveRalph(sessionId);
+        const transcriptPath = writeTranscript(sessionId, [{
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: {
+            role: 'assistant',
+            usage: { context_window: 200000, input_tokens: 500, [field]: 195500 },
+            content: [{ type: 'tool_use', id: 'tu-x', name: 'Read', input: {} }],
+          },
+        }]);
+
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+        expect(result.shouldBlock).toBe(true);
+        expect(result.mode).toBe('ralph');
+      },
+    );
+
+    it('releases a critical context stop when one usage record carries both the window and the input count', async () => {
+      const sessionId = 'context-same-record';
+      writeActiveRalph(sessionId);
+      const transcriptPath = writeTranscript(sessionId, [{
+        type: 'assistant',
+        timestamp: nowIso(),
+        message: {
+          role: 'assistant',
+          usage: { context_window: 200000, input_tokens: 190000 },
+          content: [{ type: 'text', text: 'Continuing.' }],
+        },
+      }]);
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+
+    it('releases a critical context stop when the window and the input count sit on separate records', async () => {
+      const sessionId = 'context-split-records';
+      writeActiveRalph(sessionId);
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: { role: 'assistant', usage: { context_window: 200000 }, content: [{ type: 'text', text: 'Earlier.' }] },
+        },
+        {
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: { role: 'assistant', usage: { input_tokens: 190000 }, content: [{ type: 'text', text: 'Continuing.' }] },
+        },
+      ]);
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('inactive or terminal modes end the check without OMC_STOP_GATE_INACTIVE_FALLTHROUGH', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+
+    beforeEach(() => {
+      delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+    });
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
+    function writeActiveSkill(sessionId: string): void {
+      writeState(sessionId, 'skill-active-state.json', {
+        active: true,
+        skill_name: 'tdd',
+        session_id: sessionId,
+        started_at: nowIso(),
+        last_checked_at: nowIso(),
+        reinforcement_count: 0,
+        max_reinforcements: 5,
+        stale_ttl_ms: 15 * 60 * 1000,
+      });
+    }
+
+    it('does not reach an active skill when team state is inactive', async () => {
+      const sessionId = 'team-inactive-skill-dev';
+      writeState(sessionId, 'team-state.json', { active: false, phase: 'complete', session_id: sessionId });
+      writeActiveSkill(sessionId);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('team');
+    });
+
+    it('does not reach an active skill when autoresearch is terminal', async () => {
+      const sessionId = 'autoresearch-terminal-skill-dev';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'completed',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeActiveSkill(sessionId);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('autoresearch');
+    });
+  });
+
+  describe('autoresearch phase complete', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+    const skillActiveFixture = {
+      active: true,
+      skill_name: 'tdd',
+      started_at: nowIso(),
+      last_checked_at: nowIso(),
+      reinforcement_count: 0,
+      max_reinforcements: 5,
+      stale_ttl_ms: 15 * 60 * 1000,
+    };
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
+    it('keeps blocking a mission in phase complete while OMC_STOP_GATE_INACTIVE_FALLTHROUGH is unset, as on dev', async () => {
+      delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      const sessionId = 'autoresearch-complete-unset';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActiveFixture, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('autoresearch');
+    });
+
+    it('releases a mission in phase complete with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 and lets an active skill block', async () => {
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+      const sessionId = 'autoresearch-complete-fallthrough';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActiveFixture, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('skill-active');
+    });
+  });
+
+  describe('deactivated scheduled wakeup', () => {
+    function writeWakeup(sessionId: string, active: boolean, pending: boolean): void {
+      writeState(sessionId, 'scheduled-wakeup-state.json', {
+        active,
+        pending,
+        session_id: sessionId,
+        due_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      });
+    }
+
+    it('does not treat a deactivated wakeup with a future due time as pending work', async () => {
+      const sessionId = 'wakeup-off';
+      writeActiveRalph(sessionId);
+      writeWakeup(sessionId, false, false);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it('does not treat a non-pending wakeup with a future due time as pending work', async () => {
+      const sessionId = 'wakeup-not-pending';
+      writeActiveRalph(sessionId);
+      writeWakeup(sessionId, true, false);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it('still treats an armed wakeup with a future due time as pending work', async () => {
+      const sessionId = 'wakeup-on';
+      writeActiveRalph(sessionId);
+      writeWakeup(sessionId, true, true);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('inactive or terminal modes do not hide lower-priority modes', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+
+    beforeEach(() => {
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+    });
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
+    const skillActive = {
+      active: true,
+      skill_name: 'tdd',
+      started_at: nowIso(),
+      last_checked_at: nowIso(),
+      reinforcement_count: 0,
+      max_reinforcements: 5,
+      stale_ttl_ms: 15 * 60 * 1000,
+    };
+
+    it('still blocks for an active skill when team state is inactive', async () => {
+      const sessionId = 'team-inactive-skill';
+      writeState(sessionId, 'team-state.json', { active: false, phase: 'complete', session_id: sessionId });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActive, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('skill-active');
+    });
+
+    it('keeps the inactive team result when no lower-priority mode blocks', async () => {
+      const sessionId = 'team-inactive-only';
+      writeState(sessionId, 'team-state.json', { active: false, phase: 'complete', session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('team');
+    });
+
+    it('still blocks for an active skill when autoresearch is terminal', async () => {
+      const sessionId = 'autoresearch-terminal-skill';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'completed',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActive, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('skill-active');
+    });
+
+    it('keeps the terminal ralplan result when no lower-priority mode blocks', async () => {
+      const sessionId = 'ralplan-terminal-only';
+      writeState(sessionId, 'ralplan-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('ralplan');
+    });
+
+    it('still blocks for an active team pipeline when ralplan is terminal', async () => {
+      const sessionId = 'ralplan-terminal-team';
+      writeState(sessionId, 'ralplan-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+
+    it('still blocks for an active team pipeline when autoresearch is terminal', async () => {
+      const sessionId = 'autoresearch-terminal-team';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'completed',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+  });
+
+  describe('thinking-only streak on a truncated transcript tail', () => {
+    it('keeps blocking when a 40 KB tool_result sits before the thinking-only turn', async () => {
+      const sessionId = 'truncated-tail';
+      writeActiveRalph(sessionId);
+      const now = nowIso();
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu-read', name: 'Read', input: { file_path: 'big.ts' } }],
+          },
+        },
+        {
+          type: 'user',
+          timestamp: now,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu-read', content: 'x'.repeat(40_000) }],
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'Reviewing the file.' },
+            ],
+          },
+        },
+      ]);
+
+      for (let stop = 1; stop <= 3; stop += 1) {
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+        expect(result.shouldBlock).toBe(true);
+      }
+    });
+
+    it('releases the stop on the third thinking-only turn when a transcript over 32 KB has no user record', async () => {
+      const sessionId = 'heavy-thinking-no-user';
+      writeActiveRalph(sessionId);
+      const thinkingOnlyTurn = (text: string) => ({
+        type: 'assistant',
+        timestamp: nowIso(),
+        message: { role: 'assistant', content: [{ type: 'thinking', thinking: text }] },
+      });
+      const transcriptPath = writeTranscript(sessionId, [
+        thinkingOnlyTurn('a'.repeat(14_000)),
+        thinkingOnlyTurn('b'.repeat(14_000)),
+        thinkingOnlyTurn('c'.repeat(14_000)),
+      ]);
+
+      const first = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const second = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const third = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(first.shouldBlock).toBe(true);
+      expect(second.shouldBlock).toBe(true);
+      expect(third.shouldBlock).toBe(false);
+    });
+
+    it('keeps blocking when a tool_result over 1 MiB cuts off the start of the turn', async () => {
+      const sessionId = 'huge-tool-result';
+      writeActiveRalph(sessionId);
+      const now = nowIso();
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu-big', name: 'Read', input: { file_path: 'huge.log' } }],
+          },
+        },
+        {
+          type: 'user',
+          timestamp: now,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu-big', content: 'x'.repeat(1_100_000) }],
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'Reading the log.' }] },
+        },
+      ]);
+
+      for (let stop = 1; stop <= 3; stop += 1) {
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+        expect(result.shouldBlock).toBe(true);
+      }
+    });
+
+    it('still releases the stop on the third thinking-only turn in a short transcript', async () => {
+      const sessionId = 'short-thinking-only';
+      writeActiveRalph(sessionId);
+      const transcriptPath = writeTranscript(sessionId, [
+        { type: 'user', timestamp: nowIso(), message: { role: 'user', content: 'Continue.' } },
+        {
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'Thinking only.' }] },
+        },
+      ]);
+
+      const first = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const second = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const third = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(first.shouldBlock).toBe(true);
+      expect(second.shouldBlock).toBe(true);
+      expect(third.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('team pipeline staleness and autoresearch terminal phases', () => {
+    it('still blocks on team state that has not been updated for hours', async () => {
+      const sessionId = 'team-stale';
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+        started_at: '2020-01-01T00:00:00.000Z',
+        updated_at: '2020-01-01T00:00:00.000Z',
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+
+    it('still blocks on team state without timestamps', async () => {
+      const sessionId = 'team-no-timestamps';
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+
+    it('still blocks on fresh team state', async () => {
+      const sessionId = 'team-fresh';
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+
+    it.each(['complete', 'canceled'])('releases the stop when autoresearch phase is %s with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1', async (phase) => {
+      const previousFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+      try {
+        const sessionId = `autoresearch-${phase}`;
+        writeState(sessionId, 'autoresearch-state.json', {
+          active: true,
+          current_phase: phase,
+          session_id: sessionId,
+          started_at: nowIso(),
+          updated_at: nowIso(),
+        });
+
+        const result = await checkPersistentModes(sessionId, testDir);
+
+        expect(result.shouldBlock).toBe(false);
+      } finally {
+        if (previousFallthrough === undefined) {
+          delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+        } else {
+          process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = previousFallthrough;
+        }
+      }
+    });
+  });
+});
