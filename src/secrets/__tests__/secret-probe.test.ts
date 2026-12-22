@@ -40,4 +40,12 @@ describe('the client capabilities probe', () => {
     expect(out).toMatch(/occurrences: 2/);
     expect(out).not.toContain('PROBE-VALUE-9af3');
   });
+
+  it('counts a value with a quote in its JSON-escaped form too, which is how a transcript line holds it', () => {
+    const transcript = join(home, 'session.jsonl');
+    writeFileSync(transcript, '{"text":"ab\\"cd"}\n');
+    const out = execFileSync('node', [SCRIPT, 'transcript', transcript, 'ab"cd'], { encoding: 'utf8' });
+    expect(out).toMatch(/occurrences: 1/);
+    expect(out).not.toContain('ab"cd');
+  });
 });

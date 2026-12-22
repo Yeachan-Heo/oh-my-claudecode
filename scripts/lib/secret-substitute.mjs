@@ -1,8 +1,10 @@
-// Secret markers in a Bash command (OMC_ENABLE_TOOLS=secrets). The model writes {{omc-secret:NAME}}; the PreToolUse hook
-// replaces it in the command it runs, as the last step before the output. An env secret becomes a read through
+// Secret markers in a shell command (OMC_ENABLE_TOOLS=secrets). The model writes {{omc-secret:NAME}}; the PreToolUse hook
+// replaces it in the Bash command it runs, as the last step before the output. An env secret becomes a read through
 // `omc secret get NAME --nonce N`: the nonce is one use and valid for ten minutes. The model cannot write that read, or the
-// `omc secret proxy` wrapper of a protected marker, itself: a command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox. The hook asks the
-// person before a rewritten command runs, and shows the command as the model wrote it.
+// `omc secret proxy` wrapper of a protected marker, itself: a shell command that tries is refused in Bash, PowerShell and
+// Monitor alike. A marker outside Bash is refused too, since only Bash commands are rewritten. The host check reads the text of
+// the command: it is a guard, not a sandbox. The hook asks the person before a rewritten command runs, and shows the command as
+// the model wrote it.
 
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -12,16 +14,29 @@ import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
 const MARKER_STARTS = /\{\{omc-secret:/g;
+// The package's binaries (its bin names, and the path of its bridge/cli.cjs). The command is read without its quotes, so the words
+// may be quoted and a path may hold spaces inside its quotes.
+const OMC_BINARY = String.raw`(?:[^\n;&|]*?[\\/])?(?:omc-cli|oh-my-claudecode|omc)(?:\.(?:cmd|exe|js|cjs))?|(?:[^\n;&|]*?[\\/])?cli\.cjs`;
 // The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
 // with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
-const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))/;
+const MODEL_HOOK_ONLY = new RegExp(String.raw`(?<![\w.-])(?:${OMC_BINARY})\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))`);
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
-// A Bash command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
-const STORE_NAMED_IN_BASH = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(?:store\.json|ca\b|egress\.jsonl)/;
+// A shell command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
+// It is read with one separator and without case (see separators): PowerShell and Windows paths use a backslash.
+const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(?:store\.json|ca\b|egress\.jsonl)/i;
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
+const HEREDOC_START = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|<>()'"`]+))/y;
+// Why a marker in this context is not replaced, by the context of shellContexts.
+const MARKER_IN_CONTEXT = {
+  single: 'is written inside single quotes, where it is not read: move the marker out of the quotes',
+  comment: 'is in a comment, which the shell does not run: move the marker into the command',
+  heredoc: 'is in a here-document, where markers are not replaced: write the marker on the command line, for example with printf',
+  backtick: 'is inside backticks, where markers are not replaced: write the marker inside $(...) or outside the backticks',
+};
 
 /** True when the command holds a secret marker. */
 export function hasSecretMarker(command) {
@@ -30,7 +45,7 @@ export function hasSecretMarker(command) {
 
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
-  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command)) return null;
+  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command.replace(/["'`]/g, ''))) return null;
   return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
 }
 
@@ -44,34 +59,97 @@ function shellQuote(text) {
   return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
-// The quoting at a position of a command: 'single', 'double' or 'bare'. A backslash escapes the next character outside single quotes.
-function quotingAt(command, index) {
-  let state = 'bare';
-  for (let i = 0; i < index; i += 1) {
+// The context of each character of a command, as sh reads it: 'bare', 'single' and 'double' quoting, 'backtick' (inside `...`),
+// 'comment' (an unquoted # to the end of its line) and 'heredoc' (the body of a here-document). A command substitution, $(...),
+// has quoting of its own: a quote inside it does not change the quoting around it. Returns an array indexed by character.
+function shellContexts(command) {
+  const n = command.length;
+  const contexts = new Array(n);
+  const frames = [{ kind: 'top', quote: 'bare', parens: 0 }];
+  const heredocs = [];
+  let i = 0;
+  while (i < n) {
+    const frame = frames[frames.length - 1];
     const ch = command[i];
-    if (state === 'single') {
-      if (ch === "'") state = 'bare';
-      continue;
-    }
-    if (ch === '\\') {
+    const label = frame.kind === 'backtick' && frame.quote !== 'single' ? 'backtick' : frame.quote;
+    contexts[i] = label;
+    if (frame.quote === 'single') {
+      if (ch === "'") frame.quote = 'bare';
       i += 1;
-      continue;
-    }
-    if (state === 'double') {
-      if (ch === '"') state = 'bare';
+    } else if (ch === '\\') {
+      if (i + 1 < n) contexts[i + 1] = label;
+      i += 2;
+    } else if (ch === '`') {
+      if (frame.kind === 'backtick') frames.pop();
+      else frames.push({ kind: 'backtick', quote: 'bare', parens: 0 });
+      i += 1;
+    } else if (frame.quote === 'double') {
+      if (ch === '"') {
+        frame.quote = 'bare';
+      } else if (ch === '$' && command[i + 1] === '(') {
+        contexts[i + 1] = label;
+        frames.push({ kind: 'sub', quote: 'bare', parens: 0 });
+        i += 1;
+      }
+      i += 1;
     } else if (ch === "'") {
-      state = 'single';
+      frame.quote = 'single';
+      i += 1;
     } else if (ch === '"') {
-      state = 'double';
+      frame.quote = 'double';
+      i += 1;
+    } else if (ch === '$' && command[i + 1] === '(') {
+      contexts[i + 1] = label;
+      frames.push({ kind: 'sub', quote: 'bare', parens: 0 });
+      i += 2;
+    } else if (ch === '(') {
+      frame.parens += 1;
+      i += 1;
+    } else if (ch === ')') {
+      if (frame.parens > 0) frame.parens -= 1;
+      else if (frame.kind === 'sub') frames.pop();
+      i += 1;
+    } else if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(command[i - 1]))) {
+      let end = command.indexOf('\n', i);
+      if (end === -1) end = n;
+      contexts.fill('comment', i, end);
+      i = end;
+    } else if (ch === '<' && command[i + 1] === '<' && command[i + 2] !== '<') {
+      HEREDOC_START.lastIndex = i;
+      const start = HEREDOC_START.exec(command);
+      if (start) {
+        heredocs.push({ delimiter: start[2] ?? start[3] ?? start[4], stripTabs: start[1] === '-' });
+        contexts.fill(label, i, i + start[0].length);
+        i += start[0].length;
+      } else {
+        i += 2;
+      }
+    } else if (ch === '\n') {
+      i += 1;
+      // The bodies of the here-documents opened on this line come next, each up to its delimiter line.
+      while (heredocs.length > 0) {
+        const { delimiter, stripTabs } = heredocs.shift();
+        while (i < n) {
+          let lineEnd = command.indexOf('\n', i);
+          if (lineEnd === -1) lineEnd = n;
+          const line = command.slice(i, lineEnd);
+          const next = Math.min(lineEnd + 1, n);
+          contexts.fill('heredoc', i, next);
+          i = next;
+          if ((stripTabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
+        }
+      }
+    } else {
+      i += 1;
     }
   }
-  return state;
+  return contexts;
 }
 
 /**
  * Replaces the markers of a command. Returns null when the command has no marker; `{ command }` with every marker replaced;
- * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits in single quotes, or names a secret the
- * command may not use.
+ * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits where the shell does not replace it
+ * (single quotes, a comment, a here-document, backticks), or names a secret the command may not use.
  *
  * An env marker becomes a nonce read: `$(omc secret get NAME --nonce N)` inside double quotes, `"$(...)"` where it stands bare. A
  * protected marker becomes the variable `${NAME}`, and the whole command runs under
@@ -103,16 +181,16 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
       return { deny: `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}` };
     }
   }
+  const contexts = shellContexts(command);
   for (const match of matches) {
-    if (quotingAt(command, match.index) === 'single') {
-      return { deny: `[SECRETS] ${match[1]} is written inside single quotes, where it is not read: move the marker out of the quotes` };
-    }
+    const reason = MARKER_IN_CONTEXT[contexts[match.index]];
+    if (reason) return { deny: `[SECRETS] ${match[1]} ${reason}` };
   }
   const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
-  const replaced = command.replace(MARKER, (_, name, offset, whole) => {
+  const replaced = command.replace(MARKER, (_, name, offset) => {
     if (entries.get(name).kind === 'protected') return `\${${name}}`;
     const read = `$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})`;
-    return quotingAt(whole, offset) === 'double' ? read : `"${read}"`;
+    return contexts[offset] === 'double' ? read : `"${read}"`;
   });
   if (protectedNames.length === 0) return { command: replaced };
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
@@ -133,17 +211,20 @@ function within(child, parent) {
   return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 }
 
+// A shell command with one separator: PowerShell and Windows paths write a backslash where POSIX shells write a slash.
+const separators = (text) => text.replace(/[\\/]+/g, '/');
+
 /**
- * The refusal for a call that reads, searches or changes the secret store, or for a Bash command that names it, or null. The
- * store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose search root contains it is
- * refused too). The Bash check reads the text of the command: it is a guard, not a sandbox.
+ * The refusal for a call that reads, searches or changes the secret store, or for a shell command (Bash, PowerShell or Monitor)
+ * that names it, or null. The store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose
+ * search root contains it is refused too). The shell check reads the text of the command: it is a guard, not a sandbox.
  */
 export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd = process.cwd() } = {}) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName === 'Bash') {
-    const command = typeof input.command === 'string' ? input.command : '';
-    if (command.includes(resolve(dir)) || STORE_NAMED_IN_BASH.test(command)) return STORE_DENIED;
-    return null;
+  if (SHELL_TOOLS.has(toolName)) {
+    const command = separators(typeof input.command === 'string' ? input.command : '');
+    const storeDir = separators(resolve(dir));
+    return STORE_NAMED_IN_SHELL.test(command) || command.toLowerCase().includes(storeDir.toLowerCase()) ? STORE_DENIED : null;
   }
   if (!STORE_TOOLS.has(toolName) && !SEARCH_TOOLS.has(toolName)) return null;
   const root = canonical(dir, cwd);

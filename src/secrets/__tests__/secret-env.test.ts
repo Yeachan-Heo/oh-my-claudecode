@@ -91,6 +91,35 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('echo ok && omc secret proxy --names=STRIPE_KEY -- env')).not.toBeNull();
     expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
   });
+
+  it('refuses the same commands under every binary name of the package, with quoted words, and through a path to cli.cjs', () => {
+    expect(denyModelSecretGet('oh-my-claudecode secret proxy --names PROT_HOOK -- curl https://api.example.com/x')).not.toBeNull();
+    expect(denyModelSecretGet('omc-cli secret get STRIPE_KEY --nonce abc')).not.toBeNull();
+    expect(denyModelSecretGet('oh-my-claudecode secret "proxy" --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('"omc" "secret" "get" STRIPE_KEY')).not.toBeNull();
+    expect(denyModelSecretGet('node "/opt/oh my/bridge/cli.cjs" secret get STRIPE_KEY')).not.toBeNull();
+    expect(denyModelSecretGet('node bridge/cli.cjs secret proxy --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('oh-my-claudecode secret proxy doctor')).toBeNull();
+    expect(denyModelSecretGet('omc secrets get STRIPE_KEY')).toBeNull();
+  });
+
+  it('refuses a marker in a here-document, in a comment or in backticks, where the shell does not replace it', () => {
+    store.setSecret(dir, { name: 'FREE_KEY', kind: 'env', value: 'free-value-8421', allowedHosts: [] });
+    expect(rewriteSecretCommand("cat > .env <<'EOF'\nDB={{omc-secret:FREE_KEY}}\nEOF", { dir })?.deny).toMatch(/here-document/);
+    expect(rewriteSecretCommand('# {{omc-secret:FREE_KEY}}\necho done', { dir })?.deny).toMatch(/comment/);
+    expect(rewriteSecretCommand('echo `printf {{omc-secret:FREE_KEY}}`', { dir })?.deny).toMatch(/backticks/);
+  });
+
+  it('reads an apostrophe in a comment as part of the comment, and a nested substitution with its own quoting', () => {
+    store.setSecret(dir, { name: 'FREE_KEY', kind: 'env', value: 'free-value-8421', allowedHosts: [] });
+    const commented = rewriteSecretCommand("# don't log the value\necho {{omc-secret:FREE_KEY}}", { dir });
+    expect(commented?.deny).toBeUndefined();
+    expect(commented?.command).toMatch(/^# don't log the value\necho "\$\(omc secret get FREE_KEY --nonce [A-Za-z0-9_-]+\)"$/);
+    const nested = rewriteSecretCommand('out="$(curl -u "u:{{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1)"', { dir });
+    expect(nested?.deny).toBeUndefined();
+    expect(nested?.command).toMatch(/"u:\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" https/);
+    expect(spawnSync('sh', ['-n', '-c', nested?.command ?? ''], { encoding: 'utf8' }).status).toBe(0);
+  });
 });
 
 describe('omc secret get', () => {

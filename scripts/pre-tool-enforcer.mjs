@@ -3138,14 +3138,22 @@ async function loadSecretCommandRules() {
 // with `omc secret get` or `omc secret proxy` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
 // marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
 // model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
+// The shell tools the secrets group reads: the model's wrapper and nonce commands are refused in all of them, a marker is replaced in Bash only.
+const SECRET_SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 function withSecretCommand(output, input) {
   if (!secretCommandRules || !input || typeof input !== 'object') return output;
-  if ((input.tool_name ?? input.toolName) !== 'Bash') return output;
+  const toolName = input.tool_name ?? input.toolName;
+  if (!SECRET_SHELL_TOOLS.has(toolName)) return output;
   const toolInput = input.tool_input ?? input.toolInput ?? {};
   const original = typeof toolInput.command === 'string' ? toolInput.command : '';
   if (!original) return output;
   const modelRead = secretCommandRules.denyModelSecretGet(original);
   if (modelRead) return secretDenyOutput(modelRead);
+  if (toolName !== 'Bash') {
+    return secretCommandRules.hasSecretMarker(original)
+      ? secretDenyOutput('[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call')
+      : output;
+  }
   if (isCodexPreToolUse(input) && secretCommandRules.hasSecretMarker(original)) {
     return secretDenyOutput('[SECRETS] secret markers run in Claude Code only: Codex would allow the whole rewritten command without asking. Write the command without the marker.');
   }
