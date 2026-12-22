@@ -357,8 +357,11 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
 
   it("shows /stop as Stopped in place of the injection confirmation on an idle session, with no interrupt row", async () => {
     process.env.OMC_REPLY_STOP = "1";
+    // The turn that /stop would start: its rows appear when the Escape key reaches the pane. A reply that stops the
+    // session is not followed, so no reaction after Stopped may come; the wait is for a fourth reaction to prove it.
+    rowsOnKeys(join(home, "progress-stop.jsonl"), [{ kind: "start" }, { kind: "tool", tool: "Read" }, { kind: "end" }]);
     try {
-      expect(await answerOnDiscord("d-90", "session-idle", "/stop", 3)).toEqual([
+      expect(await answerOnDiscord("d-90", "session-idle", "/stop", 4)).toEqual([
         "PUT 📥",
         "DELETE 📥",
         `PUT ${reactionEmoji("discord-bot", "stopped")}`,
