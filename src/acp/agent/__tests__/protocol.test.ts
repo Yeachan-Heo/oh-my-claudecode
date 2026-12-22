@@ -1,13 +1,23 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readKeychainCredentials } from '../../../hud/usage-api.js';
 import { runAcpAgentCommand } from '../command.js';
-import { acpAgentStatus } from '../status.js';
+import { acpAgentChecks, acpAgentStatus } from '../status.js';
 import { ACP_MESSAGE_TOO_LARGE } from '../../jsonrpc.js';
 import { AgentHarness, waitFor } from './helpers/agent-harness.js';
+
+vi.mock('../../../hud/usage-api.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../hud/usage-api.js')>()),
+  readKeychainCredentials: vi.fn(() => ({ status: 'missing' })),
+}));
 
 const ENV = { OMC_ACP_AGENT: '1' };
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('omc acp agent: framing and initialize (06.1)', () => {
@@ -36,6 +46,7 @@ describe('omc acp agent: framing and initialize (06.1)', () => {
     const response = await waitForId(agent, 1);
     expect(response.result.protocolVersion).toBe(1);
     expect(response.result.agentCapabilities?.loadSession).toBe(true);
+    expect(response.result.agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: true });
 
     await agent.close();
   });
@@ -55,6 +66,16 @@ describe('omc acp agent: framing and initialize (06.1)', () => {
     agent.input.write(`{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"pad":"${'x'.repeat(200)}"}}\n`);
 
     await expect(agent.done).rejects.toMatchObject({ code: ACP_MESSAGE_TOO_LARGE });
+  });
+});
+
+describe('omc acp agent: login check (06.7)', () => {
+  it('counts a macOS Keychain login when there is no API key or credentials file', async () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', mkdtempSync(join(tmpdir(), 'omc-acp-login-')));
+    vi.mocked(readKeychainCredentials).mockReturnValue({ status: 'found' } as never);
+
+    const checks = await acpAgentChecks({});
+    expect(checks.find((check) => check.name === 'login')).toMatchObject({ ok: true });
   });
 });
 

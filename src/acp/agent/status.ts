@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { commandExists } from '../../tools/lsp/servers.js';
+import { readKeychainCredentials } from '../../hud/usage-api.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { ACP_PROTOCOL_VERSION, isAcpAgentEnabled } from './config.js';
 
@@ -38,7 +39,7 @@ export function acpAgentStatus(env: NodeJS.ProcessEnv = process.env): AcpAgentSt
 
 /**
  * What the agent needs before a session can run: the SDK loads, the claude binary is on PATH, and
- * a login exists. The login check looks for an API key or the credentials file; it does not read them.
+ * a login exists. The login check looks for an API key, the credentials file or the macOS Keychain login, and prints none of them.
  */
 export async function acpAgentChecks(env: NodeJS.ProcessEnv = process.env): Promise<AcpAgentCheck[]> {
   const checks: AcpAgentCheck[] = [];
@@ -54,11 +55,13 @@ export async function acpAgentChecks(env: NodeJS.ProcessEnv = process.env): Prom
 
   const hasKey = typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY !== '';
   const hasCredentials = existsSync(join(getClaudeConfigDir(), '.credentials.json'));
-  const loggedIn = hasKey || hasCredentials;
+  // On macOS Claude Code keeps the login in the Keychain, not in the credentials file.
+  const hasKeychainLogin = readKeychainCredentials().status === 'found';
+  const loggedIn = hasKey || hasCredentials || hasKeychainLogin;
   checks.push({
     name: 'login',
     ok: loggedIn,
-    detail: loggedIn ? 'an API key or Claude Code credentials are present' : 'no API key and no Claude Code credentials file found',
+    detail: loggedIn ? 'an API key or Claude Code credentials are present' : 'no API key and no Claude Code login found',
   });
   return checks;
 }
