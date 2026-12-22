@@ -40,6 +40,7 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -185,6 +186,7 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
   "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
@@ -849,6 +851,12 @@ function nameSessionPane(paneId: string, requestText: string): void {
   }
 }
 
+/** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
+function routedText(text: string, hasFiles: boolean): string {
+  if (!channelMediaEnabled() || !hasFiles) return text;
+  return [text, "[attachment: omitted]"].filter((part) => part !== "").join(" ");
+}
+
 function telegramInbound(msg: any): InboundMessage {
   const sender = msg.from ?? {};
   return {
@@ -858,7 +866,7 @@ function telegramInbound(msg: any): InboundMessage {
     senderId: String(sender.id ?? ""),
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
-    text: msg.text ?? "",
+    text: routedText(msg.text ?? msg.caption ?? "", telegramHasFiles(msg)),
     replyToBot: msg.reply_to_message?.from?.is_bot === true,
   };
 }
@@ -1600,7 +1608,7 @@ async function pollDiscord(
             senderId: msg.author.id,
             sender: msg.author.username ?? msg.author.id,
             messageId: msg.id,
-            text: msg.content,
+            text: routedText(msg.content, (msg.attachments?.length ?? 0) > 0),
           },
           config,
         )
@@ -2080,7 +2088,8 @@ function reactionChat(
 
 /** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
 async function transcribeChannelAudio(audioPath: string): Promise<string> {
-  const wavPath = join(dirname(audioPath), "audio.wav");
+  // Not audio.wav: a .wav upload is already audio.wav, and ffmpeg cannot write its output over its input.
+  const wavPath = join(dirname(audioPath), "stt-input.wav");
   await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
   return (await transcribe(wavPath)).text;
 }
@@ -2099,7 +2108,7 @@ export async function discordMessageText(
     return message.content;
   }
   const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2121,7 +2130,7 @@ export async function slackMessageText(
     return event.text;
   }
   const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2205,7 +2214,7 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         transcribe: transcribeChannelAudio,
       });
@@ -2675,7 +2684,7 @@ async function pollLoop(): Promise<void> {
                   senderId: event.user,
                   sender: event.user,
                   messageId: event.ts,
-                  text: event.text,
+                  text: routedText(event.text, (event.files?.length ?? 0) > 0),
                 },
                 config,
               )

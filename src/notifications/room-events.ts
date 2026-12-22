@@ -69,6 +69,9 @@ export function parseRooms(raw: unknown, routes: readonly ReplyRoute[]): string[
     if (routes.some((route) => roomKey(route) === entry && route.activation === "always")) {
       throw new Error(`${field}: ${entry} is a route with activation always; a room cannot also be always-on`);
     }
+    if (!routes.some((route) => roomKey(route) === entry)) {
+      throw new Error(`${field}: ${entry} has no route, so no message would reach the room`);
+    }
     rooms.push(entry);
   });
   return rooms;

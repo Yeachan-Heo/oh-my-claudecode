@@ -79,6 +79,8 @@ export async function renderInboundParts(files: readonly InboundFile[], options:
       parts.push("[attachment: unavailable]");
     }
   }
+  // Files past the limit are not saved; the session is told how many, so none goes missing without a word.
+  if (files.length > INBOUND_MAX_FILES) parts.push(`[attachment: skipped ${files.length - INBOUND_MAX_FILES}]`);
   return parts;
 }
 
@@ -136,7 +138,7 @@ export interface DiscordAttachment {
 
 /** Discord attachments as inbound files. Their CDN links need no token. */
 export function discordInboundFiles(attachments: readonly DiscordAttachment[]): InboundFile[] {
-  return attachments.slice(0, INBOUND_MAX_FILES).map((attachment) => ({
+  return attachments.map((attachment) => ({
     name: attachment.filename,
     mime: attachment.content_type,
     size: attachment.size,
@@ -157,7 +159,6 @@ export interface SlackFile {
 export function slackInboundFiles(files: readonly SlackFile[], botToken: string): InboundFile[] {
   return files
     .filter((file): file is SlackFile & { url_private_download: string } => typeof file.url_private_download === "string")
-    .slice(0, INBOUND_MAX_FILES)
     .map((file) => ({
       name: file.name,
       mime: file.mimetype,
@@ -171,6 +172,10 @@ export function slackInboundFiles(files: readonly SlackFile[], botToken: string)
 async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  // A login page comes back as 200 HTML when the token lacks the scope; it is not the file.
+  const type = response.headers.get("content-type") ?? "";
+  const ext = extname(dest).toLowerCase();
+  if (type.startsWith("text/html") && ext !== ".html" && ext !== ".htm") throw new Error("a web page, not the file");
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) throw new Error("file is larger than the limit");
   const bytes = Buffer.from(await response.arrayBuffer());

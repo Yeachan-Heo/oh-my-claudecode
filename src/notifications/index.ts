@@ -146,6 +146,8 @@ import {
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
+import { replyMessageIds } from "./dispatcher.js";
+
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
   payload: NotificationPayload,
@@ -426,12 +428,10 @@ export async function notify(
     ) {
       try {
         for (const r of result.results) {
-          if (
-            r.success &&
-            r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
-          ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
+          if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu") {
+            for (const messageId of replyMessageIds(r)) {
+              await registerReplyMessage(payload, r.platform, messageId);
+            }
           }
         }
       } catch {
