@@ -203,6 +203,13 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
       'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, ssh-files, path, geoip, acp, binary, memory-directives, artifact, mem, sandbox',
     );
+  });
+
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
     const instructions = optInInstructions(tools);
     expect(instructions === undefined).toBe(!hasOptInTool);
     expect(instructions).toBeDefined();
