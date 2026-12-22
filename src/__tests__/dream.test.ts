@@ -117,7 +117,7 @@ describe('omc dream from a subdirectory', () => {
       const id = proposal?.id ?? '';
       expect(dreamDecisionCommand('submit', id, { cwd: subdir, env: DREAM_AND_WISHES }).code).toBe(0);
       expect(listWishes(omcRoot).map((record) => record.wish_key)).toContain(`dream:${id}`);
-      expect(existsSync(join(subdir, '.omc'))).toBe(false);
+      expect(existsSync(getOmcRoot(subdir))).toBe(false);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }
