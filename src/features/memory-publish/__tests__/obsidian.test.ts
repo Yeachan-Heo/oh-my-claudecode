@@ -1,6 +1,6 @@
 /**
- * Obsidian publication: one note per wiki page under `<vault>/OMC/<source>/`, existing notes never replaced, and the refusals of the
- * vault and export folder checks.
+ * Obsidian publication: one note per wiki page under `<vault>/OMC/<source>/`, an optional project folder, existing notes never replaced,
+ * and the refusals of the vault, the export folder, the page count and the source label.
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
@@ -17,6 +17,15 @@ let project: string;
 
 function page(key: string, body = `Body of ${key}.\n`) {
   return { key, title: `Title ${key}`, project: 'demo', body, tags: [], sources: [], created: '2026-12-18T00:00:00.000Z' };
+}
+
+function storeWikiPage(filename = 'auth.md'): void {
+  writePage(project, { filename, frontmatter: { title: 'Auth', tags: [], created: '2026-12-18T00:00:00.000Z', updated: '2026-12-18T00:00:00.000Z', sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1 }, content: 'Tokens.\n' });
+}
+
+/** Everything the command printed or reported, for the refusal messages. */
+function output(): string {
+  return [...vi.mocked(console.error).mock.calls, ...vi.mocked(console.log).mock.calls].flat().join(' ');
 }
 
 beforeEach(() => {
@@ -41,6 +50,16 @@ describe('publishObsidianPages', () => {
     expect(result).toEqual({ created: ['auth.md', 'billing.md'], skipped: [] });
     expect(existsSync(join(vault, 'OMC', 'laptop', 'auth.md'))).toBe(true);
     expect(existsSync(join(vault, 'OMC', 'laptop', 'billing.md'))).toBe(true);
+  });
+
+  it('writes a page into its project folder when one is given', () => {
+    publishObsidianPages(vault, 'laptop', [{ ...page('auth.md'), projectFolder: 'demo-1a2b3c4d' }]);
+    expect(existsSync(join(vault, 'OMC', 'laptop', 'demo-1a2b3c4d', 'auth.md'))).toBe(true);
+  });
+
+  it('refuses a project folder that is not a plain label, before writing anything', () => {
+    expect(() => publishObsidianPages(vault, 'laptop', [page('a.md'), { ...page('b.md'), projectFolder: '../escape' }])).toThrow(/project folder/);
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
   });
 
   it('skips both pages on a repeat and keeps an edit made in Obsidian', () => {
@@ -79,31 +98,46 @@ describe('publishObsidianPages', () => {
 
 describe('memoryPublishObsidianCommand', () => {
   it('publishes the wiki pages it is given with exit 0', async () => {
-    writePage(project, { filename: 'auth.md', frontmatter: { title: 'Auth', tags: [], created: '2026-12-18T00:00:00.000Z', updated: '2026-12-18T00:00:00.000Z', sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1 }, content: 'Tokens.\n' });
+    storeWikiPage();
     const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project });
     expect(code).toBe(0);
     expect(existsSync(join(vault, 'OMC', 'laptop', 'auth.md'))).toBe(true);
   });
 
-  it('exits 1 when the vault has no .obsidian directory', async () => {
+  it('exits 1 and writes nothing when the vault has no .obsidian directory', async () => {
+    storeWikiPage();
     rmSync(join(vault, '.obsidian'), { recursive: true });
     expect(await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: 'auth.md' })).toBe(1);
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
   });
 
   it('exits 1 when the export folder is a link', async () => {
+    storeWikiPage();
     const target = join(root, 'elsewhere');
     mkdirSync(target);
     symlinkSync(target, join(vault, 'OMC'));
     expect(await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: 'auth.md' })).toBe(1);
   });
 
-  it('refuses more than 100 pages before reading any of them', async () => {
+  it('refuses more than 100 pages, although the first of them is stored and would publish', async () => {
+    storeWikiPage('page-0.md');
     const pages = Array.from({ length: 101 }, (_, index) => `page-${index}.md`).join(',');
     expect(await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages })).toBe(1);
     expect(existsSync(join(vault, 'OMC'))).toBe(false);
+    expect(output()).toMatch(/100/);
   });
 
   it('refuses a source label outside lowercase letters, digits, underscores and hyphens', async () => {
+    storeWikiPage();
     expect(await memoryPublishObsidianCommand({ vault, source: 'Laptop Main', project, pages: 'auth.md' })).toBe(1);
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
+    expect(output()).toMatch(/lowercase/);
+  });
+
+  it('refuses a source label that climbs out of the vault, and writes nothing outside it', async () => {
+    storeWikiPage();
+    expect(await memoryPublishObsidianCommand({ vault, source: '../..', project, pages: 'auth.md' })).toBe(1);
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
+    expect(existsSync(join(root, 'OMC'))).toBe(false);
   });
 });

@@ -153,15 +153,16 @@ describe('drainPublishQueue', () => {
     expect(listPublishQueue(project)).toEqual([]);
   });
 
-  it('honours Retry-After and gives up after the retry limit', async () => {
+  it('honours Retry-After, then stops the sink and keeps the entry queued once the retries are spent', async () => {
     enqueuePublish(project, [entry('a.md')]);
     const hint: PublishResult = { kind: 'retry', reason: 'slow', retryAfterMs: 0 };
     const sink = fakeSink('obsidian', Array.from({ length: 10 }, () => hint));
     const waits: number[] = [];
-    await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
+    const report = await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
     expect(sink.calls).toHaveLength(6);
     expect(waits).toEqual([0, 0, 0, 0, 0]);
-    expect(listPublishQueue(project)).toEqual([]);
+    expect(report.stopped.obsidian).toContain('gave up on a.md after 5 retries');
+    expect(listPublishQueue(project)).toHaveLength(1);
   });
 
   it('stops a sink on a stop result and keeps its entries queued', async () => {
