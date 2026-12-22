@@ -30,6 +30,8 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
     [urlPasswordParts],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept, so a raw value followed by words is masked whole.
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
     [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g],
@@ -500,6 +502,7 @@ export { maskSplitValues };
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
   [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],

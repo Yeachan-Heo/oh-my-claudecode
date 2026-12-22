@@ -301,7 +301,7 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
-    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs config-dir.mjs model-routing-override-message.mjs plan-turn-guard.mjs precompact-publisher.mjs precompact-restore.mjs regular-file.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
+    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs config-dir.mjs kernel-path.mjs model-routing-override-message.mjs plan-turn-guard.mjs precompact-publisher.mjs precompact-restore.mjs regular-file.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
     done
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
