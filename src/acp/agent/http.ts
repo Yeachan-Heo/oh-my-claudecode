@@ -313,11 +313,15 @@ function chatPrompt(messages: unknown): string {
   if (!Array.isArray(messages)) throw new HttpError(400, 'invalid_messages', 'messages must be an array');
   const turns = messages.map((message) => {
     if (!isRecord(message) || typeof message.role !== 'string') throw new HttpError(400, 'invalid_messages', 'each message needs a role');
+    if (!['system', 'developer', 'user', 'assistant'].includes(message.role)) {
+      throw new HttpError(400, 'unsupported_role', `role "${message.role}" is not supported; use system, developer, user or assistant`);
+    }
     return { role: message.role, text: contentText(message.content) };
   });
   const last = turns.map((turn) => turn.role).lastIndexOf('user');
   if (last === -1) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message');
-  const parts = turns.filter((turn) => turn.role === 'system').map((turn) => turn.text);
+  // `developer` is the name newer clients give the instructions that `system` used to carry.
+  const parts = turns.filter((turn) => turn.role === 'system' || turn.role === 'developer').map((turn) => turn.text);
   const earlier = turns
     .slice(0, last)
     .filter((turn) => turn.role === 'user' || turn.role === 'assistant')
