@@ -370,9 +370,9 @@ function removeStaleTemp(dir, now) {
 /**
  * The lock as it is now: {missing}, {unknown} when it cannot be looked at, else {free, text, dev, ino, mtimeMs, size}, where
  * the identity (dev, ino, mtimeMs, size) is the entry's own, from lstat: takeLock compares it after the move, so a link is compared
- * as a link. Free: released, or stale. A path that is not a regular file (a pipe, a device, a directory,
+ * as a link. Free: stale. A path that is not a regular file (a pipe, a device, a directory,
  * a link to one of them, or a link that leads nowhere) is no lock of this breaker: it is free at once, not judged by its mtime,
- * and removeLockIf moves it aside like a released lock, so the lock can be created. A link to a regular file is judged by the file
+ * and removeLockIf moves it aside like a stale lock, so the lock can be created. A link to a regular file is judged by the file
  * it leads to. The judgement comes from stat before any open: a device can refuse the open (ENXIO, a terminal device with no
  * controlling terminal), and that refusal must not fall back to the mtime of the entry. A regular lock that cannot be read (EACCES
  * and the like) is judged by its mtime: stat needs no right to read the file, and with no content there is no token to compare.
@@ -409,7 +409,7 @@ function judgeLock(lockPath, now) {
     lock = undefined;
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
-  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
+  return { free: Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
 }
 
 /**

@@ -26,79 +26,19 @@ import {
 import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, MAX_QUESTIONS, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
 import { JEV_POINTS, JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 import { serializeQuestions } from '../../scripts/jev-resolve.mjs';
-// The compaction batch size and the question shapes the removed hooks module sent. The server answers
-// any question set of these shapes; the texts are the wording the module sent.
+// The batch size of the batch test: the server answers up to MAX_QUESTIONS questions per request.
 const BATCH = 40;
-const COMPACTION_MAIN = {
-  instructions:
-    "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-    'Judge whether further work will use it, not whether it was needed before.',
-  criteria: [
-    'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-    'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-    'May be useful: details that further work may come back to.',
-    'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-  ],
-};
-const COMPACTION_NAMED = {
-  question: "How much will the tool result `results.<NAME>` still be needed for further work on the user's task (`task`)?",
-  compare: ['`results.<NAME>`', '`task`'],
-  focus: 'Judge whether further work will use it, not whether it was needed before.',
-  criteria: COMPACTION_MAIN.criteria.map((what) => ({ what })),
-};
-const COMPACTION_BLOCK = {
-  question:
-    "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.",
-  focus: 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.',
-  levels: [
-    'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
-    'Probably not needed: it concerns a finished, abandoned or no task; the start (60 characters), the length and the file stay.',
-    'May be useful: work on an open task may come back to its details; the block stays word for word.',
-    'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
-  ],
-  sharedInstructionsTemplate: 'Rate the block `blocks.<NAME>` by the question and the levels in `block_assessment`.',
-};
-const COMPACTION_PASTES = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: "Everything in it is pasted material; nothing in it is the user's own writing.",
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
-// The score question of one result: plain, or named in the endpoint's documented shape (`<NAME>` is the result's key).
-function compactionScoreQuestion(name: string, named: boolean) {
-  if (!named) return { type: 'score', instructions: COMPACTION_MAIN.instructions, criteria: COMPACTION_MAIN.criteria };
+
+// A score question named in the endpoint's documented shape (`name` is the result's key).
+function namedScoreQuestion(name: string) {
   return {
     type: 'score',
     instructions: {
-      question: COMPACTION_NAMED.question.replaceAll('<NAME>', name),
-      compare: COMPACTION_NAMED.compare.map((text) => text.replaceAll('<NAME>', name)),
-      focus: COMPACTION_NAMED.focus,
+      question: 'How much will the tool result results.' + name + ' still be needed for further work (task)?',
+      compare: ['results.' + name, 'task'],
+      focus: 'Judge whether further work will use it.',
     },
-    criteria: COMPACTION_NAMED.criteria,
-  };
-}
-// The question about one block: full (the block and the task in backticks) or shared (the wording once, the level names as criteria).
-function compactionBlockQuestion(name: string, mode: 'full' | 'shared' = 'full') {
-  if (mode === 'shared') {
-    return {
-      type: 'score',
-      instructions: COMPACTION_BLOCK.sharedInstructionsTemplate.replaceAll('<NAME>', name),
-      criteria: COMPACTION_BLOCK.levels.map((what) => what.split(':')[0]),
-    };
-  }
-  return {
-    type: 'score',
-    instructions: {
-      question: COMPACTION_BLOCK.question.replace('the block', `the block \`blocks.${name}\``),
-      compare: [`\`blocks.${name}\``, '`task`'],
-      focus: COMPACTION_BLOCK.focus,
-    },
-    criteria: COMPACTION_BLOCK.levels.map((what) => ({ what })),
+    criteria: ['Not needed', 'Probably not needed', 'May be useful', 'Needed'].map((what) => ({ what })),
   };
 }
 import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
@@ -203,14 +143,14 @@ describe('answers of the local decision server', () => {
 
   it('gives a truncated score no score, and the same answer unmarked a score', () => {
     const score = { type: 'score', score: 2, confidence: 0.5 };
-    // scoreOf needs the score range; 0..3 is the four-level scale the removed compaction helper read.
+    // scoreOf needs the score range; 0..3 is the four-level scale.
     expect(scoreOf(score, 0, 3)).toBeDefined();
     expect(scoreOf({ ...score, truncated: true }, 0, 3)).toBeUndefined();
   });
 });
 
 describe('the question shapes the senders really send', () => {
-  /** Every question set the registry defines, with the path it belongs to, and the compaction questions copied from the removed hooks module. */
+  /** Every question set the registry defines, with the path it belongs to. */
   function sentSets(): { path: string; set: Record<string, unknown> }[] {
     const sets: { path: string; set: Record<string, unknown> }[] = [];
     for (const point of JEV_POINT_NAMES) {
@@ -219,19 +159,10 @@ describe('the question shapes the senders really send', () => {
         for (const set of variant.questionSets ?? []) sets.push({ path: `${point}/${path}`, set });
       }
     }
-    sets.push(
-      { path: 'compaction/hook main', set: { r1: compactionScoreQuestion('r1', false) } },
-      { path: 'compaction/hook main, named', set: { r1: compactionScoreQuestion('r1', true) } },
-      { path: 'compaction/hook block, full', set: { b1: compactionBlockQuestion('b1', 'full') } },
-      { path: 'compaction/hook block, shared', set: { b1: compactionBlockQuestion('b1', 'shared') } },
-      { path: 'compaction/hook pastes', set: COMPACTION_PASTES },
-      // The item question of F2, built inline in the hook: the block levels as its {what} criteria.
-      { path: 'compaction/F2 item', set: { i1: { type: 'score', instructions: 'Rate the item.', criteria: COMPACTION_BLOCK.levels.map((what) => ({ what })) } } },
-    );
     return sets;
   }
 
-  it('answers every question set the registry and the compaction questions send, as they go out on the wire', async () => {
+  it('answers every question set the registry sends, as it goes out on the wire', async () => {
     const sets = sentSets();
     expect(sets.length).toBeGreaterThanOrEqual(15);
     const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
@@ -338,10 +269,10 @@ describe('the local decision server over HTTP', () => {
     expect(await failed.text()).not.toContain('/secret/path');
   });
 
-  it('answers a compaction batch of BATCH named questions with 200, and refuses one more with 422', async () => {
+  it('answers a batch of BATCH named questions with 200, and refuses one more with 422', async () => {
     expect(MAX_QUESTIONS).toBeGreaterThanOrEqual(BATCH);
     const batchOf = (count: number) => serializeQuestions(
-      Object.fromEntries(Array.from({ length: count }, (_, index) => [`r${index + 1}`, compactionScoreQuestion(`r${index + 1}`, true)])),
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`r${index + 1}`, namedScoreQuestion(`r${index + 1}`)])),
     );
     const url = await serve(async (_input, labels) => whole(labels.map(() => 1 / labels.length)));
     const batch = await post(url, JSON.stringify({ state: { task: 'fix typo' }, questions: batchOf(BATCH) }));

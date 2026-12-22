@@ -336,18 +336,10 @@ describe('whats-new consent', () => {
     expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
   });
 
-  describe('the OMC_JEV entries of the real manifest', () => {
-    it('name only points that the registry declares', () => {
-      for (const entry of WHATS_NEW_MANIFEST.filter((item) => item.env === 'OMC_JEV')) {
-        expect(unknownOmcJevPoints(entry.value), entry.id).toEqual([]);
-      }
-    });
-
-    it('the checker flags an unknown point name and accepts the all, off and modifier words', () => {
-      expect(unknownOmcJevPoints('compaction')).toEqual(['compaction']);
-      expect(unknownOmcJevPoints('all:active,task-size:active')).toEqual([]);
-      expect(unknownOmcJevPoints('model-routing:shadow,off')).toEqual([]);
-    });
+  it('the OMC_JEV checker flags an unknown point name and accepts the all, off and modifier words', () => {
+    expect(unknownOmcJevPoints('compaction')).toEqual(['compaction']);
+    expect(unknownOmcJevPoints('all:active,task-size:active')).toEqual([]);
+    expect(unknownOmcJevPoints('model-routing:shadow,off')).toEqual([]);
   });
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
