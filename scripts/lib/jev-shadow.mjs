@@ -28,6 +28,7 @@ import {
   jevLogContextOf,
   jevMayAsk,
   jevProfilePoints,
+  jevSessionStrict,
   parseJevEnv,
   resolveJevEndpoint,
   resolveJevLogDir,
@@ -697,9 +698,10 @@ export function jevStateIds(ids) {
 }
 
 /** True when this configuration can send a Jev request at all (a key or a loopback endpoint, and OMC_JEV entries or a known OMC_JEV_PROFILE). */
-function mayRequestJev(env) {
+export function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
-  return jevMayAsk(env) && raw !== "off" && (raw !== "" || jevProfilePoints(env).length > 0);
+  const off = jevSessionStrict(env) ? raw.toLowerCase() === "off" : raw === "off";
+  return jevMayAsk(env) && !off && (raw !== "" || jevProfilePoints(env).length > 0);
 }
 
 /**
