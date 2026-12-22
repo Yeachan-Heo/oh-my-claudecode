@@ -228,9 +228,7 @@ export function impactOf(root: string, db: Database, name: string, depth: number
 
 /** The test files that refer to `name` directly, or reach it within two steps. */
 export function testsFor(root: string, db: Database, name: string): GraphAnswer<{ tests: string[] }> {
-  const defs = defsNamed(db, name);
   const files = new Set<string>();
-  for (const ref of referencesOutsideDefinitions(refsNamed(db, name), name, defs)) files.add(ref.path);
   for (const node of impactOf(root, db, name, 2).data.nodes) files.add(node.path);
   return {
     op: 'code_tests_for',
