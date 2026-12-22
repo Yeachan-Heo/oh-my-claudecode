@@ -294,6 +294,37 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('"release"');
   });
 
+  it('resolves a removal of a named .omc against each cd of the same command', () => {
+    mkdirSync(join(ws, 'inner', '.omc'), { recursive: true });
+    writeFileSync(join(ws, 'inner', '.omc', 'effect-accept.json'), JSON.stringify([RELEASE_RULE]));
+    for (const command of ['cd inner && rm -rf .omc', 'cd inner && rm -rf .omc/state', `cd ${join(ws, 'inner')} && rm -rf .omc`]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
+  it('reads $PWD, ${PWD} and ~ in a removal of .omc', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -rf "$PWD/.omc"', 'rm -rf "${PWD}/.omc"', 'rm -rf ~/.omc', 'rm -rf "$PWD/.omc/state"', 'rm -f ~/.omc/state/effects/release/abc.json']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
+  it('refuses a removal or a cd through an unreadable value only while effect state exists', () => {
+    for (const command of ['rm -rf "$OTHER/.omc"', 'cd "$OTHER" && rm -rf .omc', 'cd "$(pwd)" && rm -rf .omc']) {
+      expect(runHook(BASH(command)).denied, command).toBe(false);
+    }
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -rf "$OTHER/.omc"', 'cd "$OTHER" && rm -rf .omc', 'cd "$(pwd)" && rm -rf .omc']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
   it('denies a model call that writes the rules file, by file tool or shell', () => {
     writeRules([RELEASE_RULE]);
 
