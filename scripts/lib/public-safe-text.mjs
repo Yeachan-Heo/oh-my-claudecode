@@ -13,6 +13,7 @@
 
 export const CATEGORY_CREDENTIAL = 'credential';
 export const CATEGORY_CREDENTIAL_WORD = 'credential_word';
+export const CATEGORY_CREDENTIAL_LABEL = 'credential_label';
 export const CATEGORY_LOCAL_PATH = 'local_path';
 export const CATEGORY_REMOTE_LOCATION = 'remote_location';
 export const CATEGORY_ORG_MARKER = 'org_marker';
@@ -20,6 +21,7 @@ export const CATEGORY_ORG_MARKER = 'org_marker';
 export const ALL_CATEGORIES = new Set([
   CATEGORY_CREDENTIAL,
   CATEGORY_CREDENTIAL_WORD,
+  CATEGORY_CREDENTIAL_LABEL,
   CATEGORY_LOCAL_PATH,
   CATEGORY_REMOTE_LOCATION,
   CATEGORY_ORG_MARKER,
@@ -29,6 +31,7 @@ export const ALL_CATEGORIES = new Set([
 // it does not carry one; an https link is a public reference). Both stay recognized under ALL_CATEGORIES.
 export const PUBLIC_BOUNDARY_CATEGORIES = new Set([
   CATEGORY_CREDENTIAL,
+  CATEGORY_CREDENTIAL_LABEL,
   CATEGORY_LOCAL_PATH,
   CATEGORY_ORG_MARKER,
 ]);
@@ -45,13 +48,21 @@ const CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|o
 const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/-][A-Za-z0-9._~+/=-]*`;
 const OPAQUE_VALUE_RUN = '[A-Za-z]{16,}';
 // A quoted literal without a space: a space makes it a sentence that names a credential (`password: "Password is required"`).
-const QUOTED_SECRET_VALUE = String.raw`["'][^"'\s]+["']`;
+const QUOTED_SECRET_VALUE = String.raw`["'\x60][^"'\x60\s]+["'\x60]`;
 // A number of at most five digits is a count or a code, not a credential value (`token = 0`).
 const SHORT_NUMBER_VALUE = String.raw`(?![0-9]{1,5}(?![A-Za-z0-9._~+/=-]))`;
-// The value an assignment label carries: a quoted literal without a space, or a value with a digit or base64-only
-// character that is not a short number. A bare word after the label (`token: string;`, `const token = getToken();`) is
-// code, not a credential, so it is not matched here.
-const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${SHORT_NUMBER_VALUE}${SHAPE_VALUE_TOKEN})`;
+// The value an assignment label carries. A quoted literal without a space is a value. So is an unquoted run that is not a
+// short number (at most five digits), not an identifier chain (`res.v2.next`) and not a call (`md5(input)`), when the run
+// has a digit, a base64-only character or one of `!@#%^&*`. A bare word after the label (`token: string;`, `const token =
+// getToken();`) is code, not a credential, so it is not matched here. A value is the whole run: a run character or a `(`
+// after it means the run is something else.
+const VALUE_RUN = String.raw`[^\s\x60'"<>(){}\[\];,]`;
+const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
+// A chain of identifiers starts with a letter run (`res.v2.next`); a provider token starts with digits (`ya29.a0AfH6...`).
+const IDENTIFIER_CHAIN = String.raw`(?![A-Za-z]+(?:\.[A-Za-z_][A-Za-z0-9_]*)+${VALUE_END})`;
+const SPECIAL_VALUE = String.raw`(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+${VALUE_END}`;
+const UNQUOTED_SECRET_VALUE = String.raw`${SHORT_NUMBER_VALUE}${IDENTIFIER_CHAIN}(?:${SHAPE_VALUE_TOKEN}${VALUE_END}|${SPECIAL_VALUE})`;
+const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${UNQUOTED_SECRET_VALUE})`;
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
 const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
@@ -67,12 +78,17 @@ const SECRET_LIKE = new RegExp(
     `(?:${PROVIDER_TOKEN})|` +
     String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
-    String.raw`token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE})`,
+    String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)["']?\s*:\s*[a-z]{16,}${VALUE_END}|` +
+    // A camel-case label (`botToken`, `maxToken`) carries a value only when quoted: unquoted it is code (`maxToken: 200000`).
+    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${QUOTED_SECRET_VALUE}))`,
   'gi',
 );
 
+// A `:` before a home root starts a list element (`PATH=$PATH:/home/x`); URLs are masked before this rule. A UNC path needs
+// a server and a share of two or more characters each, after a single backslash, so a regex source such as `'\\btoken\\b'`
+// is not one.
 const LOCAL_PATH_SURFACE = new RegExp(
-  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\${TOKEN_RUN}+)`,
+  String.raw`(?:(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\(?!\\)[A-Za-z0-9_.-]{2}${TOKEN_RUN}*)|(?<=:)/(?:home|Users|root)/(?:${TOKEN_RUN}+)?)`,
   'gi',
 );
 const MULTI_SLASH_LOCAL_PATH = new RegExp(
@@ -90,8 +106,8 @@ const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
 // The ordered rules. Each reads the masked text (local paths) or the raw text. A rule without a `subject` reads the raw text.
 const CATEGORIZED_RULES = [
   { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'absolute home-directory path', subject: 'masked' },
-  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a shaped value' },
-  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}${QUOTED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
+  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a shaped value' },
+  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}${QUOTED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value' },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
   { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
@@ -102,6 +118,9 @@ const CATEGORIZED_RULES = [
 
 const SHAPE_RULES = [
   { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
+  // An env line (`NAME=value`, optionally after `export`) whose value is a letter run of 16 characters or more. The
+  // uppercase name at the start of a line is what makes it env syntax; `const NAME=...` is code.
+  { pattern: new RegExp(String.raw`^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*=[A-Za-z]{16,}${VALUE_END}`, 'gm'), category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
   { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: EXPLICIT_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'file or path: local location', subject: 'masked' },
