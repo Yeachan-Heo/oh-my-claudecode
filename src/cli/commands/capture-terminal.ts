@@ -16,9 +16,11 @@
  *   a 32-character hash, a long mixed identifier) as `***`. Such an id is gone from the evidence unless `--no-mask` is given.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { redactTokens } from '../../notifications/redact.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { tmuxExec } from '../tmux-utils.js';
@@ -235,9 +237,9 @@ function readFixture(file: string, cols: number, rows: number): TerminalCapture 
 
 function writeEvidence(out: string, capture: TerminalCapture): void {
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'terminal.txt'), capture.plain);
-  writeFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
-  writeFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
+  atomicWriteFileSync(join(out, 'terminal.txt'), capture.plain);
+  atomicWriteFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
+  atomicWriteFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
   const metadata = {
     cols: capture.cols,
     rows: capture.rows,
@@ -246,20 +248,32 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
     source: capture.source,
     ansi: capture.ansiPreserved,
   };
-  writeFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
+  atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
 const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
 
+/** The only escape sequences the masked ANSI evidence keeps: SGR colour and style codes. */
+const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
+
 /**
  * Masks the text between the escape sequences, not the whole ANSI text: an escape is a word boundary for the masking
- * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. The sequences stay as they are.
+ * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. SGR sequences stay as they are; every
+ * other escape sequence is dropped, because its payload (an OSC 8 hyperlink URL, for example) is not part of the plain
+ * text that masking sees and could carry a credential into the ANSI evidence.
  */
+function maskTerminalText(text: string): string {
+  return maskSecrets(redactTokens(text, { prose: true }));
+}
+
 function maskAnsiText(ansi: string): string {
   return ansi
     .split(ESCAPE_SEQUENCE)
-    .map((part, index) => (index % 2 === 0 ? maskSecrets(part) : part))
+    .map((part, index) => {
+      if (index % 2 === 0) return maskTerminalText(part);
+      return SGR_SEQUENCE.test(part) ? part : '';
+    })
     .join('');
 }
 
@@ -290,10 +304,13 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     if (options.mask === false) {
       writeEvidence(out, capture);
     } else {
-      // An escape sequence inside a secret splits it for the masking patterns, so colour is kept only when masking leaves the
-      // plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain text, with no colour.
-      const plain = maskSecrets(capture.plain);
-      const colourSafe = plain === capture.plain;
+      // A live pane can change between the plain and ANSI reads, so derive the plain text from the ANSI snapshot that
+      // will be written. An escape sequence inside a secret also splits it for the masking patterns, so colour is kept
+      // only when masking leaves that plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain
+      // text, with no colour.
+      const sourcePlain = stripAnsi(capture.ansi);
+      const plain = maskTerminalText(sourcePlain);
+      const colourSafe = plain === sourcePlain;
       writeEvidence(out, {
         ...capture,
         plain,

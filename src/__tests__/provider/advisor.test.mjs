@@ -364,6 +364,38 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     const w1 = require('../../../scripts/provider/lib/advisor-input.cjs').verifyPath('.credentials.json', TMP);
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
+  it('(K11p) verifyPath with the posix path API refuses a key file or a protected component whatever its case, and a name with trailing dots', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const k11 = join(TMP, 'k11p');
+    mkdirSync(join(k11, 'certs'), { recursive: true });
+    mkdirSync(join(k11, '.Git'));
+    mkdirSync(join(k11, '.git.'));
+    writeFileSync(join(k11, 'certs', 'Root.PEM'), 'x');
+    writeFileSync(join(k11, '.ENV'), 'x');
+    writeFileSync(join(k11, 'ID_RSA'), 'x');
+    writeFileSync(join(k11, '.Git', 'config'), 'x');
+    writeFileSync(join(k11, '.git.', 'config'), 'x');
+    const refusal = (raw) => inputLib.verifyPath(raw, k11).refusal ?? '';
+    check(/key file/.test(refusal('certs/Root.PEM')), js(refusal('certs/Root.PEM')));
+    check(/key file/.test(refusal('.ENV')), js(refusal('.ENV')));
+    check(/key file/.test(refusal('ID_RSA')), js(refusal('ID_RSA')));
+    check(/component/.test(refusal('.Git/config')), js(refusal('.Git/config')));
+    check(/component/.test(refusal('.git./config')), js(refusal('.git./config')));
+  });
+  it('(K11w) verifyPath with the Windows separators: a path under the worktree is read; a protected component, a key file or a path outside is refused', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const win = require('node:path').win32;
+    const base = 'C:\\repo';
+    // realpath on Windows returns backslash paths; the injected realpath returns the path it is given
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn: (p) => p, pathApi: win });
+    check(verify('src\\a.ts').real === 'C:\\repo\\src\\a.ts', js(verify('src\\a.ts')));
+    check(verify('c:\\repo\\src\\a.ts').real !== undefined, js(verify('c:\\repo\\src\\a.ts')));
+    check(/component \.git/.test(verify('.git\\config').refusal ?? ''), js(verify('.git\\config')));
+    check(/component/.test(verify('C:\\repo\\.GIT\\config').refusal ?? ''), js(verify('C:\\repo\\.GIT\\config')));
+    check(/component/.test(verify('.claude\\settings.json').refusal ?? ''), js(verify('.claude\\settings.json')));
+    check(/key file/.test(verify('keys\\.env').refusal ?? ''), js(verify('keys\\.env')));
+    check(/outside the worktree/.test(verify('..\\outside.txt').refusal ?? ''), js(verify('..\\outside.txt')));
+  });
 
   it('(verify-path) a Windows path: containment and the forbidden components use both separators, so a worktree file is not refused', () => {
     const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
@@ -750,6 +782,22 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     const w = lastRow();
     check(!r.stdin.includes('AKIAIOSFODNN7') && r.stdin.includes('suspected secret'), js({ inDiff: r.stdin.includes('AKIAIOSFODNN7'), secret: r.stdin.includes('suspected secret') }));
     check(!('g.go' in w.shown), js(Object.keys(w.shown)));
+  });
+  it('(K16b) the secret scan covers a deleted file: the removed lines of a deleted file with an API_KEY line, a PEM block or an sk- key are omitted (suspected secret in the diff) and their values stay out of the input; a deleted file without a secret is still embedded', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const wt = worktree();
+    writeFileSync(join(wt, 'keys.txt'), 'API_KEY=supersecretvalue12\n-----BEGIN RSA PRIVATE KEY-----\nMIIFAKEKEYMATERIAL\n-----END RSA PRIVATE KEY-----\n');
+    writeFileSync(join(wt, 'token.txt'), 'sk-abcdefghijklmnopqrstuvwxyz\n');
+    writeFileSync(join(wt, 'plain.txt'), 'plain-deleted-line-7\n');
+    gitIn(wt, ['add', 'keys.txt', 'token.txt', 'plain.txt']);
+    gitIn(wt, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'secrets']);
+    rmSync(join(wt, 'keys.txt'));
+    rmSync(join(wt, 'token.txt'));
+    rmSync(join(wt, 'plain.txt'));
+    const { prompt } = inputLib.buildInput({ env: { OMC_TEAM_WORKTREE_PATH: wt }, question: 'DECISION: review the deletion' });
+    check(!prompt.includes('supersecretvalue12') && !prompt.includes('MIIFAKEKEYMATERIAL') && !prompt.includes('sk-abcdefghijklmnopqrstuvwxyz'), js(prompt.slice(-900)));
+    check(prompt.includes('(suspected secret in the diff)'), js(prompt.slice(-900)));
+    check(/=== diff file .*\(deleted\) ===\n/.test(prompt) && prompt.includes('-plain-deleted-line-7'), js(prompt.slice(-900)));
   });
   it('(K17) canonical statuses: every status literal in the finish() calls of the script belongs to STATUSES of the journal module', () => {
     const code = readFileSync(ADVISOR, 'utf8');

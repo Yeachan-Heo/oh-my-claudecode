@@ -75,8 +75,9 @@
  *   OMC_JEV_LOOP_WARNING_WINDOW     window of signatures for cycles (64).
  *   OMC_JEV_LOOP_WARNING_CYCLE_REPEATS  full pattern repeats of a cycle (3).
  *   OMC_JEV_LOOP_WARNING_STATE_DAYS state file age removed by the sweep of
- *                                   OMC_JEV_LOOP_WARNING_STATE_DIR (2); the
- *                                   session state files are not swept: they
+ *                                   OMC_JEV_LOOP_WARNING_STATE_DIR (2; a
+ *                                   non-positive value turns the sweep off);
+ *                                   the session state files are not swept: they
  *                                   stay in the session directory, like the
  *                                   other session files of the hooks.
  *   OMC_JEV_LOOP_WARNING_MCP_SUFFIXES  comma-separated MCP tool name suffixes
@@ -287,6 +288,7 @@ export function writeState(path, state) {
 // --- sweep (every 100th call, inside the state dir only) ---------------------
 
 export function sweep(config, ownPath) {
+  if (config.stateDays <= 0) return;
   const cutoff = Date.now() - config.stateDays * 86_400_000;
   let names;
   try {
@@ -430,9 +432,11 @@ export function processCall(data, config, path) {
       warnings.push(repeatWarningText(tool, state.loopCount));
       rows.push(journalRow(data, 'repeat', tool, state.loopCount, null, pair));
     }
-    state.sequence.push({ s: callSig, t: tool });
-    if (config.window > 0) state.sequence = state.sequence.slice(-config.window);
-    const detected = config.cycleRepeats > 0 ? detectCycle(state.sequence.map((item) => item.s), config.cycleRepeats) : null;
+    if (config.window > 0) {
+      state.sequence.push({ s: callSig, t: tool });
+      state.sequence = state.sequence.slice(-config.window);
+    }
+    const detected = config.window > 0 && config.cycleRepeats > 0 ? detectCycle(state.sequence.map((item) => item.s), config.cycleRepeats) : null;
     if (detected) {
       const [period, repeats] = detected;
       if (state.cyclePeriod !== period) {
