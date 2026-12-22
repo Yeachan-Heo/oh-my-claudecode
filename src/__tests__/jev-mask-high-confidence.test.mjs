@@ -32,6 +32,7 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
 
   it('masks Authorization and Cookie header values and bearer tokens', () => {
     expect(maskHighConfidenceSecrets('Authorization: Bearer abcdefghijklmnop')).toBe('Authorization: Bearer ***');
+    expect(maskHighConfidenceSecrets('Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOp')).toBe('Authorization: ***');
     expect(maskHighConfidenceSecrets('Cookie: session=abc123; other=1')).toBe('Cookie: ***');
     expect(maskHighConfidenceSecrets('{"Cookie":"sid=abc123"}')).toBe('{"Cookie":"***"}');
     expect(maskHighConfidenceSecrets('curl -H "x" bearer abcdefghijklmnop')).toBe('curl -H "x" bearer ***');
