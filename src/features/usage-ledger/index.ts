@@ -48,7 +48,9 @@ interface UsageLedgerModule {
 }
 
 /** The spend ceiling of OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD, as `omc budget status` shows it. */
-export interface SpendCeilingStatus {
+export type SpendCeilingStatus = SpendCeilingBlock | { error: 'spend_ceiling_invalid'; name: string };
+
+interface SpendCeilingBlock {
   unit: 'tokens' | 'usd';
   ceiling: number;
   window: '24h' | '7d';
@@ -59,19 +61,19 @@ export interface SpendCeilingStatus {
   error?: string;
 }
 
-/** Result of the admission of a team start: a token releases its reservation, warnings go to stderr. */
+/** Result of the admission of a team start: warnings go to stderr. The reservation is keyed by the team name. */
 export interface TeamStartAdmission {
   ok: boolean;
   code?: string;
   reason?: string;
-  token: string | null;
   warnings: string[];
 }
 
 interface SpendLaunchModule {
   spendStatusOf(options: { stateRoot: string; env?: NodeJS.ProcessEnv; nowMs?: number }): SpendCeilingStatus | null;
   admitTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; agentTypes: string[]; teamName: string; nowMs?: number }): TeamStartAdmission;
-  releaseTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; token: string | null }): boolean;
+  commitTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; teamName: string; nowMs?: number }): boolean;
+  releaseTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; teamName: string }): boolean;
 }
 
 interface BudgetPlanModule {
@@ -141,6 +143,12 @@ export async function admitTeamStartOf(stateRoot: string, input: { agentTypes: s
   return (await spendLaunch()).admitTeamStart({ stateRoot, env: process.env, ...input });
 }
 
-export async function releaseTeamStartOf(stateRoot: string, token: string | null): Promise<void> {
-  (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, token });
+/** Makes a team's reservation alive once its start succeeded: it counts until the team is shut down. */
+export async function commitTeamStartOf(stateRoot: string, teamName: string): Promise<void> {
+  (await spendLaunch()).commitTeamStart({ stateRoot, env: process.env, teamName });
+}
+
+/** Releases a team's reservation at its shutdown, or when its start failed. */
+export async function releaseTeamStartOf(stateRoot: string, teamName: string): Promise<void> {
+  (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, teamName });
 }

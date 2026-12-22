@@ -7,6 +7,7 @@ import {
   formatSpendReason,
   measureSpend,
   spendPolicy,
+  invalidCeilingsOf,
   subagentLaunchStop,
   subagentTranscriptPath,
 } from '../../scripts/lib/spend-admission.mjs';
@@ -131,10 +132,44 @@ describe('measureSpend', () => {
     expect(measureSpend({ stateRoot: root, policy, nowMs: NOW })).toEqual({ observed: 900000 });
   });
 
-  it('is unreadable when a ledger line is corrupt', () => {
+  it('skips a ledger line that is not JSON and counts the rest', () => {
     const root = ledger([usageRow('m1', HOUR, 100), 'not json']);
     const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
-    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW })).toEqual({ error: 'spend_measurement_unreadable' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW })).toEqual({ observed: 100 });
+  });
+
+  it('does not price a record without usage, so a synthetic error record does not block a USD ceiling', () => {
+    const root = ledger([usageRow('m1', HOUR, 2000000, 'm-x'), usageRow('m2', HOUR, 0, '<synthetic>')]);
+    const pricing = join(tempDir(), 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ 'm-x': { input: 3 } }));
+    const policy = spendPolicy({ OMC_SPEND_CEILING_USD: '5' });
+    const priced = measureSpend({ stateRoot: root, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } });
+    expect(priced.observed).toBeCloseTo(6, 6);
+  });
+
+  it('counts the subagent transcripts of the session at any depth, once', () => {
+    const dir = tempDir();
+    const session = join(dir, 'sess-1.jsonl');
+    writeFileSync(session, '');
+    const nested = join(dir, 'sess-1', 'subagents', 'workflows', 'w1');
+    mkdirSync(nested, { recursive: true });
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date(NOW - HOUR).toISOString(),
+      message: { id: 'nested-msg', model: 'm-x', usage: { input_tokens: 700000, output_tokens: 0 } },
+    });
+    writeFileSync(join(nested, 'agent-a1.jsonl'), `${line}\n`);
+    const root = join(dir, '.omc');
+    const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
+    const args = { stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-1', transcriptPath: session };
+    expect(measureSpend(args)).toEqual({ observed: 700000 });
+    expect(measureSpend(args)).toEqual({ observed: 700000 });
+  });
+
+  it('reports only the ceiling variables that are set to a value that is not a positive number', () => {
+    expect(invalidCeilingsOf({ OMC_SPEND_CEILING_TOKENS: '1e6', OMC_SPEND_CEILING_USD: '' })).toEqual(['OMC_SPEND_CEILING_TOKENS']);
+    expect(invalidCeilingsOf({ OMC_SPEND_CEILING_TOKENS: '1000000' })).toEqual([]);
+    expect(invalidCeilingsOf({})).toEqual([]);
   });
 
   it('is unreadable when the session transcript cannot be read', () => {

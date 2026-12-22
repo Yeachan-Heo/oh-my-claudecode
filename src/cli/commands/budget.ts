@@ -16,6 +16,10 @@ function printJson(value: unknown): void {
 
 function printSpendCeiling(status: SpendCeilingStatus | null): void {
   if (!status) return;
+  if (!('unit' in status)) {
+    console.log(`spend ceiling: ${status.error} (${status.name}): the ceiling is not counted until it is fixed`);
+    return;
+  }
   const head = `spend ceiling: ${status.ceiling} ${status.unit} per ${status.window} (${status.mode})`;
   if (status.error) console.log(`${head}: ${status.error}`);
   else console.log(`${head}; observed ${status.observed}, reserved ${status.reserved}, headroom ${status.headroom}`);

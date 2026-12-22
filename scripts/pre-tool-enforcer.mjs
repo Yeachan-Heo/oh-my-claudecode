@@ -37,7 +37,7 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
-import { formatSpendReason, measureSpend, spendPolicy, spendReason } from './lib/spend-admission.mjs';
+import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
@@ -2908,9 +2908,20 @@ let poolPending = null; // set by evaluateAgentPool when the occupancy check pas
 // The spend ceiling (scripts/lib/spend-admission.mjs, OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD) is measured here, once the
 // call passed the occupancy check, and admitted under the pool lock in settlePoolReservation. With the ceiling on, the reservations
 // are kept even with the pool off, and the occupancy limit counts only with the pool on.
+// A ceiling variable set to a value that is not a positive number: a refusal in hard mode, a warning in soft mode.
+function invalidCeilingNote(invalid, stateDir) {
+  if (invalid.length === 0) return {};
+  const reason = spendReason('spend_ceiling_invalid', { name: invalid[0] });
+  return spendMode(process.env) === 'hard' ? { refuse: reason, stateDir } : { warn: reason, stateDir };
+}
+
 function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   poolPending = null;
-  if (!agentPoolActive()) return null;
+  const invalid = invalidCeilingsOf(process.env);
+  if (!agentPoolActive()) {
+    if (invalid.length > 0) poolPending = { ...invalidCeilingNote(invalid, stateDir), reserve: false };
+    return null;
+  }
   const policy = spendPolicy(process.env);
   const dir = poolDir(process.env, stateDir);
   const limit = poolEnabled() ? agentLimit() : 0;
@@ -2938,7 +2949,7 @@ function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   // An unreadable pool still goes to settlePoolReservation under a ceiling: there the spend admission fails closed.
   if (decision === 'allow' || (decision === 'unreadable' && policy !== null)) {
     const spend = policy === null ? null : measureLaunchSpend(policy, omcRoot, data);
-    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend };
+    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend, reserve: true, ...invalidCeilingNote(invalid, stateDir) };
   }
   return null;
 }
@@ -2946,10 +2957,15 @@ function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
 // The spend of the window for one launch: the session transcript is read into the ledger first. A transcript that is missing or unreadable is not zero spend.
 function measureLaunchSpend(policy, omcRoot, data) {
   const transcriptPath = typeof data?.transcript_path === 'string' && data.transcript_path ? data.transcript_path : null;
-  const measured = transcriptPath === null
-    ? { error: 'spend_measurement_unreadable' }
-    : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
-  return { ...policy, observed: measured.error ? { error: measured.error } : measured.observed };
+  let measured;
+  try {
+    measured = transcriptPath === null
+      ? { error: 'spend_measurement_unreadable' }
+      : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
+  } catch {
+    measured = { error: 'spend_measurement_unreadable' };
+  }
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null } : measured.observed };
 }
 
 // Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).
@@ -2971,6 +2987,9 @@ function settlePoolReservation(output, input) {
   const pending = poolPending;
   poolPending = null;
   if (!pending || outputDeniesCall(output)) return output;
+  if (pending.refuse) return spendDenial(pending.refuse, input, pending.stateDir);
+  if (pending.warn) output = withAdditionalContext(output, pending.warn);
+  if (!pending.reserve) return output;
   try {
     const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label, spend: pending.spend });
     if (result.ok === false && result.spend) {

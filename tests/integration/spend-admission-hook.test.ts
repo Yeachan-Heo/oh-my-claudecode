@@ -216,14 +216,51 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 150000 }]);
   });
 
-  it('refuses a launch when the usage ledger holds a line that is not JSON, with no reservation', async () => {
+  it('admits a launch past a ledger line that is not JSON, and names the line on stderr', async () => {
     const fx = makeFixture(0);
     mkdirSync(join(fx.dir, '.omc', 'usage'), { recursive: true });
     writeFileSync(join(fx.dir, '.omc', 'usage', `${SESSION}.jsonl`), 'not json\n');
     const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    expect(hookOutput(result.stdout).permissionDecision).toBeUndefined();
+    expect(result.stderr).toContain(`${SESSION}.jsonl`);
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 50000 }]);
+  });
+
+  it('refuses in hard mode a ceiling set to a value that is not a positive number, with no reservation', async () => {
+    const fx = makeFixture(0);
+    const result = await runHook(fx, { OMC_SPEND_CEILING_TOKENS: '1e6', OMC_SPEND_MODE: 'hard', OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_ceiling_invalid OMC_SPEND_CEILING_TOKENS');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('warns in soft mode about a ceiling set to a value that is not a positive number', async () => {
+    const fx = makeFixture(0);
+    const result = await runHook(fx, { OMC_SPEND_CEILING_TOKENS: '1e6' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBeUndefined();
+    expect(output.additionalContext).toContain('spend_ceiling_invalid');
+  });
+
+  it('refuses a launch when the agent pool cannot be read, with no reservation', async () => {
+    const fx = makeFixture(0);
+    mkdirSync(fx.poolDir, { recursive: true });
+    writeFileSync(join(fx.poolDir, 'pool-agents'), 'not a folder');
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
     const output = hookOutput(result.stdout);
     expect(output.permissionDecision).toBe('deny');
     expect(output.permissionDecisionReason).toContain('[SPEND] spend_measurement_unreadable');
+  });
+
+  it('refuses a launch while another call holds the agent pool lock, with no reservation', async () => {
+    const fx = makeFixture(0);
+    mkdirSync(fx.poolDir, { recursive: true });
+    writeFileSync(join(fx.poolDir, '.pool.lock'), '');
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_pool_lock_busy');
     expect(reservations(fx.poolDir)).toEqual([]);
   });
 

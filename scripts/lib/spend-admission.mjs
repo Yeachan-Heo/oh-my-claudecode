@@ -10,8 +10,12 @@
  * Soft mode admits it with a warning, hard mode refuses it. Hard mode also reserves the response
  * margin (OMC_SPEND_RESPONSE_MARGIN_TOKENS) on top of the bound, for the last answer of the agent.
  *
- * The spend of a session counts its subagents too: the transcripts under `<session>/subagents/` are read with the session's own.
- * Unmeasured spend is not zero: a transcript or a ledger row that cannot be read refuses the launch.
+ * The spend of the window counts every transcript the ledger knows: the session's transcript, the subagent
+ * transcripts under `<session>/subagents/` at any depth, and the transcripts of the other sessions recorded in the
+ * usage folder. Each measurement reads them incrementally into the ledger, so a session that has ended still counts
+ * the spend of its subagents.
+ * Unmeasured spend is not zero: a transcript or a ledger row that cannot be read refuses the launch. A ceiling variable
+ * that is set but is not a positive number refuses the launch in hard mode and warns in soft mode.
  * A USD ceiling has no token bound, so it never reserves tokens and cannot be enforced on a subagent; in hard mode
  * a USD ceiling refuses every launch (spend_usd_hard_unsupported), because nothing can stop a launch by dollars.
  *
@@ -22,9 +26,9 @@
  * the OMC usage ledger in scripts/lib/usage-ledger.mjs.
  */
 
-import { existsSync, readdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, sumRows, sumSince } from './usage-ledger.mjs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
+import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, sumRows, sumSince, usageDir } from './usage-ledger.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 const WINDOW_MS = { '24h': 24 * HOUR_MS, '7d': 7 * 24 * HOUR_MS };
@@ -32,14 +36,17 @@ const DEFAULT_MARGIN_TOKENS = 32000;
 const REASON_LIMIT_BYTES = 300;
 const SAFE_AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SUBAGENT_TRANSCRIPT = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
+const SUBAGENT_FOLDER = 'subagents';
+const CURSOR_SUFFIX = '.cursor.json';
 
 const MESSAGES = {
   spend_ceiling_exceeded: (r, unit) => `${r.spent} spent and reserved, plus ${r.reserve} for this launch, is over ${r.ceiling} ${unit} in the window`,
+  spend_ceiling_invalid: (r) => `${r.name} is not a positive number: set a whole number of tokens or a USD amount`,
   spend_launch_bound_unavailable: () => 'no launch bound: set OMC_SPEND_LAUNCH_BOUND_TOKENS',
   spend_launch_bound_exceeded: (r) => `this agent spent ${r.spent} tokens, its bound is ${r.bound}`,
   spend_measurement_unreadable: () => 'the usage ledger or the transcript cannot be read',
   spend_measurement_incomplete: () => 'workers of this CLI are not measured by the usage ledger',
-  spend_price_unknown: () => 'a model has no price: set OMC_PRICING_FILE with a price for every model',
+  spend_price_unknown: (r) => `${r.model ? `model ${r.model} has no price` : 'a model has no price'}: set OMC_PRICING_FILE with a price for every model`,
   spend_usd_hard_unsupported: () => 'a USD ceiling cannot be enforced in hard mode: use OMC_SPEND_CEILING_TOKENS',
   spend_pool_lock_busy: () => 'the agent pool is busy with another launch: retry this one',
 };
@@ -64,6 +71,11 @@ function positiveNumber(value) {
   return number > 0 ? number : null;
 }
 
+/** `hard` or `soft`: any value other than hard is soft. */
+export function spendMode(env = process.env) {
+  return env?.OMC_SPEND_MODE === 'hard' ? 'hard' : 'soft';
+}
+
 /**
  * The spend policy from the environment, or null when no ceiling is set. Tokens win when both
  * ceilings are set. Unknown OMC_SPEND_WINDOW values use 24h; any mode other than hard is soft.
@@ -79,14 +91,29 @@ export function spendPolicy(env = process.env) {
     ceiling: tokens !== null ? tokens : usd,
     window,
     windowMs: WINDOW_MS[window],
-    mode: env?.OMC_SPEND_MODE === 'hard' ? 'hard' : 'soft',
+    mode: spendMode(env),
     bound: positiveInteger(env?.OMC_SPEND_LAUNCH_BOUND_TOKENS),
     margin: /^[0-9]{1,15}$/.test(marginRaw) ? Number(marginRaw) : DEFAULT_MARGIN_TOKENS,
   };
 }
 
-function verdict(decision, code, { warning = false, reserve = 0, spent = 0, ceiling = 0 } = {}) {
-  return { decision, code, warning, reserve, spent, ceiling };
+/**
+ * The ceiling variables that are set (not empty) to a value that is not a positive number, by name. Empty when every set
+ * ceiling is valid or none is set. A non-empty invalid value must not switch the ceiling off silently.
+ */
+export function invalidCeilingsOf(env = process.env) {
+  const invalid = [];
+  if (String(env?.OMC_SPEND_CEILING_TOKENS ?? '').trim() !== '' && positiveInteger(env.OMC_SPEND_CEILING_TOKENS) === null) {
+    invalid.push('OMC_SPEND_CEILING_TOKENS');
+  }
+  if (String(env?.OMC_SPEND_CEILING_USD ?? '').trim() !== '' && positiveNumber(env.OMC_SPEND_CEILING_USD) === null) {
+    invalid.push('OMC_SPEND_CEILING_USD');
+  }
+  return invalid;
+}
+
+function verdict(decision, code, { warning = false, reserve = 0, spent = 0, ceiling = 0, model = null, name = null } = {}) {
+  return { decision, code, warning, reserve, spent, ceiling, model, name };
 }
 
 /**
@@ -113,7 +140,9 @@ export function formatSpendReason(result, unit = 'tokens') {
  * twice (its spend, then its full bound). That is the conservative side, and it is kept on purpose.
  */
 export function admit({ ceiling, unit, mode, observed, reservations = [], bound = null, margin = 0 }) {
-  if (observed !== null && typeof observed === 'object') return verdict('deny', observed.error);
+  if (observed !== null && typeof observed === 'object') {
+    return verdict('deny', observed.error, { model: observed.model ?? null, name: observed.name ?? null });
+  }
   const launchBound = unit === 'tokens' ? bound : null;
   const reserved = unit === 'tokens' ? reservations.reduce((sum, value) => sum + value, 0) : 0;
   const spent = observed + reserved;
@@ -130,44 +159,93 @@ export function admit({ ceiling, unit, mode, observed, reservations = [], bound 
 
 /** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
 function subagentFolder(transcriptPath) {
-  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
+  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), SUBAGENT_FOLDER);
 }
 
-/** The subagent transcripts of a session as {agent, path}. Throws when the folder exists and cannot be read. */
-function subagentTranscripts(transcriptPath) {
-  const folder = subagentFolder(transcriptPath);
+/**
+ * The subagent transcripts under a folder, at any depth, as {agent, path}. A name that looks like an agent transcript is
+ * taken as one even when it is a directory: reading it then fails, and the caller refuses. Throws when a folder cannot be read.
+ */
+function walkSubagents(folder) {
   if (!existsSync(folder)) return [];
   const found = [];
-  for (const name of readdirSync(folder)) {
-    const match = SUBAGENT_TRANSCRIPT.exec(name);
-    if (match) found.push({ agent: match[1], path: join(folder, name) });
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    const match = SUBAGENT_TRANSCRIPT.exec(entry.name);
+    if (match) found.push({ agent: match[1], path });
+    else if (entry.isDirectory()) found.push(...walkSubagents(path));
   }
   return found;
 }
 
+/** The main transcript a recorded transcript belongs to: a subagent transcript maps to its session transcript. */
+function mainTranscriptOf(path) {
+  if (typeof path !== 'string' || !path) return null;
+  const marker = `${sep}${SUBAGENT_FOLDER}${sep}`;
+  const at = path.indexOf(marker);
+  return at === -1 ? path : `${path.slice(0, at)}.jsonl`;
+}
+
 /**
- * The spend of the window measured now, after the session's transcript and the transcripts of its subagents were read into
- * the ledger. Returns {observed} (tokens, or USD for a USD ceiling) or {error: code}. A transcript that is given and cannot
- * be read, a ledger with a line that is not JSON, or a model without a price is an error.
+ * The session transcripts the ledger knows, as {key, path}, recovered from the cursor files of the usage folder. A path
+ * appears once, under the first key that scanned it, so one transcript is never read into two keys.
+ * Throws when a cursor file cannot be read.
+ */
+function ledgerTranscripts(stateRoot) {
+  const dir = usageDir(stateRoot);
+  if (!existsSync(dir)) return [];
+  const byPath = new Map();
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith(CURSOR_SUFFIX)) continue;
+    const key = name.slice(0, -CURSOR_SUFFIX.length);
+    const cursors = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    for (const cursor of Object.values(cursors)) {
+      const path = mainTranscriptOf(cursor?.path);
+      if (path !== null && !byPath.has(path)) byPath.set(path, key);
+    }
+  }
+  return [...byPath].map(([path, key]) => ({ key, path }));
+}
+
+/** The key a transcript is read under: the key that already scanned it, else the session's own key. */
+function keyOfTranscript(stateRoot, sessionId, transcriptPath) {
+  const known = ledgerTranscripts(stateRoot).find((entry) => entry.path === transcriptPath);
+  return known ? known.key : sessionKey(sessionId, transcriptPath);
+}
+
+/**
+ * Reads every transcript the ledger knows into it: the session's own transcript (which must be readable), the
+ * transcripts of the other sessions of the usage folder (a deleted one has nothing left to read, its rows stay), and the
+ * subagent transcripts of each, at any depth. Throws on a transcript that exists and cannot be read.
+ */
+function scanLedger({ stateRoot, sessionId, transcriptPath }) {
+  const entries = ledgerTranscripts(stateRoot).map((entry) => ({ ...entry, required: false }));
+  if (transcriptPath) {
+    const own = entries.find((entry) => entry.path === transcriptPath);
+    if (own) own.required = true;
+    else entries.push({ key: sessionKey(sessionId, transcriptPath), path: transcriptPath, required: true });
+  }
+  for (const { key, path, required } of entries) {
+    if ((required || existsSync(path)) && scanTranscript({ stateRoot, key, transcriptPath: path }) === null) {
+      throw new Error(`unreadable transcript: ${path}`);
+    }
+    for (const { agent, path: file } of walkSubagents(subagentFolder(path))) {
+      if (scanTranscript({ stateRoot, key, transcriptPath: file, agent }) === null) throw new Error(`unreadable subagent transcript: ${file}`);
+    }
+  }
+}
+
+/**
+ * The spend of the window measured now, after the transcripts the ledger knows (see scanLedger) were read into it.
+ * Returns {observed} (tokens, or USD for a USD ceiling) or {error: code} (with `model` for a model without a price).
+ * A transcript that cannot be read, a ledger with a line that cannot be read, or a model without a price is an error.
  * Only the caller decides whether to call this: with no policy nothing is read here.
  */
 export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPath = null, env = process.env, nowMs = Date.now() }) {
-  if (transcriptPath) {
-    const key = sessionKey(sessionId, transcriptPath);
-    if (scanTranscript({ stateRoot, key, transcriptPath }) === null) return { error: 'spend_measurement_unreadable' };
-    let subagents;
-    try {
-      subagents = subagentTranscripts(transcriptPath);
-    } catch {
-      return { error: 'spend_measurement_unreadable' };
-    }
-    for (const { agent, path } of subagents) {
-      if (scanTranscript({ stateRoot, key, transcriptPath: path, agent }) === null) return { error: 'spend_measurement_unreadable' };
-    }
-  }
   let rows;
   try {
-    rows = readUsageRows(stateRoot, { strict: true });
+    scanLedger({ stateRoot, sessionId, transcriptPath });
+    rows = readUsageRows(stateRoot);
   } catch {
     return { error: 'spend_measurement_unreadable' };
   }
@@ -184,8 +262,10 @@ export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPa
   for (const row of rows) {
     const ms = millisOf(row.ts);
     if (ms === null || ms < since) continue;
+    // A record without any usage (Claude Code writes an API error as a `<synthetic>` assistant message with zero tokens) spends nothing.
+    if (sumRows([row]).total === 0) continue;
     const cost = costOf(row, prices);
-    if (cost === null) return { error: 'spend_price_unknown' };
+    if (cost === null) return { error: 'spend_price_unknown', model: String(row.model ?? '') };
     usd += cost;
   }
   return { observed: usd };
@@ -201,16 +281,16 @@ export function subagentTranscriptPath(transcriptPath, agentId) {
  * {code, reason}: `spend_launch_bound_exceeded` when its own spend reached the bound, or
  * `spend_launch_bound_unavailable` when its transcript exists but cannot be read (or no transcript
  * path or agent id is given). A subagent transcript that is not written yet counts as zero.
- * Reads only the subagent's transcript, incrementally, into the session's ledger.
+ * Finds the transcript at any depth under the session's subagent folder, and reads it, incrementally, into the session's ledger.
  */
 export function subagentLaunchStop({ stateRoot, sessionId = null, transcriptPath, agentId, bound }) {
   const unavailable = { code: 'spend_launch_bound_unavailable', reason: spendReason('spend_launch_bound_unavailable') };
   if (!transcriptPath || typeof agentId !== 'string' || !SAFE_AGENT_ID.test(agentId)) return unavailable;
-  const key = sessionKey(sessionId, transcriptPath);
-  const file = subagentTranscriptPath(transcriptPath, agentId);
-  if (existsSync(file) && scanTranscript({ stateRoot, key, transcriptPath: file, agent: agentId }) === null) return unavailable;
   let rows;
   try {
+    const key = keyOfTranscript(stateRoot, sessionId, transcriptPath);
+    const file = walkSubagents(subagentFolder(transcriptPath)).find((entry) => entry.agent === agentId);
+    if (file && scanTranscript({ stateRoot, key, transcriptPath: file.path, agent: agentId }) === null) return unavailable;
     rows = readUsageRows(stateRoot, { key }).filter((row) => row.agent === agentId);
   } catch {
     return unavailable;

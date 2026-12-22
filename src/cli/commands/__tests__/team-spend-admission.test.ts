@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -97,7 +97,7 @@ describe('omc team start against the spend ceiling', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('starts a team under the ceiling and releases its reservation after the start', async () => {
+  it('starts a team under the ceiling and holds its reservation as alive until the team is shut down', async () => {
     const dir = enter(900000, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
     const { teamCommand } = await import('../team.js');
 
@@ -105,8 +105,19 @@ describe('omc team start against the spend ceiling', () => {
 
     expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
     expect(logSpy.mock.calls.flat().join('\n')).toContain('Team started: spend-team');
-    const reservations = readdirSync(join(dir, '.omc', 'state', 'jev', 'pool-agents'));
-    expect(reservations).toEqual([]);
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    const reservations = readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+    expect(reservations).toMatchObject([{ state: 'alive', subagent_type: 'team', bound_tokens: 20000 }]);
+  });
+
+  it('releases the reservation when the team start fails', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
+    runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(new Error('provider_error=spawn_failed'));
+    const { teamCommand } = await import('../team.js');
+
+    await expect(teamCommand(['2:claude', 'fix the login bug'])).rejects.toThrow('provider_error');
+
+    expect(readdirSync(join(dir, '.omc', 'state', 'jev', 'pool-agents'))).toEqual([]);
   });
 
   it('refuses in hard mode a team with workers the ledger cannot measure', async () => {

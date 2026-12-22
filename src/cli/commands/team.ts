@@ -796,9 +796,19 @@ async function printTeamStartupDryRun(
   teamName: string,
   cwd: string,
 ): Promise<void> {
+  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
+  const { config, plan } = await startupPlanOf(parsed, tasks, workerCount, teamName, cwd);
+  const preview = buildTeamStartupPreview(config, plan);
+  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+}
+
+/**
+ * The startup plan of a team, resolved the way the runtime resolves it (team.roleRouting included). The dry run prints it and
+ * the spend admission counts the agent types it names, so both see the workers that actually start.
+ */
+async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], workerCount: number, teamName: string, cwd: string) {
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
-  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
   const { loadTeamRoutingState } = await import('../../team/routing-state.js');
   const config = {
     teamName,
@@ -816,8 +826,7 @@ async function printTeamStartupDryRun(
     resolveLeaderBranch,
     routing: await loadTeamRoutingState(cwd),
   });
-  const preview = buildTeamStartupPreview(config, plan);
-  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+  return { config, plan };
 }
 
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
@@ -849,11 +858,14 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
-  // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker; the reservation is held until the start is over.
-  const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+  // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker, for the agent types the runtime
+  // starts (team.roleRouting can send a worker to another CLI). The reservation is committed once the start succeeded and is
+  // released at the team's shutdown.
+  const { admitTeamStartOf, commitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
   const stateRoot = getOmcRoot(cwd);
+  const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
   const spend = await admitTeamStartOf(stateRoot, {
-    agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount),
+    agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
     teamName: launchTeamName,
   });
   if (!spend.ok) throw new Error(spend.reason);
@@ -873,12 +885,12 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
     });
   } catch (error) {
+    await releaseTeamStartOf(stateRoot, launchTeamName);
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
-  } finally {
-    await releaseTeamStartOf(stateRoot, spend.token);
   }
+  await commitTeamStartOf(stateRoot, launchTeamName);
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
@@ -1035,6 +1047,9 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
       : `${shutdown.reason}:${shutdown.detail}`;
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
   }
+  // The spend reservation of the team counts until its shutdown; a cleaned team holds no workers.
+  const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+  await releaseTeamStartOf(getOmcRoot(cwd), teamName);
   console.log(`Team shutdown complete: ${teamName}`);
 }
 

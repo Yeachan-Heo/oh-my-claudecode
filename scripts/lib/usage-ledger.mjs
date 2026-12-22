@@ -181,12 +181,12 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
 
 /**
  * Rows of the ledger: the last row per message id in each session file.
- * With `strict`, a line that is not a JSON object throws instead of being skipped (a caller that
- * must not count a partial picture, such as the spend ceiling, reads strictly).
+ * A line that is not JSON is skipped and named on stderr: a row glued to the tail of an interrupted append must not
+ * block every later read. A last line without its newline may still be being written, so it is skipped silently.
  * @param {string} stateRoot
- * @param {{ key?: string, strict?: boolean }} [options] restrict to one session key
+ * @param {{ key?: string }} [options] restrict to one session key
  */
-export function readUsageRows(stateRoot, { key, strict = false } = {}) {
+export function readUsageRows(stateRoot, { key } = {}) {
   const dir = usageDir(stateRoot);
   if (!existsSync(dir)) return [];
   const rows = [];
@@ -203,12 +203,10 @@ export function readUsageRows(stateRoot, { key, strict = false } = {}) {
       try {
         row = JSON.parse(line);
       } catch {
-        // A last line without its newline may be a row still being written: it is skipped, not taken as corrupt.
         const unterminatedTail = index === lines.length - 1 && !text.endsWith('\n');
-        if (strict && !unterminatedTail) throw new Error(`usage ledger row is not JSON: ${name}`);
+        if (!unterminatedTail) process.stderr.write(`[SPEND] usage ledger line ${index + 1} of ${name} is not JSON: skipped\n`);
         continue;
       }
-      if (strict && (!row || typeof row !== 'object' || typeof row.id !== 'string')) throw new Error(`usage ledger row is malformed: ${name}`);
       if (row && typeof row === 'object' && typeof row.id === 'string') perMessage.set(row.id, { ...row, session });
     }
     rows.push(...perMessage.values());
