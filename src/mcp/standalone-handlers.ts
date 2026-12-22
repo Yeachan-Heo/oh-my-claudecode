@@ -34,7 +34,10 @@ export async function callStandaloneTool(
   }
 
   try {
-    const result = await tool.handler((args ?? {}) as unknown, options);
+    // Only a task's call carries a signal, and only python_repl runs as a task. The LSP handlers take their output context
+    // in the second position, so it is passed only with a signal: an empty options object would replace their default.
+    const input = (args ?? {}) as unknown;
+    const result = options.signal ? await tool.handler(input, options) : await tool.handler(input);
     return {
       content: result.content,
       isError: result.isError ?? false,

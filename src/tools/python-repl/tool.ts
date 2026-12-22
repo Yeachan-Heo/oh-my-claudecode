@@ -15,6 +15,7 @@
 
 import { z } from 'zod';
 import type {
+  BridgeMeta,
   PythonReplInput,
   ExecuteResult,
   StateResult,
@@ -681,7 +682,7 @@ export async function pythonReplHandler(
     }
 
     // Step 5: Ensure bridge is running
-    let meta;
+    let meta: BridgeMeta;
     try {
       meta = await ensureBridge(sessionId, projectDir);
     } catch (error) {
