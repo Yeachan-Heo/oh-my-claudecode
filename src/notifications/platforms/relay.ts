@@ -168,12 +168,19 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function readCursor(file: string): number {
+/** The saved position: the last sequence number handled, and the connector buffer that numbered it. */
+interface RelayCursor {
+  after: number;
+  buffer?: string;
+}
+
+function readCursor(file: string): RelayCursor {
   try {
-    const value = JSON.parse(readFileSync(file, "utf-8")) as { after?: unknown };
-    return typeof value.after === "number" && Number.isSafeInteger(value.after) && value.after >= 0 ? value.after : 0;
+    const value = JSON.parse(readFileSync(file, "utf-8")) as { after?: unknown; buffer?: unknown };
+    const after = typeof value.after === "number" && Number.isSafeInteger(value.after) && value.after >= 0 ? value.after : 0;
+    return { after, buffer: typeof value.buffer === "string" ? value.buffer : undefined };
   } catch {
-    return 0;
+    return { after: 0 };
   }
 }
 
@@ -192,7 +199,8 @@ export function relayInboundMessage(record: RelayInboundRecord): InboundMessage 
 
 /**
  * Read the connector's inbound buffer until the signal aborts. Each record goes to onMessage in order, and the cursor is
- * saved after it, so a restart resumes after the last handled record.
+ * saved after it, so a restart resumes after the last handled record. The cursor names the buffer it counts in: when the
+ * connector answers from another buffer (a new connector, or a reset one), the agent reads that buffer from its first record.
  */
 export async function runRelayInbound(options: RelayInboundOptions): Promise<void> {
   const { config, secret, onMessage, signal, log } = options;
@@ -205,16 +213,17 @@ export async function runRelayInbound(options: RelayInboundOptions): Promise<voi
   const sleep = options.sleep ?? delay;
   let failures = 0;
   while (!signal.aborted) {
-    const after = readCursor(cursorFile);
-    let records: RelayInboundRecord[];
+    const cursor = readCursor(cursorFile);
+    let page: { messages: RelayInboundRecord[]; buffer: string };
     try {
-      const response = await fetchImpl(`${baseUrl(config)}/relay/inbound?after=${after}&wait=${INBOUND_WAIT_SECONDS}`, {
+      const response = await fetchImpl(`${baseUrl(config)}/relay/inbound?after=${cursor.after}&wait=${INBOUND_WAIT_SECONDS}`, {
         headers: authorization(secret),
         signal: AbortSignal.any([signal, AbortSignal.timeout(INBOUND_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const body = (await response.json()) as { messages?: RelayInboundRecord[] };
-      records = Array.isArray(body.messages) ? body.messages : [];
+      const body = (await response.json()) as { messages?: RelayInboundRecord[]; buffer?: unknown };
+      if (typeof body.buffer !== "string") throw new Error("the connector did not name its inbound buffer");
+      page = { messages: Array.isArray(body.messages) ? body.messages : [], buffer: body.buffer };
       failures = 0;
     } catch (error) {
       if (signal.aborted) return;
@@ -222,10 +231,16 @@ export async function runRelayInbound(options: RelayInboundOptions): Promise<voi
       await sleep(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], signal);
       continue;
     }
-    for (const record of records) {
+    if (cursor.buffer !== undefined && cursor.buffer !== page.buffer) {
+      // The saved position counts sequence numbers of another buffer; the page above is not relative to 0, so read again.
+      writeSecureJson(cursorFile, { after: 0, buffer: page.buffer });
+      continue;
+    }
+    if (cursor.buffer === undefined) writeSecureJson(cursorFile, { after: cursor.after, buffer: page.buffer });
+    for (const record of page.messages) {
       if (signal.aborted) return;
       onMessage(relayInboundMessage(record));
-      writeSecureJson(cursorFile, { after: record.seq });
+      writeSecureJson(cursorFile, { after: record.seq, buffer: page.buffer });
     }
   }
 }

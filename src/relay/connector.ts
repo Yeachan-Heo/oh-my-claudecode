@@ -7,7 +7,7 @@
  *   POST /relay/enroll         {token}             one-time: returns {secret}; refused once a secret exists
  *   POST /relay/send           {platform, target, text, idempotency_key, buttons?}
  *   POST /relay/upload?platform=&target=&name=&caption=   raw file body, at most 25 MB
- *   GET  /relay/inbound?after=<seq>&wait=<s>       buffered replies after a sequence number
+ *   GET  /relay/inbound?after=<seq>&wait=<s>       buffered replies after a sequence number, with the buffer id
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -247,7 +247,7 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
     const controller = new AbortController();
     res.on("close", () => controller.abort());
     await buffer.waitAfter(after, wait * 1000, controller.signal);
-    return sendJson(res, 200, { messages: buffer.after(after, MAX_RECORDS_PER_READ) });
+    return sendJson(res, 200, { messages: buffer.after(after, MAX_RECORDS_PER_READ), buffer: buffer.id });
   };
 
   const handleEnroll = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {

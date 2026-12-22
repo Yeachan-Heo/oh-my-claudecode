@@ -4,7 +4,7 @@
  * messages resume from the stored cursor. Fetch is a stub, so no network is used.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InboundMessage } from "../../inbound-router.js";
@@ -130,9 +130,9 @@ describe("relay inbound", () => {
       const pending = records.filter((record) => record.seq > after);
       if (pending.length === 0) {
         controller.abort();
-        return jsonResponse(200, { messages: [] });
+        return jsonResponse(200, { messages: [], buffer: "b1" });
       }
-      return jsonResponse(200, { messages: pending });
+      return jsonResponse(200, { messages: pending, buffer: "b1" });
     });
     const controller = new AbortController();
     const onMessage = (message: InboundMessage) => {
@@ -151,14 +151,14 @@ describe("relay inbound", () => {
       sleep: async () => {},
     });
     expect(seen).toEqual(["one", "two", "three"]);
-    expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ after: 3 });
+    expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ after: 3, buffer: "b1" });
     expect(statSync(cursorFile).mode & 0o777).toBe(0o600);
 
     const again = new AbortController();
     const secondFetch = vi.fn(async (url: string) => {
       afterValues.push(new URL(url).searchParams.get("after") ?? "");
       again.abort();
-      return jsonResponse(200, { messages: [] });
+      return jsonResponse(200, { messages: [], buffer: "b1" });
     });
     const second: string[] = [];
     await runRelayInbound({
@@ -173,5 +173,36 @@ describe("relay inbound", () => {
     });
     expect(second).toEqual([]);
     expect(afterValues[afterValues.length - 1]).toBe("3");
+  });
+
+  it("reads a connector with another buffer from its first record", async () => {
+    const cursorFile = join(dir, "cursor.json");
+    writeFileSync(cursorFile, JSON.stringify({ after: 3, buffer: "old" }));
+    const fresh = [
+      { seq: 1, platform: "telegram", chat: "42", sender: "alice", sender_id: "7", text: "one" },
+      { seq: 2, platform: "telegram", chat: "42", sender: "alice", sender_id: "7", text: "two" },
+    ];
+    const afterSeen: string[] = [];
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async (url: string) => {
+      const after = Number(new URL(url).searchParams.get("after"));
+      afterSeen.push(String(after));
+      if (after === 2) controller.abort();
+      return jsonResponse(200, { messages: fresh.filter((record) => record.seq > after), buffer: "new" });
+    });
+    const seen: string[] = [];
+    await runRelayInbound({
+      config: { url: BASE },
+      secret: SECRET,
+      onMessage: (message) => seen.push(message.text),
+      signal: controller.signal,
+      log: () => {},
+      cursorFile,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+    });
+    expect(seen).toEqual(["one", "two"]);
+    expect(afterSeen).toEqual(["3", "0", "2"]);
+    expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ after: 2, buffer: "new" });
   });
 });

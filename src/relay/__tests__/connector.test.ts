@@ -215,7 +215,8 @@ describe("inbound", () => {
     const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
     running.buffer.append({ platform: "telegram", chat: "42", reply_to_message_id: "77", sender: "alice", sender_id: "7", text: "yes" });
     const response = await fetch(`${base}/relay/inbound?after=0&wait=0`, { headers: { Authorization: `Bearer ${secret}` } });
-    const body = (await response.json()) as { messages: Array<{ seq: number; text: string }> };
+    const body = (await response.json()) as { messages: Array<{ seq: number; text: string }>; buffer: string };
     expect(body.messages.map((message) => [message.seq, message.text])).toEqual([[1, "yes"]]);
+    expect(body.buffer).toBe(running.buffer.id);
   });
 });
