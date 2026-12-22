@@ -119,6 +119,11 @@ describe('content-anatomy URL validation', () => {
     expect(v6).toMatchObject({ ok: false, reason: 'dns-private' });
   });
 
+  it('accepts a name whose answers are public IPv4 and public IPv6', async () => {
+    const r = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['93.184.216.34', '2606:4700:4700::1111']).resolveHost });
+    expect(r).toMatchObject({ ok: true, reason: null, fetch_url: 'https://example.com/' });
+  });
+
   it('fails closed when the lookup throws or answers nothing', async () => {
     const failing = await validateUrl('https://example.com/', {
       resolveHost: async () => {
