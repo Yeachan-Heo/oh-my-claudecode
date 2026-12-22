@@ -12,8 +12,8 @@ metadata:
 
 # Owner Goals
 
-Two modes over the prompts the owner typed (not the ones an agent wrote): `goals` builds a map of focus areas, asks and rules with
-verbatim quotes; `requests` groups sessions into overall requests and records their progress.
+Two modes over the prompts the owner typed: `goals` drops the prompts an agent wrote and builds a map of focus areas, asks and rules with
+verbatim quotes; `requests` groups sessions into overall requests and records their progress. It does not check who wrote a session's first prompt, so mark a session an agent started with `ignore`.
 
 ## Privacy
 
@@ -26,10 +26,10 @@ are stripped. Tell the user this before the export starts.
 ## Locate the scripts
 
 Every command below runs a script from this skill. The Bash tool does not keep shell variables between calls, so each command block starts
-with this line, which sets `S` to the scripts folder or stops with an error when no copy of the skill is found:
+with this line, which sets `S` to the scripts folder, changes to the project root that holds the store, or stops with an error when no copy of the skill is found:
 
 ```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
 ```
 
 ## Language
@@ -43,7 +43,7 @@ Quotes stay verbatim, in the language they were typed.
    writes `new-owner-prompts.md`, the prompts from that local minute on, for an incremental update:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/export-owner-prompts.mjs" --out .omc/owner-goals/prompts --days 31
    node "$S/export-owner-prompts.mjs" --out .omc/owner-goals/prompts --days 31 --since "YYYY-MM-DD HH:MM"
    ```
@@ -60,21 +60,20 @@ Quotes stay verbatim, in the language they were typed.
 3. Save the goals. The save checks every quote against the prompt of its minute and refuses the write when nothing is left:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/save-goals.mjs" --goals .omc/owner-goals/goals.json --prompts .omc/owner-goals/prompts/owner-prompts.md --map .omc/owner-goals/owner-map.md
    node "$S/save-goals.mjs" --goals .omc/owner-goals/goals.json --prompts .omc/owner-goals/prompts/owner-prompts.md --carried-before "YYYY-MM-DD HH:MM"
    ```
 
-   A quote no prompt covers is dropped. A position left without quotes is dropped. An update that brings a new uncovered quote stops
-   and writes nothing. Positions the update no longer names are marked `dropped`; with `--carried-before` a position whose quotes are
-   all older than that minute keeps its status. The result is `.omc/owner-goals/owner-goals.json`.
+   A quote no prompt of its minute covers is dropped, unless the stored goals already hold it. A position left without quotes is dropped. An update that brings a new uncovered quote stops
+   and writes nothing. The first command is a full run: a position it does not name is marked `dropped`. The second, after `--since`, is an incremental run: it keeps the status of every position it does not name, and `--carried-before` takes the `--since` minute. The result is `.omc/owner-goals/owner-goals.json`.
 
 4. Rules are never stored automatically. The save writes `rules-suggested.md`. Take the lines one at a time: for each line the owner
    approves, save it with the remember skill (the owner's corrections first). A rule the owner rejects is recorded with
-   `--dismiss-rule ID`, and the next save drops it everywhere, including from `rules-suggested.md`:
+   `--dismiss-rule ID`; the save drops that rule by id everywhere, including from `rules-suggested.md`, and keeps its text in `dismissed-rules.json` for the mapper:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/save-goals.mjs" --dismiss-rule ID
    ```
 
@@ -87,25 +86,27 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
    applying a batch until `sessions` is empty:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/request-ledger.mjs" grouping-input --days 14
    ```
-2. Decide each session. A decision names its sessions; `continue` adds them to an existing `requestId` of the same root, `new`
+2. Decide each session. A decision names its sessions; `continue` adds them to an existing `requestId` of the same root (use it only with an id you hold, for example from `show`), `new`
    starts a request (title optional, 5 to 7 words later), `ignore` marks a session that is not a human goal. Mixing roots in one
-   decision, or joining a request of another root, is refused. When unsure, use `new`:
+   decision, or joining a request of another root, is refused. When unsure, use `new`; a session an agent started is not filtered out, so mark it `ignore`:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/request-ledger.mjs" apply - <<'JSON'
    {"decisions": [{"decision": "new", "sessions": ["<session>"], "title": "Live request cards for My Work"}]}
    JSON
    ```
 
+`apply` decides only sessions of the default 14-day window, whatever `--days` `grouping-input` used: a session older than that is refused with `is not an undecided session of the window`. Run `grouping-input` with the default window until `apply` takes `--days`.
+
 3. Evidence for one request: `show <requestId>` prints its sessions, the git log of its root, and the verification ledger and decision
    trail files under `.omc/state/`:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/request-ledger.mjs" show <requestId>
    ```
 4. Record progress from that evidence. `state` is `shipped`, `in-progress`, `stalled`, `abandoned` or `unknown`; `percent` is one of
@@ -113,7 +114,7 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
    12 `milestones` of at most 200 characters, and at most 10 `preferences`:
 
    ```bash
-   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
    node "$S/request-ledger.mjs" record-progress - <<'JSON'
    {"request": "<requestId>", "state": "in-progress", "percent": 50, "summary": "...", "narrative": "...", "milestones": ["..."], "preferences": []}
    JSON
@@ -131,7 +132,7 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
   subagent, not a meta record, not a prompt an agent wrote first. To see which labels a transcript carries, run the probe:
 
   ```bash
-  for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"
+  for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).root')" || exit 1
   node "$S/../../../scripts/lib/transcript-reader.mjs" --owner-stats <transcript.jsonl>
   ```
 - Nothing here runs on a schedule; each run is a manual request.

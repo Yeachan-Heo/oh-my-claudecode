@@ -5,11 +5,16 @@ outputs, or judge the work the prompts describe.
 
 ## Input
 
+Paths are relative to the project root the skill gives you (the root printed by `save-goals.mjs` with no arguments). The store is
+`.omc/owner-goals/` under that root.
+
 - `.omc/owner-goals/prompts/owner-prompts.md`: the owner's prompts, oldest first. Each prompt starts with a header `## YYYY-MM-DD HH:MM · tool · project`.
 - With an incremental update, `.omc/owner-goals/prompts/new-owner-prompts.md` holds only the new prompts. Read
   `.omc/owner-goals/owner-goals.json` for the positions already saved, and do not repeat a position that is already saved with the same meaning.
-- `.omc/owner-goals/dismissed-rules.json` (when it exists) lists rules the owner dismissed. Do not propose a rule that says the same thing as one of
-  them. The save step drops dismissed rules as well, so when you are unsure, leave the rule out.
+  The save keeps the status of every saved position you do not repeat.
+- `.omc/owner-goals/dismissed-rules.json` (when it exists) lists rules the owner dismissed, each as `{"id", "text"}`. Do not propose a rule
+  that says the same thing as the `text` of one of them. The save step removes a dismissed rule by its id only, so a reworded rule with a
+  new id is not removed: when you are unsure, leave the rule out.
 
 ## Output 1: `.omc/owner-goals/owner-map.md`
 
