@@ -12,8 +12,12 @@ import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** The deepest element nesting of a part. The parts of the packages nest far less. */
 const MAX_XML_DEPTH = 256;
-/** The most elements one part may hold: the shortest element, `<a/>`, takes 4 bytes, so a part of MAX_ENTRY_BYTES holds at most this many. */
-export const MAX_XML_ELEMENTS = MAX_ENTRY_BYTES / 4;
+/** The most elements one package may hold in all its parts together. A worksheet of about a million cells is well inside it. */
+export const MAX_DOCUMENT_ELEMENTS = 2_000_000;
+/** The elements a package may still hold: every part of the package draws on the same count. */
+export interface ElementBudget {
+  remaining: number;
+}
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
 /** The line that ends a read stopped by the output limit. Its bytes are kept back from the limit, so it always fits. */
@@ -164,9 +168,18 @@ export function withoutControls(text: string): string {
   return text.replace(CONTROL_CHARS, '');
 }
 
-/** The text of a package, as Markdown, cut at `maxBytes`. The package must be a zip, opened by the caller. */
-export async function readOoxml(archive: OpenArchive, kind: OoxmlKind, maxBytes: number): Promise<string> {
+/**
+ * The text of a package, as Markdown, cut at `maxBytes`. The package must be a zip, opened by the caller. Its parts hold at most
+ * `elementLimit` elements in all, and a part past that is refused as too large.
+ */
+export async function readOoxml(
+  archive: OpenArchive,
+  kind: OoxmlKind,
+  maxBytes: number,
+  elementLimit: number = MAX_DOCUMENT_ELEMENTS,
+): Promise<string> {
   let total = 0;
+  const budget: ElementBudget = { remaining: elementLimit };
   const load: PartLoader = async (name) => {
     const entry = archive.entries.get(name);
     if (!entry) return undefined;
@@ -177,7 +190,7 @@ export async function readOoxml(archive: OpenArchive, kind: OoxmlKind, maxBytes:
     if (total > MAX_DOCUMENT_BYTES) {
       throw new Error(`document too large: its parts exceed ${MAX_DOCUMENT_BYTES} bytes`);
     }
-    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name))[0];
+    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name, budget))[0];
     if (!root) throw malformedXml(name);
     return root;
   };
@@ -618,15 +631,18 @@ function malformedXml(part: string): Error {
  * dropped. A closing tag must match the open element, and every element must close before the end of the part.
  * The token pattern is sticky: each token must start where the previous one ended. A name never starts with '<', '!' or
  * '?', so an unclosed comment, CDATA section or processing instruction is refused at its first character, and the scan
- * stays linear.
+ * stays linear. Each element is taken from `budget`; the element that finds it empty is refused as too large.
  */
-export function parseXml(xml: string, part: string): XmlElement {
+export function parseXml(
+  xml: string,
+  part: string,
+  budget: ElementBudget = { remaining: MAX_DOCUMENT_ELEMENTS },
+): XmlElement {
   const token =
     /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!(?!--|\[CDATA\[)[^>]*>|<(\/?)([^\s\/<>!?][^\s\/<>]*)((?:\s+[^\s=\/<>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/y;
   const root: XmlElement = { name: '', attrs: new Map(), children: [] };
   const open: XmlElement[] = [root];
   let position = 0;
-  let count = 0;
   for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
     position = token.lastIndex;
     const [, cdata, closing, qname, attrs, selfClosing, text] = match;
@@ -642,7 +658,8 @@ export function parseXml(xml: string, part: string): XmlElement {
         open.pop();
       } else {
         if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
-        if (++count > MAX_XML_ELEMENTS) throw new Error(`XML part too large: ${part} has more than ${MAX_XML_ELEMENTS} elements`);
+        if (budget.remaining <= 0) throw new Error(`document too large: ${part} is past the element budget of the package`);
+        budget.remaining--;
         const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
         parent.children.push(element);
         if (!selfClosing) open.push(element);
