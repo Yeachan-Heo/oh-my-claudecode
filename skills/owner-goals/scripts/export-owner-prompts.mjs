@@ -142,12 +142,20 @@ export async function collectPrompts(options, window) {
   const provenanceStart = window.lower - PROVENANCE_DAYS * DAY_MS;
   const files = await listTranscripts({ since: provenanceStart, includeSubagents: true });
   const prompts = [];
+  const seen = new Set();
   const chunks = [];
   for (const item of files) {
     const part = item.source === 'codex'
       ? readCodexSession(item.file)
       : await readClaudeTranscript(item.file, options.entrypoints);
-    for (const prompt of part.prompts) if (prompt.epoch >= window.lower && prompt.epoch < window.upper) prompts.push(prompt);
+    for (const prompt of part.prompts) {
+      // A forked or branched session copies its earlier turns, with the same timestamps, into a transcript of its own: one copy counts.
+      const key = `${prompt.tool}\u0000${prompt.epoch}\u0000${prompt.text}`;
+      if (prompt.epoch >= window.lower && prompt.epoch < window.upper && !seen.has(key)) {
+        seen.add(key);
+        prompts.push(prompt);
+      }
+    }
     for (const chunk of part.chunks) if (chunk.epoch >= provenanceStart) chunks.push(chunk);
   }
   return { prompts: prompts.sort((a, b) => a.epoch - b.epoch), chunks };

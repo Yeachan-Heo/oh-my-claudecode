@@ -146,6 +146,16 @@ describe('owner-goals export: owner prompts', () => {
     }
   });
 
+  it('counts a prompt that a forked transcript copies from the first one once', () => {
+    const turns = fixtureTurns();
+    writeTranscript('main', turns);
+    writeTranscript('fork', turns);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 2, excluded_agent_written: 1 });
+  });
+
   it('excludes an uppercase prompt that opens with text an agent wrote earlier', () => {
     const agentText = `Here is the summary of the migration plan we agreed on: move every cached report into the new store, keep the old paths as links, and delete nothing until the owner confirms the switch.`;
     writeTranscript('copy', [
