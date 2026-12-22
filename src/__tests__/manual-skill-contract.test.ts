@@ -13,6 +13,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'co-change', maxBytes: 6000 },
   { name: 'compress-file', maxBytes: 6000 },
   { name: 'code-wiki', maxBytes: 8000 },
+  { name: 'compress-file', maxBytes: 6000 },
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'eval-integrity', maxBytes: 5000 },
