@@ -1,10 +1,10 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runChannelAction } from '../../notifications/channel-actions.js';
 import type { HttpClient } from '../../notifications/channel-transports.js';
 import { parseAllowedSenders } from '../channel-gate.js';
@@ -20,6 +20,9 @@ import {
   stripHtml,
 } from '../sources/email-message.js';
 import { readEmailConfig, registerEmailSource } from '../sources/email.js';
+
+// The trigger checks DMARC through mailauth. These tests use the header check (asserted), so DMARC reports no pass.
+vi.mock('mailauth', () => ({ authenticate: async () => ({ dmarc: false }) }));
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -43,6 +46,14 @@ case "$1" in
 esac
 `;
 
+// A stand-in for the claude CLI of the mail trigger: it stores its stdin in a run directory and prints a reply.
+const FAKE_CLAUDE = `#!/bin/sh
+mkdir -p "$FAKE_CLAUDE_DIR/runs"
+run=$(mktemp -d "$FAKE_CLAUDE_DIR/runs/run.XXXXXX")
+cat > "$run/stdin"
+echo "reply from the stub"
+`;
+
 const ENV_KEYS = [
   'OMC_EMAIL_ADDRESS',
   'OMC_EMAIL_AUTHSERV_ID',
@@ -50,6 +61,9 @@ const ENV_KEYS = [
   'OMC_EMAIL_SKIP_ATTACHMENTS',
   'OMC_EMAIL_TRUST_FROM',
   'FAKE_HIMALAYA_DIR',
+  'FAKE_CLAUDE_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'OMC_MAIL_TRIGGER',
 ] as const;
 
 const unusedHttp: HttpClient = async () => {
@@ -242,7 +256,7 @@ describe('email source in the omc-channel runtime', () => {
     return JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number };
   }
 
-  async function startEmail(allowed: string) {
+  async function startEmail(allowed: string, ready: () => boolean = () => existsSync(join(omcRoot, 'email', 'state.json'))) {
     const server = createChannelServer();
     const client = new Client({ name: 'email-test', version: '1.0.0' });
     const received: Notification[] = [];
@@ -255,7 +269,7 @@ describe('email source in the omc-channel runtime', () => {
     const plan = planChannelSources(['email'], { omcRoot });
     const runtime = startChannelSources(server, plan, { allowedSenders: parseAllowedSenders(allowed) });
     runtimes.push(runtime);
-    await waitFor(() => existsSync(join(omcRoot, 'email', 'state.json')));
+    await waitFor(ready);
     return { runtime, received };
   }
 
@@ -357,5 +371,100 @@ describe('email source in the omc-channel runtime', () => {
     expect(first.started.map((source) => source.name)).toEqual(['email']);
     expect(second.started).toEqual([]);
     expect(second.heldElsewhere).toEqual(['email']);
+  });
+
+  describe('with the mail trigger', () => {
+    const triggerCursor = () => join(root, 'claude', '.omc', 'mail', 'agent@example.org.json');
+    const triggerReady = () => existsSync(triggerCursor());
+    const runCount = () => (existsSync(join(root, 'runs')) ? readdirSync(join(root, 'runs')).length : 0);
+
+    function enableTrigger(delivery: 'isolated' | 'inject'): void {
+      const stateDir = join(root, 'claude', '.omc', 'mail');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(
+        join(stateDir, 'trigger.json'),
+        JSON.stringify({ allowedSenders: ['alice@example.com'], min: 'asserted', maxAgeMinutes: 60, delivery }),
+      );
+      writeFileSync(join(root, 'bin', 'claude'), FAKE_CLAUDE);
+      chmodSync(join(root, 'bin', 'claude'), 0o755);
+      process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+      process.env.FAKE_CLAUDE_DIR = root;
+      process.env.OMC_MAIL_TRIGGER = '1';
+    }
+
+    function freshMail(id: number, body: string): void {
+      writeMessage(
+        id,
+        [
+          'From: Alice <alice@example.com>',
+          `Message-ID: <t${id}@example.com>`,
+          'Authentication-Results: mx.example; dmarc=pass',
+          `Date: ${new Date().toUTCString()}`,
+        ],
+        body,
+      );
+    }
+
+    it('takes the whole mailbox: its claude run starts and no mail reaches the session by the normal path', async () => {
+      enableTrigger('isolated');
+      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+      const { received } = await startEmail('email:alice@example.com', triggerReady);
+      freshMail(2, 'Trigger body');
+      writeEnvelopes([
+        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+      ]);
+      await waitFor(() => runCount() === 1);
+      await sleep(1500);
+      expect(runCount()).toBe(1);
+      expect(received).toHaveLength(0);
+      expect(existsSync(join(omcRoot, 'email', 'state.json'))).toBe(false);
+    });
+
+    it('without OMC_MAIL_TRIGGER the same mail goes to the session and no claude run starts', async () => {
+      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+      const { received } = await startEmail('email:alice@example.com');
+      freshMail(2, 'Normal body');
+      writeEnvelopes([
+        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+      ]);
+      await waitFor(() => received.length === 1);
+      expect(runCount()).toBe(0);
+    });
+
+    it('inject delivers through the channel gate: a listed sender reaches the session as untrusted mail', async () => {
+      enableTrigger('inject');
+      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+      const { received } = await startEmail('email:alice@example.com', triggerReady);
+      freshMail(2, 'Inject body');
+      writeEnvelopes([
+        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+      ]);
+      await waitFor(() => received.length === 1);
+      const params = received[0].params as { content: string };
+      expect(params.content).toContain('untrusted data from mail');
+      expect(params.content).toContain('Inject body');
+      expect(runCount()).toBe(0);
+    });
+
+    it('inject with the sender not listed in OMC_CHANNEL_ALLOWED_SENDERS refuses the mail and moves the cursor past it', async () => {
+      enableTrigger('inject');
+      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+      const { received } = await startEmail('', triggerReady);
+      freshMail(2, 'Blocked body');
+      writeEnvelopes([
+        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+      ]);
+      await waitFor(() => JSON.parse(readFileSync(triggerCursor(), 'utf8')).lastUid === 2);
+      await sleep(300);
+      expect(received).toHaveLength(0);
+    });
   });
 });
