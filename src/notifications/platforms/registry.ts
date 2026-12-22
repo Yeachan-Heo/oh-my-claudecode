@@ -53,6 +53,16 @@ export function platformSwitchName(id: string): string {
   return `OMC_${id.toUpperCase().replace(/-/g, "_")}`;
 }
 
+/** Each chat adapter's OMC_<ID> switch and its OMC_<ID>_* settings: what a session-end notification needs to reach the adapter. */
+export function chatAdapterEnvironment(): NodeJS.ProcessEnv {
+  const prefixes = platformAdapters().map((adapter) => platformSwitchName(adapter.id));
+  return Object.fromEntries(
+    Object.keys(process.env)
+      .filter((key) => prefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}_`)))
+      .map((key) => [key, process.env[key]] as const),
+  );
+}
+
 /** An adapter is active when its switch is set to 1. */
 export function isAdapterActivated(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
   return platformAdapter(id) !== undefined && env[platformSwitchName(id)] === "1";
