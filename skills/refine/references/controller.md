@@ -28,7 +28,7 @@ The commands:
   scored again.
 - `omc refine status <run-id> [--json]` and `omc refine stop <run-id>` read and end the run.
 - `omc refine report <run-id>` writes `report.md` and `trajectory.json`.
-- `omc refine borda <run-id> <ranks.json> [--seed <n>]` records one Borda round between A, AB and B.
+- `omc refine borda-open <run-id> [--seed <n>]` draws and writes the presentation order of the next Borda round; `omc refine borda <run-id> <round> <ranks.json>` records the panel's rankings for that open round.
 
 Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 when the rubric changed after the
 baseline.
