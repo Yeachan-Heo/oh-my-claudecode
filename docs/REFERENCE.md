@@ -1962,9 +1962,16 @@ omc a2a peers add omc-a2a://...                          # the peer's card; stay
 omc a2a peers accept beta
 omc a2a peers revoke beta                                # takes effect for the next request
 omc a2a peers list
+omc a2a knock https://10.0.0.2:8080                       # ask beta to accept this instance; waits for beta's owner
 ```
 
 Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key.
+
+`omc a2a knock <address>` sends this instance's card to the other instance, signed with its identity key, and asks it to accept this one. The other instance keeps the card as pending; at most 20 pending peers wait at once, and a knock beyond that is refused. The command prints each answer and knocks again every 30 seconds while the answer is pending. It exits 0 when the owner accepts (`accepted`) and 1 when the owner revokes (`revoked`). The answer is not checked against a key, because the other instance's key is not known before the first knock. Compare the fingerprint that `omc a2a peers accept` prints on both sides before the channel is used.
+
+Every request to a peer carries `X-A2A-Peer` (the sender's name), `X-A2A-To` (the recipient's public key; empty for a knock), `X-A2A-Time` (milliseconds) and `X-A2A-Sig`, an ed25519 signature over the path, the body, the recipient and the time. The server accepts a request only from an accepted peer, addressed to this instance, and with a time within five minutes of its clock. The server signs each reply with its own key over the request signature and the SHA-256 of the reply body (`X-A2A-Reply-Sig`), and the client checks that signature against the peer's key before it reads the reply.
+
+`omc a2a tasks list` shows the tasks of remote peers. A message that the guard held (`OMC_A2A_GUARD=1`) waits there with its text until `omc a2a tasks approve <taskId>` runs it or `omc a2a tasks reject <taskId>` cancels it. With `OMC_A2A_GUARD=1` the messages travel sealed (X25519 and AES-256-GCM) and pass the guard in both directions. The guard and the reply core run `claude -p` on the login of `claude`; ANTHROPIC_* variables are removed from their environment.
 
 ### HUD Presets
 
