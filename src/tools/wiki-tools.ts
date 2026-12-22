@@ -1012,7 +1012,7 @@ export const wikiDeleteTool: ToolDefinition<{
 /** Time arguments of wiki_read, wiki_query and wiki_list; in the tool surface only with OMC_WIKI_HISTORY=1. */
 const wikiTimeSchema = {
   knownAsOf: z.string().max(40).optional().describe('Record time (ISO): read what was recorded at or before this instant'),
-  asOf: z.string().max(40).optional().describe('World time (ISO): read the versions that hold at this instant'),
+  asOf: z.string().max(40).optional().describe('World time (ISO): whether the version selected by knownAsOf (or the current one) holds then, by its valid_from and valid_until'),
 };
 
 /** wiki_history: the stored versions of a page. Registered only with OMC_WIKI_HISTORY=1. */
