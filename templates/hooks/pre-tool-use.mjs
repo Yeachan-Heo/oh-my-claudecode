@@ -35,6 +35,7 @@ if (process.env.OMC_SESSION_GUARD === '1') {
   }
 }
 const { evaluateEffectGuard } = await import(pathToFileURL(path.join(__dirname, 'lib', 'effect-guard.mjs')).href);
+const { skillCuratorLockDeny } = await import(pathToFileURL(path.join(__dirname, 'lib', 'skill-curator-lock.mjs')).href);
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -1792,6 +1793,20 @@ async function main() {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason: effectGuard.reason,
+      },
+    }, data);
+    return;
+  }
+
+  // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+  const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+  if (curatorLockReason) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: curatorLockReason,
       },
     }, data);
     return;
