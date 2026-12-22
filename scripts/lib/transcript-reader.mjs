@@ -13,11 +13,11 @@
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
-import { createReadStream } from 'node:fs';
+import { accessSync, constants as fsConstants, createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -96,6 +96,19 @@ export async function readTranscript(file, { agent = null } = {}) {
   return { entries, skipped, records };
 }
 
+// A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
+// transcript. The subagent's file is used when it can be read; otherwise the main transcript is used, as before.
+export function historyPathOf(transcriptPath, sessionId, agentId) {
+  if (!agentId) return transcriptPath;
+  const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
+  try {
+    accessSync(file, fsConstants.R_OK);
+    return file;
+  } catch {
+    return transcriptPath;
+  }
+}
+
 /** The bytes a tail read takes from the end of a transcript: the last user message and the last tool calls of a session. */
 export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 
@@ -123,7 +136,7 @@ export async function readTranscriptTail(file, { maxBytes = TRANSCRIPT_TAIL_BYTE
     records += 1;
     for (const entry of entriesOf(record, null)) entries.push({ ...entry, line: records });
   }
-  return { entries, skipped, records };
+  return { entries, skipped, records, truncated: start > 0 };
 }
 
 // Counts for the format probe. Each count is per record, not per entry.

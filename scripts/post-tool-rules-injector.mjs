@@ -24,7 +24,7 @@
 
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { readFileSync, statSync, accessSync, constants as fsConstants } from 'fs';
+import { readFileSync, statSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
@@ -33,6 +33,7 @@ import { directoryContextFor } from './post-tool-directory-context-injector.mjs'
 import { formatterContextFor } from './post-tool-formatter.mjs';
 import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 import { historyHasContext, isContextDedupEnabled } from './lib/hook-context-dedup.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -107,19 +108,6 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
 }
 
-// A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
-// transcript. The subagent's file is checked when it can be read; otherwise the main transcript is checked, as before.
-function historyPathOf(transcriptPath, sessionId, agentId) {
-  if (!agentId) return transcriptPath;
-  const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
-  try {
-    accessSync(file, fsConstants.R_OK);
-    return file;
-  } catch {
-    return transcriptPath;
-  }
-}
-
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the rules file text read from disk is cleaned before it is
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
@@ -132,17 +120,23 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
   const stored = ruleStore.load(sessionId);
-  let changed = false;
   const history = historyPathOf(transcriptPath, sessionId, agentId);
-  for (const rule of rules) {
-    const hash = ruleStore.hash(rule.content);
-    if (!stored.contentHashes.has(hash) && !stored.realPaths.has(rule.realPath)) continue;
-    // The header is written as it is, while the content may be cleaned or cut before it is written: the block is checked
-    // first, then the header alone, so a rule whose text differs from the file still counts as delivered.
+  const candidates = rules
+    .map((rule) => ({ rule, hash: ruleStore.hash(rule.content) }))
+    .filter(({ rule, hash }) => stored.contentHashes.has(hash) || stored.realPaths.has(rule.realPath));
+  // The same text can sit in several rule files (a rule in .claude/rules and in .cursor/rules), and the header of the file read now
+  // can name another match reason. A text counts as delivered when the block, the header or the body of any copy is in the history.
+  const delivered = new Set();
+  for (const { rule, hash } of candidates) {
+    if (delivered.has(hash)) continue;
+    // The content may be cleaned or cut before it is written, so the block, the header alone and the body alone are checked.
     const header = `[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]`;
-    const block = `${header}\n${rule.content}`;
-    if (historyHasContext(history, block, { hookEvent: 'PostToolUse' })) continue;
-    if (historyHasContext(history, header, { hookEvent: 'PostToolUse' })) continue;
+    const parts = [`${header}\n${rule.content}`, header, ...(rule.content ? [rule.content] : [])];
+    if (parts.some((part) => historyHasContext(history, part, { hookEvent: 'PostToolUse' }))) delivered.add(hash);
+  }
+  let changed = false;
+  for (const { rule, hash } of candidates) {
+    if (delivered.has(hash)) continue;
     stored.contentHashes.delete(hash);
     stored.realPaths.delete(rule.realPath);
     changed = true;

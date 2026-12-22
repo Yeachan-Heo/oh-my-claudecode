@@ -277,7 +277,10 @@ async function transcriptEntries(transcriptPath) {
   if (!transcriptPath) return null;
   try {
     // The last user message and the last tool calls are at the end; a whole large transcript is not parsed on every call.
-    return (await readTranscriptTail(transcriptPath)).entries;
+    const tail = await readTranscriptTail(transcriptPath);
+    // A cut tail without a user message or without a tool call cannot tell the keys apart from an empty transcript: they do not hold.
+    if (tail.truncated && !(tail.entries.some((entry) => entry.kind === 'user') && tail.entries.some((entry) => entry.kind === 'tool_use'))) return null;
+    return tail.entries;
   } catch {
     return null;
   }
