@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Migrate Config
 
-Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does all reading and writing. Do not open the source config files yourself: they can hold tokens, and the command masks env and header values, secret-looking arguments and url credentials in its preview. Apply writes the env and header values as they are: a project-scope apply puts them into the repository's `.mcp.json`, which is usually committed, and says so in `sideEffects`.
+Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does all reading and writing. Do not open the source config files yourself: they can hold tokens, and the command masks env and header values, secret-looking arguments and url credentials in its preview. Apply writes env, header, argument and url values as they are: a project-scope apply puts them into the repository's `.mcp.json`, which is usually committed, and says so in `sideEffects`.
 
 ## Steps
 
@@ -19,7 +19,7 @@ Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does
 
    The plan lists each item with an action: `add`, `skip-identical`, `conflict`, `source-missing`, `skip-symlink`, `unsupported`, `already-read` or `add-import`. Show the user the items and the `sideEffects` list. A `sideEffects` line about plaintext values is a warning: say it to the user before the apply, and offer `--scope user` as the alternative that keeps them out of the repository.
 
-2. Conflicts. If any item has action `conflict`, ask the user whether to keep the existing target or overwrite it. Do not overwrite without a yes. Conflicts with a reason about an unreadable env table are never overwritten.
+2. Conflicts. If any item has action `conflict`, ask the user whether to keep the existing target or overwrite it. Do not overwrite without a yes. A user-scope server that already exists in `~/.claude.json` with other content is a conflict too. Conflicts with a reason about an unreadable env table are never overwritten.
 
 3. Apply. Run the same command with `--apply`, adding `--overwrite` only when the user said yes:
 
@@ -39,4 +39,5 @@ Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does
 
 - Show masked values only. Never print or quote values from `env` or `headers`, and never print a secret-looking argument or a url query.
 - Codex hooks are listed as `unsupported` and are not imported.
+- Cursor user servers come from `~/.cursor/mcp.json`; project servers come from the project's `.cursor/mcp.json`.
 - Do not write to the source files or to the Claude Code user config file by hand. Use the command.

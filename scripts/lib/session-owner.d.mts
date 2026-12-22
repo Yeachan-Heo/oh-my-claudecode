@@ -1,3 +1,5 @@
+export function sessionOwnerProbeMs(platform?: string): number;
+
 export const SESSION_OWNER_PROBE_MS: number;
 
 export type SessionOwnership = 'off' | 'observe' | 'enforce';

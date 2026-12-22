@@ -110,10 +110,6 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
-  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
-    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
-  });
-
   it('never routes a manual-only skill through the keyword detector', () => {
     // The detector names its skill targets as quoted literals. A skill with
     // disable-model-invocation cannot be called through the Skill tool, so a
@@ -129,6 +125,10 @@ describe('shipped skill frontmatter', () => {
       const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
       expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
+  });
+
+  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
+    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
   });
 
   it('keeps diagram positive and skip criteria intact within the shim budget', () => {

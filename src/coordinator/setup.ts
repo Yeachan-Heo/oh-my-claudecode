@@ -1,12 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, copyFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readHostAgents } from './agents.js';
 import { CoordinatorError } from './envelope.js';
 import { backupsDir } from './paths.js';
 import { spawnSync } from 'node:child_process';
 import { startSession, stopSession } from './start.js';
+import { quote } from '../../scripts/lib/bg-session.mjs';
 import { waitTurn } from './turns.js';
 
 /**
@@ -108,15 +109,17 @@ function checkHost(starter: string, env: NodeJS.ProcessEnv): string[] {
  */
 async function smoke(env: NodeJS.ProcessEnv, lines: string[]): Promise<boolean> {
   const cwd = process.cwd();
-  const started = await startSession({ cwd, prompt: 'Reply with the single word ok.', name: 'omc-smoke' }, env);
+  // The smoke session starts in this directory only: it is a root for this attempt, the caller's environment is not changed.
+  const smokeEnv = { ...env, OMC_COORDINATOR_MCP_ROOTS: [cwd, env.OMC_COORDINATOR_MCP_ROOTS].filter(Boolean).join(delimiter) };
+  const started = await startSession({ cwd, prompt: 'Reply with the single word ok.', name: 'omc-smoke' }, smokeEnv);
   lines.push(`smoke: started ${started.id} (key ${started.key})`);
   try {
-    const waited = await waitTurn({ session: started.key }, env, 0, 600_000);
+    const waited = await waitTurn({ session: started.key }, smokeEnv, 0, 600_000);
     lines.push(`smoke: turn ${JSON.stringify(waited)}`);
     return waited.completed === true;
   } finally {
     try {
-      const stopped = stopSession(started.key, env);
+      const stopped = stopSession(started.key, smokeEnv);
       lines.push(`smoke: stopped ${stopped.id}`);
     } catch (error) {
       lines.push(`smoke: session ${started.id} (key ${started.key}) was not stopped: ${error instanceof Error ? error.message : String(error)}; stop it by hand`);
@@ -144,10 +147,10 @@ export async function runSetup(
     }
     // A registration names the bundle, so a bundle that is not there is refused before anything is printed or written.
     if (!existsSync(bundle)) {
-      throw new CoordinatorError('bundle_missing', `the coordinator bundle is not at ${bundle}; reinstall the plugin`);
+      throw new CoordinatorError('bundle_missing', `bridge/session-coordinator-mcp.cjs is missing at ${bundle}; run npm run build in the package checkout, then run setup again`);
     }
     if (options.client === 'claude') {
-      lines.push(`claude mcp add --scope user omc_coordinator -- ${node} ${bundle}`);
+      lines.push(`claude mcp add --scope user omc_coordinator -- ${quote(node)} ${quote(bundle)}`);
       return { exitCode: 0, lines };
     }
     const table = codexTable(node, bundle);

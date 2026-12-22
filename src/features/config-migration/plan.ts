@@ -24,12 +24,25 @@ function maskValues(values: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.keys(values).map(key => [key, MASKED_VALUE]));
 }
 
-// An option whose name says it carries a secret: its value is masked in a preview.
-const SECRET_OPTION = /(token|secret|password|passwd|api[-_]?key|access[-_]?key|auth|credential|bearer)/i;
+// An option or key whose name says it carries a secret: its value is masked in a preview. A long word counts inside a name
+// (`PGPASSWORD`, `NGROK_AUTHTOKEN`, `--authorization`); a short one must stand alone (`--key`, `--pat`, `--pass`), so
+// `--path` and `--keyboard` are not secrets.
+const SECRET_OPTION = /(token|secret|passwd|password|passphrase|api[-_]?key|access[-_]?key|auth|credential|bearer)|(^|[-_.])(key|pat|pass|pwd)s?($|[-_.])/i;
 
-// A header passed to a server (mcp-remote style) usually carries a credential: the value after --header or -H is masked.
+// A header passed to a server (mcp-remote style) usually carries a credential: its value is masked.
 const HEADER_FLAG = /^(--header|-H)$/i;
-const HEADER_FLAG_WITH_VALUE = /^(--header|-H)=/i;
+
+// A url in any scheme (https, postgresql, redis, mongodb+srv, ...). Its userinfo is where a password is put.
+const URL_ARG = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/** The value of one flag or key=value argument, masked when the flag or the key names a secret. */
+function maskValue(flag: string, value: string): string {
+  if (URL_ARG.test(value)) return maskUrl(value);
+  if (HEADER_FLAG.test(flag) || SECRET_OPTION.test(flag)) return MASKED_VALUE;
+  const pair = /^([^=]+)=([\s\S]*)$/.exec(value);
+  if (pair && SECRET_OPTION.test(pair[1])) return `${pair[1]}=${MASKED_VALUE}`;
+  return value;
+}
 
 // The value of a secret option, both as `--flag value` and as `--flag=value`, is masked. A `KEY=value` argument is masked
 // when its key names a secret, and a url argument loses its userinfo and query. Other arguments are kept.
@@ -37,13 +50,18 @@ function maskArgs(args: string[]): string[] {
   const masked: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (/^https?:\/\//i.test(arg)) {
+    const flagValue = /^(--?[^=]+)=([\s\S]*)$/.exec(arg);
+    if (flagValue) {
+      masked.push(`${flagValue[1]}=${maskValue(flagValue[1], flagValue[2])}`);
+      continue;
+    }
+    if (URL_ARG.test(arg)) {
       masked.push(maskUrl(arg));
       continue;
     }
-    const equals = arg.indexOf('=');
-    if (HEADER_FLAG_WITH_VALUE.test(arg) || (equals > 0 && SECRET_OPTION.test(arg.slice(0, equals)))) {
-      masked.push(`${arg.slice(0, equals)}=${MASKED_VALUE}`);
+    const pair = /^([^=]+)=([\s\S]*)$/.exec(arg);
+    if (pair && SECRET_OPTION.test(pair[1])) {
+      masked.push(`${pair[1]}=${MASKED_VALUE}`);
       continue;
     }
     masked.push(arg);
@@ -81,7 +99,15 @@ export function maskEntry(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEnt
   };
 }
 
-const carriesValues = (entry: UnifiedMcpRegistryEntry): boolean => Object.keys(entry.env ?? {}).length + Object.keys(entry.headers ?? {}).length > 0;
+/**
+ * Whether the entry holds a value that is written to its file unmasked: an env or header value, or an argument or url that
+ * masking changes. A bare url counts too, because masking re-serializes it.
+ */
+const carriesValues = (entry: UnifiedMcpRegistryEntry): boolean => {
+  if (Object.keys(entry.env ?? {}).length + Object.keys(entry.headers ?? {}).length > 0) return true;
+  const masked = maskEntry(entry);
+  return JSON.stringify(masked.args) !== JSON.stringify(entry.args) || masked.url !== entry.url;
+};
 
 /**
  * Codex hook sections are listed, never imported: their format is not confirmed
@@ -113,17 +139,17 @@ export function buildMigrationPlan(options: MigrationPlanOptions): MigrationPlan
 
   const sideEffects: string[] = [];
   if (options.scope === 'project') {
-    // Project servers are written to .mcp.json, which is usually committed: the values of env and headers go there as they are.
+    // Project servers are written to .mcp.json, which is usually committed: their values go there as they are, masking aside.
     // An add is written by every apply; a conflict that carries an entry is written only with --overwrite.
     const withValues = items.filter(item => item.kind === 'mcp' && item.entry !== undefined && carriesValues(item.entry));
     const plaintextAdds = withValues.filter(item => item.action === 'add').map(item => item.name);
     const plaintextOverwrites = withValues.filter(item => item.action === 'conflict').map(item => item.name);
     const mcpFile = join(options.projectRoot, '.mcp.json');
     if (plaintextAdds.length > 0) {
-      sideEffects.push(`plaintext env or header values of ${plaintextAdds.join(', ')} will be written to ${mcpFile} (usually committed)`);
+      sideEffects.push(`plaintext env, header, argument or url values of ${plaintextAdds.join(', ')} will be written to ${mcpFile} (usually committed)`);
     }
     if (plaintextOverwrites.length > 0) {
-      sideEffects.push(`with --overwrite, plaintext env or header values of ${plaintextOverwrites.join(', ')} will also be written to ${mcpFile} (usually committed)`);
+      sideEffects.push(`with --overwrite, plaintext env, header, argument or url values of ${plaintextOverwrites.join(', ')} will also be written to ${mcpFile} (usually committed)`);
     }
   }
   if (options.scope === 'user') {

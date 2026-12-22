@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureTeamPane } from '../../../team/tmux-session.js';
@@ -99,6 +99,76 @@ describe('captureTerminalCommand --from-file', () => {
     }
   });
 
+  // Each row lists the secret values that must be absent from every evidence file. A Digest header has several secret parameters,
+  // and each is checked on its own: a mask that keeps the username and masks only the response would otherwise pass.
+  it.each([
+    ['Bot', 'NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt', ['NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt']],
+    ['Token', 'tokenValueZ9xQ7wE5rT3yU1', ['tokenValueZ9xQ7wE5rT3yU1']],
+    ['Basic', 'dXNlcjpwYXNzd29yZDEyMzQ1', ['dXNlcjpwYXNzd29yZDEyMzQ1']],
+    ['Bearer', 'bearerValueZ9xQ7wE5rT3yU1', ['bearerValueZ9xQ7wE5rT3yU1']],
+    ['Digest', 'username="alice-Q7x", realm="r", nonce="n0ncE1", response="9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4"', ['alice-Q7x', 'n0ncE1', '9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4']],
+  ])('masks the credential of an Authorization: %s header in every evidence file', async (scheme, credential, secrets) => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, `\x1b[33mAuthorization: ${scheme} ${credential}\x1b[0m\nAuthorization header is required for this call\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      for (const secret of secrets) expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+    // The control: a line that only names the header is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
+  });
+
+  it('masks a quoted Authorization header value in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'Authorization: "Basic dXNlcjpwYXNz"\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('dXNlcjpwYXNz');
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization: "Basic ***"');
+  });
+
+  it('masks a Telegram bot URL secret made of letters only in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    const secret = `AA${'b'.repeat(33)}`;
+    writeFileSync(fixture, `https://api.telegram.org/bot123456789:${secret}/sendMessage\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+  });
+
+  it('drops an OSC hyperlink payload so a credential in its URL never reaches the evidence files', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(
+      fixture,
+      '\x1b[31msee \x1b]8;;https://example.test/?api_key=sk-abcdefghijklmnop1234\x07link\x1b]8;;\x07 end\x1b[0m\n',
+    );
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+    const ansi = readFileSync(join(out, 'terminal-ansi.txt'), 'utf8');
+    expect(ansi).toContain('\x1b[31m');
+    expect(ansi).not.toContain('\x1b]');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
@@ -126,6 +196,26 @@ describe('captureTerminalCommand --from-file', () => {
     expect(ansi).not.toContain('[***');
     expect(ansi).toContain(`\x1b[32m${word}`);
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain(word);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces evidence symlinks instead of writing through them', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'captured text\n');
+    const out = join(dir, 'out');
+    mkdirSync(out);
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    symlinkSync(victim, join(out, 'terminal.txt'));
+    symlinkSync(victim, join(out, 'metadata.json'));
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    expect(readFileSync(victim, 'utf8')).toBe('keep me');
+    for (const file of EVIDENCE_FILES) {
+      expect(lstatSync(join(out, file)).isSymbolicLink(), file).toBe(false);
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toBe('captured text\n');
   });
 
   it('writes the captured text unmasked with mask: false', async () => {
@@ -195,6 +285,33 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for
       const text = readFileSync(join(out, file), 'utf8');
       expect(text, file).not.toContain(secret.slice(80));
       expect(text, file).not.toContain(secret.slice(40, 90));
+    }
+  });
+
+  it('masks a secret that appears only in the later ANSI snapshot', async () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        '  *"-e -p -J"*) printf "api_key=\\033[31mcanary-value\\033[0m\\n" ;;',
+        '  *"-p -J -t"*) echo "nothing here" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ pane: '%1', out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('canary-value');
     }
   });
 
