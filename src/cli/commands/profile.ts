@@ -324,21 +324,33 @@ function exportProfile(root: string, name: string, file: string): void {
   console.log(chalk.green(`Exported "${name}" without credentials or secret settings to ${resolve(file)}`));
 }
 
+/**
+ * Refuses an entry name that could leave the profile. The rule is the same on every system:
+ * a Windows tar reads a backslash as a separator, so any backslash is refused; a leading slash,
+ * a drive letter (C:) or a `..` segment is refused as well.
+ */
+function checkArchiveEntry(entry: string): void {
+  if (entry.includes('\\')) {
+    throw new ProfileError(`Archive entry uses a backslash, which is refused on every system: ${entry}`, 1);
+  }
+  if (entry.startsWith('/') || entry.split('/').some((part) => part === '..' || /^[A-Za-z]:/.test(part))) {
+    throw new ProfileError(`Archive entry escapes the profile: ${entry}`, 1);
+  }
+}
+
 /** Rejects archives with absolute or parent paths, or with links and devices, before extraction. */
 function checkArchive(file: string): string {
   const names = execFileSync('tar', ['-tzf', file], { encoding: 'utf8' }).split('\n').filter(Boolean);
   const tops = new Set<string>();
   for (const entry of names) {
-    const parts = entry.split('/');
-    if (entry.startsWith('/') || parts.includes('..')) {
-      throw new ProfileError(`Archive entry escapes the profile: ${entry}`, 1);
-    }
-    tops.add(parts[0]);
+    checkArchiveEntry(entry);
+    tops.add(entry.split('/')[0]);
   }
   if (tops.size !== 1) throw new ProfileError('Archive must contain exactly one top-level profile directory.', 1);
   const types = execFileSync('tar', ['-tvzf', file], { encoding: 'utf8' }).split('\n').filter(Boolean);
   for (const line of types) {
-    if (line[0] !== '-' && line[0] !== 'd') {
+    // A hard link is refused by its "link to" line, since its target is never checked and some tar builds do not mark it with the h type.
+    if ((line[0] !== '-' && line[0] !== 'd') || line.includes(' link to ')) {
       throw new ProfileError('Archive contains a link or special file; refusing to import.', 1);
     }
   }

@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   statSync,
   mkdirSync,
@@ -497,6 +498,55 @@ describe('omc profile export / import', () => {
     expect(result.code).toBe(1);
     expect(existsSync(profileDir('praca'))).toBe(false);
     expect(existsSync(join(profilesRoot(), 'praca'))).toBe(false);
+  });
+
+  it('refuses an archive that contains a hard link and writes nothing', async () => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    linkSync(join(staging, 'praca', 'settings.json'), join(staging, 'praca', 'CLAUDE.md'));
+    const archive = join(tempRoot, 'hardlink.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    const result = await runProfile(['import', archive]);
+
+    expect(result.code).toBe(1);
+    expect(existsSync(profileDir('praca'))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('omc profile import refuses entry names that are unsafe on Windows', () => {
+  it.each([
+    ['backslash separators and a parent segment', 'praca\\..\\..\\outside'],
+    ['a UNC-style name', '\\\\server\\share'],
+    ['a drive letter', 'C:'],
+  ])('refuses an archive with %s and writes nothing', async (_label, top) => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, top), { recursive: true });
+    writeFileSync(join(staging, top, 'settings.json'), '{}');
+    const archive = join(tempRoot, 'unsafe.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, top]);
+
+    const result = await runProfile(['import', archive, '--name', 'druga']);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Archive entry');
+    expect(existsSync(profileDir('druga'))).toBe(false);
+  });
+
+  it('refuses a nested entry whose name holds a backslash parent segment', async () => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    writeFileSync(join(staging, 'praca', '..\\..\\outside.txt'), 'OUTSIDE');
+    const archive = join(tempRoot, 'nested.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    const result = await runProfile(['import', archive]);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Archive entry');
+    expect(existsSync(profileDir('praca'))).toBe(false);
   });
 });
 
