@@ -866,6 +866,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
@@ -979,6 +983,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
       "class": "public"
     },
     {
@@ -1143,6 +1151,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
       "class": "internal"
     },
     {

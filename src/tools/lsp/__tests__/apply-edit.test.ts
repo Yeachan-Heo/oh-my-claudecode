@@ -224,4 +224,87 @@ describe('applyWorkspaceEdit', () => {
     expect(result).toEqual({ files: [], edits: 0 });
     expect(readFileSync(a, 'utf-8')).toBe('foo\n');
   });
+
+  it('refuses a negative or NaN character and writes nothing', () => {
+    const a = join(root, 'a.ts');
+    const b = join(root, 'b.ts');
+    writeFileSync(a, 'const a = 1;\nconst b = 2;\n');
+    writeFileSync(b, 'const a = 1;\n');
+
+    expect(() => applyWorkspaceEdit({
+      changes: {
+        [uriOf(a)]: [{ range: { start: { line: 1, character: -13 }, end: { line: 1, character: 0 } }, newText: 'WIPED\n' }],
+      },
+    }, { workspaceRoot: root, openText: noOpenDocuments })).toThrow(/refused/);
+    expect(() => applyWorkspaceEdit({
+      changes: {
+        [uriOf(b)]: [{ range: { start: { line: 0, character: NaN }, end: { line: 0, character: NaN } }, newText: 'CORRUPT:' }],
+      },
+    }, { workspaceRoot: root, openText: noOpenDocuments })).toThrow(/refused/);
+    expect(readFileSync(a, 'utf-8')).toBe('const a = 1;\nconst b = 2;\n');
+    expect(readFileSync(b, 'utf-8')).toBe('const a = 1;\n');
+  });
+
+  it('reads only documentChanges when both changes and documentChanges are present', () => {
+    const a = join(root, 'a.ts');
+    writeFileSync(a, 'const a = 1;\n');
+    const insert = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import x;\n' };
+
+    const result = applyWorkspaceEdit({
+      changes: { [uriOf(a)]: [insert] },
+      documentChanges: [{ textDocument: { uri: uriOf(a) }, edits: [insert] }],
+    }, { workspaceRoot: root, openText: noOpenDocuments });
+
+    expect(result.edits).toBe(1);
+    expect(readFileSync(a, 'utf-8')).toBe('import x;\nconst a = 1;\n');
+  });
+
+  it('applies changes when documentChanges is an empty array', () => {
+    const a = join(root, 'a.ts');
+    writeFileSync(a, 'const a = 1;\n');
+    const insert = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import x;\n' };
+
+    const result = applyWorkspaceEdit({
+      changes: { [uriOf(a)]: [insert] },
+      documentChanges: [],
+    }, { workspaceRoot: root, openText: noOpenDocuments });
+
+    expect(result.edits).toBe(1);
+    expect(readFileSync(a, 'utf-8')).toBe('import x;\nconst a = 1;\n');
+  });
+
+  it('applies two documentChanges entries for one file in order, each on the text the previous one left', () => {
+    const a = join(root, 'a.ts');
+    writeFileSync(a, 'foo\n');
+
+    const result = applyWorkspaceEdit({
+      documentChanges: [
+        {
+          textDocument: { uri: uriOf(a) },
+          edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import x;\n' }],
+        },
+        {
+          textDocument: { uri: uriOf(a) },
+          edits: [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 3 } }, newText: 'bar' }],
+        },
+      ],
+    }, { workspaceRoot: root, openText: noOpenDocuments });
+
+    expect(result.edits).toBe(2);
+    expect(readFileSync(a, 'utf-8')).toBe('import x;\nbar\n');
+  });
+
+  it('applies two documentChanges entries that replace the same range one after the other', () => {
+    const a = join(root, 'a.ts');
+    writeFileSync(a, 'foo\n');
+    const replace = (newText: string) => ({
+      textDocument: { uri: uriOf(a) },
+      edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText }],
+    });
+
+    const result = applyWorkspaceEdit({ documentChanges: [replace('bar'), replace('baz')] }, { workspaceRoot: root, openText: noOpenDocuments });
+
+    expect(result.edits).toBe(2);
+    expect(readFileSync(a, 'utf-8')).toBe('baz\n');
+  });
 });
