@@ -818,7 +818,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       newWindow: parsed.newWindow,
       workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
       ...rolePromptOptions,
-      ...(parsed.autoMerge ? { autoMerge: true } : {}),
+      ...(parsed.autoMerge ? { autoMerge: true, persistentOwner: true } : {}),
     });
   } catch (error) {
     // A provider that exits before it reports started aborts the start; its error names a fixed code.

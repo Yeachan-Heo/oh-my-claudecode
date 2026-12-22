@@ -297,7 +297,7 @@ export interface FallbackPollerHandle {
 export function startFallbackPoller(
   worktreePath: string,
   workerName: string,
-  opts?: { intervalMs?: number },
+  opts?: { intervalMs?: number; ownsService?: () => boolean },
 ): FallbackPollerHandle {
   // Validate up-front so a malicious name cannot reach `buildHookCommand` from
   // a debounce-timer callback (where the throw would be lost to the runtime).
@@ -308,7 +308,7 @@ export function startFallbackPoller(
   let stopped = false;
 
   const runAutoCommit = (): void => {
-    if (stopped) return;
+    if (stopped || (opts?.ownsService && !opts.ownsService())) return;
     if (isHookPaused(worktreePath)) return;
 
     const cmd = buildHookCommand(workerName);

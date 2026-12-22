@@ -18,7 +18,7 @@ import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
-import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
+import { processOwnerShutdown, type StartupOwnerInput, parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
 import {
   isValidTeamInstanceId,
   isValidTmuxServerIdentity,
@@ -67,7 +67,10 @@ async function assertRuntimeInstance(
       assertTeamInstanceUnderLock(binding),
     );
     return true;
-  } catch {
+  } catch (error) {
+    // Contention is transient. Let the owner's maintenance loop retry without
+    // treating a busy lifecycle lock as proof that the team was replaced.
+    if (error instanceof Error && error.message === 'process_identity_lock_timeout') throw error;
     return false;
   }
 }
@@ -459,6 +462,10 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
   });
 }
 
+type OwnerLoopInput = RecoverDeadWorkerOwnerInput | Pick<StartupOwnerInput, 'teamName' | 'cwd' | 'instanceId'> & {
+  bootstrap?: never; requestId?: never; workerName?: never;
+};
+
 export interface PersistentRecoveryOwnerLoopOptions {
   expectedEpoch?: number;
   pollIntervalMs?: number;
@@ -467,12 +474,12 @@ export interface PersistentRecoveryOwnerLoopOptions {
   processIntents?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<void>;
   reconcileServices?: (config: PersistedTeamConfig, cwd: string) => Promise<'synced' | 'repair_required'>;
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
-  verifyFence?: (input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
+  verifyFence?: (input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
   shouldContinue?: (iteration: number) => boolean;
   shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string }) => Promise<void>;
 }
 
-function ownsPersistentRecoveryFence(input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number): boolean {
+function ownsPersistentRecoveryFence(input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number): boolean {
   if (expectedEpoch !== undefined && fence.epoch !== expectedEpoch) return false;
   const owner = checkOwnerFence(input.cwd, input.teamName, fence);
   if (!owner.ok || owner.record.pid !== process.pid || owner.record.process_started_at !== currentProcessStartIdentity()) return false;
@@ -486,7 +493,7 @@ function ownsPersistentRecoveryFence(input: RecoverDeadWorkerOwnerInput, fence: 
  * maintains persisted all-dead grace while its exact epoch is authoritative.
  */
 export async function runPersistentRecoveryOwnerLoop(
-  input: RecoverDeadWorkerOwnerInput,
+  input: OwnerLoopInput,
   options: PersistentRecoveryOwnerLoopOptions = {},
 ): Promise<void> {
   const execute = options.execute ?? handleRecoverDeadWorkerV2Owner;
@@ -526,6 +533,8 @@ export async function runPersistentRecoveryOwnerLoop(
     const fenceOwned = options.verifyFence?.(input, fence, options.expectedEpoch)
       ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch);
     if (!fenceOwned) return;
+    if (current.config.service_descriptor?.auto_merge_enabled &&
+        await processOwnerShutdown(input.teamName, input.cwd, expectedInstanceId, shutdownTeamV2, configured)) return;
     if (current.config.lifecycle_state === 'shutting_down') {
       try {
         await shutdown(input.teamName, input.cwd, {
@@ -540,7 +549,7 @@ export async function runPersistentRecoveryOwnerLoop(
       await sleep(options.pollIntervalMs ?? 250);
       continue;
     }
-    if (bootstrapPending) {
+    if (bootstrapPending && input.requestId !== undefined) {
       bootstrapPending = false;
       try {
         if (!await assertRuntimeInstance(input.teamName, input.cwd, expectedInstanceId)) return;
@@ -1344,7 +1353,27 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
   process.exit(result.exitCode ?? 0);
 }
 
-/** Detached durable recovery-owner entry point. It remains the persistent v2 owner until its fence or team lifecycle is lost. */
+/** The parent holds the lifecycle lock through this initial reconciliation. */
+async function runServiceOwner(): Promise<void> {
+  if (!process.send) throw new Error('service_owner_ipc_required');
+  const input = await new Promise<StartupOwnerInput>(resolve => process.once('message', resolve));
+  const { teamName, cwd, instanceId, generation, attemptId, bases } = input;
+  const current = await readRevisionedTeamConfig(teamName, cwd);
+  const config = current?.config;
+  const owner = config?.runtime_owner_epoch;
+  const service = config?.service_descriptor;
+  if (!config || config.instance_id !== instanceId || !owner || !ownsPersistentRecoveryFence(input, owner, 1)
+      || !service?.auto_merge_enabled || service.service_generation !== generation || service.service_attempt_id !== attemptId
+      || await reconcileCommittedTeamServices(config, cwd, bases) !== 'synced') {
+    throw new Error('service_owner_registration_failed');
+  }
+  process.send(attemptId);
+  await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId }, { expectedEpoch: owner.epoch });
+  // A stale owner must also release any referenced fallback watchers.
+  process.exit(0);
+}
+
+/** Detached successor for an admitted recovery request. */
 export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   const raw = process.env.OMC_RECOVERY_OWNER_INPUT;
   if (!raw) throw new Error('OMC_RECOVERY_OWNER_INPUT is required');
@@ -1389,7 +1418,7 @@ export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   }, { expectedEpoch });
 }
 
-export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'tmux-server-identity-guard' | 'main';
+export type RuntimeCliMode = 'service-owner' | 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'tmux-server-identity-guard' | 'main';
 
 export interface TmuxServerIdentityGuardInput {
   expected: TmuxServerIdentity;
@@ -1466,6 +1495,7 @@ export function selectRuntimeCliMode(
   }
   if (argv.includes('--worker-launch')) return 'worker-launch';
   if (argv.includes('--recovery-gate')) return 'recovery-gate';
+  if (argv.includes('--service-owner')) return 'service-owner';
   if (env.OMC_RECOVERY_OWNER_INPUT) return 'recovery-owner';
   return 'main';
 }
@@ -1476,6 +1506,7 @@ if (require.main === module) {
     ? async () => { process.exit(runTmuxServerIdentityGuardFromArgs()); }
     : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
     : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
+    : mode === 'service-owner' ? runServiceOwner
     : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
     : main;
   entry().catch(err => {

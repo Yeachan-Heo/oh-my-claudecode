@@ -17,17 +17,22 @@ import {
   type RecoveryRequestPayload,
   type RecoveryRequestReservation,
 } from './recovery-request-store.js';
-import { absPath, TeamPaths } from './state-paths.js';
+import { atomicWriteJson } from './fs-utils.js';
+import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
+import { absPath, assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import {
   checkOwnerFence,
+  publishOwnerEpoch,
+  requireOwnerProcessIdentity,
   currentProcessStartIdentity,
   isProcessIdentityDead,
   readLatestOwnerEpoch,
 } from './team-owner-epoch.js';
 import { isValidTeamInstanceId, type RecoverDeadWorkerV2Failure, type RecoverDeadWorkerV2Result, type TeamInstanceId } from './types.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
-import { readRevisionedTeamConfig, validateLegacyTeamConfig } from './monitor.js';
+import type { TeamConfig, TeamInstanceBinding, TeamRuntimeOwnerEpoch } from './types.js';
+import { saveTeamConfig, readRevisionedTeamConfig, validateLegacyTeamConfig } from './monitor.js';
 
 const MIN_RECOVERY_TIMEOUT_MS = 180_000;
 const MAX_RECOVERY_TIMEOUT_MS = 300_000;
@@ -485,6 +490,59 @@ export function resolveRuntimeCliPath(): string {
   throw new Error('runtime_owner_bootstrap_path_unavailable');
 }
 
+export interface StartupOwnerInput {
+  teamName: string;
+  cwd: string;
+  instanceId: string;
+  generation: number;
+  attemptId: string;
+  bases: Record<string, string>;
+}
+
+/** The launcher holds the instance lock until the child acknowledges registration. */
+export async function startServiceOwner(config: TeamConfig, cwd: string, bases: Record<string, string>): Promise<void> {
+  const service = config.service_descriptor!;
+  const input: StartupOwnerInput = {
+    teamName: config.name, cwd, instanceId: config.instance_id!,
+    generation: service.service_generation, attemptId: service.service_attempt_id, bases,
+  };
+  const child = spawn(process.execPath, [resolveRuntimeCliPath(), '--service-owner'], {
+    cwd, detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  const ready = new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error('service_owner_exited')));
+    child.once('message', message => {
+      if (message === input.attemptId) resolve();
+      else reject(new Error('service_owner_registration_failed'));
+    });
+  });
+  // An early exit can race the config write.
+  void ready.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    if (!child.pid) throw new Error('service_owner_spawn_failed');
+    const owner = publishOwnerEpoch(cwd, config.name, 1, { pid: child.pid });
+    requireOwnerProcessIdentity(owner, child.pid);
+    config.runtime_owner_epoch = owner;
+    await saveTeamConfig(config, cwd, config.state_revision);
+    child.send(input);
+    await Promise.race([ready, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('service_owner_timeout')), 15_000);
+    })]);
+    if (child.exitCode !== null || child.signalCode !== null || !checkOwnerFence(cwd, config.name, owner).ok) {
+      throw new Error('service_owner_fence_lost');
+    }
+  } catch (error) {
+    child.kill('SIGKILL');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (child.connected) child.disconnect();
+    child.unref();
+  }
+}
+
 export function isExpectedRecoveryOwnerSuccessor(
   owner: ReturnType<typeof readLatestOwnerEpoch>,
   expectedEpoch: number,
@@ -793,4 +851,87 @@ export async function requestRuntimeOwnerRecovery(input: RecoverDeadWorkerOwnerI
     return timeoutResult(ownerInput, reservation?.recovery_id ?? '');
   });
   return createRecoveryOwnerClient(dispatch, { persistentOwnerBootstrap: !installedRecoveryOwnerDispatch }).recoverDeadWorker(input);
+}
+
+// The reply must survive disposal of the team's state directory. Keep one
+// mailbox per instance and owner, alongside the external reservation.
+function shutdownMailbox(binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch): string {
+  const root = TeamPaths.teamInstanceAuthorityRoot(binding.workspace_hash, binding.team_name);
+  const key = createHash('sha256').update(JSON.stringify([binding.instance_id, owner.epoch, owner.nonce])).digest('hex');
+  return canonicalTeamStatePath(binding.cwd, join(root, `shutdown-${key}.json`));
+}
+
+interface ShutdownMessage {
+  id: string;
+  deadline: number;
+  options?: ShutdownOptionsV2;
+  result?: ShutdownTeamV2Result;
+  error?: string;
+}
+
+function readShutdownMessage(cwd: string, path: string): ShutdownMessage | null {
+  if (!existsSync(path)) return null;
+  assertTeamStatePathSafeSync(cwd, path);
+  return JSON.parse(readFileSync(path, 'utf8')) as ShutdownMessage;
+}
+
+/** Publish under the lifecycle lock, then wait only after releasing it. */
+export function requestOwnerShutdown(binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, options: ShutdownOptionsV2) {
+  const path = shutdownMailbox(binding, owner);
+  assertTeamStatePathSafeSync(binding.cwd, path);
+  const prior = readShutdownMessage(binding.cwd, path);
+  if (prior && prior.deadline > Date.now()) throw new Error('shutdown_in_progress');
+  const deadline = Date.now() + timeoutBudget(options.timeoutMs);
+  const id = randomUUID();
+  atomicWriteJson(path, { id, deadline, options });
+  return async (): Promise<ShutdownTeamV2Result> => {
+    while (Date.now() < deadline) {
+      // Read after the liveness probe: a clean owner exits immediately after publishing.
+      const dead = isProcessIdentityDead(owner);
+      const reply = readShutdownMessage(binding.cwd, path);
+      if (reply?.id !== id) throw new Error('shutdown_request_lost');
+      if (!reply.options) {
+        await unlink(path);
+        if (reply.result) return reply.result;
+        throw new Error(reply.error ?? 'shutdown_request_failed');
+      }
+      if (dead) throw new Error('runtime_owner_unavailable');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('shutdown_request_timeout');
+  };
+}
+
+/** Called by the fenced owner loop. Only completed disposal ends the loop. */
+export async function processOwnerShutdown(
+  teamName: string, cwd: string, instanceId: string,
+  shutdown: (team: string, cwd: string, options: ShutdownOptionsV2) => Promise<ShutdownTeamV2Result>,
+  owner: TeamRuntimeOwnerEpoch,
+): Promise<boolean> {
+  const path = shutdownMailbox(createTeamInstanceBinding({ teamName, cwd, instanceId }), owner);
+  let request: ShutdownMessage | null;
+  try { request = readShutdownMessage(cwd, path); } catch (error) {
+    process.stderr.write(`[runtime-owner] shutdown request unreadable: ${error}\n`);
+    return false;
+  }
+  if (!request?.options || !Number.isFinite(request.deadline) || request.deadline <= Date.now()) return false;
+  if (owner.pid !== process.pid || owner.process_started_at !== currentProcessStartIdentity()
+    || !checkOwnerFence(cwd, teamName, owner).ok) return false;
+  const { id, deadline, options } = request;
+  let reply: ShutdownMessage;
+  try {
+    const result = await shutdown(teamName, cwd, {
+      instanceId, force: options.force === true, ralph: options.ralph === true,
+      timeoutMs: Number.isFinite(options.timeoutMs) ? options.timeoutMs : undefined,
+    });
+    reply = { id, deadline, result };
+  } catch (error) {
+    reply = { id, deadline, error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    if (readShutdownMessage(cwd, path)?.id === id) atomicWriteJson(path, reply);
+  } catch (error) {
+    process.stderr.write(`[runtime-owner] shutdown reply failed: ${error}\n`);
+  }
+  return reply.result?.outcome === 'cleaned';
 }

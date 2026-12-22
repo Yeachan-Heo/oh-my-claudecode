@@ -175,7 +175,7 @@ function canonicalPathForComparison(path: string): string {
   }
 }
 
-function getRegisteredWorktreeBranch(repoRoot: string, wtPath: string): string | undefined {
+export function getRegisteredWorktreeBranch(repoRoot: string, wtPath: string): string | undefined {
   try {
     const output = git(repoRoot, ['worktree', 'list', '--porcelain']);
     const resolvedWtPath = canonicalPathForComparison(wtPath);
