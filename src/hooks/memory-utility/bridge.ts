@@ -5,7 +5,7 @@
  */
 
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
-import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { recordOwnerCorrection, recordPostTool, type PostToolEvent } from './record.js';
 
 export interface PostToolInput extends PostToolEvent {
@@ -17,7 +17,7 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
   if (!utilityEnabled()) return;
   try {
     const { cwd, ...event } = input;
-    await recordPostTool(resolveMemoryUtilityRoot(cwd), event);
+    await recordPostTool(resolveMemoryUtilityRoot(cwd), resolveProjectMemoryRoot(cwd), event);
   } catch {
     // Fail-open: a failed observation never changes the tool result.
   }
@@ -26,7 +26,7 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
 export function recordOwnerCorrectionEvent(input: { cwd: string; sessionId: string; prompt: string }): void {
   if (!utilityEnabled()) return;
   try {
-    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
+    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), resolveProjectMemoryRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
   } catch {
     // Fail-open: a failed observation never changes the prompt.
   }

@@ -9,7 +9,31 @@ import { readObservations } from '../../lib/memory-utility/observations.js';
 import { memoryFeedbackTool } from '../memory-utility-tools.js';
 import { wikiAddTool } from '../wiki-tools.js';
 import { resolveMemoryUtilityRoot } from '../../hooks/project-memory/root.js';
+import { saveProjectMemory } from '../../hooks/project-memory/storage.js';
+import { recallForPrompt } from '../../hooks/memory-recall/bridge.js';
+import { resolveWikiRoot } from '../wiki-root.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
+
+const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+const NOTE = 'Deploy notes live in the wiki';
+const NOTE_TIMESTAMP = 2;
+
+/** Project memory with one approved note, as saveProjectMemory stores it. */
+function projectMemoryWithNote(projectRoot: string): never {
+  return {
+    version: '1.0.0',
+    lastScanned: Date.now(),
+    projectRoot,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [{ timestamp: NOTE_TIMESTAMP, source: 'manual', category: 'inbox', content: NOTE }],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives: [],
+  } as never;
+}
 
 describe('memory_feedback', () => {
   let root: string;
@@ -102,6 +126,8 @@ describe('memory_feedback', () => {
 
     expect(result.isError).toBeUndefined();
     expect(utilityEffects(resolveMemoryUtilityRoot(sub)).get('wiki:deploy')?.attenuated).toBe(true);
+    const wiki = resolveWikiRoot(sub);
+    expect(wiki.ok && wiki.root).toBe(resolveMemoryUtilityRoot(sub));
   });
 
   it('takes wiki:deploy.md as the same item as wiki:deploy', async () => {
@@ -110,5 +136,40 @@ describe('memory_feedback', () => {
 
     expect(result.isError).toBeUndefined();
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+  });
+
+  describe('recall from a subdirectory of the repository', () => {
+    let sub: string;
+    let savedRecall: string | undefined;
+
+    beforeEach(() => {
+      savedRecall = process.env.OMC_MEMORY_RECALL;
+      process.env.OMC_MEMORY_RECALL = 'on';
+      process.env.OMC_MEMORY_UTILITY = '1';
+      sub = join(root, 'src');
+      mkdirSync(sub);
+    });
+
+    afterEach(() => {
+      if (savedRecall === undefined) delete process.env.OMC_MEMORY_RECALL;
+      else process.env.OMC_MEMORY_RECALL = savedRecall;
+    });
+
+    it('injects an approved note that was saved in the subdirectory', async () => {
+      await saveProjectMemory(sub, projectMemoryWithNote(sub));
+
+      expect(await recallForPrompt({ cwd: sub, sessionId: 's-sub-approved', prompt: PAST_PROMPT })).toContain(NOTE);
+    });
+
+    it('leaves the note out of recall once the owner marks it outdated from the subdirectory', async () => {
+      await saveProjectMemory(sub, projectMemoryWithNote(sub));
+      expect(await recallForPrompt({ cwd: sub, sessionId: 's-sub-before', prompt: PAST_PROMPT })).toContain(NOTE);
+
+      const verdict = await memoryFeedbackTool.handler({
+        id: `note:${NOTE_TIMESTAMP}`, verdict: 'outdated', workingDirectory: sub,
+      });
+      expect(verdict.isError).toBeUndefined();
+      expect(await recallForPrompt({ cwd: sub, sessionId: 's-sub-after', prompt: PAST_PROMPT })).toBeNull();
+    });
   });
 });

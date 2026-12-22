@@ -25,6 +25,8 @@ import { externalRecallText } from './external.js';
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
   root: string;
+  /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. */
+  utilityRoot: string;
   sessionId: string;
   prompt: string;
   env?: NodeJS.ProcessEnv;
@@ -178,7 +180,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
   const attenuated = new Set(
-    utilityEnabled(env) ? [...utilityEffects(input.root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+    utilityEnabled(env) ? [...utilityEffects(input.utilityRoot)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
   );
   const allCandidates = await loadApprovedCandidates(input.root, now);
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));

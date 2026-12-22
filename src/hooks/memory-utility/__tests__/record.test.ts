@@ -105,9 +105,9 @@ function projectMemory() {
 describe('post-tool observations', () => {
   it('records one set observation when the test passes after a failure and a recall', async () => {
     await saveProjectMemory(root, projectMemory());
-    await recordPostTool(root, bashEvent(TEST_COMMAND, true));
-    await recordPostTool(root, queryEvent('deploy.md'));
-    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, queryEvent('deploy.md'));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
 
     const rows = readObservations(root);
     expect(rows).toHaveLength(1);
@@ -121,36 +121,36 @@ describe('post-tool observations', () => {
 
   it('records nothing when the command passes without an earlier failure, or no recall came in between', async () => {
     await saveProjectMemory(root, projectMemory());
-    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
-    await recordPostTool(root, bashEvent(TEST_COMMAND, true));
-    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('ignores commands that are neither the project test nor the lint command', async () => {
     await saveProjectMemory(root, projectMemory());
-    await recordPostTool(root, bashEvent('ls', true));
-    await recordPostTool(root, queryEvent('deploy.md'));
-    await recordPostTool(root, bashEvent('ls', false));
+    await recordPostTool(root, root, bashEvent('ls', true));
+    await recordPostTool(root, root, queryEvent('deploy.md'));
+    await recordPostTool(root, root, bashEvent('ls', false));
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('counts the items the recall hook injected since the failure as recalled', async () => {
     await saveProjectMemory(root, projectMemory());
-    await recordPostTool(root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
     writeRecallState(root, SESSION, { ...emptyState(), turn: 1, injected: injected('wiki:deploy', 1) });
-    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
 
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
 
   it('counts an item the judge or the reranker injected since the failure as recalled', async () => {
     await saveProjectMemory(root, projectMemory());
-    await recordPostTool(root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
     writeRecallState(root, SESSION, { ...emptyState(), turn: 1, freeInjected: injected('wiki:deploy', 1) });
-    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
 
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
@@ -190,15 +190,15 @@ describe('post-tool observations', () => {
       expect(JSON.parse(found.content[0].text)).toMatchObject({ claims: [{ matchedClaimId: claimId }] });
 
       await saveProjectMemory(root, projectMemory());
-      await recordPostTool(root, bashEvent(TEST_COMMAND, true));
-      await recordPostTool(root, {
+      await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+      await recordPostTool(root, root, {
         sessionId: SESSION,
         toolName: WIKI_CLAIMS,
         toolInput: { query: 'rate limited' },
         responseText: JSON.stringify(found.content),
         bashOutcome: 'inconclusive',
       });
-      await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+      await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
 
       expect(readObservations(root)).toEqual([
         expect.objectContaining({
@@ -223,7 +223,7 @@ describe('owner corrections', () => {
   });
 
   it('records a harmful owner correction against an injected item that the prompt names', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
@@ -231,35 +231,35 @@ describe('owner corrections', () => {
   });
 
   it('does not take a longer id that starts with an injected id for a reference to it', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'wiki:deploy-old jest nieaktualna' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'wiki:deploy-old jest nieaktualna' });
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('records nothing for a correction that names no injected item, or for a system prompt', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'to jest nieprawda, popraw kod w module' });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: '<task-notification> deploy jest nieaktualne' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'to jest nieprawda, popraw kod w module' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: '<task-notification> deploy jest nieaktualne' });
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('records nothing when a correction phrase is about something else and only shares the page slug', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the deploy script output is wrong, fix it' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'the deploy script output is wrong, fix it' });
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('records nothing for a plain sentence or a question that only shares the page slug', () => {
     writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: { ...injected('wiki:test', 2), ...injected('wiki:deploy', 2) } });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the unit test is wrong, fix the expected value' });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the output of the deploy is wrong' });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'czy deploy jest nieaktualne?' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'the unit test is wrong, fix the expected value' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'the output of the deploy is wrong' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'czy deploy jest nieaktualne?' });
 
     expect(readObservations(root)).toEqual([]);
   });
 
   it('takes nieprawda as a correction, as it takes nieprawdziwe', () => {
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy to nieprawda' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'deploy to nieprawda' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
@@ -268,7 +268,7 @@ describe('owner corrections', () => {
 
   it('records a correction that names the injected item by its full id', () => {
     writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: injected('note:1700000000000', 2) });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'note:1700000000000 is wrong, fix it' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'note:1700000000000 is wrong, fix it' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['note:1700000000000'], label: 'harmful', evidence: 'owner_correction' }),
@@ -277,7 +277,7 @@ describe('owner corrections', () => {
 
   it('records a correction against an item the judge or the reranker injected', () => {
     writeRecallState(root, SESSION, { ...emptyState(), turn: 2, freeInjected: injected('wiki:deploy', 2) });
-    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
 
     expect(readObservations(root)).toEqual([
       expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),

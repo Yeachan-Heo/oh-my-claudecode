@@ -160,8 +160,8 @@ function idsOfRecallTool(event: PostToolEvent): string[] {
 }
 
 /** Items the recall hook injected (approved, or chosen by the judge or the reranker) since the state was last counted. */
-function recalledSince(root: string, sessionId: string, state: UtilityState): string[] {
-  const recall = readRecallState(root, sessionId);
+function recalledSince(recallRoot: string, sessionId: string, state: UtilityState): string[] {
+  const recall = readRecallState(recallRoot, sessionId);
   const fresh = [...Object.entries(recall.injected), ...Object.entries(recall.freeInjected)]
     .filter(([, record]) => record.turn > state.recallTurn)
     .map(([id]) => id);
@@ -169,8 +169,8 @@ function recalledSince(root: string, sessionId: string, state: UtilityState): st
   return unique(fresh);
 }
 
-async function watchedCommands(root: string): Promise<string[]> {
-  const memory = await loadProjectMemory(root);
+async function watchedCommands(recallRoot: string): Promise<string[]> {
+  const memory = await loadProjectMemory(recallRoot);
   return [memory?.build.testCommand, memory?.build.lintCommand].flatMap(value => (value?.trim() ? [value.trim()] : []));
 }
 
@@ -186,16 +186,18 @@ function rebuildCopy(root: string): void {
 /**
  * One PostToolUse event. The project's test or lint command that fails, then passes after a recall, gives one `set`
  * observation: helpful, from deterministic_effect. A run with no verdict (interrupted, or in the background) is neither.
+ * `root` is the memory utility root, where the observations go; `recallRoot` is resolveProjectMemoryRoot(cwd), where the
+ * recall state and the project memory are read.
  */
-export async function recordPostTool(root: string, event: PostToolEvent): Promise<void> {
+export async function recordPostTool(root: string, recallRoot: string, event: PostToolEvent): Promise<void> {
   const command = event.toolName === 'Bash' ? commandOf(event.toolInput) : null;
   // Loading the project memory is asynchronous, so it runs before the lock; the state file is then updated under it.
-  const watched = command ? await watchedCommands(root) : [];
+  const watched = command ? await watchedCommands(recallRoot) : [];
   ensureSessionStateDir(event.sessionId, root);
   withFileLockSync(`${statePath(root, event.sessionId)}.lock`, () => {
     const state = readUtilityState(root, event.sessionId);
     state.turn += 1;
-    const fresh = recalledSince(root, event.sessionId, state);
+    const fresh = recalledSince(recallRoot, event.sessionId, state);
     if (state.failing.length > 0) {
       const fromTool = RECALL_TOOL.test(event.toolName) ? idsOfRecallTool(event) : [];
       state.recalled = unique([...state.recalled, ...fresh, ...fromTool]);
@@ -247,9 +249,9 @@ function namesItem(prompt: string, id: string): boolean {
  * item. An item the judge or the reranker chose counts as injected too. A correction that names no injected item
  * records nothing.
  */
-export function recordOwnerCorrection(root: string, input: { sessionId: string; prompt: string }): void {
+export function recordOwnerCorrection(root: string, recallRoot: string, input: { sessionId: string; prompt: string }): void {
   if (!isUserPrompt(input.prompt) || !CORRECTION.test(input.prompt)) return;
-  const recall = readRecallState(root, input.sessionId);
+  const recall = readRecallState(recallRoot, input.sessionId);
   const injectedIds = unique([...Object.keys(recall.injected), ...Object.keys(recall.freeInjected)]);
   const named = injectedIds.filter(id => namesItem(input.prompt, id));
   for (const id of named) {
