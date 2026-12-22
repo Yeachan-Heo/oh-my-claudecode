@@ -57,14 +57,17 @@ function retryAfterOf(response) {
   return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, RETRY_MAX_MS) : null;
 }
 
-// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries.
-async function retrying(attempt) {
+// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries. A wait
+// that would end after the deadline is not started: the failure is thrown at once.
+async function retrying(attempt, deadline) {
   for (let tries = 0; ; tries += 1) {
     try {
       return await attempt();
     } catch (error) {
       if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
-      await sleep(error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS));
+      const wait = error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS);
+      if (Date.now() + wait >= deadline) throw error;
+      await sleep(wait);
     }
   }
 }
@@ -82,11 +85,10 @@ function engineIdOf(wireId) {
   return `${wireId.slice(0, at)}#${wireId.slice(at + 2)}`;
 }
 
-// The limit covers the request until the answer's headers arrive. The timer is then cleared, so a body read (results) is
-// bounded by its own idle limit, not by this one.
-async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, controller = new AbortController() } = {}) {
+// Sends one request under `controller`. The caller owns the abort timer and clears it only after the answer body is read, so a
+// body that stops is bounded by the same limit as the headers. A failed fetch or an HTTP error answer is a WireError.
+async function request(method, url, apiKey, body, controller) {
   let response;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     response = await fetch(url, {
       method,
@@ -100,8 +102,6 @@ async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, cont
     const code = error.cause?.code ?? error.name;
     const message = refused ? `request refused before it was processed (${code})` : `network error (${code}); the request may or may not have been accepted`;
     throw new WireError(message, refused, { transient: !refused });
-  } finally {
-    clearTimeout(timer);
   }
   if (!response.ok) {
     let detail = '';
@@ -131,9 +131,21 @@ async function json(response) {
   }
 }
 
-// One read of a JSON answer. The request and the body read are repeated together on a transient failure.
-function readJson(method, url, apiKey) {
-  return retrying(async () => json(await request(method, url, apiKey)));
+// One attempt at a JSON call: the request, its headers and its body share one limit, the time left before the deadline capped at
+// TIMEOUT_MS. Creates and cancels make one attempt; reads go through readJson.
+async function call(method, url, apiKey, body, deadline = Infinity) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(TIMEOUT_MS, deadline - Date.now())));
+  try {
+    return await json(await request(method, url, apiKey, body, controller));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// One read of a JSON answer. The request and the body read are repeated together on a transient failure, within the deadline.
+function readJson(method, url, apiKey, deadline = Infinity) {
+  return retrying(() => call(method, url, apiKey, undefined, deadline), deadline);
 }
 
 function paramsOf(request) {
@@ -179,13 +191,13 @@ function normalize(line) {
 // Creates one batch. requests: [{ customId, model, maxTokens, system, text }]. Returns { remoteId }.
 async function submit({ baseUrl, apiKey, requests }) {
   const body = { requests: requests.map((r) => ({ custom_id: customIdOf(r.customId), params: paramsOf(r) })) };
-  const batch = await json(await request('POST', `${baseUrl}${BATCHES}`, apiKey, body));
+  const batch = await call('POST', `${baseUrl}${BATCHES}`, apiKey, body);
   if (typeof batch?.id !== 'string' || batch.id === '') throw new WireError('the create answer names no batch id', false);
   return { remoteId: batch.id };
 }
 
-async function status({ baseUrl, apiKey, remoteId }) {
-  const batch = await readJson('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey);
+async function status({ baseUrl, apiKey, remoteId, deadline = Infinity }) {
+  const batch = await readJson('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey, deadline);
   return {
     processingStatus: batch.processing_status ?? null,
     requestCounts: batch.request_counts ?? {},
@@ -201,10 +213,16 @@ async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) 
   const resultsUrl = `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/results`;
   // Each try has its own controller; the idle timer aborts the controller of the try that is streaming the body.
   let controller = null;
-  const response = await retrying(() => {
+  const response = await retrying(async () => {
     controller = new AbortController();
-    return request('GET', resultsUrl, apiKey, undefined, { controller });
-  });
+    // The headers are bounded here; the body is bounded by the idle timer below.
+    const headers = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      return await request('GET', resultsUrl, apiKey, undefined, controller);
+    } finally {
+      clearTimeout(headers);
+    }
+  }, Infinity);
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
@@ -242,13 +260,13 @@ async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) 
 // Lists batches, newest first, one page of PAGE_LIMIT at a time. Paging stops at the first page that reaches a batch created
 // before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point, or when a page is empty
 // while more follow: a partial list cannot prove a match, and a complete list is the only proof that no batch exists.
-async function list({ baseUrl, apiKey, notBefore }) {
+async function list({ baseUrl, apiKey, notBefore, deadline = Infinity }) {
   const out = [];
   let afterId = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
     if (afterId !== null) query.set('after_id', afterId);
-    const body = await readJson('GET', `${baseUrl}${BATCHES}?${query}`, apiKey);
+    const body = await readJson('GET', `${baseUrl}${BATCHES}?${query}`, apiKey, deadline);
     if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
     for (const batch of body.data) {
       out.push({ remoteId: batch.id, createdAt: batch.created_at, requestCounts: batch.request_counts ?? {} });
@@ -263,12 +281,12 @@ async function list({ baseUrl, apiKey, notBefore }) {
 }
 
 // One list call, no billing: verifies the key and the endpoint for `check`.
-async function probe({ baseUrl, apiKey }) {
-  await readJson('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey);
+async function probe({ baseUrl, apiKey, deadline = Infinity }) {
+  await readJson('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey, deadline);
 }
 
 async function cancel({ baseUrl, apiKey, remoteId }) {
-  const batch = await json(await request('POST', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/cancel`, apiKey, {}));
+  const batch = await call('POST', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/cancel`, apiKey, {});
   return { processingStatus: batch.processing_status ?? null };
 }
 
