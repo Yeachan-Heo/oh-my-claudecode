@@ -200,6 +200,19 @@ describe('regressions of review round 2', () => {
     }
   });
 
+  it('code_callees and the diagram of a recursive function with one definition do not show it calling itself', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/walk.ts': 'export function walk(n: number): void {\n  if (n > 0) walk(n - 1);\n}\n',
+    });
+    try {
+      expect(calleesOf(repoDb, 'walk').data.callees).toEqual([]);
+      expect(diagramOf(repoDb, 'walk', 1)).not.toContain('-->');
+      expect(callersOf(repo, repoDb, 'walk').data.callers).toEqual([]);
+    } finally {
+      repoDb.close();
+    }
+  });
+
   it('code_callers and code_impact keep a caller written on the line of one of two definitions', async () => {
     const { repo, repoDb } = await indexedRepo({
       'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',

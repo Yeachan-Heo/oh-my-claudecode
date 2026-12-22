@@ -109,7 +109,11 @@ function referencesOutsideDefinitions(refs: RefRow[], name: string, defs: ChunkR
 function callRefsOf(db: Database, name: string, defs: ChunkRow[]): RefRow[] {
   const refs: RefRow[] = [];
   for (const def of defs) {
-    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) refs.push(ref);
+    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
+      // With one definition, a reference to its own name in the body is a recursion, not a call.
+      if (defs.length === 1 && ref.name === name) continue;
+      refs.push(ref);
+    }
   }
   return referencesOutsideDefinitions(refs, name, defs);
 }
