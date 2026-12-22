@@ -8,9 +8,10 @@ installs a skill or writes a configuration file.
 1. `--renderer NAME` is given: that skill is used. The saved configuration is ignored, even when it is malformed.
 2. A saved choice exists in `.omc/document-renderers.json` at the git root, or in the file named by `--config`:
    `{"pptx":{"skill":"house:slides","template":"/abs/board.pptx"}}`. Keys are `pptx`, `docx`, `xlsx` and `pdf`.
-   The user writes this file; the skill never does. The root is the nearest `.git` above the working directory: a
-   directory, or a file in a linked worktree, which then reads its own root and not the main checkout's. A `.omc-workspace`
-   marker and `OMC_STATE_DIR` are not consulted. For a saved choice kept elsewhere, pass `--config FILE`.
+   The user writes this file; the skill never does. The root is the `.omc` that `resolveOmcStateRoot` returns (`scripts/lib/state-root.mjs`): the root of a
+   `.omc-workspace` marker when it is a safe root, else `OMC_STATE_DIR/<project>` when that is set, else the git root of the
+   working directory (from any subdirectory; a linked worktree uses its own root, a submodule the superproject's), else
+   `~/.omc` outside git. For a saved choice kept elsewhere, pass `--config FILE`.
 3. `document-skills:<format>` is advertised: that skill is used.
 4. Exactly one advertised `<format>` or `<namespace>:<format>` skill: that skill is used.
 5. Several candidates: exit 2 with the list. Ask the user which one. Do not save the answer unless the user asks.

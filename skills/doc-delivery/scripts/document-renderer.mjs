@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
 
@@ -73,17 +74,11 @@ function resolvePath(value) {
   return resolve(value);
 }
 
-// The project's .omc directory sits at the nearest .git above the working directory (a directory, or a file in a linked
-// worktree). Workspace markers and OMC_STATE_DIR are not consulted; references/renderers.md says to pass --config then.
-function defaultConfigPath() {
-  const start = process.cwd();
-  let dir = start;
-  while (!existsSync(join(dir, '.git'))) {
-    const parent = dirname(dir);
-    if (parent === dir) return join(start, '.omc', 'document-renderers.json');
-    dir = parent;
-  }
-  return join(dir, '.omc', 'document-renderers.json');
+// The .omc root comes from the shared resolver (scripts/lib/state-root.mjs), the one the other skill scripts use: the root of
+// a .omc-workspace marker, OMC_STATE_DIR, the git root of the working directory (any subdirectory works), or the home directory
+// outside git. references/renderers.md says to pass --config for a saved choice kept elsewhere.
+async function defaultConfigPath() {
+  return join(await resolveOmcStateRoot(process.cwd()), 'document-renderers.json');
 }
 
 function isObject(value) {
@@ -167,16 +162,16 @@ function selectRenderer({ format, available, renderer, template, entry, markdown
   return { format, skill: choice.skill, template: templatePath, selection: choice.selection };
 }
 
-function main(argv) {
+async function main(argv) {
   const args = parseArgs(argv);
   // An explicit renderer ignores the saved configuration, including a malformed file.
-  const configPath = args.config === undefined ? defaultConfigPath() : resolvePath(args.config);
+  const configPath = args.config === undefined ? await defaultConfigPath() : resolvePath(args.config);
   const entry = args.renderer === undefined ? readEntry(configPath, args.format) : null;
   return selectRenderer({ ...args, entry });
 }
 
 try {
-  process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
+  process.stdout.write(`${JSON.stringify(await main(process.argv.slice(2)))}\n`);
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`document-renderer: ${message}\n`);

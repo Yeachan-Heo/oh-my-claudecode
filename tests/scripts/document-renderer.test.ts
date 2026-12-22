@@ -28,8 +28,13 @@ function write(path: string, content: string): string {
   return path;
 }
 
-function run(args: string[], cwd: string = tempDir()) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', cwd });
+function run(args: string[], cwd: string = tempDir(), extraEnv: Record<string, string> = {}) {
+  // The .omc root depends on OMC_STATE_DIR, CLAUDE_PLUGIN_ROOT and HOME: each case sets what it needs, the host's values do not leak in.
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: tempDir(), USERPROFILE: tempDir() };
+  delete env.OMC_STATE_DIR;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  Object.assign(env, extraEnv);
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', cwd, env });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -287,6 +292,43 @@ describe('document-renderer.mjs: the saved choice is read from the nearest .git 
     const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], worktree);
     expect(r.status).toBe(0);
     expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
+  });
+});
+
+describe('document-renderer.mjs: the .omc root comes from the shared state-root resolver', () => {
+  it('a saved choice in the git root is found from a subdirectory', () => {
+    const repo = tempDir();
+    mkdirSync(join(repo, '.git'));
+    write(join(repo, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], sub);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
+  });
+
+  it('OMC_STATE_DIR outside git holds the saved choice, and the project .omc is not read', () => {
+    const stateDir = tempDir();
+    const project = tempDir();
+    write(join(project, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    write(join(stateDir, 'non-git', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'team:slides' } }));
+    const r = run(
+      ['--format', 'pptx', '--available-skill', 'house:slides', '--available-skill', 'team:slides', 'notes.md'],
+      project,
+      { OMC_STATE_DIR: stateDir },
+    );
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'team:slides', selection: 'config' });
+  });
+
+  it('outside git and without OMC_STATE_DIR the saved choice is read from the home directory, not the project', () => {
+    const home = tempDir();
+    const project = tempDir();
+    write(join(home, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    write(join(project, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'other:slides' } }));
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], project, { HOME: home, USERPROFILE: home });
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
   });
 });
 
