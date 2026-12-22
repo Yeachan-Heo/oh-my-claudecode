@@ -1,8 +1,7 @@
 import { resolve } from 'node:path';
 import { assertUnderRoots, startSession, type StartedSession } from './start.js';
 import { CoordinatorError } from './envelope.js';
-import { resolveArtifactFile } from './artifacts.js';
-import { getOmcRoot, getWorktreeRoot } from '../lib/worktree-paths.js';
+import { omcRootOf, resolveArtifactFile } from './artifacts.js';
 
 /**
  * Delegation: a session that plans a task or carries out a plan. Both are start_session with a fixed first prompt; the
@@ -33,6 +32,6 @@ export async function delegateExecute(args: Record<string, unknown>, env: NodeJS
   assertUnderRoots(cwd, env);
   // plan_path is relative to the artifacts or plans directory of the session's OMC root. The prompt names the file itself, so the
   // session does not have to find it, and a missing file is refused before the start.
-  const plan = resolveArtifactFile(getOmcRoot(getWorktreeRoot(cwd) ?? cwd), planPath);
+  const plan = resolveArtifactFile(omcRootOf(cwd), planPath);
   return delegate(args, env, `Carry out the plan in ${plan}, step by step, and report what changed.`);
 }
