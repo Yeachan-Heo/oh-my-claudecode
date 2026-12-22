@@ -27,8 +27,17 @@ keep_repo=0
 
 # A team start prints "Team started: <name>", or "Team start incomplete: <name>" when it fails, and then the line
 # "tmux session: <session>". Both are read from the log, so a failed start is shut down and its panes are captured.
-team_of() { sed -n 's/^Team \(started\|start incomplete\): //p' "$1" | head -n 1; }
+team_of() { sed -nE 's/^Team (started|start incomplete): //p' "$1" | head -n 1; }
 session_of() { sed -n 's/^tmux session: //p' "$1" | head -n 1; }
+
+# A team start that names no team cannot be shut down by name, so the script stops here and keeps the repository.
+require_team_name() {
+  local team="$1" label="$2" log="$3"
+  if [ -n "$team" ]; then return 0; fi
+  echo "$label: no team name in $log; stopped, repository kept at $repo" | tee -a "$out/shutdown.log" >&2
+  keep_repo=1
+  exit 1
+}
 
 # Runs omc in the repository, where the team state lives. A team counts as closed only when its shutdown succeeds.
 shutdown_team() {
@@ -75,7 +84,7 @@ wait_team() {
 capture_team_panes() {
   local label="$1" session="$2"
   [ -n "$session" ] || return 0
-  tmux list-panes -a -F '#{session_name} #{pane_id}' 2>/dev/null | while read -r name pane; do
+  tmux list-panes -a -F '#{session_name}:#{window_index} #{pane_id}' 2>/dev/null | while read -r name pane; do
     [ "$name" = "$session" ] || continue
     echo "== $label pane $pane"
     tmux capture-pane -p -S -80 -t "$pane"
@@ -88,8 +97,9 @@ capture_team_panes() {
     > "$out/team-claude.log" 2>&1 || echo "omc team (claude) exited $?" >> "$out/team-claude.log"
 )
 team_claude="$(team_of "$out/team-claude.log")"
+require_team_name "$team_claude" claude "$out/team-claude.log"
 session_claude="$(session_of "$out/team-claude.log")"
-if [ -n "$team_claude" ]; then wait_team "$team_claude" claude; fi
+wait_team "$team_claude" claude
 capture_team_panes claude "$session_claude"
 cp "$repo/probe.txt" "$out/probe-claude.txt" 2>/dev/null || echo "no probe.txt written by claude" > "$out/probe-claude.txt"
 
@@ -106,8 +116,9 @@ tmux kill-session -t "probe-auto-$$" 2>/dev/null || true
     > "$out/team-codex.log" 2>&1 || echo "omc team (codex) exited $?" >> "$out/team-codex.log"
 )
 team_codex="$(team_of "$out/team-codex.log")"
+require_team_name "$team_codex" codex "$out/team-codex.log"
 session_codex="$(session_of "$out/team-codex.log")"
-if [ -n "$team_codex" ]; then wait_team "$team_codex" codex; fi
+wait_team "$team_codex" codex
 capture_team_panes codex "$session_codex"
 
 echo "done: read $out/panes-claude.txt, $out/panes-auto.txt and $out/panes-codex.txt, then record the verdict for each check above"
