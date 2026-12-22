@@ -8,6 +8,7 @@ import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+import { presenceProfileForState, presenceProfilesConfigured, readPresence } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
@@ -969,9 +970,16 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/** Notification profile of a session-end action: OMC_NOTIFY_PROFILE, else the presence choice that notify() makes. */
+async function sessionEndProfileName(): Promise<string | undefined> {
+  const explicit = process.env.OMC_NOTIFY_PROFILE;
+  if (explicit || !presenceProfilesConfigured()) return explicit;
+  return presenceProfileForState((await readPresence()).state);
+}
+
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  const profileName = await sessionEndProfileName();
   const config = getNotificationConfig(profileName);
   const platforms = config && hasExplicitNotificationConfig(profileName) ? getEnabledPlatforms(config, 'session-end') : [];
   const outcome = await runSessionEndDeferredAction({ name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { skipPlatforms: platforms.length > 0 ? getLegacyPlatformsCoveredByNotifications(platforms) : [], idempotencyKey }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { idempotencyKey }, budgetMs: 2_000 } });
@@ -979,7 +987,7 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  const profileName = await sessionEndProfileName();
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);

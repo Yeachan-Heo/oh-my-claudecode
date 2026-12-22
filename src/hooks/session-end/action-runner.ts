@@ -8,6 +8,7 @@ import type { OpenClawRoutingSnapshot, SessionEndActionName, SessionEndActionSta
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
 import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { PRESENCE_ENVIRONMENT_KEYS } from '../../lib/presence.js';
 
 const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
@@ -34,7 +35,12 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // tracker commands, so without them every tracker update fails auth.
   const baseKeys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_HOOK_BRIDGE', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'];
   const notificationKeys = ['OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN'];
-  const keys = context.actionName === 'callback' || context.actionName === 'notification' ? [...baseKeys, ...notificationKeys] : baseKeys;
+  const notifies = context.actionName === 'callback' || context.actionName === 'notification';
+  // notify() takes the presence reading in this process. TMUX and DISPLAY are the reading inputs of the tmux and X11
+  // sources; they are forwarded only when a presence switch is set, so notifications without presence keep their environment.
+  const presenceSet = PRESENCE_ENVIRONMENT_KEYS.some((key) => process.env[key] !== undefined);
+  const presenceKeys: string[] = notifies && presenceSet ? [...PRESENCE_ENVIRONMENT_KEYS, 'TMUX', 'DISPLAY'] : [];
+  const keys = notifies ? [...baseKeys, ...notificationKeys, ...presenceKeys] : baseKeys;
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // the spawn-next runner launches claude chain links as its children, and
   // without the passthrough every factory link exits "Not logged in"
