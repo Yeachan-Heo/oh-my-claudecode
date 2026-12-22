@@ -2,6 +2,7 @@ export interface ProxyDiagnosis {
   openssl: string;
   caCertificate: string;
   systemBundle: string;
+  parentProxy: string;
 }
 
 export interface EgressSession {

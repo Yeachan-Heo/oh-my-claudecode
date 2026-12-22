@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,6 +21,8 @@ const KEY = 'PROT_KEY';
 const MULTI_KEY = 'PROT_MULTI';
 const PAIR_A = 'PROT_PAIR_A';
 const PAIR_B = 'PROT_PAIR_B';
+// The proxy variables and the upstream trust variable are cleared for each test, so the environment of the run decides nothing.
+const CLEARED_ENV = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy', 'NODE_EXTRA_CA_CERTS'];
 
 let work: string;
 let dir: string;
@@ -34,6 +36,7 @@ let serverKey = '';
 let serverCert = '';
 let savedHome: string | undefined;
 let savedEnable: string | undefined;
+let savedEnv: Array<[string, string | undefined]> = [];
 
 // Echoes what the upstream received: the authorization header, the Host header and the body. `/quiet` answers without echoing.
 function echoHandler(req: IncomingMessage, res: ServerResponse): void {
@@ -87,6 +90,8 @@ beforeEach(() => {
   const home = mkdtempSync(join(work, 'home-'));
   savedHome = process.env.OMC_HOME;
   savedEnable = process.env.OMC_ENABLE_TOOLS;
+  savedEnv = CLEARED_ENV.map((name): [string, string | undefined] => [name, process.env[name]]);
+  for (const name of CLEARED_ENV) delete process.env[name];
   process.env.OMC_HOME = join(home, 'omc');
   process.env.OMC_ENABLE_TOOLS = 'secrets';
   dir = join(home, 'omc', 'secrets');
@@ -99,6 +104,10 @@ afterEach(() => {
   else process.env.OMC_HOME = savedHome;
   if (savedEnable === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = savedEnable;
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   process.exitCode = undefined;
 });
 
@@ -321,6 +330,82 @@ describe('protected secrets through the egress proxy', () => {
     }
   });
 
+  it('trusts the upstream certificate that NODE_EXTRA_CA_CERTS names, beside the system bundle, and answers 502 without it', async () => {
+    const extra = join(work, 'extra-upstream.pem');
+    writeFileSync(extra, serverCert);
+    process.env.NODE_EXTRA_CA_CERTS = extra;
+    const trusted = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    try {
+      const result = await sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://api.test/v1`, { ...process.env, ...trusted.env });
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout).auth).toBe(`Bearer ${VALUE}`);
+    } finally {
+      await trusted.close();
+    }
+    delete process.env.NODE_EXTRA_CA_CERTS;
+    const untrusted = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    try {
+      const result = await sh(`curl -sS -w '\n%{http_code}' -H "Authorization: Bearer $${KEY}" https://api.test/v1`, { ...process.env, ...untrusted.env });
+      expect(result.stdout).toContain('502');
+      expect(result.stdout).not.toContain(VALUE);
+    } finally {
+      await untrusted.close();
+    }
+  });
+
+  it('starts and says so when NODE_EXTRA_CA_CERTS names a file that cannot be read', async () => {
+    process.env.NODE_EXTRA_CA_CERTS = join(work, 'no-such-extra.pem');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+    try {
+      const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+      await proxy.close();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(written.join('')).toMatch(/cannot read NODE_EXTRA_CA_CERTS.*ENOENT/);
+  });
+
+  it('refuses to start when ALL_PROXY is set, and names the way out', async () => {
+    process.env.ALL_PROXY = 'socks5h://proxy.corp.test:1080';
+    await expect(startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert })).rejects.toThrow(/ALL_PROXY is set.*--kind env/);
+  });
+
+  it('issues certificates for a host name with an underscore and for one that ends with a dot, and refuses a name with a comma or a dollar sign', async () => {
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const credential = `Basic ${Buffer.from(`omc:${new URL(proxy.env.HTTPS_PROXY as string).password}`).toString('base64')}`;
+      const connect = (target: string) => proxyStatus(proxy.port, 'CONNECT', target, { host: target, 'proxy-authorization': credential });
+      expect(await connect('my_bucket.test:443')).toBe(200);
+      expect(await connect('api.test.:443')).toBe(200);
+      expect(await connect('a,b.test:443')).toBe(502);
+      expect(await connect('a$b.test:443')).toBe(502);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('checks a host name with a trailing dot against the allowed hosts, without the dot', async () => {
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const credential = `Basic ${Buffer.from(`omc:${new URL(proxy.env.HTTPS_PROXY as string).password}`).toString('base64')}`;
+      const headers = { authorization: `Bearer ${placeholderOf(KEY)}`, 'proxy-authorization': credential };
+      const refused = await proxyGet(proxy.port, 'https://evil.test./x', headers);
+      expect(refused.status).toBe(403);
+      expect(refused.body).toContain('may not be sent to evil.test');
+      expect(refused.body).not.toContain(VALUE);
+      const allowed = await proxyGet(proxy.port, 'https://api.test./v1', headers);
+      expect(allowed.status).toBe(200);
+      expect(JSON.parse(allowed.body).host).toBe('api.test');
+      expect(JSON.parse(allowed.body).auth).toBe(`Bearer ${VALUE}`);
+    } finally {
+      await proxy.close();
+    }
+  });
+
   it('issues a certificate for a host name longer than 64 characters, and for an IP address', async () => {
     const long = `${'a'.repeat(30)}.${'b'.repeat(30)}.test`;
     await withProxy(async (env) => {
@@ -398,6 +483,21 @@ describe('omc secret proxy', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('doctor reports a parent proxy variable as a problem, with exit code 1', async () => {
+    process.env.ALL_PROXY = 'socks5h://proxy.corp.test:1080';
+    ensureCa(dir);
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+      await secretCommand().parseAsync(['node', 'secret', 'proxy', 'doctor'], { from: 'node' });
+    } finally {
+      console.log = original;
+    }
+    expect(lines.join('\n')).toMatch(/^parentProxy: set: ALL_PROXY/m);
+    expect(process.exitCode).toBe(1);
   });
 
   it('doctor reports openssl, the CA and the system bundle', async () => {

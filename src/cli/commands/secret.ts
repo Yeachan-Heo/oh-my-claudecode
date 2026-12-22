@@ -130,13 +130,13 @@ export function secretCommand(): Command {
 
   proxy
     .command('doctor')
-    .description('Check openssl, the local CA certificate and the system CA bundle')
+    .description('Check openssl, the local CA certificate, the system CA bundle and parent proxy variables')
     .action(reporting(async () => {
       assertSecretsEnabled();
       const { diagnoseProxy } = await import('../../../scripts/lib/secret-egress-proxy.mjs');
       const report = diagnoseProxy(store.secretsDir());
       for (const [key, value] of Object.entries(report)) console.log(`${key}: ${value}`);
-      if (Object.values(report).some((value) => value.startsWith('missing'))) process.exitCode = 1;
+      if (Object.values(report).some((value) => /^(missing|set:)/.test(value))) process.exitCode = 1;
     }));
 
   return command;
