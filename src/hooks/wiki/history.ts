@@ -157,14 +157,6 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
   return [folding, ...rows.filter(row => row.merged === undefined && !folded.includes(row))];
 }
 
-/** Remove a stored version and its row. MUST be called inside withWikiLock. */
-export function removeSnapshotUnsafe(wikiDir: string, filename: string, revision: number): void {
-  const dir = historyDirFor(wikiDir, filename);
-  rmSync(join(dir, `${revision}.md`), { force: true });
-  const rows = readHistoryRows(wikiDir, filename).filter(row => row.revision !== revision || row.merged !== undefined);
-  writeRowsUnsafe(dir, rows);
-}
-
 /**
  * Remove the history of the page that holds this name now. Versions archived under the same name by a merge stay:
  * they are the rows up to and including the last archive row. MUST be called inside withWikiLock.
