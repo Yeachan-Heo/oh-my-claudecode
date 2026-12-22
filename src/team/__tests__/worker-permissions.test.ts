@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
@@ -403,7 +403,9 @@ describe('probe profile', () => {
     const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', stateRoot]);
-    expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+    // Valid TOML with a top-level approval key: the probe reads it as configured and writes no log. A parser that took
+    // the array item for a table header would return unreadable and log, so this assertion catches that regression.
+    expect(existsSync(join(stateRoot, 'permission-probe.log'))).toBe(false);
   });
 });
 
@@ -518,7 +520,8 @@ describe('real loadConfig on the worker permission path', () => {
       for (const value of ['guarded', 'probe']) {
         withEnv({ OMC_TEAM_WORKER_PERMISSIONS: value }, () => {
           const team = loadConfig(project).team;
-          expect(team?.roleRouting, value).toBeUndefined();
+          // The project entry is dropped; the default is the empty object from buildDefaultConfig (loader.ts team block).
+          expect(team?.roleRouting, value).toEqual({});
           expect(team?.ops?.defaultAgentType, value).toBeUndefined();
         });
       }
