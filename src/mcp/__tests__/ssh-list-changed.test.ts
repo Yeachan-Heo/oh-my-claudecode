@@ -4,7 +4,7 @@
  * ListTools shows the new hosts. With the group off it declares nothing and ssh_exec is not listed.
  */
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,8 @@ import { z } from 'zod';
 import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelcontextprotocol/server';
 import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
 import { ServerClient } from '../../__tests__/helpers/standalone-client.js';
-import { killBridgeWithEscalation } from '../../tools/python-repl/bridge-manager.js';
+import { findLiveBridge, killBridgeWithEscalation } from '../../tools/python-repl/bridge-manager.js';
+import { getBridgeSocketPath } from '../../tools/python-repl/paths.js';
 import { notifySshHostsChanged, onSshHostsChanged } from '../../lib/ssh-hosts.js';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
@@ -167,15 +168,16 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
   let repo: string;
   let client: ServerClient | undefined;
   let originalXdgRuntimeDir: string | undefined;
+  let runtime: string;
 
   beforeEach(() => {
     root = mkdtempSync(join(homedir(), '.omc-sdk2-standalone-'));
     repo = join(root, 'repo');
     mkdirSync(repo);
     execFileSync('git', ['init', '-q'], { cwd: repo });
-    // The server's bridges use this runtime dir, so afterEach can stop a bridge that a failed test left running.
-    const runtime = join(root, 'xdg-runtime');
-    mkdirSync(runtime, { mode: 0o700 });
+    // The server's bridges use this runtime dir, so afterEach can stop a bridge that a failed test left running. The
+    // socket path must fit sun_path (108 bytes), so the dir goes in tmpdir(), not under the long test HOME.
+    runtime = mkdtempSync(join(tmpdir(), 'omc-sdk2-xdg-'));
     originalXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
     process.env.XDG_RUNTIME_DIR = runtime;
   });
@@ -193,6 +195,7 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     } else {
       process.env.XDG_RUNTIME_DIR = originalXdgRuntimeDir;
     }
+    rmSync(runtime, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -210,6 +213,10 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     };
   };
   const tasksExtension = { [TASKS_EXTENSION_ID]: {} };
+  /** The bridge socket path must be shorter than the 108 bytes of sun_path, the NUL terminator included. */
+  const expectSocketPathFits = (sessionId: string): void => {
+    expect(Buffer.byteLength(getBridgeSocketPath(sessionId))).toBeLessThan(108);
+  };
 
   it('answers a 2026-07-28 client with discovery, session resources and a python execute as a task', async () => {
     const server = new ServerClient(
@@ -223,6 +230,7 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
       repo,
     );
     client = server;
+    expectSocketPathFits('standalone-task');
 
     const discovered = await call(server, 1, 'server/discover', { _meta: envelope() });
     expect(discovered.result?.capabilities).toHaveProperty('resources');
@@ -243,24 +251,25 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
   }, 150_000);
 
   it('cancels a running python execute of a task, and the session then runs a new execute', async () => {
-    const started = join(root, 'started.txt');
-    const code = [`open(${JSON.stringify(started)}, 'w').close()`, 'while True: pass'].join('\n');
     const server = new ServerClient(
       { OMC_MCP_SDK: '2', OMC_HOME: join(root, 'omc-home'), HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
       repo,
     );
     client = server;
+    expectSocketPathFits('standalone-cancel');
 
     const created = await call(server, 1, 'tools/call', {
       name: 'python_repl',
-      arguments: { action: 'execute', researchSessionID: 'standalone-cancel', code },
+      arguments: { action: 'execute', researchSessionID: 'standalone-cancel', code: 'while True: pass' },
       _meta: envelope(tasksExtension),
     });
     expect(created.result?.resultType).toBe('task');
 
-    // Cancel once the code runs, so the cancel reaches an execute that is running.
-    for (let i = 0; i < 600 && !existsSync(started); i++) await sleep(100);
-    expect(existsSync(started)).toBe(true);
+    // A live bridge means the execute holds the session lock. Wait for it, then give the code time to start, as the
+    // cancel cases in cancel-task.test.ts do, so the cancel reaches an execute that is running.
+    for (let i = 0; i < 600 && !(await findLiveBridge('standalone-cancel')); i++) await sleep(100);
+    expect(await findLiveBridge('standalone-cancel')).not.toBeNull();
+    await sleep(1000);
     const cancelled = await call(server, 2, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
     expect(cancelled.result?.resultType).toBe('complete');
 

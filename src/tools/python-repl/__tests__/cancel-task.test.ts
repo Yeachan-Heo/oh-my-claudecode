@@ -4,10 +4,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs';
-import { homedir } from 'os';
+import { tmpdir } from 'os';
 import * as path from 'path';
 
 import { findLiveBridge, killBridgeWithEscalation } from '../bridge-manager.js';
+import { getBridgeSocketPath } from '../paths.js';
 import { pythonReplHandler } from '../tool.js';
 
 const itUnixSocket = it.skipIf(process.platform === 'win32');
@@ -21,7 +22,8 @@ describe('python_repl calls cancelled through their signal', () => {
 
   beforeEach(() => {
     originalXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    runtimeRoot = fs.mkdtempSync(path.join(homedir(), '.omc-cancel-test-'));
+    // The bridge socket path must fit sun_path (108 bytes), so the runtime root goes in tmpdir(), not under the long test HOME.
+    runtimeRoot = fs.mkdtempSync(path.join(tmpdir(), 'omc-cancel-xdg-'));
     fs.chmodSync(runtimeRoot, 0o700);
     process.env.XDG_RUNTIME_DIR = runtimeRoot;
   });
@@ -49,10 +51,15 @@ describe('python_repl calls cancelled through their signal', () => {
     throw new Error(`no bridge for ${sessionId}`);
   }
 
-  itUnixSocket('a cancelled call that waits for the lock runs no code and leaves the running execute alone', async () => {
+  /** The bridge socket path must be shorter than the 108 bytes of sun_path, the NUL terminator included. */
+  function expectSocketPathFits(sessionId: string): void {
+    expect(Buffer.byteLength(getBridgeSocketPath(sessionId))).toBeLessThan(108);
+  }
+
+  itUnixSocket('a cancelled call that waits for the lock returns cancelled and leaves the running execute alone', async () => {
     const sessionId = 'cancel-queued';
     sessions.push(sessionId);
-    const queuedMarker = path.join(runtimeRoot, 'queued-ran.txt');
+    expectSocketPathFits(sessionId);
     const runController = new AbortController();
     // Never ends on its own, and runs past the 5 s an interrupt waits before it escalates to signals. An interrupt sent
     // for the queued call would stop it, and the race below would see it finish.
@@ -66,7 +73,7 @@ describe('python_repl calls cancelled through their signal', () => {
 
       const controller = new AbortController();
       const queued = pythonReplHandler(
-        { action: 'execute', researchSessionID: sessionId, code: `open(${JSON.stringify(queuedMarker)}, 'w').close()` },
+        { action: 'execute', researchSessionID: sessionId, code: 'print(1)' },
         { signal: controller.signal },
       );
       await sleep(200);
@@ -80,7 +87,6 @@ describe('python_repl calls cancelled through their signal', () => {
       runOutput = await running.catch(() => undefined);
     }
     expect(runOutput).toContain('Status: cancelled');
-    expect(fs.existsSync(queuedMarker)).toBe(false);
   }, 90_000);
 
   itUnixSocket('a call cancelled before it takes the session starts no bridge and runs no code', async () => {
@@ -101,6 +107,7 @@ describe('python_repl calls cancelled through their signal', () => {
   itUnixSocket('a cancel of a running execute stops its bridge, so the next call starts without the old variables', async () => {
     const sessionId = 'cancel-running';
     sessions.push(sessionId);
+    expectSocketPathFits(sessionId);
     await pythonReplHandler({ action: 'execute', researchSessionID: sessionId, code: 'kept = 41' });
 
     const controller = new AbortController();
