@@ -408,6 +408,7 @@ describe('pr-inline-review: outbound gate', () => {
     });
     expect(result.code).toBe(1);
     expect(writes(harness)).toEqual([]);
+    expect(result.stderr).toContain('outbound gate refused finding 1, field claim');
     expect(result.stderr).not.toContain('ghp_');
   });
 
@@ -420,6 +421,7 @@ describe('pr-inline-review: outbound gate', () => {
       },
     });
     expect(result.code).toBe(1);
+    expect(result.stderr).toContain('outbound gate failed for finding 1');
     expect(writes(harness)).toEqual([]);
   });
 
@@ -546,6 +548,7 @@ describe('pr-inline-review: PR head and reviewed files', () => {
     expect(trial.stderr).toContain('is not the PR head');
     const post = await run(harness, ['--post'], { env: ENABLED });
     expect(post.code).toBe(1);
+    expect(post.stderr).toContain('is not the PR head');
     expect(writes(harness)).toEqual([]);
   });
 
@@ -708,6 +711,7 @@ describe('pr-inline-review: reviewed commit and approved payload', () => {
     expect(harness.calls.filter((call) => call[0] === 'api' || call[1] === 'diff')).toEqual([]);
     const post = await run(harness, ['--post', '--approved', 'a'.repeat(64)], { env: ENABLED });
     expect(post.code).toBe(1);
+    expect(post.stderr).toContain('has no reviewedSha');
     expect(writes(harness)).toEqual([]);
   });
 
