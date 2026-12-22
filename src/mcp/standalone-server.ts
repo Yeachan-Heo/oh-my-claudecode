@@ -26,7 +26,11 @@ import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-g
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
+import { TOOL_CATEGORIES } from '../constants/index.js';
+import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -117,6 +121,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   // left behind then has lost its deadline with this process.
   try {
     killActiveCodegraphChildren();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    terminateActiveSshProcesses();
   } catch {
     // Best-effort — do not block exit
   }
