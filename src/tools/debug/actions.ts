@@ -494,17 +494,20 @@ async function removeBreakpoint(args: DebugArgs): Promise<string> {
   throw new Error('remove_breakpoint requires file+line or function');
 }
 
-async function sendInstructionBreakpoints(session: DebugSession, limit: number): Promise<void> {
-  await session.client.request(
+/** Sends the instruction breakpoints. Returns a line per one the adapter did not verify, with its message. */
+async function sendInstructionBreakpoints(session: DebugSession, limit: number): Promise<string[]> {
+  const list = session.instructionBreakpoints;
+  const body = (await session.client.request(
     'setInstructionBreakpoints',
     {
-      breakpoints: session.instructionBreakpoints.map((bp) => ({
+      breakpoints: list.map((bp) => ({
         instructionReference: bp.instructionReference,
         ...(bp.condition !== undefined ? { condition: bp.condition } : {}),
       })),
     },
     limit,
-  );
+  )) as BreakpointReplies;
+  return unverifiedNotes(body, list.map((bp) => `instruction ${bp.instructionReference}`));
 }
 
 async function setInstructionBreakpoint(args: DebugArgs): Promise<string> {
@@ -516,8 +519,9 @@ async function setInstructionBreakpoint(args: DebugArgs): Promise<string> {
     .concat([
       { instructionReference: reference, ...(args.condition !== undefined ? { condition: args.condition } : {}) },
     ]);
-  await sendInstructionBreakpoints(session, timeoutMs(args));
-  return `Instruction breakpoints: ${session.instructionBreakpoints.map((bp) => bp.instructionReference).join(', ')}`;
+  const notes = await sendInstructionBreakpoints(session, timeoutMs(args));
+  const summary = `Instruction breakpoints: ${session.instructionBreakpoints.map((bp) => bp.instructionReference).join(', ')}`;
+  return notes.length > 0 ? `${summary}\n${notes.join('\n')}` : summary;
 }
 
 async function removeInstructionBreakpoint(args: DebugArgs): Promise<string> {
@@ -550,18 +554,21 @@ async function dataBreakpointInfo(args: DebugArgs): Promise<string> {
   return adapterText(`dataId: ${body.dataId}\n${body.description ?? ''}\naccessTypes: ${access}`, 'data_breakpoint_info');
 }
 
-async function sendDataBreakpoints(session: DebugSession, limit: number): Promise<void> {
-  await session.client.request(
+/** Sends the data breakpoints. Returns a line per one the adapter did not verify, with its message. */
+async function sendDataBreakpoints(session: DebugSession, limit: number): Promise<string[]> {
+  const list = session.dataBreakpoints;
+  const body = (await session.client.request(
     'setDataBreakpoints',
     {
-      breakpoints: session.dataBreakpoints.map((bp) => ({
+      breakpoints: list.map((bp) => ({
         dataId: bp.dataId,
         accessType: bp.accessType,
         ...(bp.condition !== undefined ? { condition: bp.condition } : {}),
       })),
     },
     limit,
-  );
+  )) as BreakpointReplies;
+  return unverifiedNotes(body, list.map((bp) => `data ${bp.dataId}`));
 }
 
 /** Data breakpoints stop on writes; the access type is not an argument of the tool. */
@@ -576,8 +583,9 @@ async function setDataBreakpoint(args: DebugArgs): Promise<string> {
   session.dataBreakpoints = session.dataBreakpoints
     .filter((bp) => bp.dataId !== dataId)
     .concat([{ dataId, accessType: 'write', ...(args.condition !== undefined ? { condition: args.condition } : {}) }]);
-  await sendDataBreakpoints(session, timeoutMs(args));
-  return `Data breakpoints: ${session.dataBreakpoints.map((bp) => bp.dataId).join(', ')}`;
+  const notes = await sendDataBreakpoints(session, timeoutMs(args));
+  const summary = `Data breakpoints: ${session.dataBreakpoints.map((bp) => bp.dataId).join(', ')}`;
+  return notes.length > 0 ? `${summary}\n${notes.join('\n')}` : summary;
 }
 
 async function removeDataBreakpoint(args: DebugArgs): Promise<string> {
