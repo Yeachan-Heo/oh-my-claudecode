@@ -628,6 +628,26 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('a provider error event in a stream: one error frame, the key never reaches the client, the message carries [REDACTED]', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      res.write(`data: ${JSON.stringify({ error: { message: `bad key ${KEY}` } })}\n\n`);
+      res.end();
+    });
+    const c = newCase('stream-error-key');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      expect(reply.text).not.toContain(KEY);
+      const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
+      expect(errors).toHaveLength(1);
+      expect(errors[0].data.error.message).toBe('bad key [REDACTED]');
+    } finally {
+      await c.stop();
+    }
+  }, 15000);
+
   // Gzip-encoded answer of the provider, whatever the request asked for.
   const gzipped = (res, status, text) => {
     res.writeHead(status, { 'content-type': 'application/json', 'content-encoding': 'gzip' });

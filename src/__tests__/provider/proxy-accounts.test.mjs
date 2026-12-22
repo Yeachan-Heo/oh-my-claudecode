@@ -642,4 +642,44 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     const rows = readFileSync(recording, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows).toEqual([expect.objectContaining({ status: 200, agentId: 'agent-rec' })]);
   });
+
+  // Reviewer finding: a fallback profile that breaks after start must not replace the running gateway; the restart keeps its pid.
+  it('(27) a fallback profile that breaks after start keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-breaks', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.models.sonnet.wireApi = 'bogus';
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('the fallback profile backup is not used');
+    expect(restarted.err).toContain('other fallback');
+    expect(pid()).toBe(running);
+    expect((await call(c)).status).toBe(200);
+  });
+
+  // Reviewer finding: removing accountPool.fallbackProfile from the profile keeps the running gateway as well.
+  it('(28) removing accountPool.fallbackProfile keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-removed', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    delete doc.profiles.acme.accountPool.fallbackProfile;
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('other fallback');
+    expect(pid()).toBe(running);
+  });
 });

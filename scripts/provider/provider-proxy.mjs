@@ -2331,8 +2331,11 @@ const parsedSettingsOf = (health) => {
     return null;
   }
 };
-// The wireApi of each tier of the profile and of the fallback profile.
-const wireApisOf = (settings) => JSON.stringify([settings.models?.map((tier) => tier[1]) ?? null, settings.fallback?.map((tier) => tier[1]) ?? null]);
+// The wireApi of each tier of a settings part. The fallback profile's wireApis count only when both sides have a fallback profile: one
+// that appears, disappears or breaks is a settings difference (kept with a warning), not a wire API change.
+const tierWireApisOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[1]) ?? null);
+const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== tierWireApisOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && tierWireApisOf(running.fallback) !== tierWireApisOf(wanted.fallback));
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2359,8 +2362,9 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target or with other wire APIs is replaced. One whose router, models or fallback settings differ is
-  // kept with a warning: stopping it would cut the sessions that use it.
+  // A running server on another target or with other wire APIs is replaced. The wire APIs of the fallback profile count only when the
+  // running server and this start both have one. Any other difference (router, model ids, or a fallback profile that appears, disappears
+  // or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2372,7 +2376,7 @@ export async function commandStart(opts, env) {
     if (health && health.settings !== settingsOf(opts)) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
-      if (running && wireApisOf(running) !== wireApisOf(wanted)) return replaceServer(state, 'other wire APIs');
+      if (running && wireApisDiffer(running, wanted)) return replaceServer(state, 'other wire APIs');
       const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
       const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
       process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
