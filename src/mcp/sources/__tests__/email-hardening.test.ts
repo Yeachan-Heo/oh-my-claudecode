@@ -2,11 +2,18 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LeaseOwner } from '../../channel-lease.js';
+import { holdsLease, type LeaseOwner } from '../../channel-lease.js';
 import type { ChannelEvent } from '../../channel-sources.js';
 import { cursorFile, leaseFile } from '../../../mail/cursor.js';
 import { replyMessage } from '../email-message.js';
-import { type EmailConfig, emailSourceEnabled, type HimalayaRunner, type MailboxPoll, pollMailbox } from '../email.js';
+import {
+  type EmailConfig,
+  emailSourceEnabled,
+  type HimalayaRunner,
+  type MailboxPoll,
+  pollMailbox,
+  releaseAccountLease,
+} from '../email.js';
 
 const AGENT = 'agent@example.org';
 const SENDER = 'sender@example.org';
@@ -198,6 +205,19 @@ describe('one poll per account', () => {
     expect(emitted).toHaveLength(1);
     expect(cursor()).toBe(2);
     expect(run.mock.calls.filter((call) => call[0][0] === 'envelope')).toHaveLength(1);
+  });
+
+  it('keeps the lease after a poll and gives it up when the source stops', async () => {
+    setCursor(1);
+    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '[]' : ''));
+    const listings = (): number => lists.mock.calls.filter(([args]) => args[0] === 'envelope').length;
+    await sessionPoll(owner(1001), lists, async () => undefined);
+    expect(holdsLease(leaseFile(stateDir(), AGENT), owner(1001))).toBe(true);
+    await sessionPoll(owner(1002), lists, async () => undefined);
+    expect(listings()).toBe(1);
+    releaseAccountLease(stateDir(), AGENT, owner(1001));
+    await sessionPoll(owner(1002), lists, async () => undefined);
+    expect(listings()).toBe(2);
   });
 
   it('a lease of a session that is gone does not block the poll', async () => {

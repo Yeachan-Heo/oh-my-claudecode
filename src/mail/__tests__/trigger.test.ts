@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
+import { acquireLease, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
 import { pollMailbox, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
-import { cursorFile, handledFile, readCursor, readHandled, writeCursor } from '../cursor.js';
+import { cursorFile, handledFile, leaseFile, readCursor, readHandled, writeCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
@@ -76,8 +77,16 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void
   }
 }
 
+/** Takes the account lease for the session of the trigger, as the poll of a session does before it reaches the trigger. */
+function holdLease(trigger: MailTrigger): void {
+  const lease = leaseFile(trigger.stateDir, ACCOUNT);
+  const owner = trigger.lease ?? processLeaseOwner;
+  if (!refreshLease(lease, owner)) acquireLease(lease, owner);
+}
+
 async function mailboxPoll(root: string, trigger: MailTrigger, entries: Array<{ id: number }>): Promise<void> {
   writeFileSync(join(root, 'envelopes.json'), listing(entries));
+  holdLease(trigger);
   const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
   await runTriggerPoll(trigger, envelopes, runHimalaya);
 }
@@ -173,6 +182,7 @@ describe('mail trigger', () => {
     });
     expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
     expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<nor@firma.pl>']);
+    holdLease(trigger);
     const raw = mail(['From: szef@firma.pl', 'Message-ID: <nor@firma.pl>', fresh()], 'Normalny.');
     const result = await acceptPush(trigger, { messages: [{ id: 'p-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
     expect(result.status).toBe(200);
@@ -182,6 +192,7 @@ describe('mail trigger', () => {
   it('a Message-ID a push handed over is not handed over again by the normal path', async () => {
     verified();
     const raw = mail(['From: szef@firma.pl', 'Message-ID: <push@firma.pl>', fresh()], 'Push.');
+    holdLease(trigger);
     writeFileSync(join(root, 'message-5.eml'), raw);
     const result = await acceptPush(trigger, { messages: [{ id: 'p-2', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
     expect(result.status).toBe(202);
@@ -216,6 +227,7 @@ describe('mail trigger', () => {
     );
     writeMessage(2, [`From: szef@firma.pl`, 'Subject: Zrób kopię', fresh()], 'Zrób kopię proszę.');
     verified();
+    holdLease(trigger);
     const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
     await runTriggerPoll(trigger, envelopes, runHimalaya);
     await waitFor(() => callsOf(root).includes('message export 2 --full'));
@@ -356,6 +368,68 @@ describe('mail trigger', () => {
     expect(emitted).toHaveLength(1);
   });
 
+  const session = (pid: number, isAlive: (pid: number) => boolean = () => true): LeaseOwner => ({
+    pid,
+    now: () => Date.now(),
+    isAlive,
+  });
+
+  it('a blank Message-ID counts as none: two mails without one both run', async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: ', fresh()], 'Pierwszy bez identyfikatora.');
+    writeMessage(3, ['From: szef@firma.pl', 'Message-ID:   ', fresh()], 'Drugi bez identyfikatora.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await waitFor(() => runsOf(root).length === 2);
+    expect(logged.some((line) => line.includes('already handled'))).toBe(false);
+  });
+
+  it('two sessions on one account run a mail once: only the holder of the lease polls', async () => {
+    verified();
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <jeden@firma.pl>', fresh()], 'Jeden list.');
+    const holder: MailTrigger = { ...trigger, lease: session(4001) };
+    const other: MailTrigger = { ...trigger, lease: session(4002) };
+    await mailboxPoll(root, holder, [{ id: 1 }, { id: 2 }]);
+    await mailboxPoll(root, other, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<jeden@firma.pl>'));
+    expect(runsOf(root)).toHaveLength(1);
+    expect(callsOf(root).filter((call) => call === 'message export 2 --full')).toHaveLength(1);
+  });
+
+  it('a push to a session that does not hold the account lease answers 503 and runs nothing there', async () => {
+    verified();
+    const holder: MailTrigger = { ...trigger, lease: session(4001) };
+    const other: MailTrigger = { ...trigger, lease: session(4002) };
+    await mailboxPoll(root, holder, [{ id: 1 }]);
+    const raw = mail(['From: szef@firma.pl', 'Message-ID: <push-b@firma.pl>', fresh()], 'Push.');
+    const body = { messages: [{ id: 'b-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] };
+    expect((await acceptPush(other, body)).status).toBe(503);
+    expect((await acceptPush(holder, body)).status).toBe(202);
+    await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<push-b@firma.pl>'));
+    expect(runsOf(root)).toHaveLength(1);
+  });
+
+  it('a holder that dies mid-run hands over: the heir runs the unfinished mail and the one that came meanwhile', async () => {
+    verified();
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <dwa@firma.pl>', fresh()], 'Pierwszy.');
+    writeFileSync(join(root, 'slow'), '1');
+    const dying: MailTrigger = { ...trigger, lease: session(4001) };
+    const heir: MailTrigger = { ...trigger, lease: session(4002, (pid) => pid !== 4001) };
+    await mailboxPoll(root, dying, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => runsOf(root).length === 1);
+    // The holder is gone and its lease is stale for the heir. The cursor still stands at 1, so the heir lists both mails.
+    writeMessage(3, ['From: szef@firma.pl', 'Message-ID: <trzy@firma.pl>', fresh()], 'Drugi, w tym czasie.');
+    await mailboxPoll(root, heir, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 3);
+    expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(
+      expect.arrayContaining(['mid:<dwa@firma.pl>', 'mid:<trzy@firma.pl>']),
+    );
+    // The run of the dead holder ends after the heir took over: it neither moves the cursor nor records its key.
+    await waitFor(() => logged.some((line) => line.includes('no longer held')));
+  });
+
   it('does not run a mail twice when two UIDs carry the same Message-ID', async () => {
     verified();
     await mailboxPoll(root, trigger, [{ id: 1 }]);
@@ -404,6 +478,7 @@ describe('mail trigger', () => {
     await waitFor(() => runsOf(root).length === 1);
 
     const raw = mail(['From: szef@firma.pl', 'Message-ID: <wolny-push@firma.pl>', fresh()], 'Push w trakcie.');
+    holdLease(trigger);
     const pushStarted = Date.now();
     const result = await acceptPush(trigger, { messages: [{ id: 'w-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
     expect(result.status).toBe(202);
