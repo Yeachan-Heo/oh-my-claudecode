@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { consumeConsent, projectRootOf, type ConsentKind } from '../../lib/standing-consents.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
@@ -607,8 +607,12 @@ function processStandingConsentForTool(toolName: string, input: PermissionReques
     if (EDIT_TOOLS.has(toolName)) {
       const filePath = input.tool_input.file_path ?? input.tool_input.notebook_path;
       if (typeof filePath === 'string' && filePath !== '') {
-        kind = 'edit';
-        subject = path.resolve(input.cwd, filePath);
+        const named = path.resolve(input.cwd, filePath);
+        // A link on the way makes the consent name a path the write does not reach: no consent then.
+        if (editPathIsUnlinked(named, input.cwd)) {
+          kind = 'edit';
+          subject = named;
+        }
       }
     } else if (toolName === 'WebFetch') {
       kind = 'webfetch';
@@ -640,6 +644,37 @@ function webFetchHost(url: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+// The path the kernel reaches for `target`: every link followed, a missing tail kept as text. A link that dangles, or a
+// component that is not a directory, throws.
+function realLocationOf(target: string): string {
+  const missing: string[] = [];
+  let current = target;
+  for (;;) {
+    let exists = true;
+    try {
+      fs.lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      exists = false;
+    }
+    if (exists) return path.join(fs.realpathSync(current), ...missing);
+    const parent = path.dirname(current);
+    if (parent === current) throw new Error(`no existing ancestor of ${target}`);
+    missing.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+// An edit consent covers the file the call names. The real location of that name must be the same file, read through the
+// real project root: a link to another file, or to a file out of the project, is not covered.
+function editPathIsUnlinked(named: string, cwd: string): boolean {
+  const top = getGitTopLevel(cwd) ?? path.resolve(cwd);
+  const relative = path.relative(top, named);
+  const outside = relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  const expected = outside ? named : path.join(realLocationOf(top), relative);
+  return realLocationOf(named) === expected;
 }
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1, src/lib/standing-consents.ts). A use is recorded before the decision.

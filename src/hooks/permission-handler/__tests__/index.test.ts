@@ -900,6 +900,23 @@ describe('permission-handler', () => {
         expect(processPermissionRequest(other)).toEqual({ continue: true });
       });
 
+      it.skipIf(process.platform === 'win32')('does not apply an edit consent to a link that leads to another file', () => {
+        const real = path.join(testDir, 'src', 'real.md');
+        const link = path.join(testDir, 'src', 'linked.md');
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(real, 'real\n');
+        fs.symlinkSync(real, link);
+        grantConsent({ kind: 'edit', subject: link, granularity: 'project', projectRoot: projectRootOf(testDir), maxUses: 2, now: new Date() });
+        const edit = (file_path: string) => ({ ...createInput(''), tool_name: 'Edit', tool_input: { file_path } });
+
+        expect(processPermissionRequest(edit(link))).toEqual({ continue: true });
+        expect(usesRecorded()).toBe(0);
+
+        grantConsent({ kind: 'edit', subject: real, granularity: 'project', projectRoot: projectRootOf(testDir), maxUses: 1, now: new Date() });
+        expect(processPermissionRequest(edit(real)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(usesRecorded()).toBe(1);
+      });
+
       it('applies a WebFetch consent to the granted host only', () => {
         grantConsent({ kind: 'webfetch', subject: 'example.com', granularity: 'global', projectRoot: projectRootOf(testDir), maxUses: 2, now: new Date() });
 
@@ -939,6 +956,16 @@ describe('permission-handler', () => {
           releaseFileLockSync(held!);
         }
         expect(usesRecorded()).toBe(0);
+      });
+    });
+
+    describe('PermissionRequest matcher', () => {
+      it('routes Bash, the edit tools and WebFetch to the handler', () => {
+        const hooks = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'hooks', 'hooks.json'), 'utf8')) as {
+          hooks: { PermissionRequest: { matcher: string }[] };
+        };
+        const tools = hooks.hooks.PermissionRequest.flatMap((group) => group.matcher.split('|'));
+        expect(tools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'WebFetch']));
       });
     });
 
