@@ -184,6 +184,47 @@ function publishRequest(files: Array<{ path: string; bytes: Buffer }>) {
   };
 }
 
+/** A transcript whose user messages are the given texts; the rest of the fixture is the one `transcriptTarget` makes. */
+function textTarget(texts: string[]): SessionTarget {
+  const filePath = join(fixtures, 'texts-abc.jsonl');
+  writeJsonl(filePath, texts.map((text) => ({ type: 'user', sessionId: 'abc', message: { role: 'user', content: text } })));
+  return { ...transcriptTarget(), filePath };
+}
+
+/** The text of every page file the fake API received: the uploaded assets and the `_headers` form field. */
+async function pageTexts(calls: readonly FakeCall[]): Promise<string[]> {
+  const assets = calls
+    .filter((call) => call.path === '/pages/assets/upload')
+    .flatMap((call) => (call.body as Array<{ value: string }>).map((item) => Buffer.from(item.value, 'base64').toString('utf8')));
+  const headers = calls.find((call) => call.form)?.form?.get('_headers');
+  return headers instanceof Blob ? [...assets, await headers.text()] : assets;
+}
+
+describe('T1b the page holds no secret value, quoted, assigned or JSON-encoded', () => {
+  const SECRETS = ['abc123def456', 'hunter2hunter2', 'zz9topsecretvalue'];
+
+  it('publishes the page with none of the secret values, in any form, and the final scan passes', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [
+        textTarget([`API_KEY="${SECRETS[0]}"`, `password: '${SECRETS[1]}'`, `{"apiKey": "${SECRETS[2]}"}`]),
+      ],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    const pages = await pageTexts(calls);
+    expect(pages.length).toBeGreaterThan(0);
+    for (const page of pages) {
+      for (const secret of SECRETS) expect(page).not.toContain(secret);
+    }
+    expect(pages.join('\n')).toContain('****');
+  });
+});
+
 describe('T1 render: escaped content, masked keys, strict headers', () => {
   it('escapes the script, masks the key, and sends a CSP that allows only inline styles', () => {
     const session: PublishSession = {

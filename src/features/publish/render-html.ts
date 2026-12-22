@@ -44,21 +44,22 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * Masks the tokens in the title and in every message with the basic token rules (`sk-ant-api****`). The strict key-shape
- * scan runs later, in the artifact core, and refuses a folder that still holds a credential. `masks` counts the texts
- * that changed.
+ * Masks every text the page prints (title, roles, messages) on the raw text, with the strict key-shape rules, before
+ * anything is escaped for HTML. Escaping first would hide quotes and separators from the scan (`API_KEY=&quot;x&quot;`).
+ * The artifact core scans the finished page again and refuses a folder that still holds a credential. `masks` counts
+ * the texts that changed.
  */
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    const masked = redactTokens(text, { keyShapes: false });
+    const masked = redactTokens(text, { keyShapes: true });
     if (masked !== text) masks++;
     return masked;
   };
   const redacted: PublishSession = {
     id: session.id,
     title: mask(session.title),
-    messages: session.messages.map((message) => ({ role: message.role, text: mask(message.text) })),
+    messages: session.messages.map((message) => ({ role: mask(message.role), text: mask(message.text) })),
   };
   return { session: redacted, masks };
 }
