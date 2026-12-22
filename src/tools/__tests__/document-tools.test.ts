@@ -679,6 +679,18 @@ describe('document_read on OpenDocument files', () => {
     expect(result.text).toContain('cells');
   });
 
+  it('writes a footnote in brackets after its mark, and each paragraph of a frame on a line of its own', async () => {
+    const content = odfContent(
+      '<office:text><text:p>Umowa<text:note text:id="ftn1"><text:note-citation>1</text:note-citation><text:note-body><text:p>Treść przypisu</text:p></text:note-body></text:note> dalej'
+        + '<draw:frame><draw:text-box><text:p>Ramka A</text:p><text:p>Ramka B</text:p></draw:text-box></draw:frame></text:p></office:text>',
+    );
+    const path = writeFile('notes.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Umowa1 [Treść przypisu] dalej');
+    expect(result.text).toContain('Ramka A\nRamka B');
+  });
+
   it('refuses an odt table with more cells than the document limit, instead of building it', async () => {
     const content = odfContent(
       '<office:text><table:table table:name="T"><table:table-row table:number-rows-repeated="2000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text>',
