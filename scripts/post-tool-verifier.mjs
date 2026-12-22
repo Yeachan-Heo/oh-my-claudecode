@@ -1564,7 +1564,11 @@ async function main() {
           toolName,
           command: toolInput?.command,
           filePath: toolInput?.file_path ?? toolInput?.notebook_path,
-          failed: structuredWriteFailure === true,
+          // A Bash check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
+          failed: toolName === 'Bash'
+            ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
+            : structuredWriteFailure === true,
+          background: isBackgroundToolInvocation(toolInput),
         });
       }
     } catch { /* never breaks the hook */ }
