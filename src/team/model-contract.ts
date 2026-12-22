@@ -537,6 +537,12 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CODE_EFFORT_LEVEL',
 ] as const;
 
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
+
 // The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
@@ -565,6 +571,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
   }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
