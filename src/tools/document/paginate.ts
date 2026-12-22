@@ -3,7 +3,7 @@
  * PAGE_BYTES, and it says where the next page starts. A unit that is larger than a page on its own is cut to the page
  * size, and the cut is named in the text.
  */
-import { renderUnits, type Document } from './units.js';
+import { markdownTable, renderUnits, type Document } from './units.js';
 
 /** The most text one page holds, footer lines included, before the frame of the tool. */
 export const PAGE_BYTES = 40 * 1024;
@@ -29,7 +29,7 @@ export function pageOf(doc: Document, offset: number, limit: number | undefined)
   const maxEnd = limit === undefined ? count : Math.min(count, offset + limit);
   if (maxEnd === offset) return { text: '', from: offset, to: offset, count };
   if (!fits(doc, offset, offset + 1)) {
-    return { text: cutUnit(renderUnits(doc, offset, offset + 1)), from: offset, to: offset + 1, count };
+    return { text: cutUnit(oversizedUnit(doc, offset)), from: offset, to: offset + 1, count };
   }
   const to = largestFit(doc, offset, maxEnd);
   return { text: renderUnits(doc, offset, to), from: offset, to, count };
@@ -66,6 +66,16 @@ function largestFit(doc: Document, from: number, maxEnd: number): number {
     else failing = middle;
   }
   return fitting;
+}
+
+/**
+ * The Markdown of a unit that does not fit a page with the rest of its table. A row is then written as a table of its own
+ * cells, without the header of its sheet: a header that fills the page would cut the row away with it.
+ */
+function oversizedUnit(doc: Document, index: number): string {
+  const unit = doc.units[index];
+  if (unit.kind === 'text') return renderUnits(doc, index, index + 1);
+  return `(the table header is larger than a page: this row is shown without it)\n\n${markdownTable([unit.cells])}`;
 }
 
 /** The first TEXT_BYTES bytes of a unit that is larger than a page, on a character boundary, and the mark of the cut. */
