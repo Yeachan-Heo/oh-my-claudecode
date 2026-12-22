@@ -356,8 +356,11 @@ function collect(project, outRoot) {
   const candidates = [];
   const unreadable = [];
   for (const full of listFiles(project, outRoot)) {
-    if (statSync(full).size > MAX_FILE_BYTES) continue;
     const file = relative(project, full).split(sep).join('/');
+    if (statSync(full).size > MAX_FILE_BYTES) {
+      unreadable.push({ file, reason: 'larger than 2 MB' });
+      continue;
+    }
     try {
       const text = stripLeadingUtf8Bom(readFileSync(full, 'utf8'));
       candidates.push(...candidatesFrom(sourceKindOf(basename(full)), text, file));
@@ -383,7 +386,7 @@ function main(argv) {
   mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
   writeFileSync(join(outRoot, '10_design', 'tokens.json'), `${JSON.stringify(tree, null, 2)}\n`);
   writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts, unreadable));
-  console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}`);
+  console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}, unreadable: ${unreadable.length}`);
 }
 
 const isMain = (() => {

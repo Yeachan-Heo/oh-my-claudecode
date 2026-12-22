@@ -110,6 +110,19 @@ describe('extract-tokens script', () => {
     expect(conflicts).not.toContain('color.primary');
   });
 
+  it('lists a source over 2 MB as unreadable and reports the count', () => {
+    const project = fixture('too-large', {
+      'styles.css': ':root{--color-primary:#3355ee}\n',
+      'tokens.json': JSON.stringify({ brand: { '500': { $value: '#112233' } } }) + ' '.repeat(2 * 1024 * 1024),
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.brand).toBeUndefined();
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+    expect(conflicts).toContain('- `tokens.json`: larger than 2 MB');
+    const stdout = execFileSync(process.execPath, [EXTRACT, '--project', project, '--out', join(tmp, 'too-large-stdout')], { encoding: 'utf8' });
+    expect(stdout).toContain('unreadable: 1');
+  });
+
   it('reads colors and spacing only from code, never from a comment or a string', () => {
     const project = fixture('comments-strings', {
       'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",
