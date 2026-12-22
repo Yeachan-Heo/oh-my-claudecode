@@ -114,19 +114,21 @@ describe('auto check: switch and config', () => {
     expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
   });
 
-  it('an unreadable config file is ignored and the hook continues', () => {
+  it('an unreadable config file is ignored: the defaults apply and the syntax report still runs', () => {
     const sb = sandbox('{ not json');
-    const file = join(sb.proj, 'a.ts');
-    writeFileSync(file, 'export const a = 1;\n');
-    const run = runHook(sb, [], edit(file));
+    const file = join(sb.proj, 'bad.py');
+    writeFileSync(file, 'def f(:\n    pass\n');
+    const run = runHook(sb, [], edit(file, 'Write'));
     expect(run.status).toBe(0);
-    expect(run.additionalContext).toBe('');
+    expect(run.additionalContext).toMatch(/line 1\b/);
   });
 
   it('a lint or test command in the project file does not run, and the same commands in the user file do', () => {
     const lintRan = "require('fs').writeFileSync('lint.txt','x');process.exit(1)";
     const testRan = "require('fs').writeFileSync('test.txt','x');process.exit(1)";
     const project = sandbox();
+    // A git repository makes proj/.omc the state root of the project, so a project file read there would be found.
+    expect(spawnSync('git', ['init', '-q'], { cwd: project.proj }).status).toBe(0);
     projectConfig(project, JSON.stringify({ autoCheck: { lint: { '.ts': ['node', '-e', lintRan] }, test: ['node', '-e', testRan] } }));
     const projectFile = join(project.proj, 'a.ts');
     writeFileSync(projectFile, 'export const a = 1;\n');
@@ -202,7 +204,57 @@ describe('auto check: lint after an edit', () => {
     }
     expect(runs[3].additionalContext).toContain('stop');
     expect(runs[3].additionalContext).not.toContain('E1');
+    const fifth = runHook(sb, [], edit(file));
+    expect(fifth.additionalContext).toBe('');
   });
+
+  it('a passing lint run clears the round count of its file', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', "process.exit(require('fs').existsSync('ok.flag') ? 0 : 1)"] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('fix round 1 of 3');
+    writeFileSync(join(sb.proj, 'ok.flag'), '');
+    expect(runHook(sb, [], edit(file)).additionalContext).toBe('');
+    rmSync(join(sb.proj, 'ok.flag'));
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('fix round 1 of 3');
+  });
+
+  it('a long lint output keeps its last lines in the context, after the header', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', "for (let i = 0; i < 60; i++) process.stderr.write('line ' + i + ' ' + 'x'.repeat(100) + '\\n'); process.stderr.write('LINT-SUMMARY-END'); process.exit(1)"] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.additionalContext).toContain('Lint failed for a.ts');
+    expect(run.additionalContext).toContain('LINT-SUMMARY-END');
+  });
+
+  it('the golangci-lint preset runs in the file directory on `.`, which lints the whole package', () => {
+    const sb = sandbox({ preset: 'golangci-lint' });
+    writeFileSync(join(sb.bin, 'golangci-lint'), '#!/bin/sh\necho "ran in $(pwd) with $*" >&2\nexit 1\n');
+    chmodSync(join(sb.bin, 'golangci-lint'), 0o755);
+    const file = join(sb.proj, 'pkg', 'a.go');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'package pkg\n');
+    const run = runHook(sb, [], edit(file, 'Write'));
+    expect(run.additionalContext).toContain('pkg with run .');
+  });
+
+  it('the eslint preset runs nothing without the project eslint, and runs npx when the project has one', () => {
+    const sb = sandbox({ preset: 'eslint' });
+    writeFileSync(join(sb.bin, 'npx'), '#!/bin/sh\necho "NPX-RAN $*" >&2\nexit 1\n');
+    chmodSync(join(sb.bin, 'npx'), 0o755);
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const missing = runHook(sb, [], edit(file));
+    expect(missing.status).toBe(0);
+    expect(missing.additionalContext).toContain('eslint is not installed');
+    expect(missing.additionalContext).not.toContain('NPX-RAN');
+    mkdirSync(join(sb.proj, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(join(sb.proj, 'node_modules', '.bin', 'eslint'), '');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('NPX-RAN');
+  });
+
+  it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
 
   it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
     const sb = sandbox({ preset: 'ruff' });
@@ -252,6 +304,19 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
     expect(readFileSync(file, 'utf-8')).toBe('const x = 1;\n');
     expect(run.additionalContext).not.toContain('UNFORMATTED');
     expect(run.additionalContext).toContain('formatted by stub');
+  });
+
+  it('without OMC_FORMATTER=1 the user formatter does not rewrite the file', () => {
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
+    userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const  x=1');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(readFileSync(file, 'utf-8')).toBe('const  x=1');
+    expect(run.additionalContext).toContain('UNFORMATTED');
+    expect(run.additionalContext).not.toContain('formatted by');
   });
 
   it('with the formatter off in the project file, the lint command sees the file as it was edited', () => {
@@ -409,6 +474,63 @@ describe('auto check: test run on Stop', () => {
     expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
     rmSync(join(sb.proj, 'ok.flag'));
     runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+  });
+  it('a test command that runs out of time is reported on every Stop and blocks nothing', () => {
+    const sb = sandbox({ test: ['node', '-e', 'setTimeout(() => {}, 10000)'], testTimeoutMs: 500 });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    for (let i = 0; i < 2; i++) {
+      runHook(sb, [], edit(file));
+      const run = runHook(sb, ['stop'], stop);
+      expect(run.status).toBe(0);
+      expect(run.decision).toBeUndefined();
+      expect(run.json?.systemMessage).toContain('timed out after 500 ms');
+    }
+  });
+
+  it('a Stop that no hook may block passes without running the tests, and the pending edit stays for the next Stop', () => {
+    const sb = sandbox({ test: FAIL_TEST });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    for (const stop_reason of ['context_limit', 'user_cancel', 'authentication_error']) {
+      const run = runHook(sb, ['stop'], { ...stop, stop_reason });
+      expect(run.status).toBe(0);
+      expect(run.decision).toBeUndefined();
+    }
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+  });
+
+  it('a long test output keeps its last lines in the reason', () => {
+    const sb = sandbox({ test: ['node', '-e', "for (let i = 0; i < 60; i++) process.stdout.write('line ' + i + ' ' + 'x'.repeat(120) + '\\n'); process.stdout.write('TEST-SUMMARY-END'); process.exit(1)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.decision).toBe('block');
+    expect(run.reason).toContain('fix round 1 of 3');
+    expect(run.reason).toContain('TEST-SUMMARY-END');
+  });
+
+  it('an edit made while the test command runs keeps the next Stop running the tests', () => {
+    const sb = sandbox({ test: ['node', 'test-run.mjs'] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const editPayload = JSON.stringify({ session_id: 'sess-1', cwd: sb.proj, ...edit(file) });
+    // The first run makes an edit through the hook, as a concurrent PostToolUse would, and fails.
+    writeFileSync(join(sb.proj, 'test-run.mjs'), [
+      "import { execFileSync } from 'node:child_process';",
+      "import { existsSync, writeFileSync } from 'node:fs';",
+      "if (!existsSync('ran.flag')) {",
+      "  writeFileSync('ran.flag', '');",
+      `  execFileSync(process.execPath, [${JSON.stringify(SCRIPT)}], { input: ${JSON.stringify(editPayload)}, env: process.env });`,
+      '}',
+      "process.stdout.write('FAIL x');",
+      'process.exit(1);',
+    ].join('\n'));
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
     expect(runHook(sb, ['stop'], stop).decision).toBe('block');
   });
 });
