@@ -5,6 +5,7 @@
  */
 
 import type { Database } from 'better-sqlite3';
+import { isAbsolute, relative } from 'path';
 import { searchSemantic as runSemanticSearch, type SemanticSearchResult } from '../../features/semantic-index/search.js';
 import { defsInFile, enclosingDef, nameWords, searchChunks, searchTerms, windowAt, type ChunkRow } from './store.js';
 
@@ -213,6 +214,11 @@ function bestOverlappingDef(db: Database, path: string, startLine: number, endLi
 /** A path as the index stores it: no leading `./`, forward slashes. */
 export function relativePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+}
+
+/** A path given to a tool, absolute or relative to root, as the index stores it. */
+export function indexPath(root: string, path: string): string {
+  return relativePath(isAbsolute(path) ? relative(root, path) : path);
 }
 
 /** Reciprocal rank fusion of ranked lists. An item found by both lists keeps the name-match when either list has it. */

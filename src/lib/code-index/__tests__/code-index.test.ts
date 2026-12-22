@@ -5,7 +5,7 @@ import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import { openCodeIndex, refreshCodeIndex } from '../refresh.js';
-import { enclosingAt, lexicalSearch, searchCode } from '../graph.js';
+import { enclosingAt, indexPath, lexicalSearch, searchCode } from '../graph.js';
 import { calleesOf, callersOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../edges.js';
 import {
   pointerBlock,
@@ -156,6 +156,8 @@ describe('regressions of review round 2', () => {
   it('a path with ./ finds the same rows as the bare path', async () => {
     const answer = await searchCode(root, db, { query: 'retry upload', mode: 'lexical', limit: 10, path: './uploads' });
     expect(answer.data.map((item) => item.name)).toContain('retryUpload');
+    expect(indexPath(root, join(root, 'uploads/retry.ts'))).toBe('uploads/retry.ts');
+    expect(indexPath(root, './uploads/retry.ts')).toBe('uploads/retry.ts');
   });
 
   it('splits acronyms in name words', () => {
