@@ -14,7 +14,7 @@ import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './l
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
-import { claimsCompletion } from './lib/completion-claim.mjs';
+import { ACTION_AUXILIARIES, claimsCompletion } from './lib/completion-claim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -26,7 +26,6 @@ const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
 const BARE_BINARY_REJECTED = new Set(['please', 'pick', 'choose', 'select', 'use', 'can', 'could', 'do', 'does', 'is', 'are', 'should', 'would', 'will', 'which', 'what', 'who', 'where', 'when', 'why', 'how']);
-const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 const LIVENESS_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'already chosen', 'already selected', 'already resolved'];
 const CARDINALITY_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'resolved', 'already chosen', 'already selected', 'already resolved'];
 const LIST_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option'];
@@ -56,7 +55,10 @@ const BLOCKER_PATTERNS = [
   { kind: 'skipped test', pattern: /\b(?:it|test|describe)\.skip\s*\(\s*(?:\)|,|$)/i },
   { kind: 'focused test', pattern: /\b(?:it|test|describe)\.only\s*\(/i },
   { kind: 'placeholder TODO', pattern: /\bTODO\b(?:\([^)]*\))?\s*:?\s*(?:implement|fix|replace|stub|placeholder|later|follow[- ]?up|wire|add\b|fill)/i },
-  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
+  // The message is a string literal, which the scan text blanks. `throw new Error(`
+  // is read in code only (no strings, no comments), and the literal is read from
+  // the raw line at the same offset.
+  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(/gi, literal: /^\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
@@ -135,7 +137,11 @@ function addedLinesForPath(cwd, path) {
   } catch { return []; }
 }
 
-function stripQuotedAndRegexLiterals(line) {
+// keepComments: the scan text keeps comment text for the blocker patterns; the
+// code-only text blanks comments, so a pattern can ignore them.
+function stripQuotedAndRegexLiterals(line, keepComments = true) {
+  // A line that continues a block comment (` * text`) is comment text as a whole.
+  if (/^\s*\*(?:\s|$)/.test(line)) return keepComments ? line : ' '.repeat(line.length);
   let result = '';
   let quote = '';
   let escaped = false;
@@ -170,7 +176,19 @@ function stripQuotedAndRegexLiterals(line) {
       result += ' ';
       continue;
     }
-    if (char === '/' && prev !== '/' && prev !== '*' && /[=(:,\[]/.test(prev.trim() || '=')) {
+    // A comment keeps its text and its quotes: an apostrophe in `// don't` would
+    // otherwise open a string that blanks the rest of the line.
+    if (char === '/' && line[index + 1] === '/') return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '#' && (index === 0 || /\s/.test(prev))) return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '/' && line[index + 1] === '*') {
+      // A block comment on one line: its text and quotes stay, and code after `*/` is read as usual.
+      const close = line.indexOf('*/', index + 2);
+      const stop = close < 0 ? line.length : close + 2;
+      result += keepComments ? line.slice(index, stop) : ' '.repeat(stop - index);
+      index = stop - 1;
+      continue;
+    }
+    if (char === '/' && line[index + 1] !== '*' && startsRegexLiteral(line, index)) {
       inRegex = true;
       result += ' ';
       continue;
@@ -180,11 +198,21 @@ function stripQuotedAndRegexLiterals(line) {
   return result;
 }
 
-function blockerScanText(text) {
-  const stripped = stripQuotedAndRegexLiterals(text);
-  const commentIndex = stripped.indexOf('//');
-  if (commentIndex >= 0) return stripped.slice(commentIndex);
-  return stripped;
+// A slash divides only after an operand: an identifier, a number, a closing
+// bracket or brace, a closed string, the * that ends a block comment, or the <
+// of a JSX closing tag. Everywhere else it opens a regex literal, so an operator
+// such as =>, && or ! is covered without listing each one. A keyword such as
+// return is not an operand, and whitespace before the slash does not count, so
+// `a / b` divides while `return /x/` and `l => /x/` open a regex.
+function startsRegexLiteral(line, index) {
+  let end = index - 1;
+  while (end >= 0 && /\s/.test(line[end])) end -= 1;
+  if (end < 0) return true;
+  const tail = line.slice(Math.max(0, end - 16), end + 1);
+  if (/(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail)) return true;
+  if (tail.endsWith('=>')) return true;
+  // A path (./x, ~/x), a postfix ++ or --, and a shell redirect (> /x) all end in an operand or an operator that cannot start a regex.
+  return !/[\p{L}\p{N}_$)\]}'"`*<>.~+-]$/u.test(tail);
 }
 
 // One `git diff` for all changed code files instead of one spawn per path
@@ -291,9 +319,13 @@ function findCompletionBlockers(cwd) {
       ? wholeFileLines(cwd, path)
       : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
-      const scanText = blockerScanText(text);
-      for (const { kind, pattern } of BLOCKER_PATTERNS) {
-        if (pattern.test(scanText)) {
+      const scanText = stripQuotedAndRegexLiterals(text);
+      const codeText = stripQuotedAndRegexLiterals(text, false);
+      for (const { kind, pattern, literal } of BLOCKER_PATTERNS) {
+        const matched = literal
+          ? [...codeText.matchAll(pattern)].some(match => literal.test(text.slice(match.index + match[0].length)))
+          : pattern.test(scanText);
+        if (matched) {
           blockers.push({ path, line: lineNumber, kind, text: text.trim().slice(0, 160) });
           break;
         }

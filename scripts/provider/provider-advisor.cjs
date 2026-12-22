@@ -173,7 +173,9 @@ const isShimFile = (file) => { try { return readFileSync(file, 'utf8').slice(0, 
 const shimDirs = new Set([shimDir(profile, env, 'session'), shimDir(profile, env, 'worker')].map((d) => resolve(d)));
 const pathEntries = String(env.PATH || '/usr/bin:/bin').split(':').filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
 const explicitBinary = String(env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN || '').trim() || profile.advisor.claudeBinary || null;
-const binary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+const chosenBinary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+// Resolved now, while the working directory is still the caller's: the child runs in a temporary directory.
+const binary = chosenBinary && resolve(chosenBinary);
 if (!binary || !existsSync(binary)) finish(127, S.NO_BINARY, `no claude binary (${env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN ? 'OMC_PROVIDER_ADVISOR_CLAUDE_BIN' : explicitBinary ? 'advisor.claudeBinary' : 'none found on PATH'})`, question.length, 0);
 
 // A foreign ANTHROPIC_BASE_URL in the INCOMING env (not anthropic.com): refusal with exit code 2 before the clearing (the
@@ -417,11 +419,23 @@ const run = () => {
         const canonStatus = parsed.state !== 'ok' && parsed.reason === 'empty' ? S.EMPTY_ANSWER_ON_ZERO_EXIT : parsed.state !== 'ok' && parsed.reason === S.NO_VERDICT ? S.NO_VERDICT : decision.status; // the parser reasons mapped to canonical statuses
         const printAnswer = () => process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
         // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
-        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
-          import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
-            .then((core) => core.recordAdvisorGo(diffBaseDir || process.cwd()))
-            .catch(() => false)
-            .then(printAnswer);
+        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO' && env.OMC_FINALIZE === '1') {
+          // The GO approves only the task diff the advisor read: without a diff base dir or a diff hash nothing is recorded.
+          if (!diffBaseDir || inputDiffHash === null) {
+            console.error('provider-advisor: the GO is not recorded as an approval: the advisor got no task diff (set OMC_TEAM_WORKTREE_PATH or OMC_PROVIDER_FILE_ROOT, and OMC_PROVIDER_ADVISOR_DIFF_BASE to the base commit).');
+            printAnswer();
+          } else {
+            import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
+              .then((core) => core.recordAdvisorGo(diffBaseDir, diffBaseRef))
+              .catch((error) => {
+                console.error(`provider-advisor: recording the GO failed: ${error instanceof Error ? error.message : String(error)}`);
+                return false;
+              })
+              .then((recorded) => {
+                if (!recorded) console.error('provider-advisor: the GO is not recorded as an approval: it needs a clean working tree, a commit between OMC_PROVIDER_ADVISOR_DIFF_BASE and HEAD, and no manual review verdict for HEAD (omc finalize record-review).');
+                printAnswer();
+              });
+          }
         } else {
           printAnswer();
         }

@@ -971,7 +971,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = spawnPyCode(RESUME_AFTER_START_DRIVER, [f.state, '2', GUARD, ...guardArgs(f)]);
     try {
       await waitFor(() => /reset slipped/.test(readText(f.log)), 20000, 'slip line');
-      const log = readText(f.log);
+      // the warning is logged after the slip line: wait for it, then read the log it is in
+      const log = await waitFor(() => {
+        const text = readText(f.log);
+        return /WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/.test(text) ? text : undefined;
+      }, 20000, 'pause-beyond-timeout warning');
       expect(log).toMatch(/WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/);
       expect(existsSync(f.pause), 'the pause goes on').toBe(true);
       // the slip is logged before the pause file is rewritten: wait for the write (under load a read right after the line sees the old file)
@@ -1285,6 +1289,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(readText(f.log), 'a wired hook: no warning').not.toMatch(/WARNING/);
       writeFileSync(f.settings, JSON.stringify({ hooks: {} }), 'utf8');
       await waitFor(() => /WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/.test(readText(f.log)), 20000, 'the wiring warning during the pause');
+      // the tick is 0.2 s and --warn-every is 1 s: at most one check per second, so at most 3 warnings in 2.5 s
+      const warnings = (): number => (readText(f.log).match(/WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/g) ?? []).length;
+      const before = warnings();
+      await sleep(2500);
+      expect(warnings() - before, 'wiring warnings in 2.5 s at --warn-every 1').toBeLessThanOrEqual(3);
     } finally { await stopGuard(g); }
   });
 
@@ -8613,6 +8622,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(existsSync(f2.pause), 'a weekly percentage under the cutoff ends the weekly pause').toBe(false);
     expect(readJson(f2.state).weekly ?? null, 'the weekly channel is cleared in the state').toBeFalsy();
     expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+  });
+
+  it('a weekly pause checks the hook entry again while it lasts: a hook removed after it began is reported', async () => {
+    const f = fixture('wiring-during-weekly-pause');
+    writeGoldenCache(f, 'derived-weekly-99');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, weekly_pause: true }), 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] }] } }), 'utf8');
+    const g = startGuard(f, ['--warn-every', '1']);
+    try {
+      await waitFor(() => existsSync(f.pause), 20000, 'the weekly pause');
+      writeFileSync(f.settings, JSON.stringify({ hooks: {} }), 'utf8');
+      await waitFor(() => /WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/.test(readText(f.log)), 20000, 'the wiring warning during the weekly pause');
+    } finally { await stopGuard(g); }
   });
 
   it('the weekly pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
