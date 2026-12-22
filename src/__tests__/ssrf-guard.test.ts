@@ -335,8 +335,15 @@ describe('validatePublicHttpUrl', () => {
     'fd00::1',
     'fe80::1',
     '64:ff9b::7f00:1',
+    '64:ff9b:1::1',
+    '64:ff9b:1:ffff::1',
+    'fec0::1',
+    '2001::1',
+    '2001:0:4136:e378:8000:63bf:3fff:fdd2',
     '2002:c000:201::1',
     '2001:db8::1',
+    '3fff::1',
+    '3fff:0fff:ffff::1',
     '100::1',
     '::7f00:1',
     '::ffff:7f00:1',
@@ -345,6 +352,12 @@ describe('validatePublicHttpUrl', () => {
 
     expect(result.allowed).toBe(false);
     expect(result.reason).toContain('blocked internal/private address');
+  });
+
+  it.each(['3fff:1000::1', '3ffe:ffff::1'])('allows an address just outside 3fff::/20: %s', async (address) => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [address] });
+
+    expect(result.allowed).toBe(true);
   });
 
   it('checks an IP literal without a resolver', async () => {

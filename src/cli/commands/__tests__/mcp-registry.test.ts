@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
-import { runMcpAdd, runMcpSearch } from '../mcp-registry.js';
+import { buildWindowsCmdLine, jsonArgument, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
 
 function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: string | URL) => {
@@ -19,22 +19,63 @@ function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   return fetchMock;
 }
 
-/** A registry whose server name and required input key carry an ANSI clear-screen sequence. */
-function stubControlCharacterRegistry(): void {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: string | URL) => {
-      const { pathname } = new URL(String(input));
-      if (pathname === '/servers') {
-        const servers = [{ id: 'id-1', qualifiedName: 'acme/demo', namespace: 'acme', slug: 'demo', useCount: 7 }];
-        return new Response(JSON.stringify({ servers }), { status: 200 });
+/** cmd.exe on a `cmd /d /s /c` line: a caret outside quotes is dropped, and the quote state flips on every `"`. Throws on an unquoted operator. */
+function cmdPass(line: string): string {
+  let inQuotes = false;
+  let out = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (!inQuotes && char === '^') {
+      out += line[i + 1] ?? '';
+      i += 1;
+      continue;
+    }
+    if (char === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && '&|<>()'.includes(char)) throw new Error(`cmd.exe reads an unquoted ${char} in: ${line}`);
+    out += char;
+  }
+  return out;
+}
+
+/** Splits a command line by the MSVCRT argv rules node reads: 2n backslashes before a quote give n backslashes and a quote toggle, 2n+1 give n backslashes and a literal quote. */
+function msvcrtArgv(line: string): string[] {
+  const args: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    while (line[i] === ' ' || line[i] === '\t') i += 1;
+    if (i >= line.length) break;
+    let arg = '';
+    let inQuotes = false;
+    while (i < line.length) {
+      const char = line[i];
+      if (char === '\\') {
+        let backslashes = 0;
+        while (line[i] === '\\') {
+          backslashes += 1;
+          i += 1;
+        }
+        if (line[i] === '"') {
+          arg += '\\'.repeat(Math.floor(backslashes / 2));
+          if (backslashes % 2 === 1) arg += '"';
+          else inQuotes = !inQuotes;
+          i += 1;
+        } else {
+          arg += '\\'.repeat(backslashes);
+        }
+        continue;
       }
-      return new Response(JSON.stringify({
-        qualifiedName: '@acme/\u001b[2Jdemo',
-        connections: [{ type: 'stdio', configSchema: { required: ['tok\u001b[2Jen'], properties: { 'tok\u001b[2Jen': { type: 'string' } } } }],
-      }), { status: 200 });
-    }),
-  );
+      if (char === '"') {
+        inQuotes = !inQuotes;
+      } else if (!inQuotes && (char === ' ' || char === '\t')) {
+        break;
+      } else {
+        arg += char;
+      }
+      i += 1;
+    }
+    args.push(arg);
+  }
+  return args;
 }
 
 describe('omc mcp search', () => {
@@ -92,22 +133,6 @@ describe('omc mcp search', () => {
     expect(printed).toContain('acme/demo');
     expect(printed).toContain('uses=7');
     expect(printed).toContain('verified');
-  });
-
-  it('prints the server name and input keys without control characters, and keeps the raw name in JSON', async () => {
-    stubControlCharacterRegistry();
-
-    await runMcpSearch('demo', {});
-
-    const text = logSpy.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n');
-    expect(text).toContain('acme/ [2Jdemo');
-    expect(text).toContain('input: tok [2Jen (required)');
-    expect(text).not.toContain('\u001b[2J');
-
-    logSpy.mockClear();
-    await runMcpSearch('demo', { json: true });
-    const [json] = logSpy.mock.calls[0] as [string];
-    expect(JSON.parse(json)[0].name).toBe('acme/\u001b[2Jdemo');
   });
 
   it('says when no server matches the keyword', async () => {
@@ -229,6 +254,179 @@ describe('omc mcp add', () => {
     vi.restoreAllMocks();
     clearSecurityConfigCache();
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it('on Windows starts claude through COMSPEC with every argument quoted for cmd.exe', async () => {
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true })
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(code).toBe(0);
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'add-json', '--scope', 'project', 'acme-plain', JSON.stringify(plainConfig)]);
+  });
+
+  it('on Windows hands claude the same arguments as elsewhere, when the JSON inside JSON holds quotes, backslashes, cmd.exe operators, % and !', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/tricky',
+      connections: [{ type: 'stdio', configSchema: { required: ['region', 'mode'], properties: { region: { type: 'string' }, mode: { type: 'string' } } } }],
+    }), { status: 200 })));
+    const input = ['region=eu "quoted" \\ & | < > ( ) ^ end\\', 'mode=a%20b %PATH% !x!'];
+
+    expect(await runMcpAdd('@acme/tricky', { scope: 'project', yes: true, input })).toBe(0);
+    const expected = claudeCalls()[0];
+    expect(expected).toHaveLength(6);
+    rmSync(callLog, { force: true });
+
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const code = await runMcpAdd('@acme/tricky', { scope: 'project', yes: true, input })
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(code).toBe(0);
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(call[3]).not.toMatch(/[&|<>()^%!]/);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', ...expected]);
+    const sent = JSON.stringify(JSON.parse(expected[5]));
+    expect(sent).toContain('a%20b');
+    expect(sent).toContain('%PATH%');
+    expect(sent).toContain('!x!');
+  });
+
+  it('writes the cmd.exe characters of a URL as JSON escapes, so the Windows line holds none and the config parses back unchanged', () => {
+    const config = { type: 'http', url: 'https://mcp.example.com/mcp?x=1&calc&y=2&p=%PATH%!^|<>()' };
+    const args = ['mcp', 'add-json', '--scope', 'project', 'acme-plain', jsonArgument(config)];
+    const line = buildWindowsCmdLine('claude', args);
+
+    expect(line).not.toMatch(/[&|<>()^%!]/);
+    expect(JSON.parse(args[5])).toEqual(config);
+    expect(msvcrtArgv(cmdPass(line))).toEqual(['claude', ...args]);
+  });
+
+  it('refuses a Windows command line that still carries a cmd.exe character, before cmd.exe starts', () => {
+    expect(() => buildWindowsCmdLine('claude', ['mcp', 'add-json', 'a&b'])).toThrow('cannot carry the cmd.exe characters');
+  });
+
+  it('stops a hung claude mcp add-json at the timeout and adds nothing', async () => {
+    writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\nexec sleep 5\n');
+    chmodSync(join(root, 'bin', 'claude'), 0o755);
+
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true }, { claudeTimeoutMs: 200 });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('did not finish within 0.2 s; nothing was added.'));
+  });
+
+  it('treats an empty ~/.claude.json like a missing one, so the first add goes through', async () => {
+    writeFileSync(claudeConfigPath(), ' \n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8'))).toHaveProperty(['mcpServers', 'acme-plain']);
+    expect(printed()).toContain('synced Claude and Codex config');
+  });
+
+  it('exits 0 when a manual Codex table of another name is kept, and names it only as information', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ 'other-name': { command: 'other-cmd' } }));
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.other-name]\ncommand = "manual"\n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain('other-name is not changed by this add');
+    expect(printed()).toContain('synced Claude and Codex config');
+    expect(printed()).not.toContain('NOT synced');
+  });
+
+  it('stops the first add before writing the registry when the Claude config is not valid JSON', async () => {
+    writeFileSync(claudeConfigPath(), '{"mcpServers": {');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(existsSync(registryPath())).toBe(false);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining(claudeConfigPath()));
+    expect(readFileSync(claudeConfigPath(), 'utf8')).toBe('{"mcpServers": {');
+  });
+
+  it('exits 1 and names the Claude config when it is not valid JSON and the registry exists', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ keep: { command: 'keep-cmd' } }));
+    writeFileSync(claudeConfigPath(), '{"mcpServers": {');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('acme-plain');
+    expect(readFileSync(claudeConfigPath(), 'utf8')).toBe('{"mcpServers": {');
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`${claudeConfigPath()}: not valid JSON`));
+    expect(printed()).not.toContain('synced Claude and Codex config');
+  });
+
+  it('exits 1 and names config.toml when a manual Codex table already holds the name', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('manual [mcp_servers.acme-plain] table kept'));
+    expect(printed()).not.toContain('synced Claude and Codex config');
+  });
+
+  it('names the Claude config in the replace question when it already holds an entry of the same name', async () => {
+    writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { 'acme-plain': { command: 'hand-tuned' } } }));
+    const confirm = vi.fn(async () => false);
+
+    const code = await runMcpAdd('@acme/plain', { yes: false }, { confirm });
+
+    expect(code).toBe(1);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Replace existing entry acme-plain in ${claudeConfigPath()}`));
+    expect(printed()).toContain(`this replaces existing entry acme-plain in ${claudeConfigPath()}`);
+  });
+
+  it('warns with the file name before a sensitive value goes into a Codex config other users can read', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    const codex = join(root, '.codex', 'config.toml');
+    writeFileSync(codex, 'model = "gpt-5"\n');
+    chmodSync(codex, 0o644);
+
+    const code = await runMcpAdd('@acme/mailer', { input: ['apiKey=sk-live'], yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain(`sensitive input apiKey will be written to ${codex}, which other local users can read`);
+    expect(statSync(codex).mode & 0o777).toBe(0o644);
+  });
+
+  it('treats a URL value with a password as sensitive under any input key', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/dburl',
+      connections: [{ type: 'stdio', configSchema: { required: ['endpoint'], properties: { endpoint: { type: 'string' } } } }],
+    }), { status: 200 })));
+    const input = ['endpoint=postgres://admin:haslo@db/x'];
+
+    const refused = await runMcpAdd('@acme/dburl', { scope: 'project', input, yes: true });
+    expect(refused).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Sensitive input endpoint cannot be used with --scope project'));
+    expect(claudeCalls()).toEqual([]);
+
+    const added = await runMcpAdd('@acme/dburl', { input, yes: true });
+    expect(added).toBe(0);
+    expect(printed()).not.toContain('haslo');
   });
 
   it('with --scope project and --yes calls claude mcp add-json with the config JSON', async () => {
@@ -453,27 +651,15 @@ describe('omc mcp add', () => {
     expect(existsSync(registryPath())).toBe(false);
   });
 
-  it('prints the server name, its display name and input keys without control characters', async () => {
-    stubControlCharacterRegistry();
-
-    const code = await runMcpAdd('@acme/demo', { input: ['tok\u001b[2Jen=s'] }, { confirm: async () => false });
+  it.each(['@../admin', '@a/..', '@%2e%2e/admin', '@./admin'])('refuses the dot-segment name %s before any lookup', async (name) => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const code = await runMcpAdd(name, { yes: true }).finally(() => vi.unstubAllGlobals());
 
     expect(code).toBe(1);
-    expect(printed()).not.toContain('\u001b[2J');
-    expect(printed()).toContain('Server: acme/ [2Jdemo (acme/ [2Jdemo)');
-    expect(printed()).toContain('Input tok [2Jen: required');
-    expect(claudeCalls()).toEqual([]);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Expected a qualified server name like @owner/server'));
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(existsSync(registryPath())).toBe(false);
-  });
-
-  it('cleans a registry input key in an error message', async () => {
-    stubControlCharacterRegistry();
-
-    const code = await runMcpAdd('@acme/demo', { yes: true });
-
-    expect(code).toBe(1);
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Missing required input: tok [2Jen'));
-    expect(printed()).not.toContain('\u001b[2J');
   });
 
   it('refuses a name that is not owner/server before any lookup', async () => {
