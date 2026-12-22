@@ -20,6 +20,9 @@ const dns = require('node:dns');
 const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
 const { expandHome, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROTOCOLS = Object.freeze({
   anthropic_messages: null,
@@ -249,12 +252,22 @@ function normalize(fields, origin) {
     if (typeof value !== 'string' || !value.trim()) throw new ImportError(`${field} is required`);
     return value.trim();
   };
-  const models = listOf(fields.models);
+  // The preview prints these values, and a link, payload or manifest from someone else wrote them. A control or format character
+  // (CR, ESC, a bidi mark) would overwrite the line the user reads before consent, so such a value is refused.
+  const shown = (value, field) => {
+    if (/[\p{Cc}\p{Cf}]/u.test(value)) throw new ImportError(`${field} has a control or format character`);
+    return value;
+  };
+  const models = listOf(fields.models).map((model) => shown(model, 'models'));
   if (models.length === 0) throw new ImportError('models: at least one model is required');
+  const name = text(fields.name, 'name');
+  const baseUrl = text(fields.base_url, 'base_url');
+  // A URL is ASCII (RFC 3986): an internationalised host is written in punycode, so the address line shows the host that is used.
+  if (!/^[\x20-\x7e]+$/.test(baseUrl)) throw new ImportError('base_url must be printable ASCII; write an internationalised host in punycode');
   return {
-    name: text(fields.name, 'name'),
-    baseUrl: text(fields.base_url, 'base_url'),
-    protocol: text(fields.protocol, 'protocol'),
+    name,
+    baseUrl,
+    protocol: shown(text(fields.protocol, 'protocol'), 'protocol'),
     models,
     notImported: NOT_IMPORTED.filter((key) => fields[key] !== undefined),
   };
@@ -474,10 +487,29 @@ function writeAtomic(file, text) {
   renameSync(tmp, file);
 }
 
+// The name of the one profile of the file, when the file names no defaultProfile and the new profile is another one; else null.
+// loadProfile selects a sole profile only while there is no defaultProfile, so a second profile would end that selection.
+function soleProfileNeedingDefault(current, name) {
+  if (current === null) return null;
+  const root = scanObject(current, skipSpace(current, 0));
+  if (root.members.some((member) => member.key === 'defaultProfile')) return null;
+  const profiles = root.members.find((member) => member.key === 'profiles');
+  const names = scanObject(current, profiles.valueStart).members.map((member) => member.key);
+  return names.length === 1 && names[0] !== name ? names[0] : null;
+}
+
+function withDefaultProfile(text, name) {
+  const root = scanObject(text, skipSpace(text, 0));
+  const last = root.members[root.members.length - 1];
+  return text.slice(0, last.valueEnd) + `,\n  "defaultProfile": ${JSON.stringify(name)}` + text.slice(last.valueEnd);
+}
+
 async function writeProfile(plan, env, opts) {
   const current = existsSync(plan.file) ? readFileSync(plan.file, 'utf8') : null;
   const body = JSON.stringify(plan.entry, null, 2).replace(/\n/g, '\n    ');
-  const next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, body, opts.replace);
+  let next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, body, opts.replace);
+  const kept = plan.target === 'providers' ? soleProfileNeedingDefault(current, plan.name) : null;
+  if (kept !== null) next = withDefaultProfile(next, kept);
   if (plan.target === 'endpoints') {
     const { parseEndpointRegistry } = await endpointModule();
     try {
@@ -500,6 +532,7 @@ async function writeProfile(plan, env, opts) {
       throw new ImportError(`the profile does not load, the file was restored: ${error.message}`);
     }
   }
+  return kept;
 }
 
 function askOnTerminal(question) {
@@ -524,8 +557,9 @@ async function runImport(argv, io) {
     const answer = await io.prompt('Write this profile? [y/N] ');
     if (!/^y(es)?$/i.test(String(answer).trim())) throw new ImportError('nothing written: not confirmed', 1);
   }
-  await writeProfile(plan, io.env, opts);
+  const kept = await writeProfile(plan, io.env, opts);
   io.stdout.write(`wrote ${plan.name} to ${plan.file}\n`);
+  if (kept !== null) io.stdout.write(`set defaultProfile to ${kept}, so the existing profile stays the selected one\n`);
   return 0;
 }
 

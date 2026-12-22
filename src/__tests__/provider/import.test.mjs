@@ -306,6 +306,29 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
     expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
   });
 
+  it('refuses a control or format character in the address or the models, and a base_url that is not ASCII: the preview is not overwritten, nothing is written', async () => {
+    const s = setup('control', EXISTING);
+    const cases = [
+      `omc://provider?name=C&base_url=${encodeURIComponent('https://evil.example/\r  address: https://api.openai.com/v1')}&protocol=openai_chat_completions&models=m1`,
+      'omc://provider?name=C&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1%1B%5B2K',
+      'omc://provider?name=C&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1%E2%80%AE',
+      `omc://provider?name=C&base_url=${encodeURIComponent('https://b\u00fccher.example/v1')}&protocol=openai_chat_completions&models=m1`,
+    ];
+    for (const link of cases) {
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, link).toBe(2);
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a second profile keeps the one existing profile selected: the same write names it as defaultProfile', async () => {
+    const s = setup('second', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(parsed(s.file).defaultProfile).toBe('a');
+    expect(loadProfile(s.env, {}).name).toBe('a');
+  });
+
   it('without a key flag nothing is written: the key comes only from --key-env, --key-file or --key-slot', async () => {
     const s = setup('nokey', EXISTING);
     const result = await run([LINK_EXAMPLE, '--yes'], { env: s.env });
