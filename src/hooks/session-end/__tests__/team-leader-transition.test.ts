@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -36,7 +37,7 @@ vi.mock('../../../team/runtime-v2.js', async (_importOriginal) => {
 
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
 import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
-import { recordTeamLeaderTransition } from '../team-leader-transition.js';
+import { recordTeamLeaderTransition, teamTransitionMarkerPath } from '../team-leader-transition.js';
 import { prepareCoreManifest } from '../cleanup-manifest.js';
 import { executeSessionEndAction } from '../worker.js';
 
@@ -89,6 +90,7 @@ function writeTeam(leaderSessionId: string): void {
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-transition-'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
   runtimeMocks.shutdownTeamV2.mockClear();
@@ -167,6 +169,38 @@ describe('team leader handover on /clear and /resume', () => {
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, SUCCESSOR_SESSION, 'clear')).resolves.toEqual([]);
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+  });
+
+  it('outside git the marker and the team live under the home state anchor, and nothing lands in the directory or the process directory', async () => {
+    // beforeEach makes dir a repository; remove its .git so dir is a plain directory.
+    fs.rmSync(path.join(dir, '.git'), { recursive: true, force: true });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-home-'));
+    const processMarkerDir = path.join(process.cwd(), '.omc', 'state', 'team-leader-transition');
+    const processMarkerDirExisted = fs.existsSync(processMarkerDir);
+    const previousHome = process.env.HOME;
+    const previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const marker = teamTransitionMarkerPath(dir, process.pid);
+      expect(marker).toBe(path.join(home, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`));
+
+      writeTeam(OLD_SESSION);
+      recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+      expect(fs.existsSync(marker)).toBe(true);
+      expect(fs.existsSync(path.join(dir, '.omc'))).toBe(false);
+
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+      expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(fs.existsSync(processMarkerDir)).toBe(processMarkerDirExisted);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('team-cleanup with a clear manifest keeps the team', async () => {

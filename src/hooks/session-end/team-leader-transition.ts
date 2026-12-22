@@ -24,9 +24,11 @@ export function teamTransitionHostPid(): number {
 }
 
 /**
- * The directory whose `.omc/` holds the hand-over marker and the teams of a session: the git worktree root (the same root
- * resolveToWorktreeRoot picks inside git), or the directory itself outside git. The SessionEnd writer and the SessionStart reader
- * both resolve through this function, so they cannot disagree.
+ * The directory that getOmcRoot() resolves the hand-over marker and the teams of a session from: the git worktree root (the same
+ * root resolveToWorktreeRoot picks inside git), or the directory itself outside git. Outside git, getOmcRoot() does not put `.omc/`
+ * into that directory: it uses the non-git state anchor (the workspace root when one exists, else the home directory), or the
+ * centralized dir when OMC_STATE_DIR is set. The SessionEnd writer and the SessionStart reader both resolve through this function,
+ * so they cannot disagree.
  */
 export function teamTransitionRoot(directory: string): string {
   const resolved = path.resolve(directory);

@@ -90,6 +90,7 @@ function runPluginHook(script: string, payload: Record<string, unknown>): Plugin
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-hooks-'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
 });
@@ -132,7 +133,6 @@ describe('team leader hand-over through the plugin hooks', () => {
 
 describe('team leader transition', () => {
   it('a /clear from a subdirectory of the worktree hands the team over', async () => {
-    execFileSync('git', ['init', '-q'], { cwd: dir });
     const subdirectory = path.join(dir, 'packages', 'app');
     fs.mkdirSync(subdirectory, { recursive: true });
     writeTeam(OLD_SESSION);
