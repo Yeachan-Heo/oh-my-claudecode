@@ -741,7 +741,7 @@ omc session friction report --project all --json
 - Does not print raw prompt, response, or tool-result content by default; output uses counts, sizes, timestamps, and signal codes
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, `--json`, and `--hygiene`
-- `--hygiene` (or `OMC_FRICTION_HYGIENE=1`, off by default) adds a `hygiene` block per session, read from Claude transcripts only: hook-injected attachment records and their share of transcript bytes, error-free results of at most 16 characters, tool uses paired with their results by `tool_use_id`, and up to five tool actions repeated at least three times. A hook-byte share above 25% adds a `hook-context-density` warning signal
+- `--hygiene` (or `OMC_FRICTION_HYGIENE=1`, off by default) adds a `hygiene` block per session, read from Claude transcripts only: hook-injected attachment records and their share of transcript bytes, error-free results of at most 16 characters, tool uses paired with their results by `tool_use_id`, and up to five tool actions repeated at least three times. A hook-byte share above 25% adds a `hook-context-density` warning signal. With hygiene on the report sets `privacy.rawContentIncluded` to `true`, since the repeated-action labels quote the start of a command, path or pattern after redaction
 
 ### `omc backup`
 

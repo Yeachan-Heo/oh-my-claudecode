@@ -70,7 +70,7 @@ export interface SessionFrictionReport {
   };
   privacy: {
     localOnly: true;
-    rawContentIncluded: false;
+    rawContentIncluded: boolean;
     summary: string;
   };
   totals: {
