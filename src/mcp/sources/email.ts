@@ -16,6 +16,7 @@ import {
   assertSafeAccount,
   enabledNotifyPlatforms,
   mailStateDir,
+  mailJobsPending,
   mailWebhookRoute,
   notifyOwner,
   readTriggerConfig,
@@ -86,7 +87,7 @@ class ReadFailed extends Error {}
 /** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
 const readFailures = new Map<number, number>();
 const MAX_READ_FAILURES = 3;
-/** Failed listings in a row per account lease. At MAX_LIST_FAILURES the lease is given up, and not taken back before its pause ends. */
+/** Failed listings in a row per account lease. At MAX_LIST_FAILURES the lease is given up once no mail job waits or runs, and not taken back before its pause ends. */
 const listFailures = new Map<string, number>();
 const listPauses = new Map<string, number>();
 const MAX_LIST_FAILURES = 3;
@@ -220,8 +221,14 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
     );
   } catch (error) {
     const failures = (listFailures.get(key) ?? 0) + 1;
-    if (failures < MAX_LIST_FAILURES) {
-      listFailures.set(key, failures);
+    listFailures.set(key, failures);
+    if (failures < MAX_LIST_FAILURES) throw error;
+    // A trigger job that runs or waits keeps the lease: its commit needs the lease, and another holder would run its mail
+    // again. The lease is refreshed meanwhile and the next poll lists again; a listing that succeeds resets the count.
+    if (poll.trigger !== undefined && mailJobsPending(poll.trigger)) {
+      if (failures === MAX_LIST_FAILURES) {
+        poll.log(`mailbox listing failed ${failures} times in a row: the mail lease is kept until the queued mail jobs finish`);
+      }
       throw error;
     }
     // Three listings in a row failed: the lease goes to another session, and this one waits one TTL before it takes it back.

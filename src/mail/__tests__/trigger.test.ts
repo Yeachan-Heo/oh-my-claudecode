@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
-import { acquireLease, LEASE_TTL_MS, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
+import { acquireLease, holdsLease, LEASE_TTL_MS, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
 import { pollMailbox, releaseAccountLease, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
@@ -454,6 +454,67 @@ describe('mail trigger', () => {
     expect(callsOf(root).filter((call) => call.startsWith('message export'))).toEqual([
       'message export 5 --full',
       'message export 6 --full',
+      'message export 7 --full',
+    ]);
+  });
+
+  it('three failed listings keep the lease while a trigger job runs, and give it up once that job is committed', async () => {
+    verified();
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <lista-lease@firma.pl>', fresh()], 'Jeden bieg.');
+    writeFileSync(join(root, 'envelopes.json'), listing([{ id: 2 }]));
+    writeFileSync(join(root, 'slow'), '1');
+    const owner = session(4201);
+    const lease = leaseFile(trigger.stateDir, ACCOUNT);
+    let listingFails = false;
+    const run = async (args: readonly string[], stdin?: string): Promise<string> => {
+      if (args[0] === 'envelope' && listingFails) throw new Error('himalaya envelope list failed');
+      return runHimalaya(args, stdin);
+    };
+    const poll = (): Promise<void> =>
+      pollMailbox({
+        config: normalConfig,
+        omcRoot: root,
+        stateDir: trigger.stateDir,
+        run,
+        emit: async () => true,
+        log: (line) => logged.push(line),
+        trigger: { ...trigger, lease: owner },
+        lease: owner,
+      });
+    await poll();
+    await waitFor(() => runsOf(root).length === 1);
+    listingFails = true;
+    for (let i = 0; i < 3; i += 1) {
+      await expect(poll()).rejects.toThrow(/envelope list/);
+    }
+    // The run of mail 2 is still in progress: the lease stays with this session and is refreshed.
+    expect(holdsLease(lease, owner)).toBe(true);
+    await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
+    expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<lista-lease@firma.pl>']);
+    // The job is committed and nothing waits: the next failed listing gives the lease up.
+    await expect(poll()).rejects.toThrow(/envelope list/);
+    expect(holdsLease(lease, owner)).toBe(false);
+    expect(runsOf(root)).toHaveLength(1);
+    expect(callsOf(root).filter((call) => call === 'message export 2 --full')).toHaveLength(1);
+  });
+
+  it('a queued mail poll whose UID the cursor has already passed is not run', async () => {
+    verified();
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 4 });
+    for (const id of [5, 6, 7]) {
+      writeMessage(id, ['From: szef@firma.pl', `Message-ID: <pominiety${id}@firma.pl>`, fresh()], `List ${id}.`);
+    }
+    writeFileSync(join(root, 'slow'), '1');
+    const holder: MailTrigger = { ...trigger, lease: session(4202) };
+    await mailboxPoll(root, holder, [{ id: 5 }, { id: 6 }, { id: 7 }]);
+    await waitFor(() => runsOf(root).length === 1);
+    // While mail 5 runs, the cursor moves past 6: another holder has moved it on.
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 6 });
+    await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 7);
+    expect(logged.some((line) => line.includes('mail 6 skipped'))).toBe(true);
+    expect(callsOf(root).filter((call) => call.startsWith('message export'))).toEqual([
+      'message export 5 --full',
       'message export 7 --full',
     ]);
   });

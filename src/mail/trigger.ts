@@ -217,9 +217,18 @@ interface MailQueue {
 
 const queues = new Map<string, MailQueue>();
 
+/** One queue per session: sessions are separate processes, and the owner's pid tells apart the sessions of one process. */
+function queueKey(trigger: MailTrigger): string {
+  return `${(trigger.lease ?? processLeaseOwner).pid}:${cursorFile(trigger.stateDir, trigger.account)}`;
+}
+
+/** True while a mail job of this session runs or waits in its queue. The mailbox source keeps the account lease until then. */
+export function mailJobsPending(trigger: MailTrigger): boolean {
+  return (queues.get(queueKey(trigger))?.jobs.length ?? 0) > 0;
+}
+
 function queueOf(trigger: MailTrigger): MailQueue {
-  // One queue per session: sessions are separate processes, and the owner's pid tells apart the sessions of one process.
-  const key = `${(trigger.lease ?? processLeaseOwner).pid}:${cursorFile(trigger.stateDir, trigger.account)}`;
+  const key = queueKey(trigger);
   let queue = queues.get(key);
   if (queue === undefined) {
     queue = { jobs: [], epoch: 0, draining: false };
@@ -518,6 +527,12 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
         trigger.log(`${queue.jobs.length - kept.length} queued mail poll dropped, ${kept.length} push kept: the mail lease is no longer held`);
         queue.jobs = kept;
         break;
+      }
+      // The cursor is already past this UID (another holder moved it on): the mail is not run again.
+      if (job.uid !== undefined && job.uid <= (readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid ?? 0)) {
+        trigger.log(`mail ${job.uid} skipped: the cursor is already past it`);
+        queue.jobs.shift();
+        continue;
       }
       const recorded = await attempt(trigger, job);
       await commit(trigger, queue, job, recorded);
