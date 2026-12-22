@@ -10,6 +10,9 @@
 // Flags (passed after the script path in the adapter's args): --conditional (supportsConditionalBreakpoints),
 // --no-function-breakpoints, --no-configuration-done, --initialized-after-launch (initialized comes after the launch response),
 // --keep-alive (the adapter ignores the end of its stdin, so only a disconnect, a signal or a kill ends it).
+// --no-extras (initialize leaves out supportsInstructionBreakpoints, supportsDataBreakpoints, supportsDisassembleRequest,
+// supportsWriteMemoryRequest, supportsModulesRequest and supportsLoadedSourcesRequest).
+// Instruction breakpoint 0xbad and data breakpoint d-bad are not verified (message: no code at address, address is not writable).
 // FAKE_DAP_PID_FILE: the file the adapter writes its pid to when it starts.
 // Requests for the DAP client tests: x-exit (answers, then exits at once) and x-reverse (answers, sends a reverse
 // request, and emits reverse-answered with the success of its answer). Any other request is answered with an error.
@@ -53,12 +56,12 @@ function serve(input, output) {
           supportsConfigurationDoneRequest: !args.includes('--no-configuration-done'),
           supportsFunctionBreakpoints: !args.includes('--no-function-breakpoints'),
           supportsConditionalBreakpoints: args.includes('--conditional'),
-          supportsInstructionBreakpoints: true,
-          supportsDataBreakpoints: true,
-          supportsDisassembleRequest: true,
-          supportsWriteMemoryRequest: true,
-          supportsModulesRequest: true,
-          supportsLoadedSourcesRequest: true,
+          supportsInstructionBreakpoints: !args.includes('--no-extras'),
+          supportsDataBreakpoints: !args.includes('--no-extras'),
+          supportsDisassembleRequest: !args.includes('--no-extras'),
+          supportsWriteMemoryRequest: !args.includes('--no-extras'),
+          supportsModulesRequest: !args.includes('--no-extras'),
+          supportsLoadedSourcesRequest: !args.includes('--no-extras'),
           supportsReadMemoryRequest: args.includes('--memory'),
         });
         if (!args.includes('--initialized-after-launch')) emit('initialized');
@@ -138,13 +141,17 @@ function serve(input, output) {
         setTimeout(() => emit('stopped', { reason: request.command === 'pause' ? 'pause' : 'step', threadId: 1, allThreadsStopped: true }), 20);
         return;
       case 'setInstructionBreakpoints':
-        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map((b) => (b.instructionReference === '0xbad'
+          ? { verified: false, message: 'no code at address' }
+          : { verified: true })) });
         return;
       case 'dataBreakpointInfo':
         respond(request, { dataId: request.arguments.name === 'ro' ? 'd-ro' : 'd1', description: 'x', accessTypes: request.arguments.name === 'ro' ? ['read'] : ['write'] });
         return;
       case 'setDataBreakpoints':
-        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map((b) => (b.dataId === 'd-bad'
+          ? { verified: false, message: 'address is not writable' }
+          : { verified: true })) });
         return;
       case 'disassemble':
         respond(request, { instructions: [{ address: '0x1000', instruction: 'nop' }, { address: '0x1001', instruction: 'ret' }] });
