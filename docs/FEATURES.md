@@ -479,7 +479,7 @@ Optional keep-warm between turns, off by default (`OMC_CACHE_WARM=1`). A five-mi
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_CACHE_WARM` | unset | Set to `1` to arm the keep-warm after a turn of the main loop whose last request wrote the five-minute cache. A turn that wrote only the one-hour cache arms nothing. |
+| `OMC_CACHE_WARM` | unset | Set to `1` to arm the keep-warm after a turn of the main loop whose last request wrote or read the prompt cache. With usage that splits the cache by lifetime (`cache_creation`), only a five-minute write arms it. With a one-hour cache the clock asks needlessly (at most `OMC_CACHE_WARM_MAX` times per pause), so leave it unset then. |
 | `OMC_CACHE_WARM_TTL_S` | `300` | The cache TTL in seconds that the keep-warm assumes. The first ask comes 90 % of it after the start of the last request of the main loop. |
 | `OMC_CACHE_WARM_MAX` | `1` | The most asks in one pause. The pause also ends 30 minutes after the turn, and at the first miss (a read of zero, or a read below the write). |
 
