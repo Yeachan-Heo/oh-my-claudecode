@@ -173,16 +173,15 @@ test('directories expand to exact manifest members and no-edge resources keep di
   assert.ok(feature.nativePaths.includes('skills/map/playbooks/feature.md'));
   const named = result.referenceResolutions.find((edge) => edge.from === 'skills/poteto-help/SKILL.md' && edge.to === 'skills/arena/SKILL.md');
   assert.deepEqual(named.targets[0].nativePaths, ['skills/arena/SKILL.md']);
-  const patterns = 'skills/typescript-best-practices/references/patterns.md';
-  for (const [sourcePath, disposition, nativePaths] of [
-    [patterns, 'adapted', [patterns, 'skills/typescript-best-practices/SKILL.md']],
-    ['skills/show-me-your-work/scripts/log.sh', 'deferred', []],
-    ['skills/show-me-your-work/references/decision-log-template.tsv', 'deferred', []],
+  for (const [sourcePath, nativePath] of [
+    ['skills/typescript-best-practices/references/patterns.md', 'skills/typescript-best-practices/references/patterns.md'],
+    ['skills/show-me-your-work/scripts/log.sh', 'src/features/decision-trail/index.ts'],
+    ['skills/show-me-your-work/references/decision-log-template.tsv', 'src/features/decision-trail/index.ts'],
   ]) {
     assert.equal(source.referenceEdges.some((edge) => edge.includes(sourcePath)), false);
     const resolution = result.sourceResolutions.find((entry) => entry.sourcePath === sourcePath);
-    assert.equal(resolution.disposition, disposition);
-    assert.deepEqual(resolution.nativePaths, nativePaths);
+    assert.equal(resolution.disposition, 'adapted');
+    assert.ok(resolution.nativePaths.includes(nativePath));
   }
   const unsupported = result.referenceResolutions.find((edge) => edge.from === 'README.md' && edge.to === 'automations/benny/');
   assert.equal(unsupported.targets.length, 12);

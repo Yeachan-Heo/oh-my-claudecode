@@ -24,7 +24,12 @@ import type {
 import { validatePathSegment } from './paths.js';
 import { SessionLock, LockTimeoutError } from './session-lock.js';
 import { sendSocketRequest, SocketConnectionError, SocketTimeoutError, JsonRpcError } from './socket-client.js';
-import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from './bridge-manager.js';
+import {
+  ensureBridge,
+  findLiveBridge,
+  killBridgeWithEscalation,
+  spawnBridgeServer,
+} from './bridge-manager.js';
 import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
 
 // =============================================================================
@@ -33,6 +38,9 @@ import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 300000; // 5 minutes
 const DEFAULT_QUEUE_TIMEOUT_MS = 30000; // 30 seconds
+// Largest execution timeout whose socket wait (plus the 10 s response allowance)
+// still fits Node's 32-bit setTimeout limit; larger values fire at once.
+const MAX_EXECUTION_TIMEOUT_MS = 2147483647 - 10000;
 
 // JSON-RPC error codes
 const _ERROR_INVALID_ACTION = -32600;
@@ -79,6 +87,7 @@ export const pythonReplSchema = z.object({
   executionTimeout: z
     .number()
     .positive()
+    .max(MAX_EXECUTION_TIMEOUT_MS)
     .default(DEFAULT_EXECUTION_TIMEOUT_MS)
     .describe('Timeout for code execution in milliseconds (default: 300000 = 5 min)'),
 
@@ -572,6 +581,22 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
     ].join('\n');
   }
 
+  // Interrupt runs without the session lock: the lock is held by the execute it must
+  // stop, and it spawns no bridge, since a session without one has nothing to stop.
+  if (action === 'interrupt') {
+    const liveBridge = await findLiveBridge(sessionId);
+    if (!liveBridge) {
+      return [
+        '=== Python REPL Interrupt ===',
+        `Session: ${sessionId}`,
+        'Status: idle',
+        '',
+        'No bridge is running for this session. Nothing to interrupt.',
+      ].join('\n');
+    }
+    return await handleInterrupt(sessionId, liveBridge.socketPath);
+  }
+
   // Step 4: Acquire session lock
   const lock = new SessionLock(sessionId);
   try {
@@ -584,6 +609,17 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
   }
 
   try {
+    // Reset on a session without a bridge has nothing to clear: report that instead of spawning one.
+    if (action === 'reset' && !(await findLiveBridge(sessionId))) {
+      return [
+        '=== Python REPL Reset ===',
+        `Session: ${sessionId}`,
+        'Status: idle',
+        '',
+        'No bridge is running for this session. Nothing to clear.',
+      ].join('\n');
+    }
+
     // Step 5: Ensure bridge is running
     let meta;
     try {
@@ -647,9 +683,6 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
           }
           return formatGeneralError(error as Error, sessionId, action);
         }
-
-      case 'interrupt':
-        return await handleInterrupt(sessionId, meta.socketPath);
 
       default:
         return [

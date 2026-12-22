@@ -309,8 +309,15 @@ function hasLiveOrUnknownBootstrapCandidate(
     }
     if (!value || typeof value.nonce !== 'string' || typeof value.pid !== 'number'
       || typeof value.process_started_at !== 'string'
-      || !validateBootstrapCandidate(value, input, recoveryId, expectedEpoch, value.nonce,
-        value.pid, value.process_started_at, predecessor)
+      || typeof value.request_id !== 'string' || typeof value.recovery_id !== 'string'
+      || typeof value.worker_name !== 'string') return true;
+    // A candidate of this request is checked against the caller's recovery and worker, as before. A candidate
+    // of another request is checked against its own request, recovery and worker, so a dead one does not block.
+    const ownRequest = value.request_id === input.requestId;
+    if (!validateBootstrapCandidate(value,
+      ownRequest ? input : { ...input, requestId: value.request_id, workerName: value.worker_name },
+      ownRequest ? recoveryId : value.recovery_id,
+      expectedEpoch, value.nonce, value.pid, value.process_started_at, predecessor)
       || !isProcessIdentityDead({ pid: value.pid, process_started_at: value.process_started_at })) return true;
   }
   return false;
