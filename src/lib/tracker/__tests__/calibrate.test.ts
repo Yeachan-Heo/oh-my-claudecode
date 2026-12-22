@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -13,7 +14,8 @@ import {
   trainModel,
   type Sample,
 } from '../calibrate.js';
-import type { GhRunner } from '../gh.js';
+import type { GhRunner, IssueRecord } from '../gh.js';
+import { featureVector, scoreIssues } from '../score.js';
 
 /** Twenty synthetic pairs: even indexes are duplicates (shared title words, shared frame, component), odd ones are not. */
 function syntheticPairs(): Sample[] {
@@ -32,30 +34,41 @@ interface FakeIssue {
   labels: Array<{ name: string }>;
 }
 
-function repoWith(issues: FakeIssue[]): GhRunner {
+/** Answers the repository, the issue lists (with their label filter) and the comments of the given issues. */
+function repoWith(issues: FakeIssue[], comments: Record<number, string[]> = {}): GhRunner {
   return async (args) => {
-    if (args[0] === 'repo') return 'o/r\n';
+    if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: 'o/r', url: 'https://github.com/o/r' });
     if (args[0] === 'issue' && args[1] === 'list') {
       const labelAt = args.indexOf('--label');
       const label = labelAt >= 0 ? args[labelAt + 1] : undefined;
       const selected = issues.filter((issue) => label === undefined || issue.labels.some((item) => item.name === label));
       return JSON.stringify(selected.map((issue) => ({ ...issue, state: 'OPEN', url: `https://github.com/o/r/issues/${issue.number}` })));
     }
+    if (args[0] === 'issue' && args[1] === 'view' && args[args.length - 1] === 'comments') {
+      const bodies = comments[Number(args[2])] ?? [];
+      return JSON.stringify({ comments: bodies.map((body) => ({ body })) });
+    }
     throw new Error(`unexpected gh call: ${args.join(' ')}`);
   };
 }
 
-/** Ten originals (1..10) and ten duplicates (11..20) that reference original k. */
-function duplicateRepo(duplicateCount: number): FakeIssue[] {
+/** Ten originals, numbers 1 to 10, each in its own module. */
+function originals(): FakeIssue[] {
   const issues: FakeIssue[] = [];
   for (let k = 1; k <= 10; k++) {
     issues.push({ number: k, title: `Crash in module ${k} on load`, body: `src/mod${k}/x.py:${k}`, labels: [] });
   }
+  return issues;
+}
+
+/** The originals plus duplicates (numbers 11 onwards), each reading `Duplicate of #k` for original k. */
+function duplicateRepo(duplicateCount: number): FakeIssue[] {
+  const issues = originals();
   for (let k = 1; k <= duplicateCount; k++) {
     issues.push({
       number: 10 + k,
       title: `Crash in module ${k} on load again`,
-      body: `Same as #${k}. Path src/mod${k}/x.py:${k}`,
+      body: `Duplicate of #${k}. Path src/mod${k}/x.py:${k}`,
       labels: [{ name: 'duplicate' }],
     });
   }
@@ -67,6 +80,8 @@ describe('tracker calibration', () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-tracker-calibrate-'));
+    // A git worktree root: the model path follows the worktree root of the directory it is run from.
+    execFileSync('git', ['init', '-q'], { cwd: dir });
   });
 
   afterEach(() => {
@@ -95,6 +110,13 @@ describe('tracker calibration', () => {
     expect(loadModel(dir)).toEqual(model);
   });
 
+  it('keeps the model at the worktree root when calibrating from a subdirectory', () => {
+    const sub = join(dir, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+
+    expect(fitPath(sub)).toBe(fitPath(dir));
+  });
+
   it('returns no model when none was stored, and refuses a model with other features', () => {
     expect(loadModel(dir)).toBeUndefined();
 
@@ -110,6 +132,48 @@ describe('tracker calibration', () => {
     expect(data.duplicatePairs).toBe(10);
     expect(data.samples).toHaveLength(20);
     expect(data.samples.filter((sample) => sample.y === 1)).toHaveLength(10);
+  });
+
+  it('takes the original only from "duplicate of", in the body or in a comment', async () => {
+    // #21 names #5 as "related to" and "step", which is not an original. #22 names #3 only in a comment.
+    const issues = [
+      ...duplicateRepo(10),
+      { number: 21, title: 'Crash in module 5 on load', body: 'Related to #5 and step #1.', labels: [{ name: 'duplicate' }] },
+      { number: 22, title: 'Crash again', body: 'Crash again on load.', labels: [{ name: 'duplicate' }] },
+    ];
+
+    const data = await collectSamples(repoWith(issues, { 22: ['Duplicate of #3'] }));
+
+    expect(data.duplicatePairs).toBe(11);
+  });
+
+  it('pairs each duplicate with the highest-scored issue that is not its original', async () => {
+    // The decoy has the draft's own title and path, so it is the hardest negative for #11 (original #1).
+    const issues: FakeIssue[] = [
+      ...duplicateRepo(10),
+      { number: 23, title: 'Crash in module 1 on load again', body: 'Path src/mod1/x.py:1', labels: [] },
+    ];
+
+    const data = await collectSamples(repoWith(issues));
+
+    const records: IssueRecord[] = issues.map((issue) => ({
+      number: issue.number,
+      title: issue.title,
+      body: issue.body,
+      state: 'OPEN',
+      labels: issue.labels.map((label) => label.name),
+      url: '',
+    }));
+    const draft = records.find((issue) => issue.number === 11);
+    if (draft === undefined) throw new Error('fixture has no issue #11');
+    const best = scoreIssues(
+      { title: draft.title, body: draft.body, frames: [] },
+      records.filter((issue) => issue.number !== 11),
+      new Set(),
+    ).find((item) => item.issue.number !== 1);
+    if (best === undefined) throw new Error('fixture has no negative for #11');
+
+    expect(data.samples[1]).toEqual({ x: featureVector(best), y: 0 });
   });
 
   it('refuses to calibrate with fewer than ten usable duplicate pairs', async () => {

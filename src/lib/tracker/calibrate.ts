@@ -1,14 +1,16 @@
 /**
  * Calibration of the duplicate verdict: a logistic regression (gradient descent with an L2 penalty) over issues labelled
- * `duplicate`. Each such issue is a draft; the issue it references is the positive pair, another issue the negative.
- * The model is kept in .omc/tracker/fit.json under the working directory and read by dupcheck.
+ * `duplicate`. Each such issue is a draft; the issue it names as `duplicate of #N` is the positive pair, and the
+ * highest-scored other issue is the negative. The model is kept in .omc/tracker/fit.json of the worktree root and read
+ * by dupcheck.
  */
 
 import { mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteJsonSync } from '../atomic-write.js';
-import { listIssues, repoName, type GhRunner, type IssueRecord } from './gh.js';
-import { featureVector, referencedNumbers, scoreIssues, type Scored } from './score.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../worktree-paths.js';
+import { listIssues, repoName, viewIssueComments, type GhRunner, type IssueRecord } from './gh.js';
+import { featureVector, scoreIssues } from './score.js';
 
 /** Order of the values in featureVector (score.ts). A model with another order is refused. */
 export const FEATURE_NAMES = ['bm25', 'titleSim', 'frameScore', 'component', 'version', 'errorCode'];
@@ -77,8 +79,9 @@ export function accuracy(model: LogisticModel, samples: Sample[]): number {
   return correct / samples.length;
 }
 
+/** The model file under the state directory of the worktree that holds cwd, so a calibration run from a subdirectory is read back. */
 export function fitPath(cwd: string): string {
-  return join(cwd, '.omc', 'tracker', 'fit.json');
+  return join(getOmcRoot(resolveToWorktreeRoot(cwd)), 'tracker', 'fit.json');
 }
 
 export function saveModel(cwd: string, model: LogisticModel): string {
@@ -115,40 +118,61 @@ export interface CalibrationData {
   duplicatePairs: number;
 }
 
+const DUPLICATE_OF = /\bduplicate\s+of\s+#(\d{1,7})\b/gi;
+
+/** The numbers a text names as `duplicate of #N`. Other references (`related to #N`, `step #N`) are not originals. */
+function duplicateOfNumbers(text: string): number[] {
+  return [...text.matchAll(DUPLICATE_OF)].map((match) => Number(match[1]));
+}
+
+/** The original of a duplicate: `duplicate of #N` in its body, or else in one of its comments. */
+async function originalOf(
+  run: GhRunner,
+  repo: string,
+  duplicate: IssueRecord,
+  known: ReadonlyMap<number, IssueRecord>,
+): Promise<number | undefined> {
+  const usable = (number: number): boolean => number !== duplicate.number && known.has(number);
+  const inBody = duplicateOfNumbers(duplicate.body).find(usable);
+  if (inBody !== undefined) return inBody;
+  for (const comment of await viewIssueComments(run, repo, duplicate.number)) {
+    const inComment = duplicateOfNumbers(comment).find(usable);
+    if (inComment !== undefined) return inComment;
+  }
+  return undefined;
+}
+
 /**
- * Pairs from the repository: for each issue labelled `duplicate` whose body references an issue among the first
- * CALIBRATION_LIMIT issues, the referenced issue is the positive and one other issue the negative. The draft is the
- * duplicate itself, scored against all other issues, so the references in its body are not used as a feature.
+ * Pairs from the repository: for each issue labelled `duplicate` whose original is among the first CALIBRATION_LIMIT
+ * issues, the original is the positive and the highest-scored other issue the negative. The draft is the duplicate
+ * itself, scored against all other issues, so the references in its body are not used as a feature.
  */
 export async function collectSamples(run: GhRunner): Promise<CalibrationData> {
   const repo = await repoName(run);
   const duplicates = await listIssues(run, repo, { label: 'duplicate', limit: CALIBRATION_LIMIT });
   const corpus = await listIssues(run, repo, { limit: CALIBRATION_LIMIT });
   const known = new Map(corpus.concat(duplicates).map((issue): [number, IssueRecord] => [issue.number, issue]));
+  const pool = [...known.values()];
   const samples: Sample[] = [];
   let pairs = 0;
   for (const duplicate of duplicates) {
-    const original = referencedNumbers(duplicate.body).find((number) => number !== duplicate.number && known.has(number));
+    const original = await originalOf(run, repo, duplicate, known);
     if (original === undefined) continue;
-    const pool = [...known.values()].filter((issue) => issue.number !== duplicate.number);
-    const others = pool.filter((issue) => issue.number !== original);
-    if (others.length === 0) continue;
-    const negative = others[pairs % others.length];
-    const scored = new Map(
-      scoreIssues({ title: duplicate.title, body: duplicate.body, frames: [] }, pool, new Set()).map((item): [number, Scored] => [
-        item.issue.number,
-        item,
-      ]),
+    const scored = scoreIssues(
+      { title: duplicate.title, body: duplicate.body, frames: [] },
+      pool.filter((issue) => issue.number !== duplicate.number),
+      new Set(),
     );
-    const positiveScore = scored.get(original);
-    const negativeScore = scored.get(negative.number);
-    if (positiveScore === undefined || negativeScore === undefined) continue;
-    samples.push({ x: featureVector(positiveScore), y: 1 }, { x: featureVector(negativeScore), y: 0 });
+    const positive = scored.find((item) => item.issue.number === original);
+    // The hardest negative: the highest-scored issue that is not the original.
+    const negative = scored.find((item) => item.issue.number !== original);
+    if (positive === undefined || negative === undefined) continue;
+    samples.push({ x: featureVector(positive), y: 1 }, { x: featureVector(negative), y: 0 });
     pairs += 1;
   }
   if (pairs < MIN_DUPLICATE_PAIRS) {
     throw new Error(
-      `tracker calibrate needs at least ${MIN_DUPLICATE_PAIRS} duplicate-labelled issues whose referenced original is among the first ${CALIBRATION_LIMIT} issues; found ${pairs}`,
+      `tracker calibrate needs at least ${MIN_DUPLICATE_PAIRS} duplicate-labelled issues whose original (named as "duplicate of #N") is among the first ${CALIBRATION_LIMIT} issues; found ${pairs}`,
     );
   }
   return { samples, duplicatePairs: pairs };
