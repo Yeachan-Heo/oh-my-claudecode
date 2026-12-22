@@ -413,8 +413,12 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       requestId: 'req-undo-history',
       reason: 'merged by mistake',
     });
-    expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.revision)).toEqual([1, 2]);
-    expect(readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'southeast-university.md').map(row => row.revision)).toEqual([1]);
+    // The undo writes the archived bytes back as a new version; the archive row stays in the history.
+    expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.revision)).toEqual([1, 2, 3]);
+    const rows = readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'southeast-university.md');
+    expect(rows.map(row => row.revision)).toEqual([1, 2]);
+    expect(rows[1].archived).toBe(true);
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('second text');
   });
 
   it('includes a withdrawn page in a query at a world time when inactive pages are asked for', () => {
