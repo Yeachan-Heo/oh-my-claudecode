@@ -231,14 +231,15 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
 
 // The words a shell runs, for the check of a model command, in three forms: the quotes and apostrophes are removed, or the quotes,
 // apostrophes and backticks are removed, so "omc" and a backtick inside a word read as the bare command; or the line continuations
-// are joined and the backslash escapes resolved (o\mc and omc s\ecret read as omc and secret), with the quotes removed. A backslash
+// are joined and the backslash escapes resolved (o\mc and omc s\ecret read as omc and secret), with the quotes, apostrophes and
+// backticks removed (`o\mc se``cret` reads as omc secret). A backslash
 // before a space stays, since the shell reads it as one word. A check that matches any form refuses the command. Quoted text is not
 // exempt: a commit message that names these commands is refused too.
 function commandWordForms(command) {
   return [
     command.replace(/["']/g, ''),
     command.replace(/["'`]/g, ''),
-    command.replace(/\\\r?\n/g, '').replace(/\\(?=\S)/g, '').replace(/["']/g, ''),
+    command.replace(/\\\r?\n/g, '').replace(/\\(?=\S)/g, '').replace(/["'`]/g, ''),
   ];
 }
 

@@ -181,6 +181,19 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
   });
 
+  it('refuses a backslash joined to a word with an empty backtick substitution, which the shell reads as the bare command', () => {
+    expect(denyModelSecretGet('o\\mc se``cret get X')).not.toBeNull();
+    expect(denyModelSecretGet('omc se``cret proxy --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('o\\mc s\\ec``ret get STRIPE_KEY --nonce n')).not.toBeNull();
+  });
+
+  it('allows ordinary commands with backticks, which name no secret command', () => {
+    expect(denyModelSecretGet('echo `date`')).toBeNull();
+    expect(denyModelSecretGet('echo "build `git rev-parse --short HEAD`"')).toBeNull();
+    expect(denyModelSecretGet('npm run build `echo dist`')).toBeNull();
+    expect(denyModelSecretGet('ls -la `pwd`/omc')).toBeNull();
+  });
+
   it('allows Windows paths with backslashes, which name no command', () => {
     expect(denyModelSecretGet('type C:\\Users\\me\\omc\\secret\\proxy.txt')).toBeNull();
     expect(denyModelSecretGet('copy C:\\tools\\omc\\bin\\omc.cmd C:\\backup\\')).toBeNull();
