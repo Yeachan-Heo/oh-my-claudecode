@@ -6,8 +6,12 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { lookup } from 'node:dns/promises';
+import { describe, expect, it, vi } from 'vitest';
 import { validateUrl, validateUrls } from '../../skills/content-anatomy/scripts/validate-urls.mjs';
+
+// Only the default resolver is replaced; the tests that pass resolveHost never reach it.
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: vi.fn() }));
 
 const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'content-anatomy');
 const SCRIPT = join(SKILL_DIR, 'scripts', 'validate-urls.mjs');
@@ -117,6 +121,18 @@ describe('content-anatomy URL validation', () => {
     expect(mixed).toMatchObject({ ok: false, reason: 'dns-private' });
     const v6 = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['fe80::1']).resolveHost });
     expect(v6).toMatchObject({ ok: false, reason: 'dns-private' });
+  });
+
+  it('uses the default resolver for all answers, without network, and rejects a private one', async () => {
+    vi.mocked(lookup).mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.1', family: 4 },
+    ] as never);
+    const r = await validateUrl('https://example.com/');
+    expect(lookup).toHaveBeenLastCalledWith('example.com', { all: true });
+    expect(r).toMatchObject({ ok: false, reason: 'dns-private', fetch_url: null });
+    vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+    expect(await validateUrl('https://example.com/')).toMatchObject({ ok: true, fetch_url: 'https://example.com/' });
   });
 
   it('accepts a name whose answers are public IPv4 and public IPv6', async () => {
