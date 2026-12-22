@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { containerNameFor } from '../container-launch.js';
 
 const tmuxMocks = vi.hoisted(() => {
   const tmuxServerIdentity = {
@@ -51,7 +52,7 @@ describe('team governance enforcement', () => {
   }
 
   beforeEach(async () => {
-    cwd = await mkdtemp(join(tmpdir(), 'omc-governance-enforcement-'));
+    cwd = await mkdtemp(join(homedir(), 'omc-governance-enforcement-'));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousOmcStateDir = process.env.OMC_STATE_DIR;
@@ -216,5 +217,68 @@ describe('team governance enforcement', () => {
 
     await withTeamInstanceLifecycleLock(cwd, teamName, () => activateTeamInstanceUnderLock(binding));
     await expect(shutdownTeamV2(teamName, cwd, { instanceId: binding.instance_id })).resolves.toEqual({ outcome: 'cleaned' });
+  });
+
+  it.skipIf(process.platform === 'win32')('removes a container worker by its container name on shutdown and leaves the host worker alone', async () => {
+    const teamName = 'container-shutdown-team';
+    const binding = createTeamInstanceBinding({ teamName, cwd });
+    await reserveTeamInstance({ teamName, cwd, instanceId: binding.instance_id });
+    // Fake docker on disk: it appends its argv to a log, so the test sees exactly which runtime calls shutdown made.
+    const dockerLog = join(cwd, 'docker.log');
+    const fakeDocker = join(cwd, 'bin', 'docker');
+    await mkdir(dirname(fakeDocker), { recursive: true });
+    await writeFile(fakeDocker, `#!/bin/sh\necho "$@" >> '${dockerLog}'\n`, 'utf-8');
+    await chmod(fakeDocker, 0o755);
+    const containerName = containerNameFor(teamName, 'worker-1', cwd);
+    await writeJson(teamStatePath(teamName, 'config.json'), {
+      name: teamName,
+      instance_id: binding.instance_id,
+      leader_cwd: binding.cwd,
+      team_state_root: binding.state_root,
+      state_revision: 0,
+      lifecycle_state: 'active',
+      task: 'test',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      governance: {
+        delegation_only: false,
+        plan_approval_required: false,
+        nested_teams_allowed: false,
+        one_team_per_leader_session: true,
+        cleanup_requires_all_workers_inactive: false,
+      },
+      worker_count: 2,
+      max_workers: 20,
+      workers: [
+        {
+          name: 'worker-1',
+          index: 1,
+          role: 'claude',
+          assigned_tasks: [],
+          launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: fakeDocker, args: ['run', '--name', containerName] },
+        },
+        {
+          name: 'worker-2',
+          index: 2,
+          role: 'claude',
+          assigned_tasks: [],
+          launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude', args: [] },
+        },
+      ],
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      next_task_id: 2,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+    });
+    await withTeamInstanceLifecycleLock(cwd, teamName, () => activateTeamInstanceUnderLock(binding));
+
+    await expect(shutdownTeamV2(teamName, cwd, { instanceId: binding.instance_id })).resolves.toEqual({ outcome: 'cleaned' });
+    // Without the removeWorkerContainer call in shutdown the log is missing and this assertion fails.
+    const dockerCalls = (await readFile(dockerLog, 'utf-8').catch(() => '')).trim().split('\n').filter(Boolean);
+    expect(dockerCalls).toEqual([`rm -f ${containerName}`]);
   });
 });
