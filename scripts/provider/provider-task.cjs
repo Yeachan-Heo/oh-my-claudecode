@@ -114,6 +114,7 @@ const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = req
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
+const localService = require('./lib/local-service.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -441,7 +442,7 @@ function moduleFile(kind, e) {
 // ===== doctor =====
 // Alias of the worker model -> the id of the profile (with the context suffix), or the value itself.
 const modelId = (profile, alias) => (profile.models[alias] && profile.models[alias].id) || alias;
-function doctor() {
+async function doctor() {
   const profile = profileOf();
   const alias = profile.worker.model;
   const effort = profile.worker.effort;
@@ -485,8 +486,20 @@ function doctor() {
   // The environment of the child is built from the allow-list of the executor; the key goes in explicitly: a process with the provider key does not get the rest of the environment of the lead.
   const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: endpoint.viaProxy ? endpoint.clientToken : read.key }, profile });
   const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  // The managed local model service of the profile must answer before claude starts, as in provider-launch and the provider worker: the lease
+  // is given back once claude has ended, or before the doctor fails on the service.
+  let leased = false;
+  if (profile.localService) {
+    const service = await localService.acquire(profile, env);
+    if (!service.ok) {
+      localService.release(profile, env);
+      fail(EXIT.FAILURE, `${service.reason}; the smoke test is aborted`);
+    }
+    leased = true;
+  }
   const begin = Date.now();
   const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  if (leased) localService.release(profile, env);
   const took = ((Date.now() - begin) / 1000).toFixed(1);
   const output = `${w.stdout || ''}\n${w.stderr || ''}`;
   if (w.error) fail(EXIT.NO_BINARY, `cannot start claude: ${w.error.code || w.error.message}`);
@@ -1621,7 +1634,7 @@ const USAGE = `Usage: provider-task <subcommand>
 // A corrupt task file ends the command that needed it as a failed run (exit 1) that names the task; the file stays.
 const taskFileFailure = (err) => { if (err instanceof TaskFileError) fail(EXIT.FAILURE, err.message); throw err; };
 switch (argv[0]) {
-  case 'doctor': doctor(); break;
+  case 'doctor': doctor().catch((err) => fail(EXIT.FAILURE, `doctor failed: ${(err && err.message) || err}`)); break;
   case 'start': startCommand(argv.slice(1)); break;
   case '_start': startInternal(argv[1]).catch(taskFileFailure); break;
   case '_sweep': sweepInternal(); break;
