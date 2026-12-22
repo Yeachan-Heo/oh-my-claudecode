@@ -42,7 +42,7 @@ export async function searchSearxng(req: WebSearchRequest, ctx: ProviderContext)
   endpoint.searchParams.set('q', req.query);
   endpoint.searchParams.set('format', 'json');
   const body = await requestJson('searxng', ctx, endpoint.href, { method: 'GET', headers: { Accept: 'application/json' } });
-  return listAt(body, ['results']).flatMap((item) => {
+  const rows = listAt(body, ['results']).flatMap((item) => {
     const row = resultRow({
       title: pathOf(item, ['title']),
       url: pathOf(item, ['url']),
@@ -51,4 +51,6 @@ export async function searchSearxng(req: WebSearchRequest, ctx: ProviderContext)
     });
     return row ? [row] : [];
   });
+  // An instance may return more hits than asked for. The count is the limit of the reply.
+  return rows.slice(0, req.count);
 }
