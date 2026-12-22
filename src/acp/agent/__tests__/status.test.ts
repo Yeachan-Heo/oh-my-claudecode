@@ -41,6 +41,15 @@ describe('acp --check (login)', () => {
     expect(loginCheck(await acpAgentChecks({ ANTHROPIC_API_KEY: 'sk-test' }))).toBe(true);
   });
 
+  it.each([
+    ['a Claude Code OAuth token', { CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test' }],
+    ['an Anthropic auth token', { ANTHROPIC_AUTH_TOKEN: 'auth-test' }],
+    ['Bedrock', { CLAUDE_CODE_USE_BEDROCK: '1' }],
+    ['Vertex', { CLAUDE_CODE_USE_VERTEX: '1' }],
+  ])('counts %s in the given environment as a login', async (_source, env) => {
+    expect(loginCheck(await acpAgentChecks(env))).toBe(true);
+  });
+
   it('counts the Claude Code credentials file as a login', async () => {
     writeFileSync(join(configDir, '.credentials.json'), '{}');
     expect(loginCheck(await acpAgentChecks({}))).toBe(true);

@@ -117,6 +117,50 @@ describe('chat observer', () => {
   });
 });
 
+describe('thread replies in a history read', () => {
+  it('a reply in a thread does not close the window of its channel', async () => {
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    });
+    // The reply comes 30 minutes after the first message and before the second one, as Slack returns thread replies.
+    await replayEvents(
+      [event({ id: 'm1', ts: T0 }), event({ id: 'r1', ts: T0 + 30 * 60_000, thread: 'root' }), event({ id: 'm2', ts: T0 + 2 * 60_000 })],
+      observer,
+    );
+    expect(handled.filter(window => window.thread === undefined).map(window => window.lines.length)).toEqual([2]);
+    expect(handled.filter(window => window.thread === 'root').map(window => window.lines.length)).toEqual([1]);
+  });
+});
+
+describe('retries of a failed write', () => {
+  it('waits twice as long after each failed try, then gives up after the last one', async () => {
+    const waits: number[] = [];
+    let attempts = 0;
+    const observer = new ChatObserver({
+      sourceId: 'imessage',
+      windows: DEFAULT_WINDOW_OPTIONS,
+      includeDirect: false,
+      onlyChats: [],
+      handle: async () => {
+        attempts += 1;
+        throw new Error('the model call exited with code 1');
+      },
+      log: () => {},
+      retryBaseMs: 30,
+      wait: async ms => {
+        waits.push(ms);
+      },
+    });
+    observer.accept(event({ id: 'm1', ts: T0 }), T0);
+    observer.drain();
+    await observer.settle();
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([30, 60]);
+    expect(observer.abandoned).toBe(1);
+  });
+});
+
 describe('replay keeps every window', () => {
   it('hands over all windows of a replay that spans hours, with more than 20 of them waiting', async () => {
     // Each chat speaks 15 minutes after the one before it, so every window closes at the next event: 30 windows over 7 hours.
@@ -286,6 +330,14 @@ describe('model call failures and masking', () => {
     await extractNotes(window, {}, run);
     expect(prompts[0]).not.toContain('hunter2hunter2');
     expect(prompts[0]).not.toContain('abcdefghijklmnopqrstu');
+  });
+
+  it('masks secrets in the answer the model gives, before the notes are kept', async () => {
+    const run = async () => ({ code: 0, signal: null, stdout: JSON.stringify({ result: 'Decision: DB_PASSWORD=hunter2hunter2, key sk-proj-abcdefghijklmnopqrstu' }), stderr: '', timedOut: false, error: null });
+    const notes = await extractNotes(windowOf([event({ id: 'm1', ts: T0 })]), {}, run);
+    expect(notes).toContain('Decision:');
+    expect(notes).not.toContain('hunter2hunter2');
+    expect(notes).not.toContain('abcdefghijklmnopqrstu');
   });
 });
 

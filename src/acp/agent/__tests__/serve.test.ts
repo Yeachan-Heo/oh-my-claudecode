@@ -226,6 +226,21 @@ describe('omc serve (06.6)', () => {
     expect(text.trimEnd().endsWith('data: [DONE]')).toBe(true);
   });
 
+  it('POST /v1/chat/completions sends developer text ahead of the user message, and answers 400 for an unknown role', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [
+        { role: 'developer', content: 'Answer in one word.' },
+        { role: 'user', content: 'Hello' },
+      ],
+    });
+    expect(response.status).toBe(200);
+    expect(received[received.length - 1]).toBe('Answer in one word.\n\nHello');
+
+    const unknown = await post('/v1/chat/completions', { messages: [{ role: 'tool', content: 'x' }, { role: 'user', content: 'Hello' }] });
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toMatchObject({ error: { code: 'unsupported_role' } });
+  });
+
   it('a client that disconnects from a streamed chat stops its turn', async () => {
     const controller = new AbortController();
     const response = await fetch(`${base}/v1/chat/completions`, {
@@ -318,6 +333,8 @@ describe('omc serve (06.6)', () => {
       await readEvents(first, (text) => text.includes('event: run.completed'));
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect((await fetch(`${base}/v1/runs/${first}/events`, { headers: AUTH })).status).toBe(404);
+      // The idle named session is closed, so the SDK's prompt stream ends.
+      expect(queryControls[0].inputEnded).toBe(true);
 
       const second = await startRun('Hello', 'ci');
       await readEvents(second, (text) => text.includes('event: run.completed'));

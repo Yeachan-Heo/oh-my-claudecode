@@ -105,6 +105,8 @@ export interface QueryControl {
   readonly options: Message;
   /** Number of times the agent called interrupt(). */
   interruptCalls: number;
+  /** True once the prompt stream has been ended, after the SDK's input is closed. */
+  readonly inputEnded: boolean;
   /** Permission modes the agent set with setPermissionMode(). */
   modes: string[];
   /** Resolves when interrupt() is called. */
@@ -156,6 +158,9 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   const control: QueryControl = {
     options: params.options,
     interruptCalls: 0,
+    get inputEnded() {
+      return inputEnded;
+    },
     modes: [],
     interrupted,
     toolDone,

@@ -19,6 +19,8 @@ export interface ChatObserverOptions {
   replay?: boolean;
   /** Wait before a failed write is tried again; it doubles after each failure. Defaults to RETRY_BASE_MS. */
   retryBaseMs?: number;
+  /** Waits this many milliseconds before a retry; a timer by default. Tests replace it to read the waits. */
+  wait?: (ms: number) => Promise<void>;
 }
 
 /** How a source's events reach the observer, given to runSource. */
@@ -134,7 +136,7 @@ export class ChatObserver {
             this.queue.retry(entry, this.lastSeen);
             this.options.log(`${this.options.sourceId}: a window was not written, it is tried again in ${wait} ms: ${reason}`);
             // The pump waits too: a failed write usually means the model cannot be reached for any window.
-            await delay(wait);
+            await (this.options.wait ?? delay)(wait);
           } else {
             this.abandonedCount += 1;
             this.options.log(`${this.options.sourceId}: a window was not written after ${MAX_WRITE_ATTEMPTS} tries: ${reason}`);
