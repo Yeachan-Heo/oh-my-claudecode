@@ -24,7 +24,7 @@ import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, EMPTY_KEY_TEXT, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, EMPTY_KEY_TEXT, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -101,14 +101,15 @@ function keyCheck(config: JevConfig, env: NodeJS.ProcessEnv): JevCheck {
   return { id: 'key', status: 'ok', message: 'TYPESAFE_API_KEY is set (value not shown)' };
 }
 
-function pointsCheck(config: JevConfig, enabled: number, active: number): JevCheck {
+function pointsCheck(config: JevConfig, enabled: number, active: number, ignored: string[]): JevCheck {
   if (config.masterOff) {
     return { id: 'points', status: 'warn', message: 'OMC_JEV=off: every point is off' };
   }
+  const ignoredNote = ignored.length > 0 ? `; ignored, unknown points: ${ignored.join(', ')}` : '';
   if (enabled === 0) {
-    return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)' };
+    return { id: 'points', status: 'warn', message: `no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)${ignoredNote}` };
   }
-  return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)` };
+  return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)${ignoredNote}` };
 }
 
 /** The error code of a failed request, or a fixed word: never the message, which may name the address. */
@@ -308,7 +309,7 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   const problem = endpointProblem(config.endpoint, shownEndpoint);
   const checks: JevCheck[] = [
     keyCheck(config, env),
-    pointsCheck(config, enabled.length, active.length),
+    pointsCheck(config, enabled.length, active.length, ignoredPointNames(env, config.masterOff)),
     problem === undefined
       ? { id: 'endpoint', status: 'ok', message: shownEndpoint }
       : { id: 'endpoint', status: 'warn', message: problem },

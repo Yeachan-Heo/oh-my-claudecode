@@ -476,6 +476,27 @@ describe('diagnoseJev', () => {
   });
 });
 
+describe('the names of OMC_JEV that name no point, in the doctor', () => {
+  it('names them in the points check, and sends nothing when they leave no point enabled', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,task-size', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'points')).toMatchObject({
+      status: 'warn',
+      message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing); ignored, unknown points: intent, task-size',
+    });
+  });
+
+  it('names them beside the enabled points', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing:active,intent:active,task-size', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(checkOf(checks, 'points')).toMatchObject({
+      status: 'ok',
+      message: '1 enabled (1 active, 0 shadow); ignored, unknown points: intent, task-size',
+    });
+  });
+});
+
 describe('doctorJevCommand', () => {
   it('prints the checks as JSON with --json and exits 0 without a key', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));

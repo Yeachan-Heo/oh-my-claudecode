@@ -984,6 +984,37 @@ describe('the notice that the legacy and the centralized state directory both ex
   });
 });
 
+describe('the names of OMC_JEV that name no point, in the status', () => {
+  it('lists them as ignored in the status and in the text, also when they leave no point enabled', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,task-size' }), NOW);
+    expect(status.ignoredPoints).toEqual(['intent', 'task-size']);
+    expect(status).toMatchObject({ state: 'off', reason: 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)' });
+    expect(renderJevStatus(status, KEY).split('\n')).toContain('ignored, unknown points: intent, task-size');
+  });
+
+  it('lists them next to the points that run, and never lists the all wildcard', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'all:active,task-size' }), NOW);
+    expect(status.ignoredPoints).toEqual(['task-size']);
+    expect(status.state).not.toBe('off');
+    expect(renderJevStatus(status, KEY)).toContain('ignored, unknown points: task-size');
+  });
+
+  it('prints the ignored names in the text and in the JSON of omc jev status', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,task-size', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker') });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = printed;
+    expect(text.split('\n')).toContain('ignored, unknown points: intent, task-size');
+    expect(JSON.parse(json)).toMatchObject({ state: 'off', ignoredPoints: ['intent', 'task-size'] });
+  });
+});
+
 describe('jevStatusCommand', () => {
   it('status --json with Jev off returns state off with exit code 0 and makes no transport call', async () => {
     stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker') });

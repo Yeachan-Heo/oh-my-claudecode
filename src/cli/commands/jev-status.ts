@@ -69,6 +69,8 @@ export interface JevStatus {
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
   logDir: string;
   points: JevPointStatus[];
+  /** The names of OMC_JEV that name no point (ignoredPointNames); the parser ignores them. */
+  ignoredPoints: string[];
   /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
   profile: { name: string; known: boolean } | null;
   breaker: {
@@ -100,6 +102,25 @@ type LogRow = Record<string, unknown>;
 export function jevPointNames(): string[] {
   const declared = Object.keys(JUDGMENT_POINTS);
   return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
+}
+
+/**
+ * The names of OMC_JEV that name no point of jevPointNames() and are not the `all` wildcard: the parser ignores them. Empty when
+ * Jev is switched off, since every entry is then ignored.
+ */
+export function ignoredPointNames(env: NodeJS.ProcessEnv, masterOff: boolean): string[] {
+  const raw = env.OMC_JEV?.trim();
+  if (!raw || masterOff) return [];
+  const known = new Set(jevPointNames());
+  const names = new Set<string>();
+  for (const entry of raw.split(',')) {
+    const token = entry.trim();
+    if (!token) continue;
+    const colon = token.lastIndexOf(':');
+    const name = (colon === -1 ? token : token.slice(0, colon)).trim();
+    if (name && name !== 'all' && !known.has(name)) names.add(name);
+  }
+  return [...names];
 }
 
 export function jevPointStates(config: JevCoreConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
@@ -370,6 +391,7 @@ export function collectJevStatus(
     },
     logDir: config.logDir,
     points,
+    ignoredPoints: ignoredPointNames(env, config.masterOff),
     profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
     breaker: {
       enabled: settings?.breaker === true,
@@ -421,6 +443,7 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
     `Profile: ${profileText(status.profile)}`,
     'Points (state, registry status):',
     ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
+    ...(status.ignoredPoints.length > 0 ? [`ignored, unknown points: ${status.ignoredPoints.join(', ')}`] : []),
     status.breaker.enabled
       ? `Breaker: ${status.breaker.open ? `open until ${status.breaker.open.until} (${status.breaker.open.reason})` : 'closed'}`
       : 'Breaker: off (OMC_JEV_BREAKER is not 1)',
