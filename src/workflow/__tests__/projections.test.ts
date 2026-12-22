@@ -43,8 +43,8 @@ describe('registry projections — canonical JSON and digest', () => {
 describe('registry projections — drift check against installed surfaces', () => {
   it('matches the repository skills/ and commands/ surface exactly', () => {
     const installed = enumerateInstalledSurfaces(process.cwd());
-    // The installed tree currently contains 123 skill directories (accounts, task-list, agent-topology, standup, video-pipeline, goal-draft, agent-quality, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added; km, doc-delivery and whats-new added with the work context mode, the docs export and the decision ledger; aside, ui-design-qa, import-session, migrate-config, pr-reviewers, session-audit, issue-create and effort added; browser, ux-adversary and web-dogfood added) and 22 commands.
-    expect(installed.skills.length).toBe(123);
+    // The installed tree currently contains 127 skill directories (accounts, task-list, agent-topology, standup, video-pipeline, goal-draft, agent-quality, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, compress-file, design-lineage, issues and guard added; km, doc-delivery and whats-new, aside, ui-design-qa, import-session, migrate-config, session-audit, streamdeck-cmux, pr-reviewers, issue-create, effort, browser, ux-adversary, web-dogfood added with the work context mode, the docs export and the decision ledger) and 22 commands.
+    expect(installed.skills.length).toBe(127);
     expect(installed.commands.length).toBe(22);
     const drift = checkProjectionDrift(installed);
     expect(drift.unregistered).toEqual([]);
