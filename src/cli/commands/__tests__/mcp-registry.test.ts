@@ -633,6 +633,17 @@ describe('omc mcp add', () => {
     expect(existsSync(registryPath())).toBe(false);
   });
 
+  it.each(['@../admin', '@a/..', '@%2e%2e/admin', '@./admin'])('refuses the dot-segment name %s before any lookup', async (name) => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const code = await runMcpAdd(name, { yes: true }).finally(() => vi.unstubAllGlobals());
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Expected a qualified server name like @owner/server'));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(registryPath())).toBe(false);
+  });
+
   it('refuses a name that is not owner/server before any lookup', async () => {
     const code = await runMcpAdd('acme', { yes: true });
 

@@ -309,6 +309,46 @@ describe('smithery registry search', () => {
   });
 });
 
+describe('smithery server names', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['@../admin', '../x', './x', '@a/..', '%2e%2e/x', '@a/%2E%2E', '@a/%2e', '@a/', '@/b', '@a/%2Fb'])(
+    'refuses the name %s before any address is built',
+    async (name) => {
+      const fetchMock = stubRegistryEntries([], () => new Response('{}', { status: 200 }));
+
+      await expect(getSmitheryServer(name)).rejects.toBeInstanceOf(SmitheryRegistryError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['@scope/name', 'scope/name'],
+    ['name', 'name'],
+    ['a.b', 'a.b'],
+  ])('still requests %s from /servers/%s', async (name, path) => {
+    const fetchMock = stubRegistryEntries([], () => new Response(JSON.stringify({
+      qualifiedName: '@scope/name',
+      connections: [{ type: 'stdio', configSchema: {} }],
+    }), { status: 200 }));
+
+    expect(await getSmitheryServer(name)).not.toBeNull();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(`${REGISTRY}/servers/${path}`);
+  });
+
+  it('does not request a detail path built from a registry entry whose names are dot segments', async () => {
+    const fetchMock = stubRegistryEntries(
+      [{ id: 'id-dots', qualifiedName: '../x', namespace: '..', slug: '..', useCount: 1 }],
+      () => new Response('{}', { status: 200 }),
+    );
+
+    expect(await searchSmitheryRegistry('x')).toEqual([]);
+    expect(fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual(['/servers']);
+  });
+});
+
 describe('smithery server configuration', () => {
   afterEach(() => {
     vi.unstubAllGlobals();

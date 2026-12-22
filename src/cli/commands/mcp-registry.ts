@@ -15,6 +15,7 @@ import {
   buildSmitheryStdioConfig,
   getSmitheryServer,
   hasUrlPassword,
+  isValidSmitheryQualifiedName,
   searchSmitheryRegistry,
   toConfigName,
   type SmitheryRequiredInput,
@@ -54,7 +55,6 @@ type InputValue = string | number | boolean;
 /** A user-facing failure: printed as is, the command exits 1 and writes nothing. */
 class McpCommandError extends Error {}
 
-const QUALIFIED_NAME = /^@?[^/\s]+\/[^/\s]+$/;
 /** Longest wait for `claude mcp add-json`; a hung Claude CLI must not hold the command forever. */
 const CLAUDE_MCP_TIMEOUT_MS = 60_000;
 /** The exit status cmd.exe gives when the command is not found. */
@@ -275,7 +275,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       throw new McpCommandError('Remote MCP servers are disabled (disableRemoteMcp); nothing was added.');
     }
     const trimmed = qualifiedName.trim();
-    if (!QUALIFIED_NAME.test(trimmed)) {
+    if (!isValidSmitheryQualifiedName(trimmed)) {
       throw new McpCommandError(`Expected a qualified server name like @owner/server, got "${qualifiedName}".`);
     }
 

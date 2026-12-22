@@ -156,7 +156,7 @@ function matchesQuery(query: string, entry: SmitherySearchEntry): boolean {
 function resolveDetailPathCandidates(entry: SmitherySearchEntry): string[] {
   const candidates: string[] = [];
   const pushUnique = (value: string | undefined): void => {
-    if (value && !candidates.includes(value)) candidates.push(value);
+    if (value && !candidates.includes(value) && serverPathSegments(value) !== null) candidates.push(value);
   };
 
   if (entry.namespace && entry.slug) {
@@ -181,6 +181,33 @@ function getEntryIdentityKey(entry: SmitherySearchEntry): string | null {
 
 function normalizeQualifiedName(value: string): string {
   return value.startsWith('@') ? value : `@${value}`;
+}
+
+/**
+ * The segments of a server path, or null when a segment is empty, `.` or `..`, decodes to one of them (`%2e%2e`), or
+ * holds a slash or backslash after decoding. Checked before any address is built, so a name cannot leave `/servers/`.
+ */
+function serverPathSegments(path: string): string[] | null {
+  const segments = path.split('/');
+  for (const segment of segments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === '' || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      return null;
+    }
+  }
+  return segments;
+}
+
+/** True for `@owner/server` or `owner/server` whose two segments pass serverPathSegments. */
+export function isValidSmitheryQualifiedName(value: string): boolean {
+  const body = value.startsWith('@') ? value.slice(1) : value;
+  const parts = body.split('/');
+  return parts.length === 2 && parts.every((part) => /^\S+$/.test(part)) && serverPathSegments(body) !== null;
 }
 
 function scalarToString(value: unknown): string | undefined {
@@ -327,6 +354,9 @@ function isHttpsUrl(value: string): boolean {
 /**
  * A direct http entry only when the connection has no config inputs, its deployment address is https and passes
  * validatePublicHttpUrl; every other case is stdio.
+ *
+ * The address check runs once, here, when the entry is added. Claude Code or Codex makes the connection later, resolves
+ * the host name again and follows redirects. OMC does not make that connection, so it cannot enforce the check there.
  */
 export async function resolveSmitheryServerConfig(
   qualifiedName: string,
@@ -417,11 +447,17 @@ async function requestJson(url: URL, what: string, apiKey: string | undefined): 
   }
 }
 
+const INVALID_SERVER_NAME = 'Invalid Smithery server name: expected owner/server with no empty, "." or ".." segment';
+
 /** Details for one server path, or null when the registry has no such server (404). */
 async function fetchServerDetails(path: string, apiKey: string | undefined): Promise<SmitheryServerDetails | null> {
-  const encoded = path.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+  const segments = serverPathSegments(path);
+  if (!segments) throw new SmitheryRegistryError(INVALID_SERVER_NAME, 400);
+  const url = new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`);
+  // The segments are checked above; this second check keeps the request under /servers/ whatever the name held.
+  if (!url.pathname.startsWith('/servers/')) throw new SmitheryRegistryError(INVALID_SERVER_NAME, 400);
   try {
-    const payload = await requestJson(new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers/${encoded}`), 'server lookup', apiKey);
+    const payload = await requestJson(url, 'server lookup', apiKey);
     return isRecord(payload) ? (payload as SmitheryServerDetails) : null;
   } catch (error) {
     if (error instanceof SmitheryRegistryError && error.status === 404) return null;
@@ -449,6 +485,8 @@ export async function toSearchResult(
   const qualifiedName = normalizeQualifiedName(
     details.qualifiedName ?? entry.qualifiedName ?? `${entry.namespace}/${entry.slug}`,
   );
+  // The name becomes a stdio argument and a config name, so a dot segment is refused here too.
+  if (serverPathSegments(qualifiedName.replace(/^@/, '')) === null) return null;
   const connection = chooseConnection(details);
   if (!connection) return null;
 
