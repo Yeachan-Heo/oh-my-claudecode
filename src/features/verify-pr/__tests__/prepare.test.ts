@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { prepareRound } from '../prepare.js';
-import { ensureWatchState, loadWatchState } from '../watch.js';
+import { completeHead, ensureWatchState, loadWatchState, pollWatchGate, releaseWatch } from '../watch.js';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GhRule, type GitOrigin } from './fakes.js';
 
 let root: string;
@@ -16,7 +16,7 @@ const ISSUE_URL = 'https://api.github.com/repos/octo/repo/issues/7';
 const APPROVAL = 'https://github.com/octo/repo/pull/7#issuecomment-99';
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'verify-prepare-'));
+  root = mkdtempSync(join(homedir(), 'verify-prepare-'));
   binDir = join(root, 'bin');
   installFakeTools(binDir, join(root, 'container-home'));
   origin = makeOrigin(root);
@@ -211,6 +211,27 @@ describe('verify-pr prepare', () => {
     expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(1);
   });
 
+  it('marks the prepared head in flight: the gate is silent for it, and holds a new head until the round completes', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    const next = 'b'.repeat(40);
+    prepareRound(options({ watch: true, trustPrHead: true }));
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([origin.headSha]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBeUndefined();
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: next })).toBeUndefined();
+    completeHead(stateDir, 7, origin.headSha);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: next })).toBe(`resync ${next}`);
+  });
+
+  it('lets --release give back and --complete mark the head that prepare registered', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    prepareRound(options({ watch: true, trustPrHead: true }));
+    releaseWatch(stateDir, 7);
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBe(`resync ${origin.headSha}`);
+    completeHead(stateDir, 7, origin.headSha);
+    expect(loadWatchState(stateDir, 7)).toMatchObject({ inFlightHeads: [], verifiedHeads: [origin.headSha] });
+  });
+
   it('accepts an approval comment that carries the marker and a writer as its author', () => {
     const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
     setGhRules(binDir, approvalRules(`Approved.\n<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`));
@@ -238,9 +259,11 @@ describe('verify-pr prepare', () => {
     );
   });
 
-  it('refuses an approval comment that carries no marker', () => {
+  it('refuses an approval comment that carries no marker, and names the exact marker line it expects', () => {
     setGhRules(binDir, approvalRules('Looks good.'));
-    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(/has no omc-verify-approval marker/);
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(
+      `approval comment has no omc-verify-approval marker; expected <!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=none -->`,
+    );
   });
 
   it('refuses an approval comment that sits on another issue of the repository', () => {

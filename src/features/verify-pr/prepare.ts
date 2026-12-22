@@ -106,7 +106,11 @@ function checkApprovalPermalink(
   // The permalink names the PR, but the comment may sit on any issue; its own issue_url must be this PR.
   if (!comment.issue_url?.endsWith(`/issues/${pr}`)) throw new Error(`approval comment is not on ${repo} PR ${pr}`);
   const marker = MARKER.exec(comment.body ?? '');
-  if (!marker) throw new Error('approval comment has no omc-verify-approval marker');
+  if (!marker) {
+    throw new Error(
+      `approval comment has no omc-verify-approval marker; expected <!-- omc-verify-approval mode=${expected.mode} head=${expected.head} round=${expected.round} nonce=${expected.nonce} -->`,
+    );
+  }
   const [, mode, head, round, nonce] = marker;
   if (mode !== expected.mode || head !== expected.head || Number(round) !== expected.round || nonce !== expected.nonce) {
     throw new Error(
@@ -193,7 +197,7 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   if (pr.state !== 'OPEN') throw new Error(`PR ${options.pr} is ${pr.state}, not OPEN`);
   // Approval is checked before any clone or write: a refused round leaves nothing behind.
   const approval = resolveApproval(options, pr.headRefOid, round, pending, repo);
-  const registered = options.watch ? registerRound(stateDir, options.pr) : undefined;
+  const registered = options.watch ? registerRound(stateDir, options.pr, pr.headRefOid) : undefined;
   if (registered && registered.seq !== round) {
     throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
   }
