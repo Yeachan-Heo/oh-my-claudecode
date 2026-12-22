@@ -2207,15 +2207,25 @@ program
   });
 
 /**
+ * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
+ */
+program
+  .command('hub [subcommand] [args...]')
+  .description('Browser hub: serve (needs OMC_HUB=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { hubCommand } = await import('./commands/hub.js');
+    process.exitCode = await hubCommand(subcommand, args ?? []);
+  });
+
+/**
  * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
  */
 program
   .command('deck [subcommand] [args...]')
   .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { deckCommand } = await import('./commands/deck.js');
     process.exitCode = await deckCommand(subcommand, args ?? []);
   });
