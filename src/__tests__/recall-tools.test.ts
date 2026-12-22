@@ -286,6 +286,20 @@ describe('recall_search: the words of each store', () => {
 
     expect(replyText(reply)).toContain('no hit');
   });
+
+  it('does not answer with a recall_search reply that holds the query word in its middle', async () => {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), 'session-d.jsonl'), [{
+      sessionId: 'session-d',
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'tool_result', tool_use_id: 'toolu_2', content: `recall_search: 1 hit(s) for "rollbackword"\n[1] scope=wiki ref=wiki:deploy score=1.00\n${'filler '.repeat(60)}rollbackword step` }] },
+    }]);
+
+    const reply = await (await recallHandler())({ query: 'rollbackword', scopes: ['sessions'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('no hit');
+  });
 });
 
 describe('recall_search: word filter', () => {

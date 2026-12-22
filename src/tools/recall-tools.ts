@@ -57,8 +57,8 @@ const SCOPE_RANK: Record<RecallScope, number> = {
 };
 /** Top-level project memory fields that hold no recallable facts. */
 const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot']);
-/** A session transcript holds a recall_search call as a tool_use block (its name, then its input), and its reply as a tool_result that starts with `recall_search:`. */
-const RECALL_CALL = /^…?(?:\S*__)?recall_search[: ]/;
+/** A session transcript holds a recall_search call as a tool_use block (its name, then its input), and its reply as a tool_result that starts with `recall_search:`. Tested on the start of the entry (`head`), not on an excerpt from its middle. */
+const RECALL_CALL = /^(?:\S*__)?recall_search[: ]/;
 
 export interface RecallHit {
   scope: RecallScope;
@@ -259,7 +259,7 @@ async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
   const report = await searchSessionHistory({ query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root });
   // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.
   return report.results
-    .filter((result) => !RECALL_CALL.test(result.excerpt))
+    .filter((result) => !RECALL_CALL.test(result.head))
     .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1 }));
 }
 

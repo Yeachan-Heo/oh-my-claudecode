@@ -22,6 +22,8 @@ export interface SessionHistoryMatch {
   role?: string;
   entryType?: string;
   excerpt: string;
+  /** The start of the entry's text, compacted and cut to 200 characters: where the entry begins, not only the excerpt. */
+  head: string;
 }
 
 export interface SessionHistorySearchReport {

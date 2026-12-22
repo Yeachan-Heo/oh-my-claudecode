@@ -20,6 +20,7 @@ import type {
 
 const DEFAULT_LIMIT = 10;
 const DEFAULT_CONTEXT_CHARS = 120;
+const HEAD_CHARS = 200;
 
 interface SearchableEntry {
   sessionId: string;
@@ -406,6 +407,11 @@ function createExcerpt(text: string, matchIndex: number, contextChars: number): 
   return `${prefix}${compacted.slice(start, end).trim()}${suffix}`;
 }
 
+// The start of the entry's text, whichever part of it matched, so a reader can tell what the entry begins with.
+function headOf(text: string): string {
+  return compactWhitespace(text).slice(0, HEAD_CHARS);
+}
+
 function buildScopeMode(project: string | undefined): 'current' | 'project' | 'all' {
   if (!project || project === 'current') return 'current';
   if (project === 'all') return 'all';
@@ -533,6 +539,7 @@ async function collectMatchesFromFile(
           role: entry.role,
           entryType: entry.entryType,
           excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          head: headOf(text),
         });
         break;
       }
@@ -582,6 +589,7 @@ async function collectMatchesFromFile(
           role: entry.role,
           entryType: entry.entryType,
           excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          head: headOf(text),
         });
         break;
       }
