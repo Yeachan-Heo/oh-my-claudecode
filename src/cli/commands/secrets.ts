@@ -2,8 +2,8 @@
  * `omc secrets check`: plain-text notification secrets in the user's config file.
  *
  * Reads .omc-config.json in the Claude config directory and reports the JSON path of every non-empty botToken,
- * webhookUrl, appToken or appSecret under `notifications`, `notificationProfiles` and the legacy `stopHookCallbacks`
- * block. Values are never printed. With --helper
+ * webhookUrl, appToken, appSecret or signingSecret, and every webhook url and header value, under `notifications`,
+ * `notificationProfiles` and the legacy `stopHookCallbacks` block. Values are never printed. With --helper
  * the secrets helper is run once and any status other than ok is an error. Exit codes: 0 clean, 1 plain text found,
  * 2 error.
  */
@@ -13,7 +13,7 @@ import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { loadSecretsHelper } from '../../notifications/secrets-helper.js';
 
-const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret']);
+const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret', 'signingSecret']);
 
 export interface SecretsCheckOptions {
   json?: boolean;
@@ -26,12 +26,22 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isFilled(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function findPlainSecrets(value: unknown, path: string, out: string[]): void {
   if (!isObject(value)) return;
+  const inWebhook = path.endsWith('.webhook');
   for (const [key, child] of Object.entries(value)) {
     const childPath = `${path}.${key}`;
-    if (SECRET_KEYS.has(key) && typeof child === 'string' && child.trim() !== '') out.push(childPath);
-    else findPlainSecrets(child, childPath, out);
+    if (SECRET_KEYS.has(key) && isFilled(child)) out.push(childPath);
+    else if (inWebhook && key === 'url' && isFilled(child)) out.push(childPath);
+    else if (inWebhook && key === 'headers' && isObject(child)) {
+      for (const [name, header] of Object.entries(child)) {
+        if (isFilled(header)) out.push(`${childPath}.${name}`);
+      }
+    } else findPlainSecrets(child, childPath, out);
   }
 }
 
