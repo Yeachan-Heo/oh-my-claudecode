@@ -240,6 +240,28 @@ describe('fts-store: damaged index and concurrent writers', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM sources').get()).toEqual({ n: 400 });
     db.close();
   }, 60_000);
+
+  it('opening a new index waits for a writer that holds the file before it is in WAL mode', async () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const holder = new Database(indexFile(stateRoot, 'held'));
+    holder.exec('BEGIN IMMEDIATE');
+    const worker = `
+      const { openStore, closeStore } = await import(process.env.FTS_MODULE);
+      process.stdout.write('opening');
+      closeStore(openStore('held', { stateRoot: process.env.FTS_STATE_ROOT, retentionDays: null }));
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', worker], {
+      env: { ...process.env, FTS_MODULE: MODULE_URL, FTS_STATE_ROOT: stateRoot },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exit = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+    child.stdout.once('data', () => setTimeout(() => {
+      holder.exec('COMMIT');
+      holder.close();
+    }, 500));
+    expect(await exit).toBe(0);
+  }, 60_000);
 });
 
 describe('fts-store: retention', () => {

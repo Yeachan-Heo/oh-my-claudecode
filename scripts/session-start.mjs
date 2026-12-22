@@ -13,10 +13,12 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
@@ -61,6 +63,7 @@ import { startMemoryBackupInBackground, startWatchRootsInBackground } from './li
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1927,7 +1930,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
-    observationIndexMessage(omcRoot),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -1992,14 +1995,15 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 }
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot) {
+async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   const db = openEvents(omcRoot, { create: false });
   if (!db) return null;
   try {
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {
@@ -2537,6 +2541,17 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1), startup only. It takes no priorityOrder pattern, so it is the last block of
+    // the context and the first one the budget drops. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup') {
+      try {
+        const onboarding = loadOnboardingBlock(getOmcConfigDir());
+        if (onboarding) messages.push(onboarding);
+      } catch {
+        // Silently ignore onboarding file errors
       }
     }
 
