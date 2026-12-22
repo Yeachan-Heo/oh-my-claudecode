@@ -311,7 +311,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(statSync(file).mode & 0o777).toBe(0o600);
       const sequence = JSON.parse(r.out).terminalSequence;
       expect(sequence).toContain(`\x1b]2;${notice.command}\x07`);
-      expect(sequence).toContain('OMC: account limit reached, continue with the command in the status line');
+      expect(sequence).toContain('OMC: account limit reached, the status line names the free account and the file with the resume command');
       expect(text).not.toContain('FAKE-KEY');
       expect(sequence).not.toContain('FAKE-KEY');
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');

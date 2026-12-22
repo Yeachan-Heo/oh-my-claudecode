@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
+import { isHostPluginDir, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
+import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
 const roots: string[] = [];
@@ -19,6 +20,25 @@ interface Fixture {
   bin: string;
   log: string;
 }
+
+describe('isHostPluginDir', () => {
+  it.skipIf(process.platform === 'win32')('matches a plugin root in a plugins folder that a config dir links to the host one', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-recover-plugin-dir-'));
+    try {
+      const host = join(base, 'home', '.claude');
+      const pluginRoot = join(host, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.5.4');
+      mkdirSync(pluginRoot, { recursive: true });
+      const launch = join(host, '.omc-launch');
+      mkdirSync(launch, { recursive: true });
+      symlinkSync(join(host, 'plugins'), join(launch, 'plugins'), 'dir');
+      expect(isHostPluginDir(pluginRoot, launch)).toBe(true);
+      expect(isHostPluginDir(join(launch, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.5.4'), launch)).toBe(true);
+      expect(isHostPluginDir(join(base, 'elsewhere'), launch)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
 
 // Fake tmux and claude: each call appends its argv, tab-separated, as one line of the log.
 const FAKE = [
@@ -78,6 +98,7 @@ function sessionRow(
     pluginRoot: null,
     hostPid: 4242,
     hostStart: 'HOST',
+    machineId: machineIdNow(),
     ...record,
   }));
 }

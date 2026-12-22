@@ -6,7 +6,7 @@
  * flag only with --allow-bypass. A session resumed three times within five minutes is not resumed again (exit 3).
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
@@ -67,9 +67,19 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
  * The plugin folder of the saved config directory (of the omc process when none is saved) is found again by the host; any other saved
  * plugin root is passed explicitly.
  */
+/** The path with its links resolved; a path that does not exist is only resolved. */
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Both paths are compared with their links resolved: `omc launch` links the plugins folder of its config dir into the host's. */
 export function isHostPluginDir(root: string, configDir: string | null): boolean {
-  const hostPlugins = resolve(join(configDir ?? getClaudeConfigDir(), 'plugins'));
-  const target = resolve(root);
+  const hostPlugins = realOrResolved(join(configDir ?? getClaudeConfigDir(), 'plugins'));
+  const target = realOrResolved(root);
   return target === hostPlugins || target.startsWith(`${hostPlugins}${sep}`);
 }
 

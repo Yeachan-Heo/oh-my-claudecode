@@ -11,6 +11,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
   hostAlive,
@@ -22,9 +23,6 @@ import {
   recoverIndexPath,
   sessionDir,
 } from '../../../scripts/lib/session-recover.mjs';
-
-/** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
-export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
 
 export type RecoverKind = 'interrupted_turn' | 'interrupted_prompt' | 'degraded_history';
 /** boot-changed: the machine restarted after the session was last started. host-exited: its host ended in the same boot. */

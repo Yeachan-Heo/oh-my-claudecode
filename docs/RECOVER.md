@@ -27,12 +27,12 @@ A session is listed only when all three hold:
 2. Its mode state for that run is still `active: true`. A mode switched off by a direct write leaves no end edge, so
    this is read from the state file.
 3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another program
-   (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive. A record from another machine (machine id) or another pid namespace is not proof either: the session is not listed.
+   (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive. A record without a machine id, from another machine, or from another pid namespace is not proof either: the session is not listed. After a restart (same machine id, other boot time) the pid namespace is not compared, and the host start time decides.
 
-A session without proof for the third point is not listed. A running session is never listed, however it was started
+A session without proof for the third point is not listed. A running session is not listed, however it was started, but see the exception below
 (`claude`, `claude -r`, `claude --continue` or `claude --resume`). The host process is the first ancestor of the
 SessionStart hook whose command is one of the host forms listed below. When none is found, the record is still written, without a host pid,
-and the session is never listed. The check reads the process table with `ps` (Linux and macOS), run with
+and the session is never listed. The one exception is a session resumed by hand with `DISABLE_OMC=1`: its hooks do not run, so its record keeps the host pid of an earlier start, and it is listed while it runs. The check reads the process table with `ps` (Linux and macOS), run with
 the C locale and the UTC zone, so the start time reads the same whatever the hook or the CLI was started with. A process owned by another user, which cannot be signalled (EPERM), is read through `ps` the same way.
 
 The host process is recognized by its command line: `claude`; `node` or `bun` running `claude-code/cli.js`; the app binary
@@ -52,7 +52,7 @@ omc recover auto
   a closed terminal.
 - `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
   id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The tmux session gets `OMC_RECOVER=1`, so the resumed session records its host again. The plugin root is passed with `--plugin-dir` when
-  it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before `/projects/`. The
+  it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before its last `/projects/`. A directory derived this way (from `OMC_CLAUDE_CONFIG_DIR` or the transcript) that is `~/.claude` is not saved, so the resume uses the default. The
   bypass-permissions mode is not restored unless `--allow-bypass` is given. Without a recorded bypassPermissions mode, `--allow-bypass` changes nothing. When no permission mode was recorded, the
   session resumes in the default mode and the output says so.
 - `auto` resumes the sessions with reason `boot-changed`, at most 10 per run; the rest are reported as
@@ -107,3 +107,6 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 - Background sessions (agent view) are treated like terminal sessions. `claude respawn <id>` for them is not verified.
 - The herdr multiplexer is not used; resume always goes through tmux.
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.
+- A session resumed by hand with `DISABLE_OMC=1` is listed while it runs, as described above. Not verified on a live host.
+- A container restart (devcontainer, WSL2) keeps the machine id and gets a new pid namespace. That namespace is not compared after a boot-time change, so the host start time decides. The identifiers after a restart are not verified on a live container.
+- Where `/etc/machine-id` cannot be read, the host name is the machine id; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id and are not listed until the session starts again.

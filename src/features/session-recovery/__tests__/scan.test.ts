@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { machineIdNow } from '../../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, scanRecoverableSessions } from '../scan.js';
 
 const roots: string[] = [];
@@ -51,6 +52,7 @@ function writeRecord(f: Fixture, sid: string, record: Record<string, unknown>): 
     pluginRoot: null,
     hostPid: 4242,
     hostStart: HOST_START,
+    machineId: machineIdNow(),
     ...record,
   }));
 }
@@ -101,6 +103,12 @@ describe('scanRecoverableSessions', () => {
     const f = fixture();
     seed(f);
     expect(scan(f, GONE, 1000)).toMatchObject([{ sessionId: 'abc', reason: 'host-exited' }]);
+  });
+
+  it('a record without a machine id is not listed, whatever the process table says', () => {
+    const f = fixture();
+    seed(f, { record: { machineId: undefined } });
+    expect(scan(f, GONE)).toEqual([]);
   });
 
   it('a pid that now belongs to another process counts as a gone host', () => {

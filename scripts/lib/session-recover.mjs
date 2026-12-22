@@ -8,7 +8,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
-import { homedir, uptime } from 'os';
+import { homedir, hostname, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
 import { maskSecrets } from './jev-mask.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -99,6 +99,9 @@ const HOST_SEARCH_DEPTH = 8;
 /** A start time that differs by at most this many seconds is the same process: `ps` rounds, and a clock step moves it. */
 const HOST_START_TOLERANCE_SECONDS = 5;
 
+/** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
+export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /**
@@ -179,7 +182,7 @@ function hostOrNull(lookup) {
 /**
  * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
  * pid now belongs to another process (a start time that differs beyond the tolerance). A claude host at the recorded pid
- * is never false. Null when no host was recorded, the record comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
+ * is never false. Null when no host was recorded, the record has no machine id or comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
  */
 export function hostAlive(record, lookup = processInfo) {
   if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
@@ -198,7 +201,7 @@ export function hostAlive(record, lookup = processInfo) {
   return Math.abs(current - recorded) <= HOST_START_TOLERANCE_SECONDS;
 }
 
-/** The machine id of this process (/etc/machine-id, else the dbus copy). Null where neither can be read. */
+/** The machine id of this process: /etc/machine-id, else the dbus copy, else the host name. Never null, so a record always names its machine. */
 export function machineIdNow() {
   for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
     try {
@@ -208,7 +211,7 @@ export function machineIdNow() {
       // the next file, if any
     }
   }
-  return null;
+  return hostname();
 }
 
 /** The pid namespace of this process (Linux). A container has its own: its pids name other processes outside it. Null elsewhere. */
@@ -220,19 +223,39 @@ export function pidNamespaceNow() {
   }
 }
 
-/** A record written on another machine or in another pid namespace: its host pid says nothing about this process table. */
+/**
+ * A record that may come from another machine or pid namespace: its host pid says nothing about this process table. A record
+ * without a machine id is one too. After a restart (same machine, other boot time) a container may have a new pid namespace,
+ * so the namespace is not compared then, and the host start time decides.
+ */
 function foreignHost(record) {
-  const machine = machineIdNow();
-  if (typeof record.machineId === 'string' && machine !== null && record.machineId !== machine) return true;
+  if (typeof record.machineId !== 'string' || record.machineId !== machineIdNow()) return true;
+  if (bootChanged(record)) return false;
   const namespace = pidNamespaceNow();
   return typeof record.pidNamespace === 'string' && namespace !== null && record.pidNamespace !== namespace;
 }
 
-/** The config directory a transcript lives in: the part of its path before `/projects/`. Null when there is no such part. */
+/** The record names a boot time that differs from this one by more than the tolerance: the machine restarted after it was written. */
+function bootChanged(record) {
+  return typeof record.bootTime === 'number' && Math.abs(bootTimeNow() - record.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
+}
+
+/** The config directory a transcript lives in: the part of its path before its last `/projects/` (a project folder name has no slash). Null when there is no such part. */
 function configDirOfTranscript(transcriptPath) {
   if (typeof transcriptPath !== 'string') return null;
-  const at = transcriptPath.indexOf('/projects/');
+  const at = transcriptPath.lastIndexOf('/projects/');
   return at > 0 ? transcriptPath.slice(0, at) : null;
+}
+
+/**
+ * The config directory saved for a resume: CLAUDE_CONFIG_DIR as set, else OMC_CLAUDE_CONFIG_DIR or the transcript's directory. A derived
+ * directory that is ~/.claude is not saved: a resume that sets CLAUDE_CONFIG_DIR to it would read .claude.json from another place.
+ */
+function configDirToSave(env, transcriptPath) {
+  if (env.CLAUDE_CONFIG_DIR) return env.CLAUDE_CONFIG_DIR;
+  const derived = env.OMC_CLAUDE_CONFIG_DIR || configDirOfTranscript(transcriptPath);
+  if (!derived || resolve(derived) === join(homedir(), '.claude')) return null;
+  return derived;
 }
 
 /**
@@ -263,7 +286,7 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     permission_mode: data.permission_mode ?? null,
     model: data.model ?? null,
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
-    configDir: env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || configDirOfTranscript(data.transcript_path) || null,
+    configDir: configDirToSave(env, data.transcript_path),
     machineId: machineIdNow(),
     pidNamespace: pidNamespaceNow(),
     hostPid: host?.pid ?? null,

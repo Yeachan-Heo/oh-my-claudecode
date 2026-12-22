@@ -22,6 +22,8 @@ export type ProcessLookup = (pid: number) => ProcessInfo | null;
 export function recoverEnabled(env?: Record<string, string | undefined>): boolean;
 export function globalStateRoot(env?: Record<string, string | undefined>): string;
 export function bootTimeNow(): number;
+export const BOOT_CHANGE_TOLERANCE_SECONDS: number;
+export function machineIdNow(): string;
 export function isSafeSessionId(sid: unknown): sid is string;
 export function sessionDir(omcRoot: string, sid: string): string;
 export function recoverIndexPath(globalRoot?: string): string;
