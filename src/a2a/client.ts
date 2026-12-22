@@ -119,9 +119,23 @@ export async function sendKnock(options: {
   if (!response.ok || json.error || typeof json.result?.status !== 'string') {
     if (response.status >= 500) throw new Error(`the peer failed the knock: HTTP ${response.status}`);
     const detail = typeof json.error === 'string' ? json.error : json.error?.message;
-    throw new KnockRefusedError((detail ?? `HTTP ${response.status}`).slice(0, 200));
+    throw new KnockRefusedError(visibleControls((detail ?? `HTTP ${response.status}`).slice(0, 200)));
   }
   return json.result.status;
+}
+
+/**
+ * Writes C0 and C1 control characters, ESC and DEL as \xNN, so text a peer sent cannot hide or rewrite what the owner reads in a
+ * terminal. Newline and tab stay as they are.
+ */
+export function visibleControls(text: string): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const control = (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+    out += control ? `\\x${code.toString(16).padStart(2, '0')}` : char;
+  }
+  return out;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));

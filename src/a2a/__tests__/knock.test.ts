@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { knockCommand, type A2aCommandContext } from '../commands.js';
+import { visibleControls } from '../client.js';
+import { knockCommand, listPeersCommand, type A2aCommandContext } from '../commands.js';
 import { startA2aServer, type A2aCore } from '../server.js';
 import { readTrust } from '../trust.js';
 import { makePeer, trust } from './support.js';
@@ -54,6 +55,16 @@ describe('omc a2a knock', () => {
     expect(await knockCommand(ctx(clone.dir), server!.url)).toBe(1);
     expect(err.at(-1)).toContain('knock refused');
     expect(out).toEqual([]);
+  });
+
+  it('shows a peer address with ESC and CR escaped, so the owner terminal reads it as text', async () => {
+    trust(alpha.dir, [{ peer: delta, name: 'delta', status: 'accepted', address: 'http://delta.example/\x1b[31m\rx' }]);
+    expect(await listPeersCommand(ctx(alpha.dir))).toBe(0);
+    expect(out).toEqual(['delta\taccepted\thttp://delta.example/\\x1b[31m\\x0dx']);
+  });
+
+  it('escapes ESC and CR in visibleControls and keeps a newline', () => {
+    expect(visibleControls('a\x1b[2J\rb\nc')).toBe('a\\x1b[2J\\x0db\nc');
   });
 
   it('refuses an address that is not http or https', async () => {

@@ -8,6 +8,7 @@ import { Command } from 'commander';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { claudeCore } from '../../a2a/core.js';
 import { decideHeldTask, startA2aServer } from '../../a2a/server.js';
+import { visibleControls } from '../../a2a/client.js';
 import { TaskStore, tasksFileOf } from '../../a2a/tasks.js';
 import {
   A2A_PEERS_SWITCH_MESSAGE,
@@ -26,20 +27,6 @@ import {
   showAgent,
   type A2aCommandContext,
 } from '../../a2a/commands.js';
-
-/**
- * Writes C0 and C1 control characters, ESC and DEL as \xNN, so a held message cannot hide or rewrite what the owner reads before
- * approving it. Newline and tab stay as they are.
- */
-function visibleControls(text: string): string {
-  let out = '';
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    const control = (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
-    out += control ? `\\x${code.toString(16).padStart(2, '0')}` : char;
-  }
-  return out;
-}
 
 function commandContext(): A2aCommandContext {
   return {

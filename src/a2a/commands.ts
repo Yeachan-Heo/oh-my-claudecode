@@ -12,7 +12,7 @@ import { dirname } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
 import { channelFingerprint, ensureChannelKeys, knockUntilDecided, readChannel } from './channel.js';
-import { KnockRefusedError, sendKnock } from './client.js';
+import { KnockRefusedError, sendKnock, visibleControls } from './client.js';
 import { guardEnabled } from './guard.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
@@ -367,10 +367,10 @@ export async function knockCommand(ctx: A2aCommandContext, address: string): Pro
           answer.status = await sendKnock({ stateDir, address, env: ctx.env });
         } catch (error) {
           if (error instanceof KnockRefusedError) throw error;
-          ctx.err(`knock failed, trying again: ${messageOf(error)}`);
+          ctx.err(`knock failed, trying again: ${visibleControls(messageOf(error))}`);
           return;
         }
-        ctx.out(`${address} answered ${answer.status}`);
+        ctx.out(`${address} answered ${visibleControls(answer.status ?? '')}`);
       },
       isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
     });
@@ -393,7 +393,7 @@ export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> 
     const { peers } = readTrust(stateDir);
     if (peers.length === 0) ctx.out('no peers');
     for (const peer of peers) {
-      ctx.out(`${peer.name}\t${peer.status}\t${peer.address ?? '-'}`);
+      ctx.out(`${peer.name}\t${peer.status}\t${visibleControls(peer.address ?? '-')}`);
     }
     return 0;
   } catch (error) {
