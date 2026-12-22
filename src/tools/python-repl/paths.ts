@@ -78,7 +78,7 @@ function isSecureRuntimeDir(dir: string): boolean {
  * getRuntimeDir();
  * // Linux with XDG: '/run/user/1000/omc'
  * // macOS: '~/Library/Caches/omc/runtime'
- * // Fallback: '/tmp/omc/runtime'
+ * // Fallback: '/tmp/omc-1000/runtime'
  */
 export function getRuntimeDir(): string {
   // Priority 1: XDG_RUNTIME_DIR (Linux standard, usually /run/user/{uid})
@@ -92,8 +92,10 @@ export function getRuntimeDir(): string {
   if (platform === "darwin") {
     return path.join(os.homedir(), "Library", "Caches", "omc", "runtime");
   } else if (platform === "linux") {
-    // Linux fallback - use /tmp (XDG validation failed)
-    return path.join("/tmp", "omc", "runtime");
+    // Linux fallback - use a per-user root in /tmp (XDG validation failed).
+    // A shared /tmp/omc root would be created by the first user and block other
+    // users from creating their own daemon files and start locks.
+    return perUserRuntimeDir("/tmp");
   } else if (platform === "win32") {
     // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
@@ -101,7 +103,15 @@ export function getRuntimeDir(): string {
   }
 
   // Priority 3: Final fallback to os.tmpdir() for any other platform
-  return path.join(os.tmpdir(), "omc", "runtime");
+  return perUserRuntimeDir(os.tmpdir());
+}
+
+function perUserRuntimeDir(base: string): string {
+  const uid = process.getuid?.();
+  const user = uid !== undefined
+    ? String(uid)
+    : os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, "_");
+  return path.join(base, `omc-${user}`, "runtime");
 }
 
 // =============================================================================
