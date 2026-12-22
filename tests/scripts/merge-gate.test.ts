@@ -63,7 +63,7 @@ function world(overrides: {
       data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: overrides.threads ?? [] } } } },
     }),
     'gh api repos/o/r/collaborators/': ok({ permission: 'write' }),
-    'git rev-parse --path-format=absolute --git-common-dir': ok(`${process.cwd()}\n`),
+    'git rev-parse --git-common-dir': ok(`${process.cwd()}\n`),
     [process.execPath]: ok({ verdict: 'accepted' }),
     ...overrides.table,
   });
@@ -367,6 +367,17 @@ describe('merge gate decide', () => {
     expect(decide({ run: world(), ledger: [VERIFIED, failed], config: {}, args: { pr: '12' } }).reasons).toContain('no_verification');
   });
 
+  it('does not count a receipt of another repository', () => {
+    const other = { ...VERIFIED, ref: 'git-common-dir:/inne' };
+    expect(decide({ run: world(), ledger: [other], config: {}, args: { pr: '12' } }).reasons).toContain('no_verification');
+  });
+
+  it('resolves a git-common-dir printed relative to the working directory, as git before 2.31 prints it', () => {
+    const run = world({ table: { 'git rev-parse --git-common-dir': ok('.\n') } });
+    const receipt = { ...VERIFIED, ref: `git-common-dir:${realpathSync(process.cwd())}` };
+    expect(decide({ run, ledger: [receipt], config: {}, args: { pr: '12' } }).reasons).not.toContain('no_verification');
+  });
+
   it('passes a verification row only with a verdict on the passing list: a word outside the vocabulary holds', () => {
     const result = decide({
       run: world(),
@@ -478,6 +489,12 @@ describe('merge gate main', () => {
     expect(await main(['12', '--squash'], { run: world(), env: {}, config: {}, ledger: [VERIFIED] })).toBe(2);
   });
 
+  it('exits 2 without merging when git cannot name the repository of the receipts', async () => {
+    const failing = { 'git rev-parse --git-common-dir': { code: 128, stdout: '', stderr: 'fatal: not a git repository' } };
+    const { run, calls } = recorded(world({ table: { ...mergeTable, ...failing } }));
+    expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] })).toBe(2);
+    expect(mergeCalls(calls)).toHaveLength(0);
+  });
 
   it('refuses a .omc/merge-gate.json with an unknown merge method before any merge', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
@@ -534,7 +551,7 @@ function worldTable(): Record<string, Reply> {
     'gh api repos/o/r/pulls/12/files': ok([{ filename: 'docs/notes.md' }]),
     'gh api graphql': ok({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } }),
     'gh api repos/o/r/collaborators/': ok({ permission: 'write' }),
-    'git rev-parse --path-format=absolute --git-common-dir': ok(`${process.cwd()}\n`),
+    'git rev-parse --git-common-dir': ok(`${process.cwd()}\n`),
     [process.execPath]: ok({ verdict: 'accepted' }),
   };
 }

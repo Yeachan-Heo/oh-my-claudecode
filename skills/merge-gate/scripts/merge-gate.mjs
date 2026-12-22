@@ -134,10 +134,11 @@ function hasWriteAccess(run, owner, name, unknown) {
 }
 
 // The repository id that stacked-delivery writes into the verification receipts of this checkout: the git common directory.
+// Git before 2.31 has no --path-format and prints a path relative to the directory it ran in, which is this process's directory.
 function repositoryIdOf(run) {
-  const reply = run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const reply = run('git', ['rev-parse', '--git-common-dir']);
   if (reply.code !== 0) throw new Error(`git rev-parse --git-common-dir failed (exit ${reply.code}): ${reply.stderr ?? ''}`.trim());
-  return `git-common-dir:${realpathSync(reply.stdout.trim())}`;
+  return `git-common-dir:${realpathSync(resolve(process.cwd(), reply.stdout.trim()))}`;
 }
 
 export function decide({ run, ledger, config = {}, args }) {
