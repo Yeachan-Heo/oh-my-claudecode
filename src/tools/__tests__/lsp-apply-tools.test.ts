@@ -371,4 +371,81 @@ describe('LSP apply after the file changed on disk', () => {
     expect(result.isError).toBeUndefined();
     expect(readFileSync(file, 'utf-8')).toBe('// added\nconst bar = 1;\n');
   });
+
+  it('refuses rename apply when another request refreshes the client while the rename is in flight', async () => {
+    const { lspRenameTool } = await import('../lsp-tools.js');
+    const file = join(root, 'a.ts');
+    const atRequest = 'let x = 1;\n';
+    const refreshed = 'let y = 0; let x = 1;\n';
+    writeFileSync(file, atRequest);
+    let current = atRequest;
+    harness.client = {
+      rootDirectory: root,
+      openDocument: vi.fn(async () => undefined),
+      closeDocument: vi.fn(async () => undefined),
+      reloadOpenDocuments: vi.fn(async () => undefined),
+      getOpenDocumentText: vi.fn(() => current),
+      supportsPullDiagnostics: false,
+      waitForDiagnostics: vi.fn(async () => undefined),
+      getDiagnostics: vi.fn(() => []),
+      pullDiagnostics: vi.fn(async () => []),
+      documentSymbols: vi.fn(async () => []),
+      rename: vi.fn(async (
+        _file: string,
+        _line: number,
+        _character: number,
+        _newName: string,
+        capture?: (openText: (path: string) => string | undefined) => void,
+      ) => {
+        capture?.(() => atRequest);
+        // Another session edits the file and refreshes the shared client while this rename awaits its reply.
+        writeFileSync(file, refreshed);
+        current = refreshed;
+        return { changes: { [uriOf(file)]: [{ range: range(0, 4, 0, 5), newText: 'z' }] } };
+      }),
+    };
+
+    const result = await lspRenameTool.handler({ file, line: 1, character: 5, newName: 'z', apply: true });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('changed since the language server read it');
+    expect(readFileSync(file, 'utf-8')).toBe(refreshed);
+  });
+
+  it('refuses symbol replacement when another request refreshes the client while the outline is in flight', async () => {
+    const { lspReplaceSymbolTool } = await import('../lsp-tools.js');
+    const file = join(root, 'math.ts');
+    const atRequest = 'function add(a, b) {\n  return a + b;\n}\n';
+    const refreshed = 'let y = 0;\nfunction add(a, b) {\n  return a + b;\n}\n';
+    writeFileSync(file, atRequest);
+    let current = atRequest;
+    harness.client = {
+      rootDirectory: root,
+      openDocument: vi.fn(async () => undefined),
+      closeDocument: vi.fn(async () => undefined),
+      reloadOpenDocuments: vi.fn(async () => undefined),
+      getOpenDocumentText: vi.fn(() => current),
+      supportsPullDiagnostics: false,
+      waitForDiagnostics: vi.fn(async () => undefined),
+      getDiagnostics: vi.fn(() => []),
+      pullDiagnostics: vi.fn(async () => []),
+      documentSymbols: vi.fn(async (_file: string, capture?: (openText: (path: string) => string | undefined) => void) => {
+        capture?.(() => atRequest);
+        writeFileSync(file, refreshed);
+        current = refreshed;
+        return [{ name: 'add', kind: 12, range: range(0, 0, 2, 1), selectionRange: range(0, 9, 0, 12) }];
+      }),
+      rename: vi.fn(async () => null),
+    };
+
+    const result = await lspReplaceSymbolTool.handler({
+      file,
+      symbol: 'add',
+      new_body: 'function add(a, b) {\n  return a + b + 0;\n}',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('changed since the language server read it');
+    expect(readFileSync(file, 'utf-8')).toBe(refreshed);
+  });
 });

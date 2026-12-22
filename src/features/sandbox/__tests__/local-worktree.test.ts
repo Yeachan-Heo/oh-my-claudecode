@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
@@ -273,6 +274,30 @@ describe('local_worktree sandbox provider', () => {
     writeFileSync(registryPath, JSON.stringify({ snapshots: {}, branches: {}, pending_ref_removals: ['refs/heads/main'] }));
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
   });
+
+  it('bounds git and removes a worktree whose checkout hook stalls', () => {
+    const hooks = join(repo, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
+    const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 1500 });
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const started = Date.now();
+    expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('git_failed');
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO registry without waiting for a writer', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const registryPath = registryPathFor(repo);
+    mkdirSync(dirname(registryPath), { recursive: true });
+    rmSync(registryPath, { force: true });
+    execFileSync('mkfifo', [registryPath]);
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+  });
+
   it('reports git_failed outside a git repository', () => {
     const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nongit-')));
     try {

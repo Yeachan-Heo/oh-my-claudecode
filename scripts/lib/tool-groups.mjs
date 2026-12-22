@@ -42,6 +42,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -63,6 +64,7 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'sandbox',
+  'effect',
   'artifact',
 ];
 

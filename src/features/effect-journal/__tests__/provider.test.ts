@@ -1,0 +1,94 @@
+import { spawn } from 'child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { describe, expect, it, vi } from 'vitest';
+import { callProvider, readProviderDecision } from '../provider.js';
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+
+/** A shell command that writes `chars` characters of JSON string, then exits 0. */
+function printJsonString(chars: number): string {
+  const code = `process.stdout.write(JSON.stringify('x'.repeat(${chars})))`;
+  return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+}
+
+describe('callProvider', () => {
+  it('returns the parsed answer of a provider that exits 0 with JSON', async () => {
+    await expect(callProvider(`printf '%s' '{"ok":true}'`, { op: 'describe' }, 5_000)).resolves.toEqual({
+      ok: true,
+      value: { ok: true },
+    });
+  });
+
+  it('reports a timeout when the provider does not answer in time', async () => {
+    await expect(callProvider('sleep 5', { op: 'accept' }, 200)).resolves.toEqual({ ok: false, failure: 'timeout' });
+  });
+
+  it.skipIf(process.platform === 'win32')('ends the whole command on timeout, not only its shell', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'provider-tree-'));
+    try {
+      const beat = join(dir, 'beat');
+      // A compound command: the shell waits for node, so the node process is a grandchild of the command.
+      const code = `setInterval(() => require('fs').appendFileSync(${JSON.stringify(beat)}, '.'), 20)`;
+      const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} && true`;
+
+      await expect(callProvider(command, { op: 'accept' }, 1_000)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      expect(existsSync(beat)).toBe(true);
+      // Let a signal that reached the tree land, then check that the beats stopped.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const settled = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(readFileSync(beat, 'utf8').length).toBe(settled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports spawn_failed when the process cannot be started', async () => {
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      throw new Error('spawn EAGAIN');
+    });
+    await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
+  });
+
+  it('accepts an answer just under the output cap and refuses one over it as invalid_output', async () => {
+    await expect(callProvider(printJsonString(1_000), { op: 'accept' }, 10_000)).resolves.toMatchObject({ ok: true });
+    await expect(callProvider(printJsonString(70_000), { op: 'accept' }, 10_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+});
+
+describe('readProviderDecision', () => {
+  it('accepts a complete accepted, rejected or no_change answer, with a receipt of up to 200 characters', () => {
+    expect(readProviderDecision({ decision: 'accepted', receipt_id: 'r1', projection: {} })).toEqual({
+      decision: 'accepted',
+      receipt_id: 'r1',
+      projection: {},
+    });
+    expect(readProviderDecision({ decision: 'rejected', receipt_id: 'r'.repeat(200), projection: { a: 1 } })).toMatchObject({
+      decision: 'rejected',
+    });
+    expect(readProviderDecision({ decision: 'no_change', receipt_id: 'r1', projection: {} })).toMatchObject({
+      decision: 'no_change',
+    });
+  });
+
+  it.each([
+    ['an unknown decision', { decision: 'unknown', receipt_id: 'r1', projection: {} }],
+    ['a missing receipt', { decision: 'accepted', projection: {} }],
+    ['an empty receipt', { decision: 'accepted', receipt_id: '', projection: {} }],
+    ['a receipt over 200 characters', { decision: 'accepted', receipt_id: 'r'.repeat(201), projection: {} }],
+    ['a projection that is not an object', { decision: 'accepted', receipt_id: 'r1', projection: [] }],
+    ['a missing projection', { decision: 'accepted', receipt_id: 'r1' }],
+    ['an array answer', ['accepted']],
+    ['a null answer', null],
+  ])('refuses %s', (_name, value) => {
+    expect(readProviderDecision(value)).toBeUndefined();
+  });
+});

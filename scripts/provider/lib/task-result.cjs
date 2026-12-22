@@ -80,11 +80,21 @@ const readStarttime = (pid) => {
   } catch { return null; }
 };
 
-// A live start: the pid exists and, when the recorded start time is not null, the start time from /proc
-// matches (protection against pid reuse); with a null start time a live pid is enough.
+// The state letter of a process from /proc/<pid>/stat ('Z' is a zombie), null when unreadable.
+const procState = (pid) => {
+  try {
+    const t = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return t.slice(t.lastIndexOf(')') + 2).charAt(0);
+  } catch { return null; }
+};
+
+// A live start: the pid exists (EPERM too: the process belongs to another user), it is not a zombie (an exited
+// _start that nobody reaped never launches the team), and when the recorded start time is not null, the start time
+// from /proc matches (protection against pid reuse); with a null start time a live pid is enough.
 const isStartAliveDefault = (pid, starttime) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch { return false; }
+  try { process.kill(pid, 0); } catch (e) { if (!(e && e.code === 'EPERM')) return false; }
+  if (procState(pid) === 'Z') return false;
   if (starttime == null) return true;
   return readStarttime(pid) === starttime;
 };

@@ -87,6 +87,7 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
 };
 
