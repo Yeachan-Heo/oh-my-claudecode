@@ -1127,7 +1127,7 @@ Paths are relative to the root. A `..` or a link that leaves the root is refused
 
 #### `ssh_write`
 
-Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its mode.
+Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its owner, group and mode. A path inside a `.git` directory (in any letter case, or through a link) is refused with `git_metadata`.
 
 ```
 ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
@@ -1137,11 +1137,11 @@ With `expected_sha256` (the sha256 from the last read) the write is refused with
 
 #### `ssh_edit`
 
-Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark and its line ending style (CRLF or LF); `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`.
+Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark, its line ending style (CRLF or LF) and its owner, group and mode; `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`. A path inside a `.git` directory is refused with `git_metadata`, as in `ssh_write`.
 
 #### `ssh_search`
 
-Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Inside a git repository the files that `.gitignore` lists are skipped; elsewhere every file is searched. `incomplete: true` means an unreadable entry was skipped. Files over 16 MiB and binary files are not searched.
+Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Inside a git repository the files that `.gitignore` lists are skipped; elsewhere every file is searched. `incomplete: true` means an unreadable entry, or a nested repository or submodule (its files are not listed by the parent repository), was skipped. Files over 16 MiB and binary files are not searched.
 
 ```
 ssh_search(host="prod", pattern="TODO", glob="*.ts")

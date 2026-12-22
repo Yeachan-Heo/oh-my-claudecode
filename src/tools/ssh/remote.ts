@@ -3,8 +3,8 @@
  * nothing is installed on the host. It reads one JSON request from stdin and prints one JSON line.
  *
  * Every path is resolved on the host. A path that leaves the root, through ".." or through a link, is refused with
- * outside_root. Writes go to a temporary file in the same directory followed by a rename, and keep the mode of the file
- * they replace. Needs a POSIX shell and python3 on the host.
+ * outside_root. Writes go to a temporary file in the same directory followed by a rename, and keep the owner, group and
+ * mode of the file they replace. A write into a .git directory is refused. Needs a POSIX shell and python3 on the host.
  */
 
 const PROGRAM = String.raw`
@@ -83,6 +83,18 @@ def resolve_path(root, rel, must_exist):
     return os.path.join(os.path.realpath(probe), os.path.relpath(target, probe))
 
 
+def in_git_dir(path, root):
+    # Git metadata: any segment of the path below the root that is named .git, in any letter case.
+    return any(part.lower() == '.git' for part in os.path.relpath(path, root).split(os.sep))
+
+
+def writable_path(root, rel, must_exist):
+    path = resolve_path(root, rel, must_exist)
+    if in_git_dir(path, root):
+        refuse('git_metadata', 'the path is inside a .git directory, which is never written: ' + rel)
+    return path
+
+
 def read_limited(path):
     if os.stat(path).st_size > LIMIT_BYTES:
         refuse('too_large', 'the file is larger than 16 MiB')
@@ -105,20 +117,27 @@ def default_mode():
     return 0o666 & ~mask
 
 
-def current_mode(path):
-    if os.path.isfile(path):
-        return stat.S_IMODE(os.stat(path).st_mode)
-    return default_mode()
+def existing_stat(path):
+    return os.stat(path) if os.path.isfile(path) else None
 
 
-def write_atomic(path, data, mode):
+def write_atomic(path, data, existing):
+    # existing is the os.stat result of the file being replaced, or None for a new file.
     handle, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.omc-ssh-', suffix='.tmp')
     try:
         with os.fdopen(handle, 'wb') as out:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(temp, mode)
+        if existing is None:
+            os.chmod(temp, default_mode())
+        else:
+            # The owner and group are set before the mode, because chown can clear the set-id bits.
+            try:
+                os.chown(temp, existing.st_uid, existing.st_gid)
+            except PermissionError:
+                refuse('permission', 'the owner and group of the file cannot be kept, so it was not changed')
+            os.chmod(temp, stat.S_IMODE(existing.st_mode))
         os.replace(temp, path)
     except BaseException:
         try:
@@ -182,10 +201,10 @@ def op_write(req, root):
     data = content.encode('utf-8')
     if len(data) > LIMIT_BYTES:
         refuse('too_large', 'the content is larger than 16 MiB')
-    path = resolve_path(root, req.get('path'), False)
+    path = writable_path(root, req.get('path'), False)
     check_expected(path, req.get('expected_sha256'))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    write_atomic(path, data, current_mode(path))
+    write_atomic(path, data, existing_stat(path))
     return {'bytes': len(data), 'sha256': sha256(data)}
 
 
@@ -204,7 +223,7 @@ def op_edit(req, root):
     new = req.get('new')
     if not isinstance(old, str) or old == '' or not isinstance(new, str):
         refuse('bad_request', 'old must be text that is not empty, and new must be text')
-    path = resolve_path(root, req.get('path'), True)
+    path = writable_path(root, req.get('path'), True)
     if not os.path.isfile(path):
         refuse('not_found', 'no such file: ' + str(req.get('path')))
     check_expected(path, req.get('expected_sha256'))
@@ -232,16 +251,17 @@ def op_edit(req, root):
         last = match.end()
     parts.append(text[last:])
     out = (BOM if bom else b'') + ''.join(parts).encode('utf-8')
-    write_atomic(path, out, current_mode(path))
+    write_atomic(path, out, existing_stat(path))
     return {'replacements': len(chosen), 'bytes': len(out), 'sha256': sha256(out)}
 
 
 def git_files(root):
     # Inside a repository, ls-files lists the files under root, whatever the repository's top level is, and honours every
-    # .gitignore above root. Outside a repository it fails and the caller walks the tree.
+    # .gitignore above root. Outside a repository it fails and the caller walks the tree. The repository's own config cannot
+    # run a command here: core.fsmonitor and the hooks are overridden for this call only.
     try:
         done = subprocess.run(
-            ['git', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+            ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -289,12 +309,15 @@ def op_search(req, root):
     previous = signal.signal(signal.SIGALRM, on_alarm)
     signal.alarm(seconds)
     try:
-        for rel in sorted(names):
+        for rel in sorted(set(names)):
             if glob and not fnmatch.fnmatch(rel, glob):
                 continue
             try:
                 path = resolve_path(root, rel, True)
-            except Refusal:
+            except Refusal as refusal:
+                # A directory is a submodule or a nested repository, which ls-files lists by its path only: it is not searched.
+                if refusal.code == 'not_file':
+                    incomplete = True
                 continue
             if not os.path.isfile(path):
                 continue
@@ -316,7 +339,7 @@ def op_search(req, root):
                 line = line.rstrip('\r')
                 if not pattern.search(line):
                     continue
-                entry = '%s:%d: %s' % (rel, number, line[:1000])
+                entry = ('%s:%d: %s' % (rel, number, line[:1000])).encode('utf-8', 'replace').decode('utf-8')
                 cost = len(entry.encode('utf-8')) + 1
                 if used + cost > SEARCH_BYTES or len(lines) >= SEARCH_MATCHES:
                     truncated = True
@@ -367,4 +390,4 @@ main()
 const PROGRAM_BASE64 = Buffer.from(PROGRAM, 'utf8').toString('base64');
 
 /** The remote shell command: it runs the program from its base64 text and reads the request from stdin. */
-export const REMOTE_COMMAND = `python3 -c "import base64;exec(base64.b64decode('${PROGRAM_BASE64}').decode('utf-8'))"`;
+export const REMOTE_COMMAND = `python3 -I -c "import base64;exec(base64.b64decode('${PROGRAM_BASE64}').decode('utf-8'))"`;
