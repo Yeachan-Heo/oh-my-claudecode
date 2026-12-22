@@ -230,7 +230,7 @@ describe('/omc-shake: the command, its plan and the compaction', () => {
   it('a conversation the plan cannot serve goes to the module compaction when the point is on, not to the host summary', async () => {
     const hooks = hooksOf();
     const short = [{ role: 'user', text: TASK, toolUses: [] }, { role: 'assistant', text: 'Hi.', toolUses: [] }, { role: 'user', text: 'Thanks.', toolUses: [] }];
-    const fake = fakeDollar({ env: { ...SHAKE_ENV, OMC_JEV: 'compaction:active' }, messages: short });
+    const fake = fakeDollar({ env: { ...SHAKE_ENV, OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' }, messages: short });
     await hookOf(hooks, 'command.run', 'omc-shake')(fake.$, { command: 'omc-shake', args: 'elide' }, async () => ({}));
     await hookOf(hooks, 'session.compact')(fake.$, Object.freeze({ trigger: 'manual', messages: short }), async () => ({ messages: [] }));
     const events = [...fake.files.entries()].filter(([p]) => p.startsWith(SPOOL)).map(([, text]) => JSON.parse(text));
@@ -241,7 +241,7 @@ describe('/omc-shake: the command, its plan and the compaction', () => {
   it('writes a shake record to the spool only while the compaction point is on', async () => {
     const hooks = hooksOf();
     const spoolEvents = (fake) => [...fake.files.entries()].filter(([p]) => p.startsWith(SPOOL)).map(([, text]) => JSON.parse(text).event);
-    for (const [env, want] of [[SHAKE_ENV, []], [{ ...SHAKE_ENV, OMC_JEV: 'compaction:active' }, ['shake']]]) {
+    for (const [env, want] of [[SHAKE_ENV, []], [{ ...SHAKE_ENV, OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' }, ['shake']]]) {
       const messages = bashConversation();
       const fake = fakeDollar({ env, messages });
       await hookOf(hooks, 'command.run', 'omc-shake')(fake.$, { command: 'omc-shake', args: 'elide' }, async () => ({}));
@@ -254,7 +254,7 @@ describe('/omc-shake: the command, its plan and the compaction', () => {
 describe('/omc-shake: the SessionStart after it', () => {
   it('claims its shake record like a /cut: no module_missing, no message, no registry', () => {
     const dir = mkdtempSync(join(tmpdir(), 'jev-shake-start-'));
-    const env = { OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(dir, 'jev') };
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(dir, 'jev') };
     const spool = join(dir, 'jev', 'compaction-spool');
     mkdirSync(spool, { recursive: true });
     const sid = 'sess-shake';
