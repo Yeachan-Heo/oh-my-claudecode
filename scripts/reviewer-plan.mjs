@@ -36,8 +36,8 @@ const HISTORY_LIMIT = 500;
 const MAX_RANKED_FILES = 300;
 // Domain commits per author count up to this cap (default 10; DEEP_HISTORY_ENV=1 raises it to 50).
 const DOMAIN_HISTORY_CAP = 10;
-// Domain and line blame evidence of one author together count at most this much, below the declared primary
-// contact (800) and the CODEOWNERS match (1000), however many commits or blamed lines the author has.
+// Domain and line blame evidence of one author together count at most this much, however many commits or blamed
+// lines the author has. Path and module history is not capped, so the level from levelOf() comes before the points.
 const HISTORY_EVIDENCE_CAP = 600;
 const DEEP_DOMAIN_HISTORY_CAP = 50;
 // Line blame runs for at most this many changed files; the run reports the cap in its diagnostics.
@@ -349,6 +349,14 @@ function scoreOf(counts) {
   return other + Math.min(history, HISTORY_EVIDENCE_CAP);
 }
 
+// The level comes before the points: a CODEOWNERS match (2) outranks a declared primary contact (1), which outranks
+// every other candidate (0), whatever their points.
+function levelOf(counts) {
+  if (counts.has('repository_codeowners_match')) return 2;
+  if (counts.has('repository_declared_primary_contact')) return 1;
+  return 0;
+}
+
 function recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles, domainHistoryCap }) {
   git(repoPath, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
   const branch = currentBranch(repoPath);
@@ -424,7 +432,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
       score: scoreOf(counts),
       reasons: [...counts.keys()].sort((a, b) => WEIGHTS[b] - WEIGHTS[a] || a.localeCompare(b)),
     }))
-    .sort((a, b) => b.score - a.score || a.login.localeCompare(b.login));
+    .sort((a, b) => levelOf(evidence.get(b.login)) - levelOf(evidence.get(a.login)) || b.score - a.score || a.login.localeCompare(b.login));
 
   return {
     schema: RECOMMENDATION_SCHEMA,

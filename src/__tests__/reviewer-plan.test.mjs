@@ -567,6 +567,52 @@ describe('reviewer-plan line blame stays below the CODEOWNERS owner', () => {
   });
 });
 
+describe('reviewer-plan level before points', () => {
+  const ALA_EMAIL = 'ala@example.test';
+  const body = (count, prefix) => Array.from({ length: count }, (_, index) => `export const ${prefix}${index} = ${index};\n`).join('');
+
+  // Bob wrote src/auth/tokens.ts (100 lines) and `others` one-line files under src/other before the base, so every
+  // changed file has his history. The change rewrites all of them.
+  function makeCrowdedRepo(name, codeowners, others) {
+    const repo = join(tmp, name);
+    const files = ['src/auth/tokens.ts', ...Array.from({ length: others }, (_, index) => `src/other/f${index}.ts`)];
+    const lines = (file, prefix) => body(file.endsWith('tokens.ts') ? 100 : 1, prefix);
+    mkdirSync(join(repo, 'src', 'auth'), { recursive: true });
+    mkdirSync(join(repo, 'src', 'other'), { recursive: true });
+    gitIn(repo, ['init', '-q']);
+    writeFileSync(join(repo, 'CODEOWNERS'), codeowners);
+    for (const file of files) writeFileSync(join(repo, file), lines(file, 'a'));
+    gitIn(repo, ['add', 'CODEOWNERS', 'src']);
+    gitIn(repo, ['commit', '-q', '-m', 'add the modules']);
+    const base = gitIn(repo, ['rev-parse', 'HEAD']);
+    for (const file of files) writeFileSync(join(repo, file), lines(file, 'b'));
+    gitIn(repo, ['commit', '-q', '-am', 'rewrite the modules'], { name: 'Ala', email: ALA_EMAIL });
+    const domain = join(tmp, `${name}-domain-files.txt`);
+    writeFileSync(domain, 'src/auth/tokens.ts\n');
+    return { repo, base, domain };
+  }
+
+  function rank(crowd, extra = []) {
+    const result = runScript(['plan', '--repo-path', crowd.repo, '--base-ref', crowd.base, '--domain-files', crowd.domain, '--identity-map-json', identityPath, ...extra]);
+    expect(result.status).toBe(0);
+    return JSON.parse(result.stdout).candidates.map(({ login, score }) => [login, score]);
+  }
+
+  it('a declared primary contact outranks a reviewer whose path history alone is more points', () => {
+    const crowd = makeCrowdedRepo('crowd-primary', '', 20);
+    const maintainers = join(tmp, 'crowd-primary-maintainers.json');
+    writeFileSync(maintainers, JSON.stringify({ routes: [{ path_prefix: 'src/auth/', primary: ['alice'] }] }));
+    // bob: domain and blame points reach the 600 cap, and his 21 files add 10 path points each: 810 against 800.
+    expect(rank(crowd, ['--maintainers-json', maintainers])).toEqual([['alice', 800], ['bob', 810]]);
+  }, 60000);
+
+  it('a CODEOWNERS owner of one file among many outranks a reviewer whose history covers them all', () => {
+    const crowd = makeCrowdedRepo('crowd-owner', 'src/auth/ @carol\n', 45);
+    // bob: 600 capped history and 10 path points from each of his 46 files: 1060 against 1000.
+    expect(rank(crowd)).toEqual([['carol', 1000], ['bob', 1060]]);
+  }, 60000);
+});
+
 describe('reviewer-plan line blame cap', () => {
   const FILE_COUNT = 51;
   const names = Array.from({ length: FILE_COUNT }, (_, index) => `src/slash/f${index}.ts`);
