@@ -61,7 +61,7 @@ function freshDir() {
 
 /** JSONL text of at least `bytes` bytes, one fake log line per 100 bytes or so. */
 function filler(bytes) {
-  const line = JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'intent', mode: 'shadow', pad: 'x'.repeat(40) }) + '\n';
+  const line = JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'model-routing', mode: 'shadow', pad: 'x'.repeat(40) }) + '\n';
   return line.repeat(Math.ceil(bytes / line.length));
 }
 
@@ -244,12 +244,12 @@ describe('jev-eval --include-rotated', () => {
 
   function logDir() {
     const dir = freshDir();
-    writeFileSync(join(dir, 'shadow-20261102-000000-7.jsonl'), line('intent'));
+    writeFileSync(join(dir, 'shadow-20261102-000000-7.jsonl'), line('model-routing'));
     writeFileSync(join(dir, 'shadow-20261101-000000-123.jsonl'), line('model-routing') + line('model-routing'));
-    writeFileSync(join(dir, 'shadow.jsonl'), line('task-size'));
+    writeFileSync(join(dir, 'shadow.jsonl'), line('model-routing'));
     // Not rotated files of shadow.jsonl: never read.
-    writeFileSync(join(dir, 'shadow-notes.jsonl'), line('skill-trigger'));
-    writeFileSync(join(dir, 'other-20261101-000000-1.jsonl'), line('skill-trigger'));
+    writeFileSync(join(dir, 'shadow-notes.jsonl'), line('model-routing'));
+    writeFileSync(join(dir, 'other-20261101-000000-1.jsonl'), line('model-routing'));
     return dir;
   }
 
@@ -270,7 +270,7 @@ describe('jev-eval --include-rotated', () => {
     const dir = logDir();
     const report = JSON.parse(runEval([join(dir, 'shadow.jsonl'), '--json']));
     expect(report.totalLines).toBe(1);
-    expect(report.points.map((stats) => stats.point)).toEqual(['task-size']);
+    expect(report.points.map((stats) => stats.point)).toEqual(['model-routing']);
     expect(report).not.toHaveProperty('logFiles');
   });
 
@@ -284,7 +284,7 @@ describe('jev-eval --include-rotated', () => {
       join(dir, 'shadow-20261102-000000-7.jsonl'),
       join(dir, 'shadow.jsonl'),
     ]);
-    expect(Object.fromEntries(report.points.map((stats) => [stats.point, stats.requests]))).toEqual({ intent: 1, 'model-routing': 2, 'task-size': 1 });
+    expect(Object.fromEntries(report.points.map((stats) => [stats.point, stats.requests]))).toEqual({ intent: 1, 'model-routing': 2, 'model-routing': 1 });
     expect(runEval([join(dir, 'shadow.jsonl'), '--include-rotated'])).toContain('files: 3 (rotated logs included, oldest first)');
   });
 
@@ -301,10 +301,10 @@ describe('jev-eval --include-rotated', () => {
     const dir = freshDir();
     const timed = (ts, point) => JSON.stringify({ ts, point, mode: 'shadow', state: null, heuristic: 'a', jev: { type: 'choice', choice: 'a' }, durationMs: 1 }) + '\n';
     // The name order is 10, 7, 9. The larger process ID holds the later rows, and the archive without a time comes first.
-    writeFileSync(join(dir, 'shadow-20261101-000000-10.jsonl'), timed('2026-11-01T00:00:40.000Z', 'intent'));
-    writeFileSync(join(dir, 'shadow-20261101-000000-7.jsonl'), '{"point":"skill-trigger","mode":"shadow"}\n');
+    writeFileSync(join(dir, 'shadow-20261101-000000-10.jsonl'), timed('2026-11-01T00:00:40.000Z', 'model-routing'));
+    writeFileSync(join(dir, 'shadow-20261101-000000-7.jsonl'), '{"point":"model-routing","mode":"shadow"}\n');
     writeFileSync(join(dir, 'shadow-20261101-000000-9.jsonl'), timed('2026-11-01T00:00:10.000Z', 'model-routing'));
-    writeFileSync(join(dir, 'shadow.jsonl'), line('task-size'));
+    writeFileSync(join(dir, 'shadow.jsonl'), line('model-routing'));
     const expected = [
       join(dir, 'shadow-20261101-000000-7.jsonl'),
       join(dir, 'shadow-20261101-000000-9.jsonl'),
