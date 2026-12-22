@@ -859,6 +859,89 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 60000);
 
+  it('a start that changes the model id of a translated tier replaces the running server', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('translated-id');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.acme.models.opus.id = 'chat-model-2';
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).not.toContain('already running');
+      expect(pid()).not.toBe(running);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('a start that changes the model ids of a fallback profile replaces the server for a translated tier and keeps it for an anthropic one', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    // Every tier of the backup carries the same id and wireApi; undefined wireApi is the anthropic route.
+    const backup = (id, wireApi) => ({ opus: { id, wireApi }, sonnet: { id, wireApi }, haiku: { id, wireApi } });
+    const c = newCase('fallback-ids', { pool: true, models: PLAIN, fallback: { baseUrl: fake.url, models: backup('backup-a') } });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const setBackup = (models) => {
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.backup.models = models;
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    };
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      setBackup(backup('backup-b'));
+      const anthropicId = await run(args, c.env);
+      expect(anthropicId.code, anthropicId.err).toBe(0);
+      expect(anthropicId.out).toContain('already running');
+      expect(anthropicId.err).toContain('other fallback');
+      expect(pid()).toBe(running);
+      setBackup(backup('backup-c', 'chat-completions'));
+      const translated = await run(args, c.env);
+      expect(translated.code, translated.err).toBe(0);
+      expect(translated.out).not.toContain('already running');
+      expect(pid()).not.toBe(running);
+      const translatedPid = pid();
+      setBackup(backup('backup-d', 'chat-completions'));
+      const translatedId = await run(args, c.env);
+      expect(translatedId.code, translatedId.err).toBe(0);
+      expect(translatedId.out).not.toContain('already running');
+      expect(pid()).not.toBe(translatedPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 120000);
+
+  it('a start that translates replaces a running server that reports no settings', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, { limit: 16 }));
+    const c = newCase('no-settings');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    // An older server: a process with the proxy's command-line markers (PROXY_MARKER in proxy-state.cjs) that answers /health without settings.
+    const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'provider-proxy', '_serve'], { stdio: 'ignore' });
+    mkdirSync(c.stateDir, { recursive: true });
+    writeFileSync(join(c.stateDir, 'proxy.pid'), `${old.pid}\n`);
+    writeFileSync(join(c.stateDir, 'proxy.port'), `${new URL(fake.url).port}\n`);
+    writeFileSync(join(c.stateDir, 'proxy.target'), `${fake.url}\n`);
+    try {
+      const started = await run(args, c.env);
+      expect(started.code, started.err).toBe(0);
+      expect(started.out).not.toContain('already running');
+      expect(old.exitCode !== null || old.signalCode !== null).toBe(true);
+    } finally {
+      old.kill('SIGKILL');
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
   it('an unknown wireApi value is refused with the name of the field', async () => {
     const c = newCase('bogus', { models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);

@@ -2298,7 +2298,7 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
 // What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, and the router settings. A
-// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it only for another target or wire API. The health document carries it as `settings`.
+// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API or another model id of a translated tier. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
 const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
 const SETTINGS_PARTS = ['models', 'fallback', 'router'];
@@ -2327,6 +2327,13 @@ const parsedSettingsOf = (health) => {
 const tierWireApisOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[1]) ?? null);
 const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== tierWireApisOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && tierWireApisOf(running.fallback) !== tierWireApisOf(wanted.fallback));
+// The model id of each translated tier of a settings part. A translated request goes to the id the server started with, so a changed id
+// needs a new server. The id of an anthropic tier is sent unchanged and is only reported.
+const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
+const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// True when the profile or the fallback profile translates a tier.
+const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackModels);
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2353,9 +2360,10 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target or with other wire APIs is replaced. The wire APIs of the fallback profile count only when the
-  // running server and this start both have one. Any other difference (router, model ids, or a fallback profile that appears, disappears
-  // or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
+  // A running server on another target, with other wire APIs or with other ids of a translated tier is replaced. The wire APIs and the
+  // translated ids of the fallback profile count only when the running server and this start both have one. A server that reports no
+  // settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
+  // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2368,6 +2376,9 @@ export async function commandStart(opts, env) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
       if (running && wireApisDiffer(running, wanted)) return replaceServer(state, 'other wire APIs');
+      if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
+        return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
+      }
       const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
       const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
       process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
