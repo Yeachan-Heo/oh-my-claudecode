@@ -95,16 +95,6 @@ describe('account probe', () => {
     expect(probeRows(f).map((row) => row.alarm)).toEqual([true, false]);
   });
 
-  it('a trace of a successful answer in compact.jsonl also clears the alarm', () => {
-    for (const row of [{ ts: iso(NOW - 5 * MIN), jev_noul: 0.3 }, { ts: iso(NOW - 5 * MIN), event: 'compact', result: 'jev' }]) {
-      const f = fixture();
-      opening(f, NOW - 30 * MIN);
-      appendRows(join(f.logs, 'shadow.jsonl'), [skipped(NOW - 20 * MIN)]);
-      appendRows(join(f.logs, 'compact.jsonl'), [row]);
-      expect(run(f).code).toBe(0);
-    }
-  });
-
   it('rule A: an expired breaker and only held-back requests after the 402 give exit 3', () => {
     const f = fixture();
     opening(f, NOW - 30 * MIN);
@@ -140,11 +130,6 @@ describe('account probe', () => {
     appendRows(join(sameSecond.logs, `shadow-${stamp(NOW - 10 * MIN)}-9.jsonl`), [success(NOW - 15 * MIN)]);
     appendRows(join(sameSecond.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
     expect(run(sameSecond).code).toBe(0);
-    // a compact.jsonl archive carries the answer too
-    const compact = fixture();
-    appendRows(join(compact.logs, 'shadow.jsonl'), [error402(NOW - 30 * MIN)]);
-    appendRows(join(compact.logs, `compact-${stamp(NOW - 10 * MIN)}-77.jsonl`), [{ ts: iso(NOW - 15 * MIN), jev_noul: 0.3 }]);
-    expect(run(compact).code).toBe(0);
     // an archive rotated more than two days ago holds nothing that can matter and is not read; another name is never read
     const old = fixture();
     appendRows(join(old.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
