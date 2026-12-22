@@ -178,9 +178,10 @@ function extractBareCatPath(command) {
 // it, so the gate skips it instead of decoding megabytes as UTF-8 (issue #4062).
 /**
  * Whether the skeleton of a file may stand in for the file: its real path lies in the working directory `cwd`, and no Read
- * deny or ask rule of the project, user or managed settings can cover it. The rules are read with the readers of the
- * provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever it
- * cannot tell. Fails closed: any error returns false, and the caller falls back to the budget gate.
+ * deny or ask rule of the user or managed settings, or of the project settings of `cwd` and of CLAUDE_PROJECT_DIR with the
+ * directories above them up to the work tree root (readGateSettingSources), can cover it. The rules are read with the readers
+ * of the provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever
+ * it cannot tell. Fails closed: any error returns false, and the caller falls back to the budget gate.
  *
  * @param {string} absolutePath - File the Read tool names, absolute.
  * @param {string} cwd - Working directory of the session, the workspace.
@@ -196,7 +197,7 @@ export function skeletonMayShow(absolutePath, cwd, configDir, env = process.env)
     const real = realpathSync(absolutePath);
     if (!pathWithin(real, realpathSync(cwd))) return false;
     const rules = [
-      ...settings.projectRestrictions(settings.projectSettingSources(cwd), cwd).read,
+      ...settings.projectRestrictions(settings.readGateSettingSources([cwd, env.CLAUDE_PROJECT_DIR?.trim()].filter(Boolean)), cwd).read,
       ...settings.settingsReadRules(join(configDir, 'settings.json'), 'user'),
       ...settings.managedSettingsFiles(env).flatMap((file) => settings.settingsReadRules(file, 'managed')),
     ];

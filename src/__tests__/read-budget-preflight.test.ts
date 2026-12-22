@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { evaluateReadBudget } from '../../scripts/lib/read-budget-preflight.mjs';
+import { evaluateReadBudget, skeletonMayShow } from '../../scripts/lib/read-budget-preflight.mjs';
 
 type Evaluation = {
   decision: 'warn' | 'block';
@@ -200,5 +200,84 @@ describe('read budget preflight: binaries, pages, remedy order, byte budget (iss
     expect(reason).toContain('`offset`/`limit`');
     expect(reason.indexOf('`offset`/`limit`')).toBeLessThan(reason.indexOf('lsp_document_symbols'));
     expect(reason.indexOf('subagent')).toBeLessThan(reason.indexOf('lsp_document_symbols'));
+  });
+});
+
+describe('skeletonMayShow: which Read rules stop a skeleton', () => {
+  let root: string;
+  let env: Record<string, string>;
+  let outside: string | null;
+
+  const configDir = () => join(root, 'config');
+  const bigFile = () => join(root, 'src', 'big.ts');
+  function writeSettings(dir: string, body: unknown): void {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'settings.json'), typeof body === 'string' ? body : JSON.stringify(body));
+  }
+  const mayShow = (file: string, cwd: string, extra: Record<string, string> = {}) =>
+    skeletonMayShow(file, cwd, configDir(), { ...env, ...extra });
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skeleton-rules-'));
+    mkdirSync(join(root, '.git'));
+    mkdirSync(join(root, 'src'));
+    writeFileSync(bigFile(), 'export const a = 1;\n');
+    env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed.json'), CLAUDE_PROJECT_DIR: '' };
+    outside = null;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (outside) rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('gives a skeleton for a file that no rule covers', () => {
+    expect(mayShow(bigFile(), root)).toBe(true);
+  });
+
+  it('refuses the skeleton when a root settings rule covers the file and the session works in a subdirectory', () => {
+    writeSettings(root, { permissions: { deny: ['Read(src/big.ts)'] } });
+    expect(mayShow(bigFile(), join(root, 'src'))).toBe(false);
+  });
+
+  it('refuses the skeleton for an ask rule of the project settings', () => {
+    writeSettings(root, { permissions: { ask: ['Read(big.ts)'] } });
+    expect(mayShow(bigFile(), root)).toBe(false);
+  });
+
+  it('refuses the skeleton for a rule of the user settings', () => {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(big.ts)'] } }));
+    expect(mayShow(bigFile(), root)).toBe(false);
+  });
+
+  it('refuses the skeleton when a settings file cannot be parsed', () => {
+    writeSettings(root, '{ "permissions": ');
+    expect(mayShow(bigFile(), root)).toBe(false);
+  });
+
+  it('refuses the skeleton for a symbolic link to a file outside the work tree', () => {
+    outside = mkdtempSync(join(tmpdir(), 'omc-skeleton-outside-'));
+    const target = join(outside, 'target.ts');
+    writeFileSync(target, 'export const b = 2;\n');
+    symlinkSync(target, join(root, 'link.ts'));
+    expect(mayShow(join(root, 'link.ts'), root)).toBe(false);
+  });
+
+  it('refuses the skeleton when a linked work tree cannot name its main checkout', () => {
+    rmSync(join(root, '.git'), { recursive: true, force: true });
+    writeFileSync(join(root, '.git'), 'gitdir: /nonexistent-omc-skeleton/.git/worktrees/x\n');
+    expect(mayShow(bigFile(), root)).toBe(false);
+  });
+
+  it('counts the project settings of CLAUDE_PROJECT_DIR when it differs from the working directory', () => {
+    const project = join(root, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    writeSettings(project, { permissions: { deny: ['Read(big.ts)'] } });
+    const work = join(root, 'work');
+    mkdirSync(work);
+    writeFileSync(join(work, 'big.ts'), 'export const c = 3;\n');
+    expect(mayShow(join(work, 'big.ts'), work)).toBe(true);
+    expect(mayShow(join(work, 'big.ts'), work, { CLAUDE_PROJECT_DIR: project })).toBe(false);
   });
 });

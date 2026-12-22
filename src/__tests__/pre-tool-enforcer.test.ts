@@ -3420,6 +3420,25 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
         rmSync(outside, { recursive: true, force: true });
       }
     });
+
+    it('gives no skeleton for a file a root settings rule covers when the session works in a subdirectory', () => {
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      writeJson(join(sub, '.omc', 'config.json'), { context: { readBudget: { maxLines: 50, mode: 'deny' } } });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+      const filePath = join(sub, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
   });
 
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
