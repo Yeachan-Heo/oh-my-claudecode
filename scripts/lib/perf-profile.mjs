@@ -645,19 +645,24 @@ const DISPLAY_TEXT_CAP = 200;
 
 /**
  * Masks credential-shaped values in a heap snapshot string with the patterns of
- * scripts/provider/lib/redact.cjs. Two variants are matched in order: first with
- * control characters and U+2028/U+2029 turned into spaces (and invisible characters
- * removed), so a token that ends at a separator still ends at a word boundary; then
- * with all of them removed, so one inside a token cannot split it. The first variant
- * that holds a credential is used. Text without a credential shape is returned unchanged.
+ * scripts/provider/lib/redact.cjs. Two variants are masked: first with control
+ * characters and U+2028/U+2029 turned into spaces (and invisible characters removed),
+ * so a token that ends at a separator still ends at a word boundary; then with all of
+ * them removed, so one inside a token cannot split it. When only one variant holds a
+ * credential, its masked form is used. When both do and their masked forms show different
+ * characters, the name is replaced whole, since neither form alone is known to hide the
+ * credential. Forms that differ only in whitespace (a separator became a space in one of
+ * them) show the same characters and the first is used. Text without a credential shape
+ * is returned unchanged.
  */
 function maskHeapText(value) {
   const raw = String(value);
-  for (const plain of [raw.replace(SEPARATOR_TEXT, ' ').replace(UNSAFE_TEXT, ''), raw.replace(UNSAFE_TEXT, '')]) {
-    const masked = maskSpecific(plain);
-    if (masked !== plain) return masked;
-  }
-  return raw;
+  const variants = [raw.replace(SEPARATOR_TEXT, ' ').replace(UNSAFE_TEXT, ''), raw.replace(UNSAFE_TEXT, '')];
+  const changed = variants.map((plain) => ({ plain, masked: maskSpecific(plain) })).filter((v) => v.masked !== v.plain);
+  if (changed.length === 0) return raw;
+  if (changed.length === 1) return changed[0].masked;
+  const [first, second] = changed;
+  return first.masked.replace(/\s/g, '') === second.masked.replace(/\s/g, '') ? first.masked : '[REDACTED]';
 }
 
 /**

@@ -372,6 +372,19 @@ describe('perf-profile heap: refusals', () => {
     expect(result.stdout).toContain('AKIA[REDACTED]');
   });
 
+  it.each([
+    ['a control character inside a key, after 12 characters', 'sk-abcdefghijkl\u0000mnopqrstuvwx'],
+    ['a newline inside a key, after 12 characters', 'sk-abcdefghijkl\nmnopqrstuvwx'],
+    ['an AKIA key next to a key split by a control character', 'AKIAIOSFODNN7EXAMPLE sk-abcdefgh\u0000ijklmnopqrstuvwx'],
+  ])('replaces the whole name when the two masking variants show different characters: %s', (_, name) => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name }]));
+    const result = runCli(['heap', file, '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).map((row: { name: string }) => row.name)).toEqual(['[REDACTED]']);
+    expect(result.stdout).not.toMatch(/mnopqrstuvwx|ijklmnopqrstuvwx|IOSFODNN7EXAMPLE|abcdefghijkl|sk-abcdefgh/);
+  });
+
   it('masks Stripe-style sk_live_, sk_test_ and rk_live_ keys in names', () => {
     const file = writeSnapshot(
       snapshotJson([
@@ -379,6 +392,7 @@ describe('perf-profile heap: refusals', () => {
         { name: 'sk_live_abcdEFGH1234ijkl' },
         { name: 'sk_test_abcdEFGH1234ijkl' },
         { name: 'rk_live_abcdEFGH1234ijkl' },
+        { name: 'rk_test_abcdEFGH1234ijkl' },
       ]),
     );
     const result = runCli(['heap', file]);
@@ -388,6 +402,7 @@ describe('perf-profile heap: refusals', () => {
     expect(result.stdout).toContain('sk_live_[REDACTED]');
     expect(result.stdout).toContain('sk_test_[REDACTED]');
     expect(result.stdout).toContain('rk_live_[REDACTED]');
+    expect(result.stdout).toContain('rk_test_[REDACTED]');
   });
 
   it('escapes U+2028 and U+2029 in text output', () => {
