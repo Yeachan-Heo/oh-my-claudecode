@@ -561,7 +561,7 @@ describe('effect acceptance guard through the production hook entry', () => {
         `flock /tmp/lock -c "echo {} > ${journal}"`,
         `find . -maxdepth 0 -exec sh -c 'echo {} > ${journal}' \\;`,
         `echo {} | xargs -I@ sh -c 'echo @ > ${journal}'`,
-        `docker run --rm img sh -c 'echo {} > ${journal}'`,
+        `docker run img sh -c 'echo {} > ${journal}'`,
         `trap 'echo {} > ${journal}' EXIT`,
         `alias w='echo {} > ${journal}'; w`,
         `awk 'BEGIN { print "{}" > "${journal}" }'`,
@@ -585,6 +585,44 @@ describe('effect acceptance guard through the production hook entry', () => {
         expect(run.denied, command).toBe(true);
         expect(run.reason, command).toContain('journal');
       }
+    }
+  });
+
+  it('refuses an arrow that a PowerShell text or a bash command other than a plain git commit or grep leaves as a redirection', () => {
+    writeRules([RELEASE_RULE]);
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const command of [
+      `echo "C:\\logs\\" -> ${journal}`,
+      `printf '{"state":"succeeded"}' "\\" -> ${journal}`,
+      `git commit -m "C:\\x\\" -> ${journal}`,
+      `echo "a\\" -> ${journal} #"`,
+      `git commit -m "docs: a -> ${journal}"`,
+    ]) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+    for (const command of [
+      `env --split-string='sh -c "printf {} -> ${journal}"' echo`,
+      `env -S'sh -c "printf {} -> ${journal}"' echo`,
+      `printf -v 'a[$(echo {} -> ${journal})]' x`,
+      `echo {} -> ${journal}`,
+      `grep x -> ${journal}`,
+      `X=1 git commit -m "a -> ${journal}"`,
+      `command git commit -m "a -> ${journal}"`,
+      `git -C . commit -m "a -> ${journal}"`,
+      `git commit -m "a" <<'EOF' -> ${journal}\nmsg\nEOF`,
+      `git commit -m "$(echo a -> ${journal})"`,
+      `echo {} >&1''/../${journal}`,
+      `echo {} >& ${journal}`,
+      `echo {} >&2x ${journal}`,
+      `docker run img sh -c 'echo {} > ${journal}'`,
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
     }
   });
 

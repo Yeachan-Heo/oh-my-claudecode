@@ -159,7 +159,7 @@ function commandAt(words, targets) {
     args: rest.slice(1),
     values: [...rest, ...skipped, ...targets.map((target) => target.value)],
     targets,
-    prefixed: words.slice(0, k).some((word) => ASSIGNMENT.test(word)),
+    plain: k === 0,
   };
 }
 
@@ -332,21 +332,20 @@ function isDirectoryWideCleanup(command) {
 }
 
 /** The redirections that write no file: a descriptor, /dev/null and, in PowerShell, $null (any case). The arrows of the journal text test. */
-const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?![\w./\\-])/g;
+const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?!["']*[\w./\\$-])/g;
 const DEVNULL_REDIRECTION = /(?:&|\d)?>>?\s*\/dev\/null(?![\w./\\-])/g;
 const POWERSHELL_NULL_REDIRECTION = /(?:&|\d)?>>?\s*\$null(?![\w./\\-])/gi;
 const ARROW = /[-=]>/g;
-/** Verbs that print or search their words and run nothing: a `->` among their words is text. */
-const TEXT_VERBS = new Set(['echo', 'printf', 'grep']);
-
 /**
- * Whether the arrows of a shell text are text, not a redirection. They are only when no command in it runs a script (a shell, a wrapper,
- * `find -exec`, `git -c`, an assignment before a command), no here-document or substitution is nested in it, and each command only prints or
- * searches its words or is a `git commit` without `-c`. Then a `->` or `=>` the parser does not read as a redirection is inside a quoted word.
+ * Whether the arrows of a Bash text are text, not a redirection. They are only when every simple command is a plain `grep`, or a plain
+ * `git commit` with no option before `commit` and no `-c`: no wrapper, reserved word or assignment stands before the command, and the text has
+ * no here-document, no substitution and no tokenizer error. Then a `->` or `=>` the parser does not read as a redirection is inside a quoted word.
+ * A PowerShell text never has text arrows: its quotes do not follow the bash tokenizer that reads the command.
  */
 function arrowsAreText(command, commands) {
   if (commands.length === 0) return false;
-  const { tokens } = tokenizeBash(command);
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0) return false;
   if (tokens.some((token) => token.type === 'redir' && HEREDOC_OPERATORS.has(token.value))) return false;
   let nested = false;
   walkBashParts(tokens, (part) => {
@@ -354,9 +353,7 @@ function arrowsAreText(command, commands) {
   });
   if (nested) return false;
   return commands.every(
-    (c) =>
-      !c.prefixed &&
-      (TEXT_VERBS.has(c.verb) || (c.verb === 'git' && gitSubcommand(c) === 'commit' && !c.args.some((arg) => arg.startsWith('-c')))),
+    (c) => c.plain && (c.verb === 'grep' || (c.verb === 'git' && c.args[0] === 'commit' && !c.args.some((arg) => arg.startsWith('-c')))),
   );
 }
 
@@ -367,7 +364,7 @@ function arrowsAreText(command, commands) {
 function journalText(command, powershell, commands) {
   let text = command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ');
   if (powershell) text = text.replace(POWERSHELL_NULL_REDIRECTION, ' ');
-  return arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
+  return !powershell && arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
 }
 
 /**
