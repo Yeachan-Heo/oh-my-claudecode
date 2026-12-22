@@ -415,7 +415,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(routeLog(on)).toHaveLength(1);
   });
 
-  it('(f) a virtual model id on another path, and any other model, reach the provider unchanged and the module is not called', async () => {
+  it('(f) count_tokens with a virtual model id names the default tier model without asking the module; any other model reaches the provider unchanged', async () => {
     const fake = await fakeProvider();
     const c = newCase('paths', {});
     setRoute(c, { model: 'acme-small' });
@@ -423,7 +423,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     const virtual = JSON.stringify(text('count'));
     expect((await post(port, virtual, 'sess-p', '/v1/messages/count_tokens')).status).toBe(200);
     expect(fake.seen.at(-1).url).toBe('/v1/messages/count_tokens');
-    expect(fake.seen.at(-1).body).toBe(virtual);
+    expect(JSON.parse(fake.seen.at(-1).body).model).toBe(MODELS.sonnet.id);
     const other = JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: 'x' }] });
     expect((await post(port, other, 'sess-p')).status).toBe(200);
     expect(fake.seen.at(-1).body).toBe(other);
@@ -435,7 +435,8 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
         res.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
       }).on('error', fail);
     });
-    expect(JSON.parse(health).routes).toBe(0);
+    // The count_tokens request is one route; the other model is not.
+    expect(JSON.parse(health).routes).toBe(1);
   });
 
   it('(f) a CRLF stream names the virtual model id in its first event, and a stream that ends before its first blank line is rewritten too', async () => {
@@ -506,6 +507,130 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(backup.seen).toHaveLength(1);
     expect(backup.seen[0].url).toBe('/v1/chat/completions');
     expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
+  });
+
+  // The client's tool conversation: a system prompt, a tool call and its result. Its model is the main profile's model id.
+  const toolConversation = (model) => ({
+    model,
+    max_tokens: 16,
+    system: 'be terse',
+    tools: [{ name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: 'read it' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body' }] },
+    ],
+  });
+
+  // A pool case: the profile acme (main wire mainWire) answers 429 with a reset, so its one account is benched and the request goes to the
+  // fallback profile backup (wire fallbackWire: anthropic or chat-completions), which answers 200. Resolves the request the fallback got.
+  async function fallbackRequest(name, mainWire, fallbackWire) {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '251000' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
+    });
+    const backup = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(fallbackWire === 'anthropic'
+        ? '{"type":"message","model":"claude-large","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}'
+        : JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'claude-large', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } }));
+    });
+    const tier = (id) => (fallbackWire === 'anthropic' ? { id } : { id, wireApi: fallbackWire });
+    const mainTier = { id: 'gpt-5', wireApi: mainWire };
+    const c = newCase(name, undefined, { opus: mainTier, sonnet: mainTier, haiku: { id: 'gpt-mini', wireApi: mainWire }, default: 'sonnet' });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      // The anthropic path is basePath + /v1/messages, the translated one basePath + /chat/completions, so only the latter takes /v1.
+      baseUrl: fallbackWire === 'anthropic' ? backup.url : `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0003') } }],
+      models: { opus: tier('claude-large'), sonnet: tier('claude-large'), haiku: tier('claude-small'), default: 'sonnet' },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const port = await startGateway(c, main.url);
+    const answer = await post(port, JSON.stringify(toolConversation('gpt-5')), `sess-${name}`);
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    return backup.seen[0];
+  }
+
+  for (const mainWire of ['chat-completions', 'responses']) {
+    it(`(g) a ${mainWire} main that falls back to an anthropic profile sends the client body: model mapped, system, tools and tool_result kept`, async () => {
+      const got = await fallbackRequest(`fb-anthropic-${mainWire}`, mainWire, 'anthropic');
+      expect(got.url).toBe('/v1/messages');
+      const doc = JSON.parse(got.body);
+      expect(doc.model).toBe('claude-large');
+      expect(doc.system).toBe('be terse');
+      expect(doc.tools[0].name).toBe('Read');
+      expect(doc.messages).toHaveLength(3);
+      expect(doc.messages[1].content[0]).toMatchObject({ type: 'tool_use', name: 'Read' });
+      expect(doc.messages[2].content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'toolu_1' });
+    });
+
+    it(`(g) a ${mainWire} main that falls back to a chat-completions profile translates the client body: system, tool call and tool result kept`, async () => {
+      const got = await fallbackRequest(`fb-chat-${mainWire}`, mainWire, 'chat-completions');
+      expect(got.url).toBe('/v1/chat/completions');
+      const doc = JSON.parse(got.body);
+      expect(JSON.stringify(doc.messages.find((message) => message.role === 'system'))).toContain('be terse');
+      const call = doc.messages.find((message) => Array.isArray(message.tool_calls));
+      expect(call.tool_calls[0].function.name).toBe('Read');
+      const result = doc.messages.find((message) => message.role === 'tool');
+      expect(result.tool_call_id).toBe(call.tool_calls[0].id);
+      expect(JSON.stringify(result)).toContain('file body');
+      expect(doc.tools[0].function.name).toBe('Read');
+    });
+  }
+
+  // Feeds the chunks of a provider stream to the first-event rewriter and resolves the bytes it passes on.
+  function rewriteChunks(model, chunks) {
+    const { FirstEventRewriter } = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+    return new Promise((done, fail) => {
+      const rewriter = new FirstEventRewriter(model);
+      const parts = [];
+      rewriter.on('data', (part) => parts.push(part));
+      rewriter.on('end', () => done(Buffer.concat(parts).toString('utf8')));
+      rewriter.on('error', fail);
+      for (const chunk of chunks) rewriter.write(chunk);
+      rewriter.end();
+    });
+  }
+
+  it('(f) a stream cut inside a multi-byte character passes every byte on, and its first event names the virtual model id', async () => {
+    const event = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m4","model":"acme-small","content":[]}}\n\n';
+    const delta = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"zażółć"}}\n\n';
+    const whole = Buffer.from(event + delta, 'utf8');
+    const cut = whole.indexOf(Buffer.from('ż')) + 1;
+    const out = await rewriteChunks(VIRTUAL, [whole.subarray(0, cut), whole.subarray(cut)]);
+    expect(out).toBe(event.replace('acme-small', VIRTUAL) + delta);
+  });
+
+  it('(f) a comment and a ping before message_start are passed on, and a data line without a space still gets the virtual model id', async () => {
+    const lead = ': keep-alive\n\nevent: ping\ndata: {"type":"ping"}\n\n';
+    const start = 'event: message_start\ndata:{"type":"message_start","message":{"id":"m5","model":"acme-small","content":[]}}\n\n';
+    const out = await rewriteChunks(VIRTUAL, [Buffer.from(lead + start, 'utf8')]);
+    expect(out).toBe(`${lead}event: message_start\ndata: {"type":"message_start","message":{"id":"m5","model":"${VIRTUAL}","content":[]}}\n\n`);
+  });
+
+  it('(c) the route state is kept per session and agent: a subagent does not change the previous model of the main thread', async () => {
+    const { createRouter } = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+    const dir = makeTmp('provider-router-agent-');
+    try {
+      const seen = [];
+      const mod = { route: async (request) => { seen.push(request); return { model: request.agentId === null ? 'acme-large' : 'acme-small' }; } };
+      const r = createRouter({ stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} } });
+      const conversation = (messages) => Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages }));
+      const first = [{ role: 'user', content: 'first' }];
+      const continued = [...first, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }];
+      await r.route(conversation(first), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a' });
+      await r.route(conversation([{ role: 'user', content: 'sub task' }]), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a', agentId: 'agent-x' });
+      await r.route(conversation(continued), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a' });
+      expect(seen.map((request) => request.previous)).toEqual([null, null, 'acme-large']);
+      expect(seen[2].reason).toBe('continuation');
+    } finally {
+      dir.cleanup();
+    }
   });
 
   // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).

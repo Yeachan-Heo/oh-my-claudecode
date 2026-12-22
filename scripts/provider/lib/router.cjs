@@ -9,7 +9,6 @@ const { createHash } = require('node:crypto');
 const { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { Transform } = require('node:stream');
-const { StringDecoder } = require('node:string_decoder');
 const { sessionName } = require('./accounts.cjs');
 const { parseBody, replaceModel } = require('./fallback-route.cjs');
 
@@ -42,17 +41,18 @@ function loadModule(file) {
 }
 
 const routeDir = (stateDir) => join(stateDir, 'route');
-const stateFile = (stateDir, session) => join(routeDir(stateDir), `${session}.json`);
+const stateFile = (stateDir, key) => join(routeDir(stateDir), `${key}.json`);
 
 function ensureRouteDir(stateDir) {
   mkdirSync(routeDir(stateDir), { recursive: true, mode: 0o700 });
 }
 
-// The state of a session as { model, digest, at, state }, or null when there is none or it is older than STATE_TTL_MS.
-function readState(stateDir, session, now) {
+// The state of a session and agent (key, see stateKeyOf) as { model, digest, at, state }, or null when there is none or it is older
+// than STATE_TTL_MS.
+function readState(stateDir, key, now) {
   let record;
   try {
-    record = JSON.parse(readFileSync(stateFile(stateDir, session), 'utf8'));
+    record = JSON.parse(readFileSync(stateFile(stateDir, key), 'utf8'));
   } catch {
     return null;
   }
@@ -61,9 +61,9 @@ function readState(stateDir, session, now) {
 }
 
 // Replaces the state file whole (0600), so a reader never sees half of it.
-function writeState(stateDir, session, record) {
+function writeState(stateDir, key, record) {
   ensureRouteDir(stateDir);
-  const file = stateFile(stateDir, session);
+  const file = stateFile(stateDir, key);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
@@ -90,6 +90,16 @@ function rotateIfFull(file) {
     return; // no journal yet
   }
   if (size >= JOURNAL_MAX_BYTES) renameSync(file, `${file}.1`);
+}
+
+// The key of the route state: the session, and after a '+' the agent of a subagent. The session name rules allow no '+', so a key is
+// unique. Null without a valid session, or when the agent id is not valid: that request keeps no state.
+function stateKeyOf(session, agentId) {
+  const name = sessionName(session);
+  if (name === null) return null;
+  if (agentId === undefined || agentId === null) return name;
+  const agent = sessionName(agentId);
+  return agent === null ? null : `${name}+${agent}`;
 }
 
 // Deletes the session state files older than STATE_TTL_MS. It runs when a gateway starts: a stale file is never read again,
@@ -138,7 +148,7 @@ const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // The model of a routed answer is the virtual id the client asked for: the message_start event of a stream (the first
 // event) names it. Any other event, or a message_start without a model, is returned unchanged.
 function rewriteFirstEvent(event, model) {
-  return event.replace(/^data: (.*)$/m, (line, json) => {
+  return event.replace(/^data: ?(.*)$/m, (line, json) => {
     let doc;
     try {
       doc = JSON.parse(json);
@@ -164,14 +174,67 @@ function rewriteJsonModel(text, model) {
   return JSON.stringify(doc);
 }
 
-// Passes an event stream through and rewrites its first event (see rewriteFirstEvent).
+// The end of the first event of the bytes: the index after its blank line, or -1. A UTF-8 sequence holds no ASCII byte, so the search on
+// the latin1 view of the bytes finds the same line ends as on the text, and a cut between chunks never breaks a character.
+function eventEnd(bytes) {
+  const match = /\r?\n\r?\n/.exec(bytes.toString('latin1'));
+  return match === null ? -1 : match.index + match[0].length;
+}
+
+// A comment, a ping, or a data line whose JSON is a ping. Such events come before message_start and are passed on unchanged.
+function isLeadEvent(event) {
+  return event.split(/\r?\n/).every((line) => {
+    if (line === '' || line.startsWith(':') || /^event: ?ping$/.test(line)) return true;
+    const data = /^data: ?(.*)$/.exec(line);
+    if (data === null) return false;
+    let doc;
+    try {
+      doc = JSON.parse(data[1]);
+    } catch {
+      return false;
+    }
+    return isPlain(doc) && doc.type === 'ping';
+  });
+}
+
+// Passes an event stream through and rewrites its first event that is not a lead event (see rewriteFirstEvent). The bytes are held
+// until that event ends, at most FIRST_EVENT_LIMIT of them; a longer first event, and everything after it, is passed on unchanged.
 class FirstEventRewriter extends Transform {
   constructor(model) {
     super();
     this.model = model;
-    this.decoder = new StringDecoder('utf8');
-    this.pending = '';
+    this.pending = Buffer.alloc(0);
     this.open = true;
+  }
+
+  // The output for the held bytes. Lead events go out as they are; the first other event is rewritten and closes the rewriter. `final`
+  // is the end of the stream: a partial event is then the first event.
+  drain(final) {
+    const out = [];
+    while (this.open && this.pending.length > 0) {
+      const found = eventEnd(this.pending);
+      if (found === -1 && !final && this.pending.length <= FIRST_EVENT_LIMIT) break;
+      const end = found === -1 ? this.pending.length : found;
+      if (end > FIRST_EVENT_LIMIT) {
+        this.open = false;
+        break;
+      }
+      const raw = this.pending.subarray(0, end);
+      this.pending = this.pending.subarray(end);
+      const text = raw.toString('utf8');
+      if (found !== -1 && isLeadEvent(text)) {
+        out.push(raw);
+        continue;
+      }
+      const rewritten = rewriteFirstEvent(text, this.model);
+      out.push(rewritten === text ? raw : Buffer.from(rewritten, 'utf8'));
+      this.open = false;
+    }
+    if (!this.open && this.pending.length > 0) {
+      out.push(this.pending);
+      this.pending = Buffer.alloc(0);
+    }
+    return Buffer.concat(out);
   }
 
   _transform(chunk, _encoding, done) {
@@ -179,34 +242,15 @@ class FirstEventRewriter extends Transform {
       done(null, chunk);
       return;
     }
-    this.pending += this.decoder.write(chunk);
-    const delimiter = /\r?\n\r?\n/.exec(this.pending);
-    if (delimiter === null) {
-      if (this.pending.length <= FIRST_EVENT_LIMIT) {
-        done();
-        return;
-      }
-      this.open = false;
-      const held = this.pending;
-      this.pending = '';
-      done(null, held);
-      return;
-    }
-    this.open = false;
-    const end = delimiter.index + delimiter[0].length;
-    const out = rewriteFirstEvent(this.pending.slice(0, end), this.model) + this.pending.slice(end);
-    this.pending = '';
-    done(null, out);
+    this.pending = Buffer.concat([this.pending, chunk]);
+    const out = this.drain(false);
+    done(null, out.length > 0 ? out : undefined);
   }
 
   // A stream that ends before the first event has its blank line is still an event: it is rewritten here too.
   _flush(done) {
-    let tail = this.decoder.end();
-    if (this.open) {
-      tail = rewriteFirstEvent(this.pending + tail, this.model);
-    }
-    this.pending = '';
-    if (tail !== '') this.push(tail);
+    const out = this.drain(true);
+    if (out.length > 0) this.push(out);
     done();
   }
 }
@@ -242,14 +286,28 @@ function createRouter({ stateDir, mod, virtualModels, timeoutMs, models, logger,
   const ids = TIERS.map((tier) => tierModels[tier]);
   const ctx = { models: tierModels };
 
+  // A count_tokens request for a virtual id goes on with the model of the profile's default tier. The module is not asked and no state
+  // is written.
+  function countTokens(body) {
+    const doc = parseBody(body);
+    if (doc === null || !virtual.has(doc.model)) return null;
+    const model = tierModels[models.default] ?? tierModels.sonnet;
+    const next = replaceModel(body, model);
+    if (next === null) throw new RouteError('invalid', 'the request body has no single model string');
+    return { body: next, model, reason: 'direct', effort: null, from: doc.model };
+  }
+
   async function route(body, { method, pathOnly, session, agentId }) {
-    if (method !== 'POST' || pathOnly !== '/v1/messages') return null;
+    if (method !== 'POST') return null;
+    if (pathOnly === '/v1/messages/count_tokens') return countTokens(body);
+    if (pathOnly !== '/v1/messages') return null;
     const doc = parseBody(body);
     if (doc === null || !virtual.has(doc.model)) return null;
     const at = now();
     const digest = createHash('sha256').update(body).digest('hex');
     const stateSession = sessionName(session);
-    const prior = stateSession === null ? null : readState(stateDir, stateSession, at);
+    const stateKey = stateKeyOf(session, agentId);
+    const prior = stateKey === null ? null : readState(stateDir, stateKey, at);
     const reason = reasonOf(doc, digest, prior, at);
     const effort = typeof doc.output_config?.effort === 'string' ? doc.output_config.effort : null;
     const request = {
@@ -280,9 +338,9 @@ function createRouter({ stateDir, mod, virtualModels, timeoutMs, models, logger,
       next = Buffer.from(JSON.stringify(sent), 'utf8');
     }
     // A direct request is routed but leaves the session state as it is.
-    if (reason !== 'direct' && stateSession !== null) {
+    if (reason !== 'direct' && stateKey !== null) {
       try {
-        writeState(stateDir, stateSession, { model: answer.model, digest, at, state: answer.state ?? null });
+        writeState(stateDir, stateKey, { model: answer.model, digest, at, state: answer.state ?? null });
       } catch {
         throw new RouteError('state', 'the route state could not be written');
       }
