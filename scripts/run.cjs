@@ -252,7 +252,31 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
+// the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
+function recordHookCrash(entry) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  try {
+    require('./lib/crash-log.cjs').recordCrash(entry);
+  } catch { /* fail-open */ }
+}
+
+// A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  if (exitCode === 0 || exitCode === 2) return;
+  const stack = (error && error.stack) || stderrTail || '';
+  recordHookCrash({
+    hook: basename(targetPath),
+    kind: 'exit-nonzero',
+    exitCode,
+    message: error ? error.message : signal ? `killed by ${signal}` : '',
+    stack: String(stack),
+  });
+}
+
 function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -780,6 +804,10 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       detached: true,
     });
     sink.attachChild(child);
+    let stderrTail = Buffer.alloc(0);
+    if (process.env.OMC_CRASH_LOG === '1') {
+      child.stderr?.on('data', (chunk) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-4096); });
+    }
     childIdentity = child.pid ? captureProcessStartIdentity(child.pid) : null;
 
     // The generic child is detached into its own process group (POSIX). If the
@@ -827,7 +855,7 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       });
     }, timeoutMs);
 
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (terminal) return;
       if (destinationClosed) return;
       settling = true;
@@ -853,6 +881,9 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
         }
         releaseGenericChild(child);
         const childStatus = typeof code === 'number' ? code : 0;
+        if (complete && !sink.hasClosedDestination()) {
+          recordExitNonzero(targetPath, typeof code === 'number' ? code : null, null, stderrTail.toString('utf8'), signal);
+        }
         finish(complete ? (sink.hasClosedDestination() ? 0 : childStatus) : 1);
       });
     });
@@ -943,9 +974,13 @@ import(targetUrl).then(
 
 /**
  * git-guardrails.mjs is a no-op when explicitly disabled; skip starting its
- * worker entirely. Returns 0 to exit, or null to run the worker.
+ * worker entirely. A team worker under the PR flow (OMC_TEAM_PR_FLOW=1 with
+ * OMC_TEAM_WORKER set) has its own enforcement, which git-guardrails.mjs applies
+ * whatever OMC_GIT_GUARDRAILS says, so the worker starts then. Returns 0 to exit,
+ * or null to run the worker.
  */
 function gitGuardrailsPreCheck() {
+  if (process.env.OMC_TEAM_PR_FLOW === '1' && process.env.OMC_TEAM_WORKER) return null;
   if (process.env.OMC_GIT_GUARDRAILS === '0') return 0;
   return null;
 }
@@ -1007,6 +1042,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();
@@ -1015,6 +1051,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         resolve(status);
       };
 
+      const deadlineAt = Date.now() + timeoutMs;
       timer = setTimeout(async () => {
         if (terminal) return;
         discardOutput = true;
@@ -1028,7 +1065,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink);
         sink.uninstall();
         resolve(0);
-      }, timeoutMs);
+      }, Math.max(0, deadlineAt - Date.now()));
 
       try {
         worker = new Worker(WORKER_STDIN_BOOTSTRAP, {
@@ -1036,7 +1073,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
           stdin: true,
           stdout: true,
           stderr: true,
-          env: process.env,
+          env: { ...process.env, OMC_HOOK_DEADLINE_MS: String(deadlineAt) },
           workerData: { omcWorkerTarget: pathToFileURL(targetPath).href },
         });
         if (process.stdin.readableEnded) worker.stdin.end();
@@ -1170,6 +1207,7 @@ module.exports = {
   desiredTimeoutCushionMs,
   platformTimeoutCushionMs,
   runGenericChild,
+  runWorker,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
