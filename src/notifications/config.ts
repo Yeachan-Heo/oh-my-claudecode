@@ -945,7 +945,8 @@ function parsePositiveInt(value: unknown): number | undefined {
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable bot platform (discord-bot or telegram) is configured
+ * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
+ *   active chat adapter that takes input (startInbound)
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -979,7 +980,11 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
+  // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
+  const hasInboundAdapter = platformAdapters().some(
+    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+  );
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();
