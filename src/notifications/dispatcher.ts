@@ -470,7 +470,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(Buffer.byteLength(body), botToken, "sendMessage", "application/json", timeoutMs),
+      telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
       (res) => {
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];
