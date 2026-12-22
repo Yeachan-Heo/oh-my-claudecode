@@ -2459,7 +2459,16 @@ async function spawnV2Worker(
       },
       fence.read,
     ).catch(() => false);
-    if (!cleaned)
+    // The pane kill stops only the runtime client, so the container goes too, even when the pane cleanup failed.
+    const containerRemoved = (() => {
+      try {
+        removeWorkerContainer(launchDescriptor, opts.teamName, opts.workerName, opts.cwd);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    if (!cleaned || !containerRemoved)
       throw new Error(
         `worker_startup_cleanup_unverified:${opts.workerName}:${paneId}`,
       );
@@ -3561,8 +3570,6 @@ export async function buildRecoveryPaneContext(
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
-  // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
-  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName, input.cwd);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -6731,6 +6738,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.provider,
             launchDescriptor.binary_attestation,
           );
+          // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
+          // Only a new spawn needs the name free: an adopted live pane keeps its container.
+          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, input.cwd);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -7761,6 +7771,10 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     provider: string;
     provenUnspawned?: boolean;
   }>;
+  startedContainers: Array<{
+    workerName: string;
+    descriptor: WorkerLaunchDescriptor;
+  }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
   const worktreeCleanupRequired = inspectTeamWorktreeCleanupSafety(
@@ -7782,6 +7796,21 @@ async function rollbackStartedNativeWorktreeStartup(args: {
   } catch {
     // Preserve the initiating startup error; evidence write failure is handled
     // as cleanup uncertainty only when cleanup is otherwise required.
+  }
+  // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
+  for (const container of args.startedContainers) {
+    try {
+      removeWorkerContainer(
+        container.descriptor,
+        args.teamName,
+        container.workerName,
+        args.cwd,
+      );
+    } catch {
+      throw new Error(
+        `worker_cleanup_incomplete:${container.workerName}:container_remove_failed`,
+      );
+    }
   }
   try {
     for (const worker of args.launchedWorkers ?? []) {
@@ -8306,15 +8335,19 @@ export async function startTeamV2(
         instance,
       );
     };
+    const startedContainers: Array<{
+      workerName: string;
+      descriptor: WorkerLaunchDescriptor;
+    }> = [];
     const rollbackAfterConfig = async (
       args: Omit<
         Parameters<typeof rollbackStartedNativeWorktreeStartup>[0],
-        "instance"
+        "instance" | "startedContainers"
       >,
     ): Promise<void> => {
       if (startupRollbackIssued) return;
       startupRollbackIssued = true;
-      await rollbackStartedNativeWorktreeStartup({ ...args, instance });
+      await rollbackStartedNativeWorktreeStartup({ ...args, instance, startedContainers });
     };
     try {
       const pendingConfig = buildTeamInstancePendingConfig(instance);
@@ -8757,6 +8790,10 @@ export async function startTeamV2(
         if (!prepared) continue;
         const workerInfo = workersInfo[workerIndex];
         if (!workerInfo) continue;
+        startedContainers.push({
+          workerName: wName,
+          descriptor: prepared.descriptor,
+        });
         const workerLaunch = await spawnV2Worker({
           sessionName,
           ...(session.tmuxServerIdentity

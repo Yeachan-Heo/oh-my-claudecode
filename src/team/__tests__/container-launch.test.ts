@@ -354,4 +354,24 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(dockerCalls()).toEqual([]);
     });
   });
+
+  describe('recovery of a live pane', () => {
+    it('adopting a live pane does not remove its container', async () => {
+      const { buildRecoveryPaneContext } = await import('../runtime-v2.js');
+      const leaderCwd = join(ROOT, 'leader');
+      mkdirSync(leaderCwd, { recursive: true });
+      const config = { ...CONFIG, cwd: leaderCwd, leaderCwd };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', config, [], { ...process.env, ...CONTAINER_ENV });
+      await buildRecoveryPaneContext(
+        { teamName: 't1', cwd: leaderCwd, workerName: 'worker-1', requestId: 'request-1', instanceId: 'instance-1' } as never,
+        { workerName: 'worker-1', recoveryId: 'recovery-1', replacementGeneration: 1 } as never,
+        { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], working_dir: leaderCwd } as never,
+        descriptor,
+        { provider: 'tmux', providerTarget: 'demo-session:0', paneId: '%2', splitTarget: '', leaderPaneId: '%1', reservedPaneIds: [], source: 'adopted' } as never,
+        'attempt-1',
+        'instance-1' as never,
+      );
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([]);
+    });
+  });
 });
