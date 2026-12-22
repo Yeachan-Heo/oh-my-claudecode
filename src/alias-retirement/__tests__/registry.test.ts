@@ -124,7 +124,7 @@ describe('alias-retirement registry', () => {
     expect(all).toHaveLength(119);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(119);
+    expect(canonical).toHaveLength(117);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
