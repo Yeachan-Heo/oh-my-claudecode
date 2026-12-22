@@ -8,7 +8,8 @@
 import type { Command } from 'commander';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants as fsConstants, copyFileSync, createReadStream, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, copyFileSync, createReadStream, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
@@ -20,7 +21,7 @@ import { TTS_PROVIDERS, ttsChain, type TtsProviderName } from '../../tools/tts/c
 import { openAiSpeechConfig } from '../../tools/tts/config.js';
 import { xaiApiKey } from '../../tools/tts/providers/xai.js';
 import { ttsTool } from '../../tools/tts/tool.js';
-import { startGeneration } from '../../tools/media/tool.js';
+import { failLostJob, startGeneration } from '../../tools/media/tool.js';
 import { describeEngine } from '../../voice/tts.js';
 import { listVoices } from '../../voice/voices.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
@@ -305,8 +306,10 @@ function modelTarget(options: { provider?: string; model?: string }): ModelTarge
 /** The arguments of one read-only call. The prompt always comes on stdin, so its size is not limited by argv. */
 function modelArgs(target: ModelTarget): string[] {
   const args = buildProviderArgs(target.provider, '', { pipePromptViaStdin: true, readOnly: target.provider !== 'claude' });
-  // Claude runs without built-in tools and without MCP servers: the answer comes from the prompt alone.
-  if (target.provider === 'claude') args.push('--tools', '', '--strict-mcp-config');
+  // Claude runs without tools, MCP servers, settings, hooks, slash commands or session history: the answer comes from the prompt alone.
+  if (target.provider === 'claude') {
+    args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands');
+  }
   if (target.model !== undefined) args.push(MODEL_FLAGS[target.provider], target.model);
   return args;
 }
@@ -320,8 +323,11 @@ function callProvider(
 ): Promise<string> {
   const binary = PROVIDER_BINARIES[target.provider];
   return new Promise((resolveCall, rejectCall) => {
+    // Claude runs in an empty directory, so the CLAUDE.md files of the caller's project are not read. It is removed when the call ends.
+    const cwd = target.provider === 'claude' ? mkdtempSync(join(tmpdir(), 'omc-infer-')) : undefined;
     const child = spawn(binary, modelArgs(target), {
-      env: buildProviderEnv(target.provider),
+      cwd,
+      env: target.provider === 'claude' ? { ...buildProviderEnv('claude'), DISABLE_OMC: '1' } : buildProviderEnv(target.provider),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -336,6 +342,14 @@ function callProvider(
       settled = true;
       clearTimeout(timer);
       action();
+      if (cwd !== undefined) {
+        // The directory is empty: when it cannot be removed yet, only an empty temporary directory is left behind.
+        try {
+          rmSync(cwd, { recursive: true, force: true });
+        } catch {
+          // Left for the operating system to clean up.
+        }
+      }
     };
     // A helper process of the provider can inherit the pipes and outlive it: drop ours so the call does not wait for it.
     const kill = (): void => {
@@ -482,8 +496,9 @@ function mediaView(job: MediaJob) {
 async function waitForJob(omcRoot: string, kind: MediaKind, id: string, timeoutMs: number, interrupted: Promise<never>): Promise<MediaJob> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const job = readJob(omcRoot, id);
-    if (!job) throw new InferError('not_found', `the ${kind} job ${id} has disappeared`);
+    const found = readJob(omcRoot, id);
+    if (!found) throw new InferError('not_found', `the ${kind} job ${id} has disappeared`);
+    const job = failLostJob(omcRoot, kind, found);
     if (TERMINAL_STATES.includes(job.status)) return job;
     if (Date.now() >= deadline) {
       throw new InferError('timeout', `the ${kind} job ${id} is still running; read it with: omc infer ${kind} status --job-id ${id}`);
@@ -626,7 +641,7 @@ async function generateImage(flags: { prompt?: string; promptFile?: string; prom
   }
   const result = await generateImageTool.handler({
     subject: prompt,
-    ...(flags.file.length > 0 ? { input_images: flags.file } : {}),
+    ...(flags.file.length > 0 ? { input_images: flags.file.map((file) => resolve(file)) } : {}),
   });
   const text = result.content.map((part) => part.text).join('\n');
   if (result.isError) throw new InferError('failed', text);
@@ -635,13 +650,16 @@ async function generateImage(flags: { prompt?: string; promptFile?: string; prom
 
 async function convertSpeech(flags: PromptOptions & { output: string; voiceId?: string; persona?: string }): Promise<Done> {
   const text = await readPrompt(flags);
+  if (isExternalLLMDisabled()) {
+    throw new InferError('external_llm_disabled', 'speech conversion is refused: disableExternalLLM is set in the security configuration.');
+  }
   if (speechCandidates().length === 0) {
     throw new InferError(
       'unavailable',
       'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY',
     );
   }
-  const result = await ttsTool.handler({ text, output_path: flags.output, voice_id: flags.voiceId, persona: flags.persona });
+  const result = await ttsTool.handler({ text, output_path: resolve(flags.output), voice_id: flags.voiceId, persona: flags.persona });
   const message = result.content.map((part) => part.text).join('\n');
   if (result.isError) throw new InferError('failed', message);
   return { outputs: [{ type: 'text', text: message }] };
@@ -704,8 +722,9 @@ function registerMedia(infer: Command, kind: MediaKind): void {
     .action((flags: { jobId: string; json?: boolean }) =>
       perform(`${kind}.status`, flags.json, async () => {
         const omcRoot = getOmcRoot(validateWorkingDirectory());
-        const job = readJob(omcRoot, flags.jobId);
-        if (!job || job.kind !== kind) throw new InferError('not_found', `no ${kind} job has this job_id`);
+        const found = readJob(omcRoot, flags.jobId);
+        if (!found || found.kind !== kind) throw new InferError('not_found', `no ${kind} job has this job_id`);
+        const job = failLostJob(omcRoot, kind, found);
         const current = TERMINAL_STATES.includes(job.status) ? markDelivered(omcRoot, job) : job;
         return { outputs: [{ type: 'json', value: mediaView(current) }] };
       }),

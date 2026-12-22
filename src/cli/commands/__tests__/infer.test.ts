@@ -12,6 +12,8 @@ import { Readable } from 'node:stream';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { createJob } from '../../../../scripts/lib/media-jobs.mjs';
 import { registerInferCommand } from '../infer.js';
 
 vi.mock('../../../lib/worktree-paths.js', async (importOriginal) => {
@@ -166,7 +168,7 @@ describe('omc infer', () => {
     expect(readArgv()).not.toContain('--dangerously-bypass-approvals-and-sandbox');
   });
 
-  it('model run with claude passes an empty tool list and no MCP servers', async () => {
+  it('model run with claude passes an empty tool list, no MCP servers and no settings or session history', async () => {
     await runInfer(['model', 'run', '--provider', 'claude', '--prompt', 'hi', '--json']);
 
     const argv = readArgv();
@@ -174,6 +176,11 @@ describe('omc infer', () => {
     expect(tools).toBeGreaterThan(-1);
     expect(argv[tools + 1]).toBe('');
     expect(argv).toContain('--strict-mcp-config');
+    const settings = argv.indexOf('--setting-sources');
+    expect(settings).toBeGreaterThan(-1);
+    expect(argv[settings + 1]).toBe('');
+    expect(argv).toContain('--no-session-persistence');
+    expect(argv).toContain('--disable-slash-commands');
   });
 
   it('model run takes the model from provider/model', async () => {
@@ -348,6 +355,25 @@ describe('omc infer', () => {
 
     expect(process.exitCode).toBeUndefined();
     expect(envelope().outputs[0].value).toEqual({ dimensions: 3, vector: [0.5, 0.25, 0.125] });
+  });
+
+  it('tts convert is refused under the strict security policy before it starts', async () => {
+    process.env.OMC_SECURITY = 'strict';
+    clearSecurityConfigCache();
+
+    await runInfer(['tts', 'convert', '--prompt', 'hi', '--output', 'out.mp3', '--json']);
+
+    expect(process.exitCode).toBe(1);
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'external_llm_disabled' } });
+  });
+
+  it('video status marks a queued job without a live worker as failed with worker_lost', async () => {
+    writeConfig({});
+    const job = createJob(getOmcRoot(projectRoot), { kind: 'video', prompt: 'stale', candidates: ['fal'] }, 1_000);
+
+    await runInfer(['video', 'status', '--job-id', job.id, '--json']);
+
+    expect(envelope().outputs[0].value).toMatchObject({ status: 'failed', error: 'worker_lost' });
   });
 
   it('embedding create refuses a remote endpoint under the strict security policy', async () => {
