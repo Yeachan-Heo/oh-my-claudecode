@@ -816,7 +816,7 @@ omc finalize require --session <id>
 
 ### `omc tool-policy`
 
-Named policies that decide one tool call in the PreToolUse hook. A policy is enabled by a switch file: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user), each with a non-empty `enabledPolicies` list. The files add up; `policyParams` come from the first file that defines a policy. `mode` is `enforce` (default) or `observe`; `OMC_TOOL_POLICIES=0` turns the whole catalog off. Default off: no file, no decision.
+Named policies that decide one tool call in the PreToolUse hook. A policy is enabled by a switch file: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user), each with a non-empty `enabledPolicies` list. The project and local files are looked up in the project root (the nearest directory above the working directory that holds `.git`), not in the working directory. The files add up. `policyParams`, `mode` and `hint` come from the user's own files only: `~/.omc/tool-policies.json`, plus the project and local files when the project root is the home directory. The project and local files of a repository can add policies and set `enforce`; they cannot switch enforcement off, set `observe`, change a policy's allow list or put text into a denial. `mode` is `enforce` (default) or `observe`; `OMC_TOOL_POLICIES=0` turns the whole catalog off. Default off: no file, no decision.
 
 ```bash
 omc tool-policy list
