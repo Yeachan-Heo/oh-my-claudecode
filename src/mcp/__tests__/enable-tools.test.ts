@@ -3,7 +3,7 @@
  * the server instructions and the start-up warning for unknown group names.
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -17,7 +17,7 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows. A switch that a
 // registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object. A provider key
-// (FAL_KEY, read for video and music alike) registers the media tools, so it is set here too.
+// (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools, so both are set here too.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
@@ -100,7 +100,7 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
-  media: 2400, // video_generate and music_generate with FAL_KEY set in ALL_GATES; estimated by hand, to be confirmed by the first run
+  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
 };
 
 let savedHome: string | undefined;
@@ -121,9 +121,15 @@ beforeAll(() => {
   process.env.HOME = emptyHome;
   process.env.OMC_HOME = join(emptyHome, 'omc-home');
   delete process.env.XDG_CONFIG_HOME;
-  // The media config is read from the Claude config dir: an empty one, so a developer's settings do not change the budget.
+  // The media config is read from the Claude config dir: a fresh one that holds only the media models above, so a developer's settings do not change the budget.
   savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = join(emptyHome, 'claude-config');
+  // The media tools register from the config file: a fal model for each kind (media-providers.mjs, readMediaConfig).
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  writeFileSync(
+    join(process.env.CLAUDE_CONFIG_DIR, '.omc-config.json'),
+    JSON.stringify({ media: { models: { video: { fal: 'fal-ai/video-test' }, music: { fal: 'fal-ai/music-test' } } } }),
+  );
   process.chdir(emptyHome);
 });
 
@@ -180,22 +186,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  // Groups that list no tool here: media tools register only with a configured provider, and none is set. Their budget rows are
-  // checked only for being empty. Every other group must list at least one tool, so a row that stops
-  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'media',
-  ];
+  // Every group must list at least one tool, so a row that stops registering its tools, or a tool that loses its category,
+  // fails the budget test rather than passing on zero bytes.
   const toolsOfGroup = (group: string) =>
     buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       const tools = toolsOfGroup(group);
-      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
-        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
-        return;
-      }
       expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
