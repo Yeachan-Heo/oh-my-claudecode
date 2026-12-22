@@ -288,4 +288,64 @@ describe('verify-pr checker', () => {
     expect(result.code).toBe(1);
     expect(result.lines.join('\n')).toContain('counts of assertions.json');
   });
+
+  it('refuses findings when a pr failure sits beside a harness or environment failure', () => {
+    const result = check(writeRound({
+      verdict: 'findings',
+      assertions: { pass: 0, fail: 2, total: 2, failures: [{ id: 'a', attribution: 'pr' }, { id: 'b', attribution: 'environment' }] },
+    }));
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('forces inconclusive');
+  });
+
+  it('refuses merge-ready when an environment failure is recorded', () => {
+    const result = check(writeRound({
+      assertions: { pass: 0, fail: 1, total: 1, failures: [{ id: 'probe', attribution: 'environment' }] },
+    }));
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('forces inconclusive');
+  });
+
+  it('accepts inconclusive when a harness failure is the only failure', () => {
+    const result = check(writeRound({
+      verdict: 'inconclusive',
+      assertions: { pass: 0, fail: 1, total: 1, failures: [{ id: 'probe', attribution: 'harness' }] },
+    }));
+    expect(result.code).toBe(0);
+  });
+
+  it('accepts a container round whose logs run well past 20000 lines when the nonce is the first line', () => {
+    const long = `container-nonce: ${NONCE}\n${'npm verbose line\n'.repeat(25000)}exit 0\n`;
+    const result = check(writeRound({
+      mode: 'container',
+      logs: { 'exec-1.log': long, 'exec-2.log': `container-nonce: ${NONCE}\n${'test output\n'.repeat(25000)}exit 0\n` },
+    }));
+    expect(result.code).toBe(0);
+  });
+
+  it('refuses a report whose Verified head is not the head of the context', () => {
+    const fixture = writeRound();
+    writeFileSync(join(fixture.roundDir, 'report.md'), `PR 7 round 1 verification \u2014 **Verdict: merge-ready** \u2014 1/1 scripted assertions passed, 0 failed. Verified head: \`${'e'.repeat(40)}\`\n`);
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('name the context head');
+  });
+
+  it('refuses a round directory that the context does not name', () => {
+    const fixture = writeRound();
+    const context = JSON.parse(readFileSync(fixture.contextPath, 'utf8'));
+    context.roundDir = join(root, 'pr7-verify-20261218-000001');
+    writeFileSync(fixture.contextPath, JSON.stringify(context, null, 2));
+    const result = check({ ...fixture, digest: sha256(readFileSync(fixture.contextPath, 'utf8')) });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('context.roundDir is not this round directory');
+  });
+
+  it('refuses per-commit coverage that lists a commit but has no mutation row for it', () => {
+    const fixture = writeCommitRound({ productionCommits: [] });
+    writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({ coverageClaim: 'per-commit', productionCommits: [fixture.headSha], rows: [] }));
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain(`no mutation row for production commit ${fixture.headSha}`);
+  });
 });
