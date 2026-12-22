@@ -308,6 +308,21 @@ describe('omc profile create --clone', () => {
     expect(existsSync(join(profileDir('kopia'), '.omc-config.json'))).toBe(false);
   });
 
+  it('never copies the copies of .omc-config.json (backups and temp files), which hold the same tokens', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, '.omc-config.json.bak'), '{"telegram":{"token":"BACKUP-TOKEN"}}');
+    writeFileSync(join(source, '.omc-config.json.tmp.1'), '{"telegram":{"token":"TMP-TOKEN"}}');
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(join(profileDir('kopia'), '.omc-config.json.bak'))).toBe(false);
+    expect(existsSync(join(profileDir('kopia'), '.omc-config.json.tmp.1'))).toBe(false);
+    expect(treeContains(profileDir('kopia'), 'BACKUP-TOKEN')).toBe(false);
+    expect(treeContains(profileDir('kopia'), 'TMP-TOKEN')).toBe(false);
+  });
+
   it('never clones atomic-write temp files of credentials and settings, even with --clone-all', async () => {
     await runProfile(['create', 'praca']);
     const source = profileDir('praca');

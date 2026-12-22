@@ -96,12 +96,14 @@ export function isProfileName(name: string): boolean {
 // Claude Code writes `.claude.json.backup*`, `.claude.json.corrupted.*` and `.claude.json.tmp*`
 // beside `.claude.json`; they hold the same account state, so the prefix covers them too. The same goes
 // for the copies and temp files of settings (`settings.json.bak`, `settings.json.tmp.*`) and of
-// credentials (`.credentials.json.tmp.*`): they hold the settings and tokens of the original.
+// credentials (`.credentials.json.tmp.*`): they hold the settings and tokens of the original. The same goes for
+// the copies of `.omc-config.json` (notification tokens and webhook URLs), e.g. `.omc-config.json.bak`.
 function isNeverCopied(name: string): boolean {
   return (
     NEVER_COPIED.has(name) ||
     ATOMIC_TEMP_PATTERN.test(name) ||
     name.startsWith('.claude.json') ||
+    name.startsWith('.omc-config.json') ||
     name.startsWith('.omc-launch') ||
     name.startsWith('.credentials.json') ||
     name.startsWith('settings.json.') ||
