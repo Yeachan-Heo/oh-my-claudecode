@@ -46,11 +46,13 @@ function reply(text: string, isError: boolean) {
 
 /** The handler for one runtime. The tests pass their own runtime; the server passes the one built from the environment. */
 export function voiceCallHandler(getRuntime: () => VoiceRuntime) {
+  // The end_call calls in progress, by call id: a repeated one gets the outcome of the first.
+  const endings = new Map<string, Promise<string>>();
   return async (args: unknown) => {
     const parsed = argsSchema.safeParse(args);
     if (!parsed.success) return reply('Invalid arguments: check the action and the arguments it needs.', true);
     try {
-      return reply(await run(getRuntime(), parsed.data), false);
+      return reply(await run(getRuntime(), parsed.data, endings), false);
     } catch (error) {
       return reply(`Voice call failed: ${error instanceof Error ? error.message : String(error)}`, true);
     }
@@ -64,7 +66,16 @@ function refuseOnRealtime(record: CallRecord, action: string): void {
   }
 }
 
-async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
+/** Hangs up the call and gives its report to the owner's pane, once. A report not given stays retryable. */
+async function endCall(runtime: VoiceRuntime, callId: string, pane: string | undefined): Promise<string> {
+  const record = await runtime.manager.end(callId);
+  if (record.reportedAt !== undefined) return `Call ${record.callId} ${record.state}. The report was given already.`;
+  const delivery = await runtime.report(record, pane);
+  if (delivery.delivered) runtime.manager.markReported(record.callId);
+  return [`Call ${record.callId} ${record.state}.`, ...delivery.notes].join('\n');
+}
+
+async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promise<string>>): Promise<string> {
   const { manager } = runtime;
   switch (args.action) {
     case 'initiate_call': {
@@ -104,12 +115,16 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
     }
     case 'end_call': {
       if (args.callId === undefined) throw new Error('end_call needs callId.');
-      const record = await manager.end(args.callId);
-      // The report goes out once, however the call ended: a repeated end_call finds it given and gives nothing again.
-      if (record.reportedAt !== undefined) return `Call ${record.callId} ${record.state}. The report was given already.`;
-      const delivery = await runtime.report(record, args.pane);
-      if (delivery.delivered) manager.markReported(record.callId);
-      return [`Call ${record.callId} ${record.state}.`, ...delivery.notes].join('\n');
+      // One hangup and one report, however the calls overlap: a repeated end_call that comes while the first runs gets its outcome.
+      const running = endings.get(args.callId);
+      if (running !== undefined) return running;
+      const ending = endCall(runtime, args.callId, args.pane);
+      endings.set(args.callId, ending);
+      try {
+        return await ending;
+      } finally {
+        endings.delete(args.callId);
+      }
     }
     case 'get_status': {
       if (args.callId === undefined) throw new Error('get_status needs callId.');

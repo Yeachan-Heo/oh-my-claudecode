@@ -66,8 +66,8 @@ describe("notification secrets helper", () => {
     vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
     vi.stubEnv("OMC_TWILIO_AUTH_TOKEN", "");
     const { secretsEnvironment } = await loadModules();
-    // The hook budget of 1 s ends the first run. That timeout is not remembered.
-    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBeUndefined();
+    // The hook budget of 1 s ends the first run. The timeout is remembered for that budget: the value stays unset.
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
     // The voice tool runs with the configured 5 s and gets the value of the helper.
     expect(secretsEnvironment(Number.POSITIVE_INFINITY).OMC_TWILIO_AUTH_TOKEN).toBe("slow");
     expect(runs(counter)).toBe(2);
@@ -137,6 +137,19 @@ describe("notification secrets helper", () => {
     vi.stubEnv("CLAUDE_CONFIG_DIR", root);
     const { loadSecretsHelper } = await loadModules();
     expect(loadSecretsHelper().status).toBe("config-error");
+  });
+
+  it("runs a helper that timed out at the default budget once, not once per call", async () => {
+    const { configDir, counter } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_TWILIO_AUTH_TOKEN=late\\n"), 1500);',
+      { helperTimeoutSeconds: 5 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TWILIO_AUTH_TOKEN", "");
+    const { secretsEnvironment } = await loadModules();
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
+    expect(runs(counter)).toBe(1);
   });
 
   it("passes the factory HMAC secret from the helper through secretsEnvironment()", async () => {

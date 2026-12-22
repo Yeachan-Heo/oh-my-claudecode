@@ -2,7 +2,7 @@
  * Notification and factory secrets from a user-configured helper command.
  *
  * The helper is the `secrets` key of the user's .omc-config.json: `command` is an argv array that prints KEY=VALUE
- * lines. It runs at most once per process (a timeout is not remembered), only when OMC_SECRETS_HELPER=1. Only the names below are taken from its
+ * lines. It runs at most once per process (a timeout is remembered with its limit), only when OMC_SECRETS_HELPER=1. Only the names below are taken from its
  * output, and a value fills a variable only when that variable is unset or empty (unless overrideExisting is true).
  * Failures never block the caller: they are reported as a status and a warning without the helper's stderr.
  */
@@ -60,6 +60,8 @@ interface HelperSettings {
 }
 
 let memo: SecretsHelperResult | undefined;
+/** The longest limit that timed out: a run with no larger limit would time out again, so it is not started. */
+let timedOut: { limitMs: number; result: SecretsHelperResult } | undefined;
 
 function readSettings(): HelperSettings | "not-configured" | "config-error" {
   const file = join(getClaudeConfigDir(), ".omc-config.json");
@@ -97,7 +99,7 @@ function failure(status: SecretsHelperStatus): SecretsHelperResult {
 
 /**
  * Runs the helper once per process and remembers the result. `budgetMs` caps the run: the effective limit is the
- * smaller of the configured timeout and the budget. The first call decides the budget for the process.
+ * smaller of the configured timeout and the budget. A timeout is remembered with its limit: a later call runs the helper again only with a larger one.
  */
 export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHelperResult {
   if (process.env[SECRETS_HELPER_SWITCH] !== "1") return failure("disabled");
@@ -112,14 +114,18 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
     return memo;
   }
 
-  const run = runSecretCommand(settings.argv, Math.min(settings.timeoutMs, budgetMs));
+  const limitMs = Math.min(settings.timeoutMs, budgetMs);
+  if (timedOut !== undefined && limitMs <= timedOut.limitMs) return timedOut.result;
+  const run = runSecretCommand(settings.argv, limitMs);
   if (!run.ok) {
     const status: SecretsHelperStatus = run.timedOut ? "timeout" : "failed";
     console.warn(
       `[notifications] secrets helper ${status} (exit ${run.status ?? "none"}, signal ${run.signal ?? "none"})`,
     );
-    // A timeout is not remembered: a later call with a larger budget runs the helper again.
-    if (status === "timeout") return failure(status);
+    if (status === "timeout") {
+      timedOut = { limitMs, result: failure(status) };
+      return timedOut.result;
+    }
     memo = failure(status);
     return memo;
   }
