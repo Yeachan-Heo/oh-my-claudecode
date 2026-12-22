@@ -21,6 +21,7 @@ fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ args, input, en
 if (args[0] === 'cp' && !args[1].startsWith('/')) {
   fs.mkdirSync(args[2], { recursive: true });
   fs.writeFileSync(path.join(args[2], 'artifact.jar'), 'jar');
+  if (process.env.FAKE_DOCKER_LINK_TARGET) fs.symlinkSync(process.env.FAKE_DOCKER_LINK_TARGET, path.join(args[2], 'seed.json'));
   process.exit(0);
 }
 if (args[0] === 'exec') process.exit(args.includes('mvn') ? Number(process.env.FAKE_DOCKER_EXEC_EXIT || 0) : 0);
@@ -74,7 +75,10 @@ beforeEach(() => {
   mkdirSync(join(origin, 'module'));
   writeFileSync(join(origin, 'module', 'pom.xml'), POM);
   symlinkSync('/etc/hostname', join(origin, 'escape'));
-  git(origin, ['add', 'head.txt', '.mvn/maven.config', 'module/pom.xml', 'escape']);
+  writeFileSync(join(origin, 'ignored.txt'), 'kept\n');
+  writeFileSync(join(origin, 'subst.txt'), '$Format:%H$\n');
+  writeFileSync(join(origin, '.gitattributes'), 'ignored.txt export-ignore\nsubst.txt export-subst\n');
+  git(origin, ['add', 'head.txt', '.mvn/maven.config', 'module/pom.xml', 'escape', 'ignored.txt', 'subst.txt', '.gitattributes']);
   git(origin, ['commit', '-q', '-m', 'head']);
   headSha = git(origin, ['rev-parse', 'HEAD']);
 
@@ -379,5 +383,29 @@ describe('verify-pr java profile', () => {
       error.mockRestore();
       vi.unstubAllEnvs();
     }
+  });
+
+  it('copies export-ignore paths and export-subst text as they are in the commit', () => {
+    seedHead();
+    const source = sourceDir(roundDir, 'head');
+    expect(readFileSync(join(source, 'ignored.txt'), 'utf8')).toBe('kept\n');
+    expect(readFileSync(join(source, 'subst.txt'), 'utf8')).toBe('$Format:%H$\n');
+  });
+
+  it('does not write the seed marker through a symbolic link the seed container left in the copy', () => {
+    const victim = join(root, 'host-file');
+    writeFileSync(victim, 'keep me\n');
+    const previous = process.env.FAKE_DOCKER_LINK_TARGET;
+    process.env.FAKE_DOCKER_LINK_TARGET = victim;
+    try {
+      seedHead();
+    } finally {
+      if (previous === undefined) delete process.env.FAKE_DOCKER_LINK_TARGET;
+      else process.env.FAKE_DOCKER_LINK_TARGET = previous;
+    }
+    const marker = join(m2RepoDir(roundDir, 'head'), 'seed.json');
+    expect(readFileSync(victim, 'utf8')).toBe('keep me\n');
+    expect(lstatSync(marker).isSymbolicLink()).toBe(false);
+    expect(JSON.parse(readFileSync(marker, 'utf8')).sha).toBe(headSha);
   });
 });
