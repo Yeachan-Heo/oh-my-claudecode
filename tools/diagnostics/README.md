@@ -397,24 +397,21 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and t
 
 # Jev outcome labels
 
-`jev_outcome_labels.mjs` labels the outcome of each learner hint (`learner-extraction` in `applied.jsonl`) and each denial of an
-agent type (`deny` in `agent-type.jsonl`) by joining the journal row with the session transcript: `executed`, `ignored` or
-`undetermined`. The label measures behaviour (the agent called the `remember` skill, or the owner typed `/remember`); it is not a verdict on whether the hint was right.
+`jev_outcome_labels.mjs` labels the outcome of each denial of an agent type (`deny` in `agent-type.jsonl`) from the next `agent-type` row of the same session: `executed`, `ignored` or `undetermined`. The label measures behaviour (the agent changed its type after the denial); it is not a verdict on whether the denial was right.
 It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
 
 ## Requirements and usage
 
 - Node 20 or later, built-in modules only.
-- A directory below the transcripts directory or a transcript in it that cannot be read stops the run with exit 2 and a message that names the path; it is never left out of the counts. A session with no transcript is `undetermined`, as before; this tool opens only the transcripts that a journal row names, so a `.jsonl` link whose target is gone is read as no transcript.
+- Journal files that cannot be read stop the run with exit 2 and a message that names the path; they are never left out of the counts.
 
 ```
-node tools/diagnostics/jev_outcome_labels.mjs --journal <journal dir> --transcripts <transcript dir> [--from <ISO>] [--to <ISO>] [--session <id>] [--tsv <file>] [--json]
+node tools/diagnostics/jev_outcome_labels.mjs --journal <journal dir> [--from <ISO>] [--to <ISO>] [--session <id>] [--tsv <file>] [--json]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--journal <dir>` | directory with `applied.jsonl` (required) and `agent-type.jsonl` (optional), plus rotated files |
-| `--transcripts <dir>` | Claude Code transcript directory (required) |
 | `--from`, `--to` | period filter on `ts` |
 | `--session <id>` | the decision timeline of one session instead of the summary |
 | `--tsv <file>` | the labelled rows as TSV, the input of `wilson_threshold.mjs` (columns `result`, `confidence`, `mode`, `point`, `spec_version`, `jev_model`, `session`, `ts`) |
@@ -424,11 +421,7 @@ Exit codes: `0` valid run, `2` argument or input error, including a `--journal` 
 
 ## Label rules
 
-- `executed`: in the window (the rest of the turn of the row, plus the next 3 turns) the agent called the `Skill` tool with a skill
-  name containing `remember`, or the user sent `/remember` at the start of a message or inside `<command-name>`.
-- `ignored`: the transcript has entries after the row and the window has no such call. A transcript that ends before the third
-  turn counts as `window_incomplete`.
-- `undetermined`: no transcript, no entries after the row, no `session_id`, or an unreadable `ts`. Outside the denominator of the executed share.
+- `undetermined` (denials): no `session_id`, no next row of the same session, or an unreadable `ts`. Outside the denominator of the executed share.
 - Agent-type denials take the label from the next `agent-type` row of the same session: `allow` = executed, `deny` or `would-deny` = ignored, otherwise undetermined.
 - Rows with `mode` `breaker`, `limit` or `degraded` get no label and are counted separately. `would-deny` rows stay out of the TSV.
 - Sample-size markers: 20 labels (`DEEP`) and 30 labels (`min_support`); below 30 the executed share is reported as `too little data`.

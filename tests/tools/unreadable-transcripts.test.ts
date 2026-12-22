@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 // searches the transcripts: exit 2 and a message that names the path, never a result counted over a part of the tree.
 // The tests may run as root, for which chmod does not refuse access, so the refusal is made inside the process under
 // test: a small harness replaces the directory listing (os.scandir, os.listdir) or the file open (builtins.open) of
-// Python, and a preload module replaces fs.readdirSync or fs.readFileSync of Node, so that one path raises EACCES.
+// Python, so that one path raises EACCES.
 const TOOLS = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'tools', 'diagnostics');
 const hasPython3 = spawnSync('python3', ['--version'], { encoding: 'utf8' }).status === 0;
 
@@ -52,21 +52,6 @@ const PYTHON_HARNESS = [
   '    sys.exit(stop.code)',
 ].join('\n');
 
-const NODE_PRELOAD = [
-  "const fs = require('node:fs');",
-  'const mode = process.env.DENY_MODE;',
-  'const target = process.env.DENY_PATH;',
-  "const deny = (syscall) => Object.assign(new Error(`EACCES: permission denied, ${syscall} '${target}'`), { code: 'EACCES', syscall, path: target });",
-  "if (mode === 'dir') {",
-  '  const real = fs.readdirSync;',
-  '  fs.readdirSync = function (path, ...rest) { if (String(path) === target) throw deny("scandir"); return real.call(this, path, ...rest); };',
-  "} else if (mode === 'file') {",
-  '  const real = fs.readFileSync;',
-  '  fs.readFileSync = function (path, ...rest) { if (String(path) === target) throw deny("open"); return real.call(this, path, ...rest); };',
-  '}',
-  "require('node:module').syncBuiltinESMExports();",
-].join('\n');
-
 const ROW_USER = { type: 'user', timestamp: '2026-11-14T10:00:00.000Z', sessionId: 's1', message: { role: 'user', content: 'hello' } };
 const ROW_ASSISTANT = {
   type: 'assistant', timestamp: '2026-11-14T10:00:01.000Z', sessionId: 's1', requestId: 'r1',
@@ -76,7 +61,6 @@ const TRANSCRIPT = `${JSON.stringify(ROW_USER)}\n${JSON.stringify(ROW_ASSISTANT)
 
 let base = '';
 let projects = '';
-let journal = '';
 let routingJournal = '';
 let agentTranscript = '';
 let mainTranscript = '';
@@ -84,7 +68,6 @@ let subagentsDir = '';
 let projectDir = '';
 let sessionDir = '';
 let harness = '';
-let preload = '';
 
 beforeAll(() => {
   base = mkdtempSync(join(tmpdir(), 'unreadable-transcripts-'));
@@ -98,9 +81,6 @@ beforeAll(() => {
   agentTranscript = join(subagentsDir, 'agent-a1.jsonl');
   writeFileSync(agentTranscript, TRANSCRIPT);
   writeFileSync(join(subagentsDir, 'agent-a1.meta.json'), `${JSON.stringify({ toolUseId: 'tid-1', model: 'haiku', effort: 'low', agentId: 'a1', name: 'executor' })}\n`);
-  journal = join(base, 'journal');
-  mkdirSync(journal);
-  writeFileSync(join(journal, 'applied.jsonl'), `${JSON.stringify({ ts: '2026-11-14T10:00:00.500Z', point: 'learner-extraction', session_id: 's1', applied: {} })}\n`);
   routingJournal = join(base, 'routing-journal');
   mkdirSync(routingJournal);
   const routing = {
@@ -110,8 +90,6 @@ beforeAll(() => {
   writeFileSync(join(routingJournal, 'applied.jsonl'), `${JSON.stringify(routing)}\n`);
   harness = join(base, 'harness.py');
   writeFileSync(harness, PYTHON_HARNESS);
-  preload = join(base, 'preload.cjs');
-  writeFileSync(preload, NODE_PRELOAD);
 });
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
@@ -119,13 +97,6 @@ type Mode = 'none' | 'dir' | 'file';
 
 function runPython(script: string, args: string[], mode: Mode, target: string) {
   const r = spawnSync('python3', ['-I', harness, mode, target, join(TOOLS, script), ...args], { encoding: 'utf8', timeout: 120000 });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
-}
-
-function runNode(script: string, args: string[], mode: Mode, target: string) {
-  const r = spawnSync(process.execPath, ['--require', preload, join(TOOLS, script), ...args], {
-    encoding: 'utf8', timeout: 120000, env: { ...process.env, DENY_MODE: mode, DENY_PATH: target },
-  });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -186,7 +157,7 @@ describe.skipIf(!hasPython3)('a dangling link to a transcript stops every tool t
   });
 
   for (const [kind, , name] of trees) {
-    // The eight tools that search the transcripts; the join of decisions and the outcome labels open only the transcripts that their journal names.
+    // The eight tools that search the transcripts; the join of decisions opens only the transcripts that its journal names.
     for (const tool of PYTHON_TOOLS.filter((entry) => entry.script !== 'decision_outcome_join.py')) {
       it(`${tool.script}: a dangling ${kind} link exits 2 and names it`, () => {
         const r = runPython(tool.script, tool.args().map((arg) => (arg === projects ? tree(kind) : arg)), 'none', '');
@@ -236,28 +207,5 @@ describe.skipIf(!hasPython3)('a task file or a meta file that cannot be read sto
     const r = runPython('empty_results.py', ['--teams', broken], 'none', '');
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain('bad JSON: 1');
-  });
-});
-
-describe('a directory or a transcript that cannot be read stops the outcome labels tool', () => {
-  const args = () => ['--journal', journal, '--transcripts', projects, '--json'];
-
-  it('the fixture is a valid run when nothing is refused', () => {
-    const r = runNode('jev_outcome_labels.mjs', args(), 'none', '');
-    expect(r.status, r.stderr).toBe(0);
-  });
-
-  it.each(DIRECTORIES)('the %s below the transcripts directory cannot be read: exit 2 and a message that names it', (_name, directory) => {
-    const r = runNode('jev_outcome_labels.mjs', args(), 'dir', directory());
-    expect(r.status, r.stderr).toBe(2);
-    expect(r.stderr).toContain(directory());
-    expect(r.stdout, 'no result is printed').toBe('');
-  });
-
-  it('a transcript of a session that cannot be read exits 2 and names it', () => {
-    const r = runNode('jev_outcome_labels.mjs', args(), 'file', mainTranscript);
-    expect(r.status, r.stderr).toBe(2);
-    expect(r.stderr).toContain(mainTranscript);
-    expect(r.stdout, 'no result is printed').toBe('');
   });
 });
