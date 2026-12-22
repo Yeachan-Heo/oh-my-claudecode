@@ -269,6 +269,13 @@ Retention keeps a record while one of two floors protects it: the newest `OMC_TA
 
 `omc tasks events tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof]` prints the records after a checkpoint, `export [file]` writes all of them, and `serve [--port N]` serves them on 127.0.0.1 (port 0 picks a free one). A checkpoint below the oldest retained record is refused with `events_journal_truncated` on stderr and exit code 2, which names the window; a pruned journal is never handed over as if it were whole. With the switch off the `events` subcommands exit 1 with `events_journal_disabled`.
 
+`omc tasks events serve` (on `127.0.0.1` only) answers `GET` requests and no others (405 `method_not_allowed`). A request is served only when its `Host` is `127.0.0.1:<port>` or `localhost:<port>` and it carries no `Origin` header; otherwise it gets 403 (`forbidden_host`, `forbidden_origin`). Two paths:
+
+- `/v0/tasks/events?since=N&limit=M` returns `{"records": [...], "head": H}`: the records after the checkpoint `N` (required, a whole number of 0 or more), at most `M` of them (1 to 10000, default 1000). `head` is the highest number ever assigned.
+- `/v0/tasks/events:watch?since=N` opens a server-sent event stream of the same records. Each record is an `id: <seq>` line followed by its `data:` JSON, and a `: heartbeat` comment is sent every 20 seconds. A reconnecting client sends `Last-Event-ID: <seq>`, which takes the place of `since`. At most 48 streams are open; the 49th gets 503 `events_watch_saturated`. A stream whose checkpoint a prune passed gets one `event: truncated` event and is closed.
+
+A checkpoint below the oldest retained record is refused with 410 `events_journal_truncated`, with `floor` and `head` in the body. A `since`, `limit` or `Last-Event-ID` that is not a valid number gets 400 (`invalid_since`, `invalid_limit`, `invalid_last_event_id`). With the switch off both paths answer 409 `events_journal_disabled`.
+
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
 
