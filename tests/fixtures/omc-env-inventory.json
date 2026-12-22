@@ -102,6 +102,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -270,6 +274,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DOWNLOAD",
+      "class": "public"
+    },
+    {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
       "class": "public"
     },
@@ -303,6 +327,10 @@
     },
     {
       "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WHEN",
       "class": "public"
     },
     {
@@ -443,6 +471,10 @@
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STRICT",
       "class": "public"
     },
     {
@@ -666,6 +698,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROMPT_PREREQUISITES_SKIP_FENCES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
       "class": "public"
     },
@@ -740,6 +780,14 @@
     {
       "name": "OMC_REDACT_KEY_SHAPES",
       "class": "public"
+    },
+    {
+      "name": "OMC_REPLAY_CYCLE_RECENT_200",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLY_CARRY_CURSORS",
+      "class": "internal"
     },
     {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
@@ -858,11 +906,31 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
     {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_STRICT_CRITIC_MATCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
       "class": "public"
     },
     {
@@ -879,6 +947,10 @@
     },
     {
       "name": "OMC_TASK_LIST_STOP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TODO_STOP_REASON_FIELDS",
       "class": "public"
     },
     {
@@ -918,6 +990,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_LEADER_STALE_MS",
       "class": "internal"
     },
@@ -930,8 +1006,20 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_PHASE_STRICT_FAILURES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_PR_FLOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_RESUME_BRANCH",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_ROLE_OVERRIDES",
@@ -967,6 +1055,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
       "class": "public"
     },
     {
@@ -1110,6 +1202,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_THINKING_VALIDATOR_CURRENT_FAMILIES",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },
@@ -1119,6 +1215,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
       "class": "internal"
     },
     {
@@ -1151,6 +1251,10 @@
     },
     {
       "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
       "class": "public"
     },
     {

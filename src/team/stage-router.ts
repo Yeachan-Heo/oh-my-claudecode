@@ -162,6 +162,16 @@ function resolveExternalModel(
 }
 
 /**
+ * Model input for a Claude worker built from a role spec. An explicit non-tier id
+ * of an external provider is dropped so Claude never receives it. The orchestrator
+ * is pinned to claude, so its spec can name an external provider while the worker is Claude.
+ */
+function claudeModelInput(spec: TeamRoleAssignmentSpec | undefined): string | undefined {
+  const externalSpec = (spec?.provider ?? 'claude') !== 'claude';
+  return externalSpec && spec?.model && !isTier(spec.model) ? undefined : spec?.model;
+}
+
+/**
  * Pure resolver: (canonical role, PluginConfig) → concrete RoleAssignment.
  *
  * Resolution order:
@@ -190,7 +200,7 @@ export function resolveRoleAssignment(
     ? 'claude'
     : (spec?.provider ?? 'claude');
   const model = provider === 'claude'
-    ? resolveClaudeModel(canonical, spec?.model, cfg)
+    ? resolveClaudeModel(canonical, claudeModelInput(spec), cfg)
     : resolveExternalModel(provider, spec?.model, cfg);
   const agent: KnownAgentName = spec?.agent ?? ROLE_TO_AGENT[canonical];
   const reasoningEffort = spec?.reasoningEffort;
@@ -223,14 +233,11 @@ export function buildResolvedRoutingSnapshot(
     // Fallback is always a Claude worker. Its model is the Claude-tier
     // resolution of the role's spec (so tier stickiness survives fallback),
     // NOT primary.model (which may be a codex/gemini model ID).
-    // When primary is external and spec.model is an explicit non-tier id
-    // (e.g., 'gpt-5.3-codex'), drop it for fallback so claude doesn't
+    // When the spec names an external provider and spec.model is an explicit
+    // non-tier id (e.g., 'gpt-5.3-codex'), drop it for fallback so claude doesn't
     // receive an external model id; tier names always survive.
     const spec = getRoleRoutingSpec(roleRouting, role);
-    const isExternalPrimary = primary.provider !== 'claude';
-    const fallbackModelInput = isExternalPrimary && spec?.model && !isTier(spec.model)
-      ? undefined
-      : spec?.model;
+    const fallbackModelInput = claudeModelInput(spec);
     const fallback: RoleAssignment = {
       provider: 'claude',
       model: resolveClaudeModel(role, fallbackModelInput, cfg),
