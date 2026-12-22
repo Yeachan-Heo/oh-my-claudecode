@@ -4,15 +4,31 @@
 // launcher exit codes (2 configuration, 6 service not ready).
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const SERVICE_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-local-service.cjs', import.meta.url));
 const WORKER = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
+
+// Replaces a record file whole (a temp file, then rename), as the supervisor does: a reader never sees a half-written record.
+function writeRecord(file, record) {
+  const tmp = `${file}.test.tmp`;
+  writeFileSync(tmp, JSON.stringify(record));
+  renameSync(tmp, file);
+}
+
+// Polls until the condition holds (a wait on an event, not a delay); fails after 10 s.
+async function waitUntil(condition) {
+  const deadline = Date.now() + 10_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('the awaited event did not happen within 10 s');
+    await new Promise((done) => setTimeout(done, 20));
+  }
+}
 
 // The file of this name under dir (the service record sits in the state directory of the fixture home).
 function findFile(dir, name) {
@@ -352,10 +368,17 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const pidFile = findFile(f.dir, 'service.pid');
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
-    writeFileSync(pidFile, JSON.stringify({ ...record, stopping: true }));
+    writeRecord(pidFile, { ...record, stopping: true });
     rmSync(join(f.home, 'fake.argv'), { force: true });
-    setTimeout(() => writeFileSync(pidFile, JSON.stringify(record)), 700);
-    const r = await launch(f);
+    const leases = join(dirname(pidFile), 'leases');
+    const before = new Set(readdirSync(leases));
+    const pending = launch(f);
+    // The launcher writes its lease before it reads the record, so a new lease is the event that it is inside its start. The mark is
+    // cleared on that event, not after a delay, and the child must not start while the mark stands.
+    await waitUntil(() => readdirSync(leases).some((name) => !before.has(name)));
+    expect(existsSync(join(f.home, 'fake.argv'))).toBe(false);
+    writeRecord(pidFile, record);
+    const r = await pending;
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
     expect(starts(f)).toHaveLength(1);
