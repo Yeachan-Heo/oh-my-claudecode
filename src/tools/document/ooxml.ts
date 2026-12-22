@@ -12,8 +12,8 @@ import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** The deepest element nesting of a part. The parts of the packages nest far less. */
 const MAX_XML_DEPTH = 256;
-/** The most elements one part may hold. Nesting depth does not bound this: empty elements add no depth. */
-export const MAX_XML_ELEMENTS = 1_000_000;
+/** The most elements one part may hold: the shortest element, `<a/>`, takes 4 bytes, so a part of MAX_ENTRY_BYTES holds at most this many. */
+export const MAX_XML_ELEMENTS = MAX_ENTRY_BYTES / 4;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
 /** The line that ends a read stopped by the output limit. Its bytes are kept back from the limit, so it always fits. */
@@ -199,7 +199,12 @@ async function readDocx(load: PartLoader, out: Output): Promise<void> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
-  docxBlocks(body, headingLevels(await load('word/styles.xml')), out);
+  // Heading names are optional: a styles part that does not parse leaves the headings unnamed, and the document is still read.
+  const styles = await load('word/styles.xml').catch((error: unknown) => {
+    if (error instanceof MalformedXml) return undefined;
+    throw error;
+  });
+  docxBlocks(body, headingLevels(styles), out);
 }
 
 /** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
@@ -601,8 +606,11 @@ function escapeCell(text: string): string {
 // XML tree
 // ---------------------------------------------------------------------------
 
+/** A part that does not parse. The document reader may skip an optional part of this kind. */
+class MalformedXml extends Error {}
+
 function malformedXml(part: string): Error {
-  return new Error(`Malformed XML in ${part}`);
+  return new MalformedXml(`Malformed XML in ${part}`);
 }
 
 /**
@@ -634,7 +642,7 @@ export function parseXml(xml: string, part: string): XmlElement {
         open.pop();
       } else {
         if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
-        if (++count > MAX_XML_ELEMENTS) throw malformedXml(part);
+        if (++count > MAX_XML_ELEMENTS) throw new Error(`XML part too large: ${part} has more than ${MAX_XML_ELEMENTS} elements`);
         const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
         parent.children.push(element);
         if (!selfClosing) open.push(element);
