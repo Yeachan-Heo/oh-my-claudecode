@@ -1,4 +1,4 @@
-/* global process, setTimeout, URL */
+/* global process, URL */
 // Managed local model service of a provider profile (localService): start on demand, one shared start, lease-based
 // idle stop, readiness timeout with a masked stderr tail, the operator commands status, stop and logs, and the
 // launcher exit codes (2 configuration, 6 service not ready).
