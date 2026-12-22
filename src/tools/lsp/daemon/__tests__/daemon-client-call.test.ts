@@ -8,7 +8,7 @@ import {
   type LspToolResult,
 } from '../protocol.js';
 import { LspDaemonUnavailableError } from '../client.js';
-import { createDaemonTestHarness } from './daemon-test-helpers.js';
+import { CALLER, createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const harness = createDaemonTestHarness();
 const { pathsIn, serve, connect, listenWith, rawConnect, until } = harness;
@@ -45,7 +45,7 @@ describe('LSP daemon client call handling', () => {
     };
 
     const error = await connection
-      .call('lsp_hover', args, { cwd: '/work', signal: controller.signal })
+      .call('lsp_hover', args, { context: CALLER, signal: controller.signal })
       .then(
         () => undefined,
         (reason: unknown) => reason,
@@ -56,7 +56,7 @@ describe('LSP daemon client call handling', () => {
     expect((error as Error).message).toBe('LSP call lsp_hover cancelled');
     expect(controller.signal.aborted).toBe(true);
     expect(calls).toBe(0);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(calls).toBe(1);
@@ -98,7 +98,7 @@ describe('LSP daemon client call handling', () => {
           'lsp_hover',
           { file: 'abandoned.ts' },
           {
-            cwd: '/work',
+            context: CALLER,
             signal: mode === 'abort' ? controller.signal : undefined,
             timeoutMs: mode === 'timeout' ? 20 : undefined,
           },
@@ -108,7 +108,7 @@ describe('LSP daemon client call handling', () => {
           (reason: unknown) => reason,
         );
         await until(() => calls.length === 1);
-        const concurrent = connection.call('lsp_hover', { file: 'concurrent.ts' }, { cwd: '/work', timeoutMs: 2_000 });
+        const concurrent = connection.call('lsp_hover', { file: 'concurrent.ts' }, { context: CALLER, timeoutMs: 2_000 });
         await until(() => calls.length === 2);
         if (mode === 'abort') controller.abort();
 
@@ -131,7 +131,7 @@ describe('LSP daemon client call handling', () => {
           content: [{ type: 'text', text: 'success concurrent.ts' }],
         });
 
-        const subsequent = connection.call('lsp_hover', { file: 'subsequent.ts' }, { cwd: '/work', timeoutMs: 2_000 });
+        const subsequent = connection.call('lsp_hover', { file: 'subsequent.ts' }, { context: CALLER, timeoutMs: 2_000 });
         await until(() => calls.length === 3);
         peer!.write(
           encodeMessage({
@@ -168,8 +168,8 @@ describe('LSP daemon client call handling', () => {
     const connection = await connect(paths);
 
     const [failed, good] = await Promise.allSettled([
-      connection.call('lsp_bad_message', {}, { cwd: '/work', timeoutMs: 2_000 }),
-      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+      connection.call('lsp_bad_message', {}, { context: CALLER, timeoutMs: 2_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
     ]);
 
     expect(failed.status).toBe('rejected');
@@ -181,7 +181,7 @@ describe('LSP daemon client call handling', () => {
       status: 'fulfilled',
       value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
     });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -210,10 +210,10 @@ describe('LSP daemon client call handling', () => {
     try {
       raw.send({ id: 'attach-1', method: 'attach' });
       expect((await raw.next()).id).toBe('attach-1');
-      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'old' } });
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'old' }, context: CALLER });
       await until(() => invocations === 1);
       raw.send({ id: 'reuse-1', method: 'cancel' });
-      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'new' } });
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'new' }, context: CALLER });
       await until(() => invocations === 2);
 
       releaseOld({ content: [{ type: 'text', text: 'old result' }] });
@@ -255,9 +255,9 @@ describe('LSP daemon client call handling', () => {
     }) as typeof socket.write);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const pendingGood = connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 2_000 });
-      const failed = connection.call('lsp_hover', { file: 'b.ts' }, { cwd: '/work', timeoutMs: 2_000 });
-      const subsequent = connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 2_000 });
+      const pendingGood = connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER, timeoutMs: 2_000 });
+      const failed = connection.call('lsp_hover', { file: 'b.ts' }, { context: CALLER, timeoutMs: 2_000 });
+      const subsequent = connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER, timeoutMs: 2_000 });
 
       const error = await failed.then(
         () => undefined,
