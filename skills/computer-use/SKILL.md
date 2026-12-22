@@ -9,7 +9,7 @@ Desktop control is off unless `OMC_COMPUTER=1` is set. With the switch set, `omc
 
 ## Which tools count
 
-OMC applies the computer-use hooks to any MCP tool whose name contains `cua`, for example `mcp__qwen-cua-driver__type_text` or `mcp__cua__get_window_state`. The driver tools this layer relies on are:
+OMC applies the computer-use hooks to any MCP tool whose server name contains `cua`, for example `mcp__qwen-cua-driver__type_text` or `mcp__cua__get_window_state`. The driver tools this layer relies on are:
 
 - `get_window_state`: the window's accessibility tree, as text.
 - `launch_app`: start an application.

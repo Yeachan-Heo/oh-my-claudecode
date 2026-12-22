@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseFrontmatter } from '../../src/utils/frontmatter.js';
+import { isComputerTool } from '../../scripts/lib/computer-use.mjs';
 
 const SKILL_MD = join(import.meta.dirname, '../../skills/computer-use/SKILL.md');
 const SKILL_BYTE_LIMIT = 5200;
@@ -39,6 +40,27 @@ describe('computer-use skill', () => {
       'permission_denied',
     ]) {
       expect(body, `SKILL.md names ${term}`).toContain(term);
+    }
+  });
+
+  it('matches a tool by the server segment of its name, with the same matcher in the PreToolUse hook', () => {
+    const hooks = JSON.parse(readFileSync(join(import.meta.dirname, '../../hooks/hooks.json'), 'utf-8')).hooks.PreToolUse as Array<{
+      matcher: string;
+      hooks: Array<{ args?: string[] }>;
+    }>;
+    const entry = hooks.find(item => item.hooks.some(hook => hook.args?.at(-1)?.endsWith('computer-guard.mjs')));
+    expect(entry?.matcher).toBe('^mcp__(?:(?!__).)*cua');
+    const names = {
+      'mcp__qwen-cua-driver__type_text': true,
+      mcp__cua__get_window_state: true,
+      mcp__my_cua__type_text: true,
+      mcp__ops__evacuate_nodes: false,
+      mcp__CUA__type_text: false,
+      Bash: false,
+    };
+    for (const [name, expected] of Object.entries(names)) {
+      expect(isComputerTool(name), name).toBe(expected);
+      expect(new RegExp(entry!.matcher).test(name), name).toBe(expected);
     }
   });
 
