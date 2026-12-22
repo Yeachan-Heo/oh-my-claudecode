@@ -10,7 +10,8 @@ import { resolve } from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
-import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
+import { bindCodegraphTool } from "../tools/codegraph-tools.js";
+import { createMemTools } from "../tools/mem-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -46,13 +47,15 @@ const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
-// CodeGraph resolves its project from the session directory, so bind that directory into the tool itself.
-const buildSdkTools = (context?: OmcToolContext) =>
-  enabledTools.map(t => {
-    const def: ToolDef =
-      context?.workingDirectory !== undefined && t.name === codegraphTool.name
-        ? (bindCodegraphTool(context.workingDirectory) as ToolDef)
-        : t;
+// CodeGraph and the mem tools resolve their project from the session directory, so bind that directory into those tools.
+const buildSdkTools = (context?: OmcToolContext) => {
+  const bound = new Map<string, ToolDef>();
+  if (context?.workingDirectory !== undefined) {
+    const sessionTools = [bindCodegraphTool(context.workingDirectory), ...createMemTools(context.workingDirectory)] as unknown as ToolDef[];
+    for (const def of sessionTools) bound.set(def.name, def);
+  }
+  return enabledTools.map(t => {
+    const def = bound.get(t.name) ?? t;
     return tool(
       def.name,
       def.describe?.() ?? def.description,
@@ -60,6 +63,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
       async (args: unknown) => await def.handler(args, context)
     );
   });
+};
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */
 export function createOmcToolsServer(context?: OmcToolContext) {
