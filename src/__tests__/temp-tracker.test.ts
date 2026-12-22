@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -128,6 +129,184 @@ describe('classifyTempFile', () => {
   });
 });
 
+describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => {
+  const POST_SCRIPT = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
+  const PRE_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
+  const SID = 'sHook';
+  let project: string;
+  let hookStateDir: string;
+  let work: string;
+
+  beforeEach(() => {
+    project = join(root, 'proj');
+    initProject(project);
+    hookStateDir = join(project, '.omc', 'state');
+    work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(root, 'home'), { recursive: true });
+  });
+
+  // One PostToolUse call of the hook, with tracking switched on.
+  function hook(toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown, toolUseId?: string): void {
+    spawnSync(process.execPath, [POST_SCRIPT], {
+      input: JSON.stringify({
+        hook_event_name: 'PostToolUse',
+        session_id: SID,
+        cwd: project,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_response: toolResponse,
+        tool_use_id: toolUseId,
+      }),
+      cwd: project,
+      env: { ...process.env, HOME: join(root, 'home'), OMC_TEMP_CLEANUP: 'track' },
+      encoding: 'utf8',
+    });
+  }
+
+  function hookEntries(): TempEntry[] {
+    const file = join(hookStateDir, 'sessions', SID, 'temp-tracked.json');
+    return existsSync(file) ? readTempTracked(file).entries : [];
+  }
+
+  // One PreToolUse call of the hook, with tracking switched on.
+  function pre(toolName: string, toolInput: Record<string, unknown>, toolUseId: string): void {
+    spawnSync(process.execPath, [PRE_SCRIPT], {
+      input: JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: SID,
+        cwd: project,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_use_id: toolUseId,
+      }),
+      cwd: project,
+      env: { ...process.env, HOME: join(root, 'home'), OMC_TEMP_CLEANUP: 'track' },
+      encoding: 'utf8',
+    });
+  }
+
+  // What Claude Code does to an Edit or a Write: the new content goes to a temp file in the same directory, which is renamed over the file.
+  function toolRewrite(file: string, content: string): void {
+    const tmp = `${file}.tmp-${Math.random().toString(36).slice(2)}`;
+    writeFileSync(tmp, content);
+    renameSync(tmp, file);
+  }
+
+  function endSession(): void {
+    sweepTempCleanup({ stateDir: hookStateDir, endingSessionId: SID });
+  }
+
+  it('deletes a file that Write and Edit replaced by a temp file and a rename, once their PreToolUse marked the row', () => {
+    const file = join(work, 'test_write.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+    expect(hookEntries().map((entry) => entry.path)).toEqual([realpathSync(file)]);
+
+    pre('Write', { file_path: file }, 'u1');
+    toolRewrite(file, 'second version, longer');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u1');
+
+    pre('Edit', { file_path: file }, 'u2');
+    toolRewrite(file, 'third version, longer still');
+    hook('Edit', { file_path: file }, {}, 'u2');
+
+    endSession();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('marks the row of a tracked file in the PreToolUse hook with the call id', () => {
+    const file = join(work, 'test_pre.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+    pre('Edit', { file_path: file }, 'uPre');
+    expect(hookEntries()[0].rewriteTag).toBe('uPre');
+  });
+
+  it('keeps a file another process put in place before the call, even when the call then rewrites it', () => {
+    const file = join(work, 'test_foreign.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+    toolRewrite(file, 'a foreign file put in place before the call');
+
+    pre('Edit', { file_path: file }, 'u3');
+    toolRewrite(file, 'the edit');
+    hook('Edit', { file_path: file }, {}, 'u3');
+
+    endSession();
+    expect(readFileSync(file, 'utf8')).toBe('the edit');
+    expect(hookEntries()).toHaveLength(0);
+  });
+
+  it('uses a mark once: a second rewrite without a new PreToolUse mark is not followed', () => {
+    const file = join(work, 'test_once.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+
+    pre('Write', { file_path: file }, 'u4');
+    toolRewrite(file, 'first rewrite');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u4');
+
+    toolRewrite(file, 'second rewrite, not marked');
+    hook('Write', { file_path: file }, { type: 'update' }, 'u5');
+
+    endSession();
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it('does not carry a mark of a failed call over to a later call', () => {
+    const file = join(work, 'test_failed.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' }, 'u0');
+
+    // The call u6 fails: its PreToolUse marks the row and it has no PostToolUse.
+    pre('Edit', { file_path: file }, 'u6');
+    toolRewrite(file, 'written by a later call');
+    hook('Edit', { file_path: file }, {}, 'u7');
+
+    endSession();
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it('tracks a mktemp file and keeps it through a Bash redirection into it', () => {
+    const file = join(work, 'test_run.abcd');
+    writeFileSync(file, '');
+    hook('Bash', { command: 'mktemp /tmp/test_run.XXXX' }, { stdout: `${file}\n` });
+    expect(hookEntries()).toHaveLength(1);
+
+    writeFileSync(file, 'written by a redirection');
+    hook('Bash', { command: `echo x > ${file}` }, { stdout: '' });
+
+    // Without a birth time the size and mtime are the identity, so the rewritten file is kept (dropped from tracking), as the docs say.
+    const hasBirthTime = lstatSync(file).birthtimeMs > 0;
+    endSession();
+    expect(existsSync(file)).toBe(!hasBirthTime);
+  });
+
+  it('drops a file that another file replaced at its path, and keeps the replacement', () => {
+    const file = join(work, 'test_swap.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' });
+
+    rmSync(file);
+    writeFileSync(file, 'a foreign file of another size');
+    hook('Edit', { file_path: file }, {});
+    hook('Bash', { command: 'true' }, { stdout: '' });
+
+    endSession();
+    expect(readFileSync(file, 'utf8')).toBe('a foreign file of another size');
+    expect(hookEntries()).toHaveLength(0);
+  });
+
+  it('does not add an untracked path on Edit or on a Write update', () => {
+    const file = join(work, 'test_untracked.py');
+    writeFileSync(file, 'x');
+    hook('Edit', { file_path: file }, {});
+    hook('Write', { file_path: file }, { type: 'update' });
+    expect(hookEntries()).toHaveLength(0);
+  });
+});
+
 describe('tempCleanupMode', () => {
   it('reads OMC_TEMP_CLEANUP and defaults to off for unset or unknown values', () => {
     expect(tempCleanupMode({})).toBe('off');
@@ -147,6 +326,60 @@ describe('trackTempFile', () => {
     const entries = entriesOf('sA');
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ path: realpathSync(file), category: 'test', sessionId: 'sA' });
+  });
+
+  it('drops a tracked row without deleting the file when the file is replaced at the same path', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    writeFileSync(file, 'SECOND VERSION THAT SHOULD SURVIVE');
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe('SECOND VERSION THAT SHOULD SURVIVE');
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('takes the identity of a tracked path that is created again', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    const content = 'SECOND VERSION THAT SHOULD BE DELETED';
+    writeFileSync(file, content);
+
+    expect(trackTempFile({ stateDir, sessionId: 'sA', filePath: file })).toBe(true);
+    expect(entriesOf('sA')[0]).toMatchObject({ size: content.length });
+
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('drops a tracked row without deleting the file when the size stays the same and the mtime changes', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    writeFileSync(file, 'y');
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+    utimesSync(file, past, past);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe('y');
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('deletes a legacy row without mtimeMs when the size still matches', () => {
+    const file = makeFile('test_legacy.py');
+    const { ino, size } = lstatSync(file);
+    const path = realpathSync(file);
+    writeTempTracked(sessionFile('sA'), {
+      endedAt: null,
+      entries: [{ path, inode: ino, size, category: 'test', trackedAt: new Date().toISOString(), sessionId: 'sA' }],
+    });
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([path]);
+    expect(existsSync(file)).toBe(false);
   });
 
   it('refuses a session id that could escape the state directory', () => {

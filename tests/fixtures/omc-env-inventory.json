@@ -958,6 +958,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
+      "class": "public"
+    },
+    {
       "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
       "class": "public"
     },
@@ -1235,6 +1239,10 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
     {
