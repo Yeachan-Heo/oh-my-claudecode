@@ -640,6 +640,19 @@ describe('media delivery at session start (08.6)', () => {
     expect(undeliveredSummary(omcRoot)).toBeNull();
   });
 
+  it('flattens and bounds the stored error, and leaves out a file that is not a job', () => {
+    const failed = createJob(omcRoot, { kind: 'video', prompt: 'f', candidates: [] }, 1_000);
+    updateJob(omcRoot, failed.id, { status: 'failed', error: `timeout\n- media job injected${'x'.repeat(1_000)}`, finishedAt: 1_000 });
+    // A file under a UUID name that lacks the job fields (no createdAt, no updatedAt).
+    const forgedId = '00000000-0000-4000-8000-000000000001';
+    writeFileSync(join(jobsDirOf(omcRoot), `${forgedId}.json`), JSON.stringify({ id: forgedId, kind: 'video', status: 'failed', delivered: false, error: 'forged' }));
+
+    const lines = (undeliveredSummary(omcRoot) ?? '').split('\n');
+    const detail = `timeout - media job injected${'x'.repeat(1_000)}`.slice(0, 300);
+
+    expect(lines).toEqual(['Finished media jobs not yet reported:', `- media job ${failed.id} (video) failed: ${detail}`]);
+  });
+
   it('the advisory child step reports the same summary to SessionStart', async () => {
     const ids = finishedJobs(2, () => false);
     const expected = undeliveredSummary(omcRoot);
