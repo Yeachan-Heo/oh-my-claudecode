@@ -56,7 +56,7 @@ export function channelCommand(): Command {
 
   const deadLetters = channel
     .command('dead-letters')
-    .description('Replies that failed injection five times (requires OMC_CHANNELS_OPS=1)');
+    .description('Replies not injected: five failed attempts, or one that may have reached the pane (requires OMC_CHANNELS_OPS=1)');
 
   deadLetters
     .command('list')
@@ -66,7 +66,7 @@ export function channelCommand(): Command {
 
   deadLetters
     .command('resubmit <id>')
-    .description('Put a dead reply back in the queue for one more injection')
+    .description('Put a dead reply back in the queue for one more injection; one that may have reached the pane can be typed twice')
     .action((id: string) => runDeadLetterResubmit(id));
 
   const directory = channel

@@ -40,7 +40,9 @@ import { getGlobalOmcStateRoot } from "../utils/paths.js";
 import {
   capturePaneContent,
   sendToPane,
+  sendToPaneOutcome,
   isTmuxAvailable,
+  type PaneSendOutcome,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
   captureHerdrWorkerPane,
@@ -70,6 +72,7 @@ import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
   drainIngress,
   openIngressQueue,
+  type DeliveryOutcome,
   type IngressQueue,
 } from "./ingress-queue.js";
 import {
@@ -566,16 +569,22 @@ class RateLimiter {
 
   constructor(private readonly maxPerMinute: number) {}
 
-  canProceed(): boolean {
+  /** True when a slot is free. Takes no slot: call record() once the message is accepted. */
+  hasCapacity(): boolean {
     const now = Date.now();
     // Remove timestamps outside the window
     this.timestamps = this.timestamps.filter((t) => now - t < this.windowMs);
+    return this.timestamps.length < this.maxPerMinute;
+  }
 
-    if (this.timestamps.length >= this.maxPerMinute) {
-      return false;
-    }
+  /** Takes a slot. */
+  record(): void {
+    this.timestamps.push(Date.now());
+  }
 
-    this.timestamps.push(now);
+  canProceed(): boolean {
+    if (!this.hasCapacity()) return false;
+    this.record();
     return true;
   }
 
@@ -1031,17 +1040,21 @@ export async function injectReplyIntoHerdrPane(
   }
 }
 
-async function injectReply(
+/** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
+async function injectReplyOutcome(
   paneId: string,
   text: string,
   platform: string,
   config: ReplyListenerDaemonConfig,
-  mapping?: SessionMapping,
-): Promise<boolean> {
+  mapping: SessionMapping | undefined,
+  sendText: (paneId: string, text: string) => PaneSendOutcome,
+): Promise<PaneSendOutcome> {
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
   if (isHerdrPaneId(paneId)) {
-    return injectReplyIntoHerdrPane(paneId, text, platform, config, mapping);
+    return (await injectReplyIntoHerdrPane(paneId, text, platform, config, mapping))
+      ? "delivered"
+      : "not_attempted";
   }
 
   // 1. Verify pane has content (non-empty pane = active session per registry)
@@ -1052,18 +1065,21 @@ async function injectReply(
       `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
     );
     removeMessagesByPane(paneId);
-    return false;
+    return "not_attempted";
   }
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  const success =
-    mapping?.event === "ask-user-question"
-      ? sendReplyInjectionSteps(paneId, steps)
-      : sendToPane(paneId, preview, true);
+  let outcome: PaneSendOutcome;
+  if (mapping?.event === "ask-user-question") {
+    // Several tmux calls: a failure can come after some keys were typed.
+    outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
+  } else {
+    outcome = sendText(paneId, preview);
+  }
 
-  if (success) {
+  if (outcome === "delivered") {
     log(
       `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
     );
@@ -1071,7 +1087,21 @@ async function injectReply(
     log(`ERROR: Failed to inject reply into pane ${paneId}`);
   }
 
-  return success;
+  return outcome;
+}
+
+/** True when the reply reached the pane. */
+async function injectReply(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: ReplyListenerDaemonConfig,
+  mapping?: SessionMapping,
+): Promise<boolean> {
+  const outcome = await injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+  return outcome === "delivered";
 }
 
 // ============================================================================
@@ -1224,24 +1254,42 @@ async function acknowledgeIngress(
   }
 }
 
+/**
+ * True when the session of a queued reply is still registered on the pane the reply was queued for. A tmux pane id
+ * is reused after the server restarts, so a reply must not be typed into whatever pane now carries that id.
+ */
+function sessionStillOnPane(payload: IngressPayload): boolean {
+  if (!payload.mapping) return false;
+  return lookupBySessionId(payload.mapping.sessionId)?.tmuxPaneId === payload.paneId;
+}
+
 /** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
 async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
 ): Promise<void> {
-  const result = await drainIngress(ingress(), async (row) => {
+  const result = await drainIngress(ingress(), async (row): Promise<DeliveryOutcome> => {
     const payload = row.payload as IngressPayload;
-    const success = await injectReply(
+    if (!sessionStillOnPane(payload)) {
+      log(`WARN: Queued reply for pane ${payload.paneId} no longer belongs to its session, not injected`);
+      return "dead";
+    }
+    const outcome = await injectReplyOutcome(
       payload.paneId,
       payload.text,
       payload.platform,
       config,
       payload.mapping,
+      sendToPaneOutcome,
     );
-    if (!success) return false;
+    if (outcome === "unconfirmed") {
+      log(`WARN: Reply for pane ${payload.paneId} may have reached the pane, not retried`);
+      return "dead";
+    }
+    if (outcome !== "delivered") return "retry";
     state.messagesInjected++;
     await acknowledgeIngress(config, payload);
-    return true;
+    return "delivered";
   });
   state.errors += result.failed;
 }
@@ -1476,7 +1524,7 @@ async function pollDiscord(
       }
 
       // Rate limiting
-      if (!rateLimiter.canProceed()) {
+      if (!rateLimiter.hasCapacity()) {
         log(`WARN: Rate limit exceeded, dropping Discord message ${msg.id}`);
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
@@ -1493,12 +1541,14 @@ async function pollDiscord(
           mapping,
           messageRef: msg.id,
         });
+        rateLimiter.record();
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
         continue;
       }
 
       // AT-MOST-ONCE: persist offset BEFORE injection
+      rateLimiter.record();
       state.discordLastMessageId = msg.id;
       writeDaemonState(state);
 
@@ -1704,7 +1754,7 @@ export async function pollTelegram(
       }
 
       // Rate limiting
-      if (!rateLimiter.canProceed()) {
+      if (!rateLimiter.hasCapacity()) {
         log(
           `WARN: Rate limit exceeded, dropping Telegram message ${msg.message_id}`,
         );
@@ -1723,12 +1773,14 @@ export async function pollTelegram(
           mapping,
           messageRef: String(msg.message_id),
         });
+        rateLimiter.record();
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
       }
 
       // AT-MOST-ONCE: persist offset BEFORE injection
+      rateLimiter.record();
       state.telegramLastUpdateId = update.update_id;
       writeDaemonState(state);
 
@@ -2215,7 +2267,7 @@ async function pollLoop(): Promise<void> {
           log,
         );
 
-        await slackSocket.start();
+        await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
         log("Slack Socket Mode listener started");
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);

@@ -7,6 +7,7 @@ import { registerMessage } from "../session-registry.js";
 import {
   deliverRoutedMessages,
   pollTelegram,
+  RateLimiter,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
@@ -64,7 +65,18 @@ const ROUTES = parseReplyRoutes([
   { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
 ]);
 
-const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
+const rateLimiter = { canProceed: () => true, hasCapacity: () => true, record: () => {} } as unknown as Parameters<typeof pollTelegram>[2];
+
+describe("RateLimiter", () => {
+  it("takes no slot on hasCapacity, so a check whose message fails to queue keeps the slot", () => {
+    const limiter = new RateLimiter(2);
+    for (let i = 0; i < 10; i++) expect(limiter.hasCapacity()).toBe(true);
+    limiter.record();
+    limiter.record();
+    expect(limiter.hasCapacity()).toBe(false);
+    expect(limiter.canProceed()).toBe(false);
+  });
+});
 
 function daemonConfig(): ReplyListenerDaemonConfig {
   return {
