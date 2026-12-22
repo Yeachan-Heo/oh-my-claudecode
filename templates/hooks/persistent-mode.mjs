@@ -1029,20 +1029,14 @@ function isContextLimitStop(data) {
 
   const reasons = stopReasonFieldsStrict()
     ? stopReasonValues(data, true)
-    : [
-      legacyStopReason(data.stop_reason, data.stopReason),
-      legacyStopReason(data.end_turn_reason, data.endTurnReason),
-    ];
+    : legacyStopReasons(data.stop_reason, data.stopReason);
   return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
 }
 
 /**
- * Detect if stop was triggered by user abort (Ctrl+C, cancel button, etc.)
- */
-/**
  * OMC_TODO_STOP_REASON_FIELDS=1 switches the stop-reason matching to the normalised fields of src/hooks/todo-continuation:
- * hyphens and spaces become underscores, numeric values count as text, and an empty field does not hide a populated one.
- * Unset, the matching is the one of the previous release. Same helpers as scripts/lib/stop-reasons.mjs.
+ * hyphens and spaces become underscores. Unset, the matching is the one of dev: lowercased, and the fields that dev reads for
+ * each check. Same helpers as scripts/lib/stop-reasons.mjs.
  */
 function stopReasonFieldsStrict() {
   return process.env.OMC_TODO_STOP_REASON_FIELDS === "1";
@@ -1053,36 +1047,44 @@ function normalizeStopReason(value) {
 }
 
 /**
- * Default matching of one stop-reason pair: the first non-empty string field, lowercased. A value that is not a string counts as
- * unset, so a numeric status does not throw.
+ * The populated stop-reason fields as text: a non-empty string, or a number read as text. Any other value counts as unset, so an
+ * empty field does not hide a populated one and a numeric status does not throw.
  */
-function legacyStopReason(...values) {
-  const value = values.find((item) => typeof item === "string" && item.length > 0);
-  return value ? value.toLowerCase() : "";
+function populatedStopReasonFields(...values) {
+  return values
+    .map((value) => (typeof value === "number" ? String(value) : value))
+    .filter((value) => typeof value === "string" && value.trim().length > 0);
 }
 
 /**
- * The stop-reason values that the matching checks read. Unset: the stop_reason and end_turn_reason pairs, lowercased, strings
- * only. Strict: every field, numbers as text, normalised, and the generic reason field when includeGenericReason is set.
+ * Default matching: every populated field of the given fields, lowercased. For `{ stop_reason: 401, stopReason: "cancel" }`
+ * this is ["401", "cancel"].
+ */
+function legacyStopReasons(...values) {
+  return populatedStopReasonFields(...values).map((value) => value.toLowerCase());
+}
+
+/**
+ * The stop-reason values that the matching checks read. Unset: the stop_reason, stopReason, end_turn_reason and endTurnReason
+ * fields, lowercased, as the pause gate of dev reads them. Strict: every field, normalised, and the generic reason field when
+ * includeGenericReason is set.
  */
 function stopReasonValues(data, includeGenericReason = false) {
   if (!stopReasonFieldsStrict()) {
-    return [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
-      .filter((value) => typeof value === "string")
-      .map((value) => value.toLowerCase());
+    return legacyStopReasons(data.stop_reason, data.stopReason, data.end_turn_reason, data.endTurnReason);
   }
-  return [
+  return populatedStopReasonFields(
     data.stop_reason,
     data.stopReason,
     data.end_turn_reason,
     data.endTurnReason,
     ...(includeGenericReason ? [data.reason] : []),
-  ]
-    .map((value) => (typeof value === "number" ? String(value) : value))
-    .filter((value) => typeof value === "string" && value.trim().length > 0)
-    .map(normalizeStopReason);
+  ).map(normalizeStopReason);
 }
 
+/**
+ * Detect if stop was triggered by user abort (Ctrl+C, cancel button, etc.)
+ */
 function isUserAbort(data) {
   if (data.user_requested || data.userRequested) return true;
 
@@ -1102,7 +1104,7 @@ function isUserAbort(data) {
   if (stopReasonFieldsStrict()) {
     return stopReasonValues(data, true).some(matchesAbort);
   }
-  return matchesAbort(legacyStopReason(data.stop_reason, data.stopReason));
+  return legacyStopReasons(data.stop_reason, data.stopReason).some(matchesAbort);
 }
 
 const AUTHENTICATION_ERROR_PATTERNS = [
@@ -1125,16 +1127,8 @@ const AUTHENTICATION_ERROR_PATTERNS = [
 ];
 
 function isAuthenticationError(data) {
-  if (stopReasonFieldsStrict()) {
-    return stopReasonValues(data, false).some((value) =>
-      AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
-    );
-  }
-  const reason = legacyStopReason(data.stop_reason, data.stopReason);
-  const endTurnReason = legacyStopReason(data.end_turn_reason, data.endTurnReason);
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
+  return stopReasonValues(data, false).some((value) =>
+    AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
   );
 }
 

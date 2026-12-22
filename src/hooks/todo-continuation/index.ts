@@ -142,21 +142,36 @@ export interface StopContext {
 
 /**
  * OMC_TODO_STOP_REASON_FIELDS=1 turns on the stop-reason matching of this branch: the generic
- * `reason` field is read by user-abort and explicit-cancel detection, numeric fields count as
- * text, an empty field does not hide a populated one, and the rate-limit and auth checks use the
- * normalised fields. Unset, every predicate matches as on dev.
+ * `reason` field is read by user-abort and explicit-cancel detection, and the rate-limit and auth
+ * checks use the normalised fields (hyphens and spaces become underscores). Unset, the matching is
+ * dev's: lowercased, and the fields that dev reads for each check.
  */
 function stopReasonFieldsStrict(): boolean {
   return process.env.OMC_TODO_STOP_REASON_FIELDS === '1';
 }
 
 /**
- * dev matching of one stop-reason pair: the first field that is set (`??`), lowercased.
- * A value that is not a string counts as unset (dev threw a TypeError on it).
+ * The populated stop-reason fields as text: a non-empty string, or a number read as text. Any other
+ * value counts as unset, so an empty field does not hide a populated one and a numeric status does
+ * not throw.
  */
-function legacyStopReason(...values: unknown[]): string {
-  const value = values.find((item) => item !== undefined && item !== null);
-  return typeof value === 'string' ? value.toLowerCase() : '';
+function populatedStopReasonFields(...values: unknown[]): string[] {
+  return values
+    .map((value) => (typeof value === 'number' ? String(value) : value))
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+}
+
+/**
+ * Default matching: the four stop-reason fields that dev reads (stop_reason, stopReason,
+ * end_turn_reason, endTurnReason), every populated one lowercased.
+ */
+function legacyStopReasons(context: StopContext): string[] {
+  return populatedStopReasonFields(
+    context.stop_reason,
+    context.stopReason,
+    context.end_turn_reason,
+    context.endTurnReason,
+  ).map((value) => value.toLowerCase());
 }
 
 // The rate-limit and auth checks never read the generic `reason` field: substring checks on it
@@ -164,17 +179,13 @@ function legacyStopReason(...values: unknown[]): string {
 function getStopReasonFields(context?: StopContext, includeGenericReason = true): string[] {
   if (!context) return [];
 
-  const strict = stopReasonFieldsStrict();
-  return [
+  return populatedStopReasonFields(
     context.stop_reason,
     context.stopReason,
     context.end_turn_reason,
     context.endTurnReason,
     ...(includeGenericReason ? [context.reason] : []),
-  ]
-    .map((value: unknown) => (strict && typeof value === 'number' ? String(value) : value))
-    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
+  ).map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
 }
 
 const STOP_CONTEXT_TAIL_BYTES = 32 * 1024;
@@ -337,8 +348,7 @@ export function isUserAbort(context?: StopContext): boolean {
   if (stopReasonFieldsStrict()) {
     return getStopReasonFields(context).some(matchesAbort);
   }
-  return matchesAbort(legacyStopReason(context.stop_reason, context.stopReason)) ||
-    matchesAbort(legacyStopReason(context.end_turn_reason, context.endTurnReason));
+  return legacyStopReasons(context).some(matchesAbort);
 }
 
 /**
@@ -371,10 +381,7 @@ export function isExplicitCancelCommand(context?: StopContext): boolean {
   ];
   const stopReasonValues = stopReasonFieldsStrict()
     ? getStopReasonFields(context)
-    : [
-      legacyStopReason(context.stop_reason, context.stopReason),
-      legacyStopReason(context.end_turn_reason, context.endTurnReason),
-    ];
+    : legacyStopReasons(context);
   if (stopReasonValues.some((value) => explicitReasonPatterns.some((pattern) => pattern.test(value)))) {
     return true;
   }
@@ -434,10 +441,7 @@ export function isRateLimitStop(context?: StopContext): boolean {
 
   const stopReasonValues = stopReasonFieldsStrict()
     ? getStopReasonFields(context, false)
-    : [
-      legacyStopReason(context.stop_reason, context.stopReason),
-      legacyStopReason(context.end_turn_reason, context.endTurnReason),
-    ];
+    : legacyStopReasons(context);
   return stopReasonValues.some((value) => rateLimitPatterns.some(p => value.includes(p)));
 }
 
@@ -504,10 +508,7 @@ export function isAuthenticationError(context?: StopContext): boolean {
 
   const stopReasonValues = stopReasonFieldsStrict()
     ? getStopReasonFields(context, false)
-    : [
-      legacyStopReason(context.stop_reason, context.stopReason),
-      legacyStopReason(context.end_turn_reason, context.endTurnReason),
-    ];
+    : legacyStopReasons(context);
   return stopReasonValues.some((value) => (
     AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern))
   ));
