@@ -11,7 +11,8 @@ export interface UncutGroup {
   bytes: number;
 }
 
-export function claudeProjectDir(cwd: string, home?: string): string;
+export function claudeProjectDir(cwd: string, configDir?: string): string;
+export function transcriptFilesOf(dir: string): string[];
 export function listBashCalls(transcriptPaths: string[]): Promise<BashCall[]>;
 export function groupUncutCalls(
   calls: BashCall[],

@@ -41,7 +41,7 @@ export function parseRulesText(text: string, source: { source: RuleSource; file:
 export function readRulesFile(file: string, source: RuleSource): CompressRule[];
 export function ruleFilePaths(options?: { projectDir?: string; home?: string }): RuleFilePaths;
 export function trustRuleFile(projectFile: string, trustFile: string, now?: Date): { sha256: string; path: string };
-export function loadCompressRules(paths: RuleFilePaths): { rules: CompressRule[]; notices: string[] };
+export function loadCompressRules(paths: RuleFilePaths): { rules: CompressRule[]; notices: string[]; failures: string[] };
 export function findCompressRule(rules: CompressRule[], input: { tool: string; command: string | null }): CompressRule | null;
 export function applyCompressRules(
   rules: CompressRule[],
