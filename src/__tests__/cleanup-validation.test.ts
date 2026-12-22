@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest';
 
 describe('Cleanup Validation', () => {
+  it('omc-effort skill resolves correctly', async () => {
+    const { getBuiltinSkill } = await import('../features/builtin-skills/skills.js');
+    const skill = getBuiltinSkill('omc-effort');
+    expect(skill).toBeDefined();
+  });
+
   it('omc-plan skill resolves correctly', async () => {
     const { getBuiltinSkill } = await import('../features/builtin-skills/skills.js');
     const skill = getBuiltinSkill('omc-plan');
