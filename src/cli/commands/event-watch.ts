@@ -9,6 +9,7 @@ import {
   runningDaemon,
   startBackground,
   stopBackground,
+  subscriptionStates,
 } from '../../features/event-watch/daemon.js';
 import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
@@ -200,6 +201,11 @@ export async function runEventWatch(
     const running = runningDaemon();
     console.log(running !== null ? `event-watch running (pid ${running.pid})` : 'event-watch is not running');
     console.log(`  log: ${eventWatchLogFile()}`);
+    if (running !== null) {
+      for (const [name, state] of Object.entries(subscriptionStates())) {
+        console.log(`  subscription ${name}: ${state}`);
+      }
+    }
     for (const repo of readGitStates(gitStateFile())) {
       console.log(`  ${repo.repo}: branch ${repo.branch}, ${repo.dirtyFiles} changed files`);
     }

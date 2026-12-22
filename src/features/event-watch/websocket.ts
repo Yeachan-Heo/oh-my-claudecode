@@ -1,7 +1,11 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import type { SubscriptionConfig } from './config.js';
 import type { WatchEmit } from './git.js';
+import { subscriptionStateFile } from './paths.js';
 
 const MAX_ADAPTER_OUTPUT_BYTES = 8 * 1024;
 const ADAPTER_TIMEOUT_MS = 10_000;
@@ -147,6 +151,24 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
 }
 
 /**
+ * Writes one subscription's state into the file that `status` reads. A failed write is logged and does not stop
+ * the subscription: the file is for display only.
+ */
+function publishState(name: string, state: SubscriptionState, log: (line: string) => void): void {
+  try {
+    const file = subscriptionStateFile();
+    const states: Record<string, SubscriptionState> = existsSync(file)
+      ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, SubscriptionState>)
+      : {};
+    states[name] = state;
+    mkdirSync(dirname(file), { recursive: true });
+    atomicWriteFileSync(file, `${JSON.stringify(states)}\n`);
+  } catch (error) {
+    log(`[event-watch] subscription ${name}: could not record its state: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
  * Keeps one websocket subscription open. Each frame that passes the filter goes
  * through the adapter; its object becomes a ws-event. A dropped connection is
  * retried with a delay that doubles up to one minute.
@@ -158,11 +180,13 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
   const log = deps.log ?? ((line: string) => console.error(line));
   if (ctor === null) {
     log(`[event-watch] subscription ${config.name}: this runtime has no global WebSocket (Node 22 or later); it stays unsupported`);
+    publishState(config.name, 'unsupported', log);
     return { state: () => 'unsupported', close: () => undefined };
   }
   const url = deps.env[config.endpointEnv];
   if (url === undefined || url === '') {
     log(`[event-watch] subscription ${config.name}: ${config.endpointEnv} is not set`);
+    publishState(config.name, 'missing-endpoint', log);
     return { state: () => 'missing-endpoint', close: () => undefined };
   }
   // Bound once here: the reconnect path is a function declaration, which does not keep these narrowings.
@@ -170,6 +194,10 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
   const endpoint: string = url;
 
   let state: SubscriptionState = 'connecting';
+  const setState = (next: SubscriptionState): void => {
+    state = next;
+    publishState(config.name, next, log);
+  };
   let socket: WsLike | null = null;
   let timer: NodeJS.Timeout | null = null;
   let attempts = 0;
@@ -239,7 +267,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
   function connect(): void {
     timer = null;
     if (closed) return;
-    state = 'connecting';
+    setState('connecting');
     let ws: WsLike;
     try {
       ws = new WebSocketImpl(endpoint);
@@ -250,7 +278,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     }
     socket = ws;
     ws.onopen = () => {
-      state = 'open';
+      setState('open');
       attempts = 0;
     };
     ws.onmessage = (event) => {
@@ -260,7 +288,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     ws.onclose = () => {
       socket = null;
       if (closed) {
-        state = 'closed';
+        setState('closed');
         return;
       }
       scheduleReconnect();
@@ -274,7 +302,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
       closed = true;
       if (timer !== null) clearTimeout(timer);
       socket?.close();
-      state = 'closed';
+      setState('closed');
     },
   };
 }

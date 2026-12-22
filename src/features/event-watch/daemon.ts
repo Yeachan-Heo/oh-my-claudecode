@@ -5,8 +5,9 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
-import { eventWatchDaemonFile } from './paths.js';
+import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
 import { FatalWatchError } from './types.js';
+import type { SubscriptionState } from './websocket.js';
 
 const FOREGROUND_POLL_MS = 1000;
 
@@ -42,6 +43,15 @@ function readDaemonRecord(): DaemonRecord | null {
 function writeDaemonRecord(record: DaemonRecord): void {
   mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
   atomicWriteFileSync(eventWatchDaemonFile(), `${JSON.stringify(record, null, 2)}\n`);
+  // A new run starts with no subscription states; the states of an earlier run are dropped.
+  rmSync(subscriptionStateFile(), { force: true });
+}
+
+/** The websocket subscription states recorded by the running daemon, keyed by subscription name. */
+export function subscriptionStates(): Record<string, SubscriptionState> {
+  const file = subscriptionStateFile();
+  if (!existsSync(file)) return {};
+  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, SubscriptionState>;
 }
 
 /** The record for a pid, with its start identity so a reused pid is never taken for the daemon. */

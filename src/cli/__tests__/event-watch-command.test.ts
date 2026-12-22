@@ -5,6 +5,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
+import { startSubscription } from '../../features/event-watch/websocket.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 import type { NotificationConfig } from '../../notifications/types.js';
 
@@ -28,6 +29,28 @@ function baseOptions(overrides: Partial<EventWatchOptions> = {}): EventWatchOpti
     foreground: false,
     ...overrides,
   };
+}
+
+/** Starts a subscription the runtime cannot open, so its state is `unsupported` at once and needs no socket. */
+function startUnsupportedSubscription(name: string): void {
+  startSubscription(
+    { name, endpointEnv: 'GATE_WS_URL', filter: { pointer: '/type', value: 'gate' }, projection: ['/id'], adapter: [process.execPath, '-e', ''] },
+    { env: {}, emit: async (): Promise<'sent'> => 'sent', WebSocketCtor: null, log: () => undefined },
+  );
+}
+
+/** What `omc event-watch status` prints, one entry per console line. */
+async function statusLines(): Promise<string[]> {
+  const lines: string[] = [];
+  const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    lines.push(args.join(' '));
+  });
+  try {
+    expect(await runEventWatch('status', baseOptions())).toBe(0);
+  } finally {
+    spy.mockRestore();
+  }
+  return lines;
 }
 
 beforeEach(() => {
@@ -95,6 +118,20 @@ describe('omc event-watch command', () => {
     } finally {
       child.kill('SIGKILL');
     }
+  });
+
+  it('status lists the websocket subscription states of the running daemon', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    expect(await runEventWatch('start', baseOptions(), { spawn: () => process.pid })).toBe(0);
+    startUnsupportedSubscription('gate');
+    expect(await statusLines()).toContain('  subscription gate: unsupported');
+  });
+
+  it('a new daemon start drops the subscription states that an earlier run recorded', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    startUnsupportedSubscription('gate');
+    expect(await runEventWatch('start', baseOptions(), { spawn: () => process.pid })).toBe(0);
+    expect((await statusLines()).some((line) => line.includes('subscription gate'))).toBe(false);
   });
 
   it('status exits 0 when no daemon has been started', async () => {
