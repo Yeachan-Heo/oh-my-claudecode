@@ -7,6 +7,7 @@
 // Exports: evaluatePrAuthorityGate(command, cwd) -> null (no decision) or { reason } for a deny.
 
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
 
@@ -36,11 +37,20 @@ const COMMIT_VALUE_OPTIONS = new Set([
 const PR_CREATE = new Set(['create', 'new']);
 const PR_CHECKOUT = new Set(['checkout', 'co']);
 const SEPARATE_CALL = 'Run gh pr create in a separate call.';
-const ACK_BEFORE_GH = new RegExp(`${ACK}\\s+gh\\s`);
-const PR_CREATE_TEXT = /\bgh\b[\s\S]*?\bpr\s+(?:create|new)\b/;
-const CHAIN_CD = /(?:^|[;&|(\n])\s*(?:cd|pushd|popd)\s/;
-const CHAIN_GIT = new RegExp(`(?:^|[;&|(\\n])\\s*git\\b[^;&|()\\n]*\\b(?:${[...HEAD_OR_INDEX_STEPS].join('|')})\\b`);
-const CHAIN_GH_CHECKOUT = /(?:^|[;&|(\n])\s*gh\b[^;&|()\n]*\bpr\s+(?:checkout|co)\b/;
+const COMMAND_START = String.raw`(?:^|[;&|(\n]|\b(?:if|then|do|else|elif|while|until)\b)\s*`;
+// The words that run the command after them, and the NAME=value words before it.
+const COMMAND_PREFIX = String.raw`(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|timeout\s+\S+)\s+)*`;
+const HEAD_OR_INDEX_ALTERNATIVES = [...HEAD_OR_INDEX_STEPS].join('|');
+// gh pr create or gh pr new at a command start; group 1 is the ACK in front of it, when there is one.
+const PR_CREATE_AT = new RegExp(`${COMMAND_START}(${ACK}\\s+)?${COMMAND_PREFIX}(?:\\S*/)?gh\\s+(?:(?:-R|--repo)(?:\\s+|=)\\S+\\s+)*pr\\s+(?:create|new)\\b`, 'g');
+const CHAIN_CD = new RegExp(`${COMMAND_START}${COMMAND_PREFIX}(?:cd|pushd|popd)\\s`);
+const CHAIN_GIT = new RegExp(`${COMMAND_START}${COMMAND_PREFIX}git\\b[^;&|()\\n]*\\b(?:${HEAD_OR_INDEX_ALTERNATIVES})\\b`);
+const CHAIN_GH_CHECKOUT = new RegExp(`${COMMAND_START}${COMMAND_PREFIX}(?:\\S*/)?gh\\b[^;&|()\\n]*\\bpr\\s+(?:checkout|co)\\b`);
+// Options that name a branch of gh pr create. A command that cannot be read and names one is refused: the branches it compares are not known.
+const BRANCH_OPTION = /(?:^|\s)(?:--base|--head|-[BH])(?:[\s=]|$)|(?:^|\s)-[BH]\S/;
+// A quoted here-document inside a double-quoted command substitution, "$(cat <<'DELIM' ... DELIM)". The body is text, not a command, so the
+// whole form is replaced by one plain word before the command is read. The delimiter line must be followed at once by the closing ")".
+const HEREDOC_BODY = /"\$\(cat <<(['"])(\w+)\1\n(?:(?!\2\n)[^\n]*\n)*?\2\n\)"/g;
 
 // A refusal of the gate. Its message is the reason shown to the agent.
 class Refusal extends Error {}
@@ -130,9 +140,13 @@ function resolveBranch(cwd, name) {
   return commitOf(cwd, `origin/${name}`) ?? commitOf(cwd, name);
 }
 
-// The head of --head: a branch of this repository. A fork (owner:branch) names no commit here.
-function resolveHead(cwd, name) {
-  return name.includes(':') ? null : resolveBranch(cwd, name);
+// The heads of --head: HEAD when it is absent, and for a branch name the commits of origin/<branch> and of the local <branch>, each that
+// exists. A fork's branch (owner:branch) is read by its name, so both commits are compared; the pull request may open either.
+function headCommits(cwd, name) {
+  if (name === undefined || name === 'HEAD') return [commitOf(cwd, 'HEAD')];
+  const branch = name.slice(name.indexOf(':') + 1);
+  if (branch === '' || branch.startsWith('-')) return [null];
+  return [commitOf(cwd, `origin/${branch}`), commitOf(cwd, branch)];
 }
 
 function topOf(cwd) {
@@ -186,8 +200,6 @@ const PRIVILEGE_PATHS = [
   ['awsAuthRefresh'],
   ['awsCredentialExport'],
   ['otelHeadersHelper'],
-  ['disableAllHooks'],
-  ['sandbox'],
   ['env'],
   ['mcpServers'],
   ['enableAllProjectMcpServers'],
@@ -221,6 +233,15 @@ function grants(settings) {
     const value = path.reduce((node, key) => node?.[key], settings);
     if (value !== undefined) addLeaves(items, path.join('.'), value);
   }
+  // sandbox.enabled true is a restriction (see restrictions); the other sandbox keys let commands run outside the sandbox.
+  const { sandbox, disableAllHooks } = settings ?? {};
+  if (sandbox !== null && typeof sandbox === 'object' && !Array.isArray(sandbox)) {
+    for (const [key, value] of Object.entries(sandbox)) if (key !== 'enabled') addLeaves(items, `sandbox.${key}`, value);
+  } else if (sandbox !== undefined) {
+    addLeaves(items, 'sandbox', sandbox);
+  }
+  // disableAllHooks: true turns every hook off, so it is a grant; false changes nothing.
+  if (disableAllHooks === true) items.add('disableAllHooks true');
   return items;
 }
 
@@ -231,38 +252,48 @@ function restrictions(settings) {
     const rules = settings?.permissions?.[kind];
     if (Array.isArray(rules)) for (const rule of rules) items.add(`${kind} ${JSON.stringify(rule)}`);
   }
+  // Turning sandbox.enabled off, or removing it, removes this restriction.
+  if (settings?.sandbox?.enabled === true) items.add('sandbox.enabled true');
   return items;
 }
 
 // The first settings file that the head widens against the base, or undefined. A base or a head that names no commit is a read failure.
 function widenedFile(cwd, base, head) {
   const baseSha = resolveBranch(cwd, base);
-  const headSha = head === undefined ? commitOf(cwd, 'HEAD') : resolveHead(cwd, head);
-  if (!baseSha || !headSha) {
+  const headShas = headCommits(cwd, head).filter(Boolean);
+  if (!baseSha || headShas.length === 0) {
     refuse(`The settings diff against "${base.slice(0, 100)}" cannot be read, so gh pr create is refused. Pass --base and --head naming a branch that exists locally or as origin/<branch>.`);
   }
-  return changedSettings(cwd, baseSha, headSha).find(({ before, after }) => {
-    const known = grants(before);
-    const kept = restrictions(after);
-    return [...grants(after)].some((item) => !known.has(item)) || [...restrictions(before)].some((item) => !kept.has(item));
-  });
+  for (const headSha of headShas) {
+    const widened = changedSettings(cwd, baseSha, headSha).find(({ before, after }) => {
+      const known = grants(before);
+      const kept = restrictions(after);
+      return [...grants(after)].some((item) => !known.has(item)) || [...restrictions(before)].some((item) => !kept.has(item));
+    });
+    if (widened) return widened;
+  }
+  return undefined;
 }
 
 // The directory a cd or a git -C names, resolved against the directory before it. A word the shell may expand cannot be read exactly.
-function plainPath(word, from) {
-  if (word === undefined || word === '' || EXPANDED.test(word)) {
+// A leading ~ is the home directory only where the shell expands it; a quoted ~ (quotedTilde) is text, so it cannot be read exactly.
+function plainPath(word, from, quotedTilde) {
+  const tilde = word === '~' || (word?.startsWith('~/') ?? false);
+  if (word === undefined || word === '' || (tilde && quotedTilde) || EXPANDED.test(tilde ? word.slice(1) : word)) {
     refuse(`The directory "${(word ?? '').slice(0, 100)}" before gh pr create cannot be read exactly, so gh pr create is refused. ${SEPARATE_CALL}`);
   }
-  return resolve(from, word);
+  return resolve(from, tilde ? homedir() + word.slice(1) : word);
 }
 
 // The directory gh runs in, and the steps before it that move HEAD or the index, each with the directory it runs in. A cd moves the
 // directory, unless it is in a pipeline, where it runs in a subshell. A git -C names the directory of its own step.
-function followChain(segments, end, cwd) {
+function followChain(segments, end, cwd, quotedTilde) {
   let dir = cwd;
   const steps = [];
+  let namesSettings = false;
   for (let i = 0; i < end; i += 1) {
     const { words, assignments, operatorBefore } = segments[i];
+    if (words.some((word) => word.includes('.claude'))) namesSettings = true;
     if (assignments.some((assignment) => LOCATION_VARIABLE.test(assignment))) {
       refuse(`The command sets GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE before gh pr create, so the repository it reads cannot be checked. ${SEPARATE_CALL}`);
     }
@@ -275,14 +306,14 @@ function followChain(segments, end, cwd) {
       refuse(`The command changes the directory with ${name} before gh pr create, so it cannot be checked. ${SEPARATE_CALL}`);
     } else if (name === 'cd') {
       const target = words.slice(start + 1).find((word) => !word.startsWith('-'));
-      const moved = plainPath(target, dir);
+      const moved = plainPath(target, dir, quotedTilde);
       if (!piped) dir = moved;
     } else if (name === 'git') {
       let gitDir = dir;
       let j = start + 1;
       while (j < words.length && words[j].startsWith('-')) {
         if (words[j] === '-C') {
-          gitDir = plainPath(words[j + 1], gitDir);
+          gitDir = plainPath(words[j + 1], gitDir, quotedTilde);
           j += 2;
         } else if (words[j] === '-c') {
           j += 2;
@@ -298,15 +329,18 @@ function followChain(segments, end, cwd) {
       if (pr && PR_CHECKOUT.has(pr.action)) steps.push({ dir, sub: 'gh pr checkout', args: [] });
     }
   }
-  return { dir, steps };
+  return { dir, steps, namesSettings };
 }
+
+// A short option cluster that ends in an option taking a value (-m, -am, -sm, -F, -C, -c): the word after it is that value.
+const VALUE_SHORT_OPTION = /^-[A-Za-z]*[mFCc]$/;
 
 // git commit with only options (and the values of the options that take one) commits the index as it is; a pathspec commits a file of the worktree.
 function commitTakesOnlyIndex(args) {
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i];
     if (word === '--') return false;
-    if (COMMIT_VALUE_OPTIONS.has(word)) i += 1;
+    if (COMMIT_VALUE_OPTIONS.has(word) || VALUE_SHORT_OPTION.test(word)) i += 1;
     else if (!word.startsWith('-')) return false;
   }
   return true;
@@ -333,12 +367,22 @@ function checkSteps(cwd, steps) {
   }
 }
 
-// A command the splitter cannot read. Its steps are not followed, so a cd, a git step or a gh pr checkout in its text refuses the call;
+// Removes the here-document bodies of the form HEREDOC_BODY describes. Only the body is removed; the text around it is read as before.
+function stripHeredocBodies(command) {
+  return command.replace(HEREDOC_BODY, '"HEREDOC"');
+}
+
+// A command the splitter cannot read, after its here-document bodies are removed. Its steps are not followed, so a cd, a git step or a gh pr checkout at a command start refuses the call;
 // otherwise the branch is compared with the default base in the given directory.
 function checkUnreadable(command, cwd) {
-  if (!PR_CREATE_TEXT.test(command) || ACK_BEFORE_GH.test(command)) return;
+  // A gh pr create with ACK in front of it is exempt; the call is checked unless every gh pr create in the command has one.
+  const creates = [...command.matchAll(PR_CREATE_AT)];
+  if (creates.length === 0 || creates.every((match) => match[1] !== undefined)) return;
   if (CHAIN_CD.test(command) || CHAIN_GIT.test(command) || CHAIN_GH_CHECKOUT.test(command)) {
     refuse(`The command cannot be split into simple commands, and it may change the directory or HEAD before gh pr create, so gh pr create is refused. ${SEPARATE_CALL}`);
+  }
+  if (BRANCH_OPTION.test(command)) {
+    refuse(`The command cannot be split into simple commands, and it names --base or --head before gh pr create, so the branches it compares cannot be read. Write the body as a quoted here-document, "$(cat <<'EOF' ... EOF)", or with --body-file, then run gh pr create. ${SEPARATE_CALL}`);
   }
   const widened = widenedFile(cwd, DEFAULT_BASE, undefined);
   if (widened) refuse(widenedReason(widened.file));
@@ -350,11 +394,16 @@ function checkPrCreate(command, cwd) {
     checkUnreadable(command, cwd);
     return;
   }
+  const quotedTilde = /["']~/.test(command);
   for (let end = 0; end < parsed.segments.length; end += 1) {
     const { words, assignments } = parsed.segments[end];
     const pr = ghPr(words);
     if (!pr || !PR_CREATE.has(pr.action) || assignments.includes(ACK)) continue;
-    const { dir, steps } = followChain(parsed.segments, end, cwd);
+    const { dir, steps, namesSettings } = followChain(parsed.segments, end, cwd, quotedTilde);
+    // A commit or an add may carry a file that an earlier word of the command named and wrote; that is not followed, so it refuses.
+    if (namesSettings && steps.length > 0) {
+      refuse(`The command names a .claude path before a git step that may commit it, so gh pr create is refused. ${SEPARATE_CALL}`);
+    }
     checkSteps(dir, steps);
     const widened = widenedFile(dir, optionValue(pr.words, '--base', '-B') ?? DEFAULT_BASE, optionValue(pr.words, '--head', '-H'));
     if (widened) refuse(widenedReason(widened.file));
@@ -363,7 +412,7 @@ function checkPrCreate(command, cwd) {
 
 export function evaluatePrAuthorityGate(command, cwd) {
   try {
-    checkPrCreate(command, cwd);
+    checkPrCreate(stripHeredocBodies(command), cwd);
     return null;
   } catch (error) {
     if (error instanceof Refusal) return { reason: `[PR AUTHORITY] ${error.message}` };
