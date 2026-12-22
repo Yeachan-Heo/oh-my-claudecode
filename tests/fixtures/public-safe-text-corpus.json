@@ -125,7 +125,8 @@
     "SENDGRID_VALUE": ["SG", ".abcDEF123", ".xyzABC456"],
     "DOTTED_PASSWORD_VALUE": ["john", ".Smith99"],
     "ADMIN_SHARE_PATH": ["\\\\", "fileserver", "\\", "c$", "\\backup"],
-    "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"]
+    "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"],
+    "SUMMER_TRAILING_VALUE": ["Summer", "2024!"]
   },
   "public_safe": [
     {
@@ -549,7 +550,8 @@
     {"id": "dotted_password_value_ends_in_digit", "template": "{PASSWORD_LOWER}={DOTTED_PASSWORD_VALUE}", "shape": "assignment_punctuation", "note": "An identifier chain that ends in a digit is a value, not code."},
     {"id": "sendgrid_key_unlabeled", "template": "carry {SENDGRID_VALUE} forward", "shape": "unlabeled_secret_shape"},
     {"id": "unc_administrative_share_path", "template": "carry {ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
-    {"id": "unc_server_administrative_share_path", "template": "carry {SRV_ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"}
+    {"id": "unc_server_administrative_share_path", "template": "carry {SRV_ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
+    {"id": "special_char_trailing_bang_digit_value", "template": "{PASSWORD_LOWER}={SUMMER_TRAILING_VALUE}", "shape": "assignment_punctuation", "note": "A value with a digit may end in ! or ?: the trailing mark is code only in a digit-free run."}
   ],
   "internal_state_prose": [
     {
@@ -646,7 +648,8 @@
     {"id": "code_ts_optional_chain_member", "template": "secret: config?.s3Secret", "shape": "plain_assignment_value"},
     {"id": "code_printf_placeholder_value", "template": "\"{PASSWORD_LOWER}: %s\"", "shape": "plain_assignment_value"},
     {"id": "code_shell_positional_value", "template": "{PASSWORD_LOWER}=$1", "shape": "plain_assignment_value"},
-    {"id": "markdown_backtick_secret_word_prose", "template": "set the {SECRET_LOWER} `{API_KEY}` in settings", "shape": "credential_word_only"}
+    {"id": "markdown_backtick_secret_word_prose", "template": "set the {SECRET_LOWER} `{API_KEY}` in settings", "shape": "credential_word_only"},
+    {"id": "code_ts_env_non_null_member_with_digit", "template": "secret: process.env.S3_SECRET!", "shape": "plain_assignment_value"}
   ],
   "local_path_shapes": [
     {

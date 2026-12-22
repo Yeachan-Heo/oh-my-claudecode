@@ -67,9 +67,10 @@ const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
 const IDENTIFIER_CHAIN = String.raw`(?![A-Za-z]+(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?<![0-9])${VALUE_END})`;
 // A value that starts with an operator or a placeholder is code (`&str`, `&cfg.Password`, `!!process.env.X`, `$1`, `%s`),
 // and a `?.` member access is code (`config?.s3Secret`). A value that ends with `!` or `?` is a non-null or optional
-// marker (`String!`, `JWT_SECRET!`). A password may still carry these characters inside (`P@ssw0rd!2024`).
-const CODE_VALUE_START = String.raw`(?![&*!]|\$[0-9]+${VALUE_END}|%[a-zA-Z]${VALUE_END}|${VALUE_RUN}*\?\.)`;
-const SPECIAL_VALUE = String.raw`${CODE_VALUE_START}(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+(?<![!?])${VALUE_END}`;
+// marker: a run with no digit, or with a dot, that ends in one is code (`String!`, `process.env.JWT_SECRET!`). A password
+// with a digit may end in one (`Summer2024!`).
+const CODE_VALUE_START = String.raw`(?![&*!]|\$[0-9]+${VALUE_END}|%[a-zA-Z]${VALUE_END}|${VALUE_RUN}*\?\.|(?:(?!${VALUE_RUN}*[0-9])|${VALUE_RUN}*\.)${VALUE_RUN}*[!?]${VALUE_END})`;
+const SPECIAL_VALUE = String.raw`${CODE_VALUE_START}(?=${VALUE_RUN}*[0-9!@#%^&*])${VALUE_RUN}+${VALUE_END}`;
 const UNQUOTED_SECRET_VALUE = String.raw`${SHORT_NUMBER_VALUE}${IDENTIFIER_CHAIN}(?:${SHAPE_VALUE_TOKEN}${VALUE_END}|${SPECIAL_VALUE})`;
 const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SECRET_VALUE}|${UNQUOTED_SECRET_VALUE})`;
 
