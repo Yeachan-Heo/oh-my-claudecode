@@ -2,7 +2,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseVerifyTree, splitTestRef, type VerifyTree } from '../schema.js';
-import { assertOwned, findUltragoalStatusWriters, productionSourceFiles } from './status-writers.js';
+import {
+  assertOwned,
+  findRalphStateWriters,
+  findUltragoalStatusWriters,
+  productionSourceFiles,
+  RALPH_STATE_FILE,
+} from './status-writers.js';
 
 const REPO_ROOT = resolve(process.cwd());
 const ARTIFACTS = 'src/ultragoal/artifacts.ts';
@@ -102,5 +108,20 @@ describe('verify tree drift guard', () => {
       if (!node.owner.startsWith('scripts/persistent-mode.mjs#')) continue;
       expect(node.evidence.some((leaf) => leaf.type === 'test'), node.id).toBe(true);
     }
+  });
+
+  it('gives every write to the ralph state in the Stop hook script a ralph.json node', () => {
+    const writers = findRalphStateWriters(REPO_ROOT);
+    expect(writers.length).toBeGreaterThan(0);
+    assertOwned(writers, ownersOf(loadTree('ralph.json')));
+  });
+
+  it('fails on an unowned ralph.state write in a copy of the Stop hook script', () => {
+    const statement = 'ralph.state.unownedProbe = true;';
+    const original = readFileSync(join(REPO_ROOT, RALPH_STATE_FILE), 'utf-8');
+    const text = `${original}\nfunction unownedRalphProbe(ralph) {\n  ${statement}\n}\n`;
+    const line = text.slice(0, text.indexOf(statement)).split('\n').length;
+    const writers = findRalphStateWriters(REPO_ROOT, text);
+    expect(() => assertOwned(writers, ownersOf(loadTree('ralph.json')))).toThrow(`unowned status writer at ${RALPH_STATE_FILE}:${line}`);
   });
 });

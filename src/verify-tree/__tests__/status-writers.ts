@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 
@@ -187,4 +187,41 @@ export function productionSourceFiles(cwd: string): string[] {
   };
   walk(join(cwd, 'src'));
   return files.sort();
+}
+
+/** The Stop hook script that writes the Ralph state. It is plain JavaScript, so its writes are matched by name. */
+export const RALPH_STATE_FILE = 'scripts/persistent-mode.mjs';
+
+/** Whether the node is `ralph.<member>`. */
+function isRalphMember(node: ts.Node, member: string): boolean {
+  return ts.isPropertyAccessExpression(node) && node.name.text === member
+    && ts.isIdentifier(node.expression) && node.expression.text === 'ralph';
+}
+
+/**
+ * Finds every write to the Ralph state in the Stop hook script: `ralph.state.<name> = ...`, `ralph.state = ...`
+ * and `writeJsonFile(ralph.path, ...)`. Syntactic, not typed: the receiver is matched by the name `ralph`.
+ * `text` defaults to the file on disk; a probe passes a modified copy.
+ */
+export function findRalphStateWriters(cwd: string, text = readFileSync(join(cwd, RALPH_STATE_FILE), 'utf-8')): StatusWriter[] {
+  const sourceFile = ts.createSourceFile(RALPH_STATE_FILE, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const writers: StatusWriter[] = [];
+  const record = (node: ts.Node): void => {
+    const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+    writers.push({ file: RALPH_STATE_FILE, line, fn: enclosingFunctionName(node) });
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(node.left)
+      && (isRalphMember(node.left, 'state') || isRalphMember(node.left.expression, 'state'))) {
+      record(node.left);
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'writeJsonFile') {
+      const [path] = node.arguments;
+      if (path && isRalphMember(path, 'path')) record(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return writers;
 }
