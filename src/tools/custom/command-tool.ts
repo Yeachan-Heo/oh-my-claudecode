@@ -83,6 +83,7 @@ export function commandTool(
   }
 
   const object = z.object(shape);
+  const declared = Object.keys(shape);
   return {
     ok: true,
     tool: {
@@ -98,7 +99,7 @@ export function commandTool(
         if (process.platform === 'win32') {
           return errorResult('Error: command tools need a POSIX shell and are not available on Windows');
         }
-        const result = await runCommand(command, parsed.data, timeoutMs as number);
+        const result = await runCommand(command, declared, parsed.data, timeoutMs as number);
         if (result.timedOut) return errorResult(`Error: timeout after ${timeoutMs} ms`);
         if (result.code !== 0) {
           const stderr = result.stderr.trim();
@@ -118,11 +119,17 @@ type RunResult = { code: number | null; stdout: string; stderr: string; timedOut
  * Runs the command with a POSIX shell in its own process group. The parameters are environment variables, the input
  * is written to stdin. At the limit the group is killed and the run ends as timed out, without waiting for the pipes.
  */
-function runCommand(command: string, input: Record<string, unknown>, timeoutMs: number): Promise<RunResult> {
+function runCommand(
+  command: string,
+  declared: readonly string[],
+  input: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<RunResult> {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // Every declared parameter starts unset: an omitted one must not inherit the server's variable of the same name.
+  for (const param of declared) delete env[param];
   for (const [param, value] of Object.entries(input)) {
-    if (value === undefined) delete env[param];
-    else env[param] = String(value);
+    if (value !== undefined) env[param] = String(value);
   }
   return new Promise((resolve, reject) => {
     const child = spawn('/bin/sh', ['-c', command], {

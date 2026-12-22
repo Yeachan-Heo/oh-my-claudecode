@@ -154,6 +154,29 @@ describe('custom tools: command files', () => {
     expect(existsSync(join(root, 'pwn'))).toBe(false);
   });
 
+  it('leaves an omitted optional parameter unset, not the server variable of the same name', async () => {
+    const variable = 'OMC_TEST_OMITTED_PARAM';
+    writeFileSync(
+      join(toolsDir, 'probe.json'),
+      JSON.stringify({
+        name: 'probe_param',
+        description: 'Prints the probe parameter.',
+        command: `printf '%s' "\${${variable}-unset}"`,
+        params: { [variable]: { type: 'string', description: 'The probe.', optional: true } },
+      }),
+    );
+    process.env[variable] = 'server-value';
+    try {
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+      const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'probe_param');
+      const result = await tool!.handler({});
+      expect(result.content[0].text).toContain('\nunset\n');
+      expect(result.content[0].text).not.toContain('server-value');
+    } finally {
+      delete process.env[variable];
+    }
+  });
+
   it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
     const marker = `omc-custom-timeout-${process.pid}-${Date.now()}`;
     writeFileSync(
