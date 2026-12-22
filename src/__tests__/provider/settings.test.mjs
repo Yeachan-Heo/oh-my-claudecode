@@ -4,7 +4,7 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 
@@ -443,5 +443,61 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     ]);
     const alone = join(tmp.dir, 'managed-none', 'managed-settings.json');
     expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: alone })).toEqual([alone]);
+  });
+});
+
+describe('organization policy sources', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('org-policy-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('managedPreferencesPaths: on macOS the device plist, then the plist of the user; a user name that cannot form the path gives null; other platforms have none', () => {
+    const device = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
+    expect(settings.managedPreferencesPaths('darwin', 'alice')).toEqual([device, '/Library/Managed Preferences/alice/com.anthropic.claudecode.plist']);
+    expect(settings.managedPreferencesPaths('darwin', 'j.kowalski')).toEqual([device, '/Library/Managed Preferences/j.kowalski/com.anthropic.claudecode.plist']);
+    for (const name of ['', '.', '..', '../x', 'a/b', 'a\\b', 'a\0b', undefined]) {
+      expect(settings.managedPreferencesPaths('darwin', name), String(name)).toBeNull();
+    }
+    expect(settings.managedPreferencesPaths('linux', 'alice')).toEqual([]);
+    expect(settings.managedPreferencesPaths('win32', 'alice')).toEqual([]);
+  });
+
+  it('orgPolicyPresent: a source that exists makes the answer true, whatever it holds; each source counts on its own; an empty drop-in directory and other entries of the state directory do not', () => {
+    const root = join(tmp.dir, 'each');
+    const config = join(root, 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, env, 'linux')).toBe(false);
+    for (const file of [
+      join(root, 'managed-settings.json'),
+      join(root, 'managed-settings.d', '10-team.json'),
+      join(config, 'remote-settings.json'),
+      join(config, 'state', 'hybrid-settings-staging.json'),
+    ]) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '{}');
+      expect(settings.orgPolicyPresent(config, env, 'linux'), file).toBe(true);
+      rmSync(file);
+      expect(settings.orgPolicyPresent(config, env, 'linux'), file).toBe(false);
+    }
+    mkdirSync(join(config, 'state'), { recursive: true });
+    writeFileSync(join(config, 'state', 'hybrid-settings.txt'), '{}');
+    writeFileSync(join(config, 'state', 'other.json'), '{}');
+    writeFileSync(join(root, 'managed-settings.d', 'notes.txt'), 'x');
+    expect(settings.orgPolicyPresent(config, env, 'linux')).toBe(false);
+  });
+
+  it('orgPolicyPresent: a check that cannot be made counts as a source, and so does every Windows host', () => {
+    const root = join(tmp.dir, 'unchecked');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'managed-settings.d'), 'not a directory');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'linux')).toBe(true);
+    const clean = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'clean', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent('bad\0config', clean, 'linux')).toBe(true);
+    expect(settings.orgPolicyPresent(join(root, 'config'), clean, 'win32')).toBe(true);
   });
 });

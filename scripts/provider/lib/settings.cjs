@@ -7,8 +7,8 @@
 // no import then).
 
 const { spawnSync } = require('node:child_process');
-const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { homedir } = require('node:os');
+const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { homedir, userInfo } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { executorEnv, providerEnv } = require('./env.cjs');
@@ -572,7 +572,7 @@ function readRulesOf(rules, source) {
 // is not an object throws, like projectRestrictions: the start is refused instead of running a worker
 // on a Read boundary it could not judge. A permissions block, a list or a rule of another shape
 // throws too (see permissionsOf).
-function settingsReadRules(file, label, envelope) {
+function settingsReadRules(file, label) {
   let text = readSettingsText(file, label);
   if (text === null) return [];
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
@@ -580,11 +580,7 @@ function settingsReadRules(file, label, envelope) {
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON; fix the JSON or remove the file`); }
   if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
-  // An envelope (the server-managed cache, { organizationUuid, settings, fetchedAt }) holds its policy under the key `envelope`; no policy is no rule.
-  const policy = envelope ? data[envelope] : data;
-  if (policy === undefined || policy === null) return [];
-  if (!plainObject(policy)) throw new Error(`${label} settings file ${file} has no ${envelope} object; fix the file or remove it`);
-  const permissions = permissionsOf(policy, label, file);
+  const permissions = permissionsOf(data, label, file);
   return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
 // The managed settings file of the host: the path the host documents per system (the file applies
@@ -611,11 +607,41 @@ function managedSettingsFiles(env = process.env) {
   }
   return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
 }
-// The macOS managed preferences of the host (the MDM profile of the domain com.anthropic.claudecode). This module does not read that policy, so the
-// presence of the plist makes the caller give up the judgment of the Read rules: it is true when that file exists on macOS.
-const MACOS_MANAGED_PREFERENCES = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
-function macosManagedPreferencesPresent(platform = process.platform) {
-  return platform === 'darwin' && require('node:fs').existsSync(MACOS_MANAGED_PREFERENCES);
+// The macOS managed preferences plists of the host (the MDM profile of the domain com.anthropic.claudecode): the device plist, then the plist of the
+// user, in a directory named after the user. Null when the user name cannot form that path (empty, `.`, `..`, or with a slash or a NUL): the caller
+// then cannot tell which plist applies. Other platforms have no such plist.
+function managedPreferencesPaths(platform, username) {
+  if (platform !== 'darwin') return [];
+  if (typeof username !== 'string' || username === '' || username === '.' || username === '..' || /[/\\\0]/.test(username)) return null;
+  const name = 'com.anthropic.claudecode.plist';
+  return [`/Library/Managed Preferences/${name}`, `/Library/Managed Preferences/${username}/${name}`];
+}
+// Whether an organization policy source of the host exists: the managed settings file and every *.json file of its managed-settings.d directory, the
+// server-managed cache (remote-settings.json) and the hybrid settings state (state/hybrid-settings*.json) of the config directory, and the macOS managed
+// preferences plists. This module does not read any of them, so the presence of one, whatever it holds, makes the caller give up its judgment of the
+// Read rules. A check that fails counts as present (no permission, an unreadable directory, a name the system refuses), and so does every Windows host:
+// its registry policy is not read, and no cheap proof that it is absent exists.
+const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+function entryPresent(file) {
+  try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
+}
+function hybridSettingsFiles(configDir) {
+  const state = join(configDir, 'state');
+  let names;
+  try { names = readdirSync(state); } catch (e) { if (absentEntry(e)) return []; throw e; }
+  return names.filter((name) => name.startsWith('hybrid-settings') && name.endsWith('.json')).map((name) => join(state, name));
+}
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform) {
+  if (platform === 'win32') return true;
+  try {
+    let username;
+    if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
+    const plists = managedPreferencesPaths(platform, username);
+    if (plists === null) return true;
+    return [...managedSettingsFiles(env), join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists].some(entryPresent);
+  } catch {
+    return true;
+  }
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -775,7 +801,8 @@ module.exports = {
   settingsReadRules,
   managedSettingsFile,
   managedSettingsFiles,
-  macosManagedPreferencesPresent,
+  managedPreferencesPaths,
+  orgPolicyPresent,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

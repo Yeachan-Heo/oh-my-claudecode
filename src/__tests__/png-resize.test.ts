@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -130,24 +130,35 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(context).toContain('768x512');
   });
 
-  it('reads a managed-settings.json deny rule and gives the Read to the host unchanged', () => {
-    const source = writePng('managed-wide.png', 2400, 1600);
-    writeFileSync(join(home, 'managed-settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secrets/**)'] } }));
+  it.each<[string, (root: string) => string]>([
+    ['managed-settings.json', (root) => join(root, 'managed-settings.json')],
+    ['a managed-settings.d drop-in', (root) => join(root, 'managed-settings.d', '10-team.json')],
+    ['remote-settings.json of the config directory', (root) => join(root, '.claude', 'remote-settings.json')],
+    ['a hybrid-settings state file', (root) => join(root, '.claude', 'state', 'hybrid-settings.json')],
+    ['a suffixed hybrid-settings state file', (root) => join(root, '.claude', 'state', 'hybrid-settings-staging.json')],
+  ])('gives the Read to the host unchanged when %s exists, whatever it holds', (_label, pathOf) => {
+    const source = writePng('policy-wide.png', 2400, 1600);
+    const policy = pathOf(home);
+    mkdirSync(dirname(policy), { recursive: true });
+    writeFileSync(policy, '{}');
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('reads the policy under settings of the server-managed cache (remote-settings.json in the config directory) and gives the Read to the host unchanged', () => {
-    const source = writePng('cached-wide.png', 2400, 1600);
-    mkdirSync(join(home, '.claude'), { recursive: true });
-    writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify({ organizationUuid: 'org', settings: { permissions: { deny: ['Read(./secrets/**)'] } }, fetchedAt: 0 }));
-    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
-  });
-
-  it('keeps the downscale when the server-managed cache holds no Read rule', () => {
-    const source = writePng('cached-clean.png', 2400, 1600);
-    mkdirSync(join(home, '.claude'), { recursive: true });
-    writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify({ organizationUuid: 'org', settings: { env: {} }, fetchedAt: 0 }));
+  it('keeps the downscale when no policy source exists', () => {
+    const source = writePng('no-policy.png', 2400, 1600);
     expect(String(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))?.file_path)).toMatch(/[\\/]images[\\/][0-9a-f]{12}\.png$/);
+  });
+
+  it('reads the policy sources of CLAUDE_CONFIG_DIR, not those of HOME/.claude', () => {
+    const source = writePng('config-dir.png', 2400, 1600);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'remote-settings.json'), '{}');
+    const configDir = join(home, 'config');
+    const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_CONFIG_DIR: configDir };
+    expect(String(updatedInputOf(runRead({ file_path: source }, env))?.file_path)).toMatch(/[\\/]images[\\/][0-9a-f]{12}\.png$/);
+    mkdirSync(join(configDir, 'state'), { recursive: true });
+    writeFileSync(join(configDir, 'state', 'hybrid-settings.json'), '{}');
+    expect(updatedInputOf(runRead({ file_path: source }, env))).toBeUndefined();
   });
 
   it('leaves a PNG within the bound alone', () => {
