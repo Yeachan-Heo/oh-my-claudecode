@@ -1909,6 +1909,27 @@ This article argues that fake popularity signals damage trust in open source.`;
       expect(sizeResult.suppressedKeywords).toContain('ralph');
     });
 
+    it('should keep ralph for a small task when task-size detection is disabled', () => {
+      const sizeResult = getAllKeywordsWithSizeCheck('ralph fix typo in readme', {
+        enabled: false,
+        smallWordLimit: 50,
+        suppressHeavyModesForSmallTasks: true,
+      });
+      expect(sizeResult.taskSizeResult).toBeNull();
+      expect(sizeResult.suppressedKeywords).toHaveLength(0);
+      expect(sizeResult.keywords).toContain('ralph');
+    });
+
+    it('should keep ralph for a large task even when small-task suppression is on', () => {
+      const sizeResult = getAllKeywordsWithSizeCheck('ralph refactor the entire codebase to the new API', {
+        smallWordLimit: 50,
+        suppressHeavyModesForSmallTasks: true,
+      });
+      expect(sizeResult.taskSizeResult?.size).toBe('large');
+      expect(sizeResult.suppressedKeywords).toHaveLength(0);
+      expect(sizeResult.keywords).toContain('ralph');
+    });
+
     it('should gate correctly when keywords are NOT suppressed by size-check', () => {
       // When size-check suppression is disabled, execution keywords flow through
       // unsuppressed — the gate should still catch underspecified prompts.
