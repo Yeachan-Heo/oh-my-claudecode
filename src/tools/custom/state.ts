@@ -37,9 +37,9 @@ export function getCustomTools(): ToolDef[] {
 }
 
 /**
- * Loads the custom tools again and returns the names of the tools on offer. Throws when no source is configured. A load applies
- * its tools only when no newer load has applied its own and no new configuration has been set since it started, so a slower load
- * that finishes last does not replace the newer tools. A newer load that fails leaves the tools of the last one that applied.
+ * Loads the custom tools again and returns the names of the tools on offer. Throws when no source is configured. A load applies its
+ * tools only when no newer load has applied its own and no new configuration has been set since it started, so a slower load that
+ * finishes last does not replace the newer tools. A newer load that fails leaves the tools of the last one that applied.
  */
 export async function reloadCustomTools(): Promise<string[]> {
   if (!config) throw new Error('custom tools are not configured');

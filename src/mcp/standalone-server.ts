@@ -22,13 +22,14 @@ import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
-import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
-import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
+import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -117,6 +118,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   terminateActiveGhProcesses();
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
   const forceExitTimer = setTimeout(() => {
+    killActiveCustomCommands();
     killActiveCodegraphChildren();
     terminateActiveGhProcesses();
     process.exit(1);
@@ -128,6 +130,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
   // left behind then has lost its deadline with this process.
   try {
+    killActiveCustomCommands();
     killActiveCodegraphChildren();
   } catch {
     // Best-effort — do not block exit

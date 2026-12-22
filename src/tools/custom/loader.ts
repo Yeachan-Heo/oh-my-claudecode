@@ -12,17 +12,19 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
-import { resolveOmcPath, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
+  API_EXEC_MAX_BUFFER_BYTES,
   CUSTOM_CALL_LIMIT_MS,
-  CUSTOM_RESULT_LIMIT_BYTES,
+  CUSTOM_LOAD_LIMIT_MS,
   DESCRIPTION_LIMIT,
   NAME_PATTERN,
-  errorResult,
   frameCustomResult,
+  framedErrorResult,
   withCallLimit,
+  withLimit,
 } from './shared.js';
 
 /** The environment the loader reads: passed in, so tests do not change process.env. */
@@ -38,18 +40,22 @@ export interface CustomToolsSource {
   version: number;
 }
 
+/** The directories named in OMC_CUSTOM_TOOLS_PATHS, separated like PATH, resolved from cwd. */
+export function configuredToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
+  return (env.OMC_CUSTOM_TOOLS_PATHS ?? '')
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '')
+    .map((entry) => resolve(cwd, entry));
+}
+
 /**
- * The directories read for custom tools: the global OMC tools directory, the directories named in
- * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the project's tools directory only when OMC_TRUST_PROJECT_TOOLS=1.
- * The project directory is the OMC state directory of the worktree that holds cwd (resolveOmcPath), so it follows
- * OMC_STATE_DIR and a multi-repo workspace marker the way the other OMC state does.
+ * The directories read for custom tools: the global OMC tools directory, the directories of OMC_CUSTOM_TOOLS_PATHS, and
+ * the tools directory of the OMC root of the worktree that holds cwd, only when OMC_TRUST_PROJECT_TOOLS=1.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
-  const dirs = [getGlobalOmcConfigPath('tools')];
-  for (const entry of (env.OMC_CUSTOM_TOOLS_PATHS ?? '').split(delimiter)) {
-    if (entry.trim()) dirs.push(resolve(cwd, entry.trim()));
-  }
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(resolveOmcPath('tools', resolveToWorktreeRoot(cwd)));
+  const dirs = [getGlobalOmcConfigPath('tools'), ...configuredToolDirs(env, cwd)];
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(resolveToWorktreeRoot(cwd), env), 'tools'));
   return dirs;
 }
 
@@ -63,7 +69,7 @@ function execProgram(
     execFile(
       file,
       [...args],
-      { cwd, timeout: CUSTOM_CALL_LIMIT_MS, maxBuffer: CUSTOM_RESULT_LIMIT_BYTES, windowsHide: true },
+      { cwd, timeout: CUSTOM_CALL_LIMIT_MS, maxBuffer: API_EXEC_MAX_BUFFER_BYTES, windowsHide: true },
       (error, stdout, stderr) => {
         if (error && typeof error.code !== 'number') {
           reject(error);
@@ -128,16 +134,13 @@ function moduleTool(spec: ModuleSpec): ToolDef {
     handler: async (args) => {
       const parsed = object.safeParse(args);
       if (!parsed.success) {
-        return errorResult(
-          parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '),
-          spec.name,
-        );
+        return framedErrorResult(parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '), spec.name);
       }
       try {
         const text = await withCallLimit(spec.name, async () => String(await spec.handler(parsed.data)));
         return { content: [{ type: 'text', text: frameCustomResult(text, spec.name) }] };
       } catch (error) {
-        return errorResult(`Error: ${error instanceof Error ? error.message : String(error)}`, spec.name);
+        return framedErrorResult(`Error: ${error instanceof Error ? error.message : String(error)}`, spec.name);
       }
     },
   };
@@ -149,18 +152,18 @@ async function loadModuleFile(file: string, source: CustomToolsSource, taken: Se
     warn: (message: string) => source.log(`${file}: ${message}`),
   };
   // A variable specifier stays a runtime import when the server is bundled to CJS: the bundler cannot resolve it.
-  // The import and the factory run under the call limit, so a module that never settles cannot hold the load.
   const specifier = `${pathToFileURL(file).href}?v=${source.version}`;
-  const mod = (await withCallLimit(file, async () => import(/* @vite-ignore */ specifier))) as Record<string, unknown>;
-  if (typeof mod.default !== 'function') throw new Error('the module has no default export function');
-  const made = await withCallLimit(file, async () =>
-    (mod.default as (api: unknown) => unknown)({
+  // The import and the factory share one limit: a module that never settles is skipped, and startup does not wait for it.
+  const made = await withLimit('module factory', CUSTOM_LOAD_LIMIT_MS, async () => {
+    const mod = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
+    if (typeof mod.default !== 'function') throw new Error('the module has no default export function');
+    return (mod.default as (api: unknown) => unknown)({
       cwd: source.cwd,
       exec: (program: string, args: readonly string[] = []) => execProgram(source.cwd, program, args),
       logger,
       z,
-    }),
-  );
+    });
+  });
   const tools: ToolDef[] = [];
   for (const raw of Array.isArray(made) ? made : [made]) {
     const checked = checkModuleSpec(raw, taken, source.reserved);
@@ -193,19 +196,23 @@ function loadCommandFile(file: string, source: CustomToolsSource, taken: Set<str
 }
 
 /**
- * Loads the custom tools of every directory in customToolDirs. A file that fails is logged and skipped; the others
- * still load. Names are unique across all files.
+ * Loads the custom tools of every directory in customToolDirs. A directory that cannot be read, and a file that fails,
+ * is logged and skipped; the others still load. Names are unique across all files.
  */
 export async function loadCustomTools(source: CustomToolsSource): Promise<ToolDef[]> {
   const taken = new Set<string>();
   const tools: ToolDef[] = [];
+  const configured = new Set(configuredToolDirs(source.env, source.cwd));
   for (const dir of customToolDirs(source.env, source.cwd)) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync(dir)) {
+      // A default directory may be absent; a configured one that is absent is a mistake the user should see.
+      if (configured.has(dir)) source.log(`${dir}: configured in OMC_CUSTOM_TOOLS_PATHS, but the directory does not exist`);
+      continue;
+    }
     let entries: string[];
     try {
       entries = readdirSync(dir).sort();
     } catch (error) {
-      // A path that is a file, or a directory that cannot be read, costs its own entries only.
       source.log(`${dir}: cannot be read: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }

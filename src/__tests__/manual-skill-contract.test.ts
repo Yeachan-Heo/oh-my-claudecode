@@ -19,7 +19,10 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'plan-attest', maxBytes: 1280 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'repo-health', maxBytes: 6000 },
+  { name: 'repo-recap', maxBytes: 9500 },
   { name: 'screenpipe', maxBytes: 4096 },
+  { name: 'semantic-grep-install', maxBytes: 5000 },
+  { name: 'stuck', maxBytes: 4000 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
