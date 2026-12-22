@@ -51,7 +51,32 @@ const FRAME_PATH = /(?:^|[\s(\["'])((?:\.{1,2}\/|\/)?[\w@+.-]+(?:\/[\w@+.-]+)*\.
  * followed by a space or `(`, never by `:line`, so it is not taken for a file. Undefined when no file is named.
  */
 export function framePath(frame: string): string | undefined {
-  return FRAME_PATH.exec(frame)?.[1].replace(/^\.\//, '');
+  return FRAME_PATH.exec(plainFrame(frame))?.[1].replace(/^\.\//, '');
+}
+
+/** A `file://` URL in a frame reads as its path: the scheme goes and %XX escapes are decoded. */
+function plainFrame(frame: string): string {
+  return frame.replace(/file:\/\/(\S+)/g, (_match, url: string) => decodeEscapes(url));
+}
+
+function decodeEscapes(text: string): string {
+  return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (escapes) => {
+    try {
+      return decodeURIComponent(escapes);
+    } catch {
+      return escapes;
+    }
+  });
+}
+
+/** Files a text names: the paths with a directory, and the file of each frame line, which may have no directory. */
+function namedFiles(text: string): string[] {
+  const files = new Set(filePaths(text));
+  for (const line of text.split('\n')) {
+    const file = framePath(line);
+    if (file !== undefined) files.add(file);
+  }
+  return [...files];
 }
 
 /**
@@ -164,7 +189,7 @@ function draftFramePaths(draft: Draft): string[] {
     const path = framePath(frame);
     if (path !== undefined && !ordered.includes(path)) ordered.push(path);
   }
-  for (const path of filePaths(draft.body)) {
+  for (const path of namedFiles(draft.body)) {
     if (!ordered.includes(path)) ordered.push(path);
   }
   return ordered;
@@ -190,7 +215,7 @@ export function scoreIssues(draft: Draft, issues: IssueRecord[], referenced: Rea
   const framePaths = draftFramePaths(draft);
   const component = draft.component?.toLowerCase();
 
-  const issueFiles = issues.map((issue) => filePaths(issueText(issue)));
+  const issueFiles = issues.map((issue) => namedFiles(issueText(issue)));
   const frameWeights = framePaths.map((path, position) => {
     const withPath = issueFiles.filter((files) => files.some((file) => samePath(path, file))).length;
     return idfOf(issues.length, withPath) / (position + 1);

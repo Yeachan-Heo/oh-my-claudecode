@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FEATURE_NAMES, type LogisticModel } from '../calibrate.js';
 import { dupcheck } from '../dupcheck.js';
 import { GhError, type GhRunner } from '../gh.js';
+import { framePath } from '../score.js';
 
 interface FakeIssue {
   number: number;
@@ -96,6 +97,17 @@ function fakeGh(options: { pulls?: unknown[]; issues?: FakeIssue[] } = {}): GhRu
 }
 
 const UPLOAD_TITLE = 'Upload fails with ECONNRESET on large files';
+
+describe('framePath', () => {
+  it('reads the file of a Java frame, which has no directory', () => {
+    expect(framePath('at com.acme.Upload.send(Upload.java:10)')).toBe('Upload.java');
+  });
+
+  it('reads the path of a file URL, with the scheme gone and %XX decoded', () => {
+    expect(framePath('at run (file:///home/u/repo/src/x.ts:3:1)')).toBe('/home/u/repo/src/x.ts');
+    expect(framePath('at run (file:///srv/%40scope/x.ts:3:1)')).toBe('/srv/@scope/x.ts');
+  });
+});
 
 describe('omc tracker dupcheck verdicts', () => {
   it('reports a duplicate of #2 for the same title and a shared frame, without calibration', async () => {
@@ -290,6 +302,51 @@ describe('omc tracker dupcheck verdicts', () => {
 
     expect(result.verdict).not.toBe('duplicate_of');
     expect(result.items.flatMap((item) => item.reasons)).not.toContain('error code');
+  });
+
+  it('reports duplicate_of from a Java trace on both sides, where the file has no directory', async () => {
+    // "Upload.java" has no directory, so only the frame lines of the draft body and of the issue body name it.
+    const issues: FakeIssue[] = [
+      {
+        number: 13,
+        title: 'NullPointerException while uploading',
+        body: 'at com.acme.Upload.send(Upload.java:10)',
+        state: 'OPEN',
+        labels: [],
+        url: 'https://github.com/o/r/issues/13',
+      },
+    ];
+
+    const result = await dupcheck(
+      { title: 'NullPointerException while uploading', body: 'at com.acme.Upload.send(Upload.java:10)', frames: [] },
+      { run: fakeGh({ issues }) },
+    );
+
+    expect(result.verdict).toBe('duplicate_of');
+    expect(result.items[0]).toMatchObject({ kind: 'issue', number: 13 });
+    expect(result.items[0].reasons).toContain('frame Upload.java');
+  });
+
+  it('reports duplicate_of from a frame of an ES module written as a file URL', async () => {
+    const issues: FakeIssue[] = [
+      {
+        number: 14,
+        title: 'Worker crashes on start',
+        body: 'Crash in src/x.ts:3 when the worker starts.',
+        state: 'OPEN',
+        labels: [],
+        url: 'https://github.com/o/r/issues/14',
+      },
+    ];
+
+    const result = await dupcheck(
+      { title: 'Worker crashes on start', body: '', frames: ['at run (file:///home/u/repo/src/x.ts:3:1)'] },
+      { run: fakeGh({ issues }) },
+    );
+
+    expect(result.verdict).toBe('duplicate_of');
+    expect(result.items[0]).toMatchObject({ kind: 'issue', number: 14 });
+    expect(result.items[0].reasons).toContain('frame /home/u/repo/src/x.ts');
   });
 
   it('uses the calibrated probability when a model is given', async () => {
