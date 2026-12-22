@@ -69,9 +69,18 @@ function errorResult(text: string): ToolResult {
  * arguments and the rest of a URL (userinfo, path, query) are never shown, so a query cannot find a secret in them.
  * A URL that does not parse shows nothing.
  */
+/** Where the arguments of a command line start: a space, then a word that begins with a dash. */
+const ARGUMENTS_START = /\s-/;
+
+/** The command as it is shown: the part before its arguments. A path with spaces and no arguments is kept whole. */
+function shownCommand(command: string): string {
+  const start = command.search(ARGUMENTS_START);
+  return start === -1 ? command : command.slice(0, start);
+}
+
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
   // Both separators, so a Windows command path also gives its file name.
-  if (entry.command) return entry.command.split(/[\\/]/).pop() ?? '';
+  if (entry.command) return shownCommand(entry.command).split(/[\\/]/).pop() ?? '';
   try {
     return new URL(entry.url ?? '').host;
   } catch {
@@ -208,7 +217,7 @@ const nameSchema = { name: z.string() };
 const extSearchTool: ToolDef = {
   name: 'ext_search',
   description:
-    'Searches the dormant MCP servers of the registry by name or command. Use ext_enable with a name from the result to start one.',
+    'Searches the dormant MCP servers of the registry by registry name, command file name or URL host. Use ext_enable with a name from the result to start one.',
   schema: { query: z.string().min(1) },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (args) => {
@@ -250,7 +259,9 @@ const extEnableTool: ToolDef = {
     try {
       server = await startServer(name, entry);
     } catch (error) {
-      return frameError(`Error: ${name} did not start: ${errorMessage(error)}`, 'ext_enable');
+      // The start error names the command as it was passed to spawn: its arguments are cut as in ext_search.
+      const message = errorMessage(error).split(entry.command).join(shownCommand(entry.command));
+      return frameError(`Error: ${name} did not start: ${message}`, 'ext_enable');
     } finally {
       starting.delete(name);
     }

@@ -325,6 +325,21 @@ describe('extension manager', () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
+  it('shows only the program of a command line with arguments, in ext_search and in the start error', async () => {
+    writeRegistry({
+      tok: { command: 'tool --token=abc', dormant: true },
+      sp: { command: '/opt/my dir/tool', dormant: true },
+    });
+    const found = textOf(await toolNamed('ext_search').handler({ query: 'tool' }));
+    expect(found).toContain('- tok: tool (dormant)');
+    expect(found).toContain('- sp: tool (dormant)');
+    expect(found).not.toContain('token');
+    const started = await toolNamed('ext_enable').handler({ name: 'tok' });
+    expect(started.isError).toBe(true);
+    expect(textOf(started)).toContain('tok did not start');
+    expect(textOf(started)).not.toContain('token=abc');
+  });
+
   it('refuses to disable a server that is not enabled', async () => {
     expect((await toolNamed('ext_disable').handler({ name: 'echo' })).isError).toBe(true);
     expect(onChange).not.toHaveBeenCalled();
@@ -360,7 +375,7 @@ describe('extension manager in the standalone server', () => {
 
       server.send({ id: 5, method: 'tools/call', params: { name: 'ext__echo__say', arguments: { text: 'hello from echo' } } });
       const called = (await server.waitFor((message) => message.id === 5)) as unknown as CallReply;
-      expect(replyText(called)).toBe('hello from echo');
+      expect(replyText(called)).toBe('\n--- UNTRUSTED CLI RESPONSE (ext__echo__say:ext) ---\nhello from echo\n--- END UNTRUSTED CLI RESPONSE ---\n');
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
