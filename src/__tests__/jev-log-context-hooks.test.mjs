@@ -1,10 +1,10 @@
 /**
- * OMC_JEV_LOG_CONTEXT wiring in the five hook scripts that consult Jev: each
- * passes the ids of its hook input to the shadow-log line, and none of them
- * changes the line without the variable.
+ * OMC_JEV_LOG_CONTEXT wiring in the hook scripts that consult Jev: with the
+ * variable each passes the ids of its hook input to the shadow-log line; without
+ * it the line keeps only tool_use_id.
  */
-import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -117,19 +117,6 @@ async function waitForPointLines(context, point) {
   return lines;
 }
 
-function initGitWithChange(context) {
-  execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.email', 'jev-test@example.invalid'], { cwd: context.cwd });
-  execFileSync('git', ['config', 'user.name', 'Jev Test'], { cwd: context.cwd });
-  mkdirSync(join(context.cwd, 'src'), { recursive: true });
-  writeFileSync(join(context.cwd, 'src', 'sample.ts'), 'export const value = 1;\n');
-  execFileSync('git', ['add', 'src/sample.ts'], { cwd: context.cwd });
-  execFileSync('git', ['commit', '-m', 'baseline'], { cwd: context.cwd, stdio: 'ignore' });
-  writeFileSync(join(context.cwd, 'src', 'sample.ts'), 'export const value = 2;\n');
-  mkdirSync(join(context.home, '.omc'), { recursive: true });
-  writeFileSync(join(context.home, '.omc', 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
-}
-
 const CASES = [
   {
     hook: 'pre-tool-enforcer.mjs',
@@ -170,12 +157,12 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
   }, 90_000);
 
 
-  it('keyword-detector writes no ids without the variable', async () => {
+  it('pre-tool-enforcer without the variable logs only the tool_use_id of the hook call', async () => {
     const context = makeContext();
     const { hook, point, input } = CASES[0];
     await runHook(context, hook, input(context.cwd), point);
     const [line] = await waitForPointLines(context, point);
-    // The resolver row also carries the answer's confidence (jev-resolve.mjs writes it with the answer).
-    expect(Object.keys(line).sort()).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs', 'model'].sort());
+    // tool_use_id is written from the request, not from OMC_JEV_LOG_CONTEXT; the other ids of the hook call stay out.
+    expect(Object.keys(line).sort()).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'durationMs', 'model', 'tool_use_id'].sort());
   }, 60_000);
 });
