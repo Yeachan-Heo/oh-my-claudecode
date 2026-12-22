@@ -4,6 +4,7 @@
 // and the budget are in repo-map-config.mjs; session-start.mjs loads this module only with the switch on.
 import { execSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -114,6 +115,17 @@ function takeRefreshLock(lock) {
   }
 }
 
+// The folder the automatic refresh may map: a folder inside a git repository, never the home folder or a filesystem root.
+export function refreshableFolder(directory) {
+  if (!directory) return false;
+  const folder = resolve(directory);
+  if (folder === resolve(homedir()) || dirname(folder) === folder) return false;
+  for (let dir = folder; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return true;
+    if (dirname(dir) === dir) return false;
+  }
+}
+
 // Starts a detached child that runs the refresh bundle (bridge/repo-map-refresh.cjs) over the directory. The bundle maps the
 // folder with repo_map, which writes the cache for the next session, and removes the lock when it exits. Returns false inside
 // a background child; when the bundle is missing from the plugin root; when @ast-grep/napi does not resolve (see
@@ -122,6 +134,7 @@ function takeRefreshLock(lock) {
 export function refreshRepoMapInBackground(directory, runtimeBase, { stateRoot, env = process.env, spawnFn = spawn, globalRoot } = {}) {
   if (env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   const bundle = join(runtimeBase, 'bridge', 'repo-map-refresh.cjs');
+  if (!refreshableFolder(directory)) return false;
   if (!existsSync(bundle) || !astGrepResolves(runtimeBase, { env, globalRoot })) return false;
   const lock = `${repoMapCachePath(stateRoot, directory)}.lock`;
   const release = () => {
@@ -142,6 +155,8 @@ export function refreshRepoMapInBackground(directory, runtimeBase, { stateRoot, 
     });
     // A spawn that fails (EMFILE, EAGAIN) arrives as this event; without a listener it would end the hook.
     child.on('error', release);
+    // From here the lock names the child: the child removes the lock only while it still holds it.
+    if (child.pid !== undefined) writeFileSync(lock, String(child.pid));
     child.unref();
     return true;
   } catch {

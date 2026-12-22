@@ -1,10 +1,16 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { refreshRepoMapInBackground, repoMapCachePath, repoMapStartBlock } from '../../scripts/lib/repo-map-start.mjs';
+import {
+  cutRepoMapBlock,
+  refreshableFolder,
+  refreshRepoMapInBackground,
+  repoMapCachePath,
+  repoMapStartBlock,
+} from '../../scripts/lib/repo-map-start.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 
@@ -38,6 +44,14 @@ function installNapi(dir: string): void {
 
 // A global npm root without @ast-grep/napi, so the tests do not depend on the machine's own global packages.
 const noGlobalRoot = () => '';
+
+// A folder inside a git repository: the background refresh maps only those, so the tests that start it use one.
+function repoRoot(): string {
+  const dir = tempRoot();
+  mkdirSync(join(dir, '.git'));
+  return dir;
+}
+const REPO = repoRoot();
 
 // A plugin root shaped like an installed one: bridge/repo-map-refresh.cjs is the refresh bundle, and node_modules/ next to
 // it holds @ast-grep/napi when `packages` is set. With `marker`, the bundle is a stub that writes its folder argument to
@@ -89,7 +103,7 @@ describe('refreshRepoMapInBackground', () => {
     const stateRoot = tempRoot();
     const plugin = pluginRoot({ packages: true });
 
-    const started = refreshRepoMapInBackground('/work/project', plugin, {
+    const started = refreshRepoMapInBackground(REPO, plugin, {
       env: {},
       spawnFn,
       stateRoot,
@@ -99,14 +113,14 @@ describe('refreshRepoMapInBackground', () => {
     expect(started).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe(process.execPath);
-    expect(calls[0].args).toEqual([bundlePath(plugin), '/work/project', `${repoMapCachePath(stateRoot, '/work/project')}.lock`]);
+    expect(calls[0].args).toEqual([bundlePath(plugin), REPO, `${repoMapCachePath(stateRoot, REPO)}.lock`]);
     expect(calls[0].options).toMatchObject({ detached: true, stdio: 'ignore' });
   });
 
   it('starts nothing inside a background child', () => {
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: true }), {
       env: { OMC_HOOK_BACKGROUND_CHILD: '1' },
       spawnFn,
       stateRoot: tempRoot(),
@@ -120,7 +134,7 @@ describe('refreshRepoMapInBackground', () => {
     // The bundle leaves @ast-grep/napi external: without it the child exits with no cache, so it is not started.
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -134,7 +148,7 @@ describe('refreshRepoMapInBackground', () => {
   it('starts nothing when the plugin root has no refresh bundle', () => {
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true, bundle: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: true, bundle: false }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -150,7 +164,7 @@ describe('refreshRepoMapInBackground', () => {
     const elsewhere = tempRoot();
     installNapi(elsewhere);
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
       env: { NODE_PATH: elsewhere },
       spawnFn,
       stateRoot: tempRoot(),
@@ -166,8 +180,8 @@ describe('refreshRepoMapInBackground', () => {
     const options = { env: {}, spawnFn, stateRoot: tempRoot() };
     const plugin = pluginRoot({ packages: true });
 
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(true);
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(false);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(true);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(false);
 
     expect(calls).toHaveLength(1);
   });
@@ -177,13 +191,13 @@ describe('refreshRepoMapInBackground', () => {
     const stateRoot = tempRoot();
     const options = { env: {}, spawnFn, stateRoot };
     const plugin = pluginRoot({ packages: true });
-    refreshRepoMapInBackground('/work/project', plugin, options);
+    refreshRepoMapInBackground(REPO, plugin, options);
     // The lock file sits next to the cache file; a child that was killed never removed it.
-    const lock = `${repoMapCachePath(stateRoot, '/work/project')}.lock`;
+    const lock = `${repoMapCachePath(stateRoot, REPO)}.lock`;
     const hourAgo = new Date(Date.now() - 60 * 60_000);
     utimesSync(lock, hourAgo, hourAgo);
 
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(true);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(true);
     expect(calls).toHaveLength(2);
   });
 
@@ -191,7 +205,7 @@ describe('refreshRepoMapInBackground', () => {
     // A spawn that fails (EMFILE, EAGAIN) arrives as an 'error' event; without a listener it would end the hook.
     const { children, spawnFn } = recordingSpawn();
 
-    refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true }), {
+    refreshRepoMapInBackground(REPO, pluginRoot({ packages: true }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -204,7 +218,7 @@ describe('refreshRepoMapInBackground', () => {
     const marker = join(tempRoot(), 'refreshed.txt');
     const plugin = pluginRoot({ packages: true, marker });
     const stateRoot = tempRoot();
-    const directory = tempRoot();
+    const directory = repoRoot();
 
     const started = refreshRepoMapInBackground(directory, plugin, { env: inheritedEnv(), stateRoot });
     const lock = `${repoMapCachePath(stateRoot, directory)}.lock`;
@@ -214,6 +228,37 @@ describe('refreshRepoMapInBackground', () => {
     expect(readFileSync(marker, 'utf8')).toBe(directory);
     await waitFor(() => !existsSync(lock), 5_000);
   }, 30_000);
+});
+
+describe('refreshableFolder and the cut of a block', () => {
+  it('refuses the home folder, a filesystem root and a folder outside a git repository', () => {
+    expect(refreshableFolder(homedir())).toBe(false);
+    expect(refreshableFolder('/')).toBe(false);
+    expect(refreshableFolder(tempRoot())).toBe(false);
+    expect(refreshableFolder(REPO)).toBe(true);
+  });
+
+  it('starts no child for a folder outside a git repository', () => {
+    const { calls, spawnFn } = recordingSpawn();
+
+    const started = refreshRepoMapInBackground(tempRoot(), pluginRoot({ packages: true }), {
+      env: {},
+      spawnFn,
+      stateRoot: tempRoot(),
+      globalRoot: noGlobalRoot,
+    });
+
+    expect(started).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('cuts a block to whole lines and keeps the closing tag', () => {
+    const block = ['<repo-map>', 'a.ts:', '  L1 one', '  L2 two', '</repo-map>'].join('\n');
+
+    expect(cutRepoMapBlock(block, block.length)).toBe(block);
+    expect(cutRepoMapBlock(block, block.length - 1)).toBe(['<repo-map>', 'a.ts:', '  L1 one', '</repo-map>'].join('\n'));
+    expect(cutRepoMapBlock(block, 15)).toBeNull();
+  });
 });
 
 describe('repo map block from the cache', () => {

@@ -30,10 +30,14 @@ import {
   getFilesForLanguage,
   getSgModule,
   validateToolPath,
+  type WalkLimit,
 } from "./ast-tools.js";
 
 const MAX_FILES = 1000;
 const FIRST_PASS_MS = 20_000;
+// The background refresh lists the folder for at most this long and this many directory entries. A manual repo_map call is not bounded.
+const REFRESH_LIST_MS = 30_000;
+const REFRESH_MAX_ENTRIES = 200_000;
 
 interface CachedFile {
   mtimeMs: number;
@@ -87,9 +91,10 @@ function writeCache(path: string, files: Record<string, CachedFile>): void {
 function selectSourceFiles(
   root: string,
   priority: Set<string>,
+  limit?: WalkLimit,
 ): { selected: string[]; available: number; counts: [string, number][] } {
   const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
-    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).sort(),
+    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY, limit).sort(),
   );
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
 
@@ -206,11 +211,13 @@ export const repoMapTool = {
       .optional()
       .describe("Folder to map (default: current directory)"),
   },
-  handler: async (args: {
-    focus?: string[];
-    budget_tokens?: number;
-    path?: string;
-  }) => {
+  handler: (args: { focus?: string[]; budget_tokens?: number; path?: string }) => mapFolder(args),
+};
+
+async function mapFolder(
+  args: { focus?: string[]; budget_tokens?: number; path?: string },
+  limit?: WalkLimit,
+) {
     const { focus = [], budget_tokens = DEFAULT_BUDGET_TOKENS, path = "." } = args;
 
     try {
@@ -229,7 +236,7 @@ export const repoMapTool = {
         ...focus.map((file) => toPosix(relative(root, resolve(root, file)))),
         ...recentGitFiles(root),
       ]);
-      const { selected, available, counts } = selectSourceFiles(root, personal);
+      const { selected, available, counts } = selectSourceFiles(root, personal, limit);
       const scan = await scanFolder(root, selected, readCache(cacheFile));
       if (scan.changed) writeCache(cacheFile, scan.cache);
 
@@ -257,5 +264,9 @@ export const repoMapTool = {
     } catch (error) {
       return text(`Error in repo map: ${error instanceof Error ? error.message : String(error)}`);
     }
-  },
-};
+}
+
+/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and REFRESH_MAX_ENTRIES. */
+export function refreshRepoMap(directory: string) {
+  return mapFolder({ path: directory }, { deadline: Date.now() + REFRESH_LIST_MS, maxEntries: REFRESH_MAX_ENTRIES, seen: 0 });
+}
