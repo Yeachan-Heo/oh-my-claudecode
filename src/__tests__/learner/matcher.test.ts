@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   matchSkills,
   fuzzyMatch,
@@ -419,28 +419,55 @@ describe('Smart Skill Matcher', () => {
       expect(matchSkills('there is an error here', flagged).length).toBe(1);
     });
 
+    it('ignores empty and whitespace-only triggers and tags', () => {
+      expect(matchSkills('hello world', [{ id: 'empty', triggers: [''] }])).toEqual([]);
+      expect(matchSkills('hello world', [{ id: 'blank', triggers: [' '] }])).toEqual([]);
+      expect(matchSkills('hello world', [{ id: 'empty-tag', triggers: ['unrelated'], tags: [''] }])).toEqual([]);
+    });
+  });
+
+  //=============================================
+  // 6. FUZZY FRAGMENTS - OMC_SKILL_STRICT_FUZZY
+  //=============================================
+  describe('Fuzzy fragments behind OMC_SKILL_STRICT_FUZZY', () => {
+    beforeEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('keeps the base containment rule when the switch is unset', () => {
+      expect(fuzzyMatch('add a button', 'authentication')).toBe(80);
+      expect(fuzzyMatch('run the tests', 'theme')).toBe(80);
+      expect(fuzzyMatch('fix bug for me', 'form')).toBe(80);
+    });
+
+    it('keeps the base containment rule when the switch is set to anything but 1', () => {
+      vi.stubEnv('OMC_SKILL_STRICT_FUZZY', 'true');
+      expect(fuzzyMatch('add a button', 'authentication')).toBe(80);
+    });
+
     it('does not let a short prompt word grant a fuzzy score through a longer trigger', () => {
+      vi.stubEnv('OMC_SKILL_STRICT_FUZZY', '1');
       expect(fuzzyMatch('add a button', 'authentication')).toBeLessThan(60);
       expect(matchSkills('add a button', [{ id: 'auth', triggers: ['authentication'] }])).toEqual([]);
       expect(matchSkills('run the tests', [{ id: 'auth', triggers: ['authentication'] }])).toEqual([]);
     });
 
     it('does not count a common word as a fragment of a trigger', () => {
+      vi.stubEnv('OMC_SKILL_STRICT_FUZZY', '1');
       expect(fuzzyMatch('fix bug for me', 'form')).toBeLessThan(80);
       expect(fuzzyMatch('run the tests', 'theme')).toBeLessThan(80);
       expect(fuzzyMatch('use the api', 'user')).toBeLessThan(80);
     });
 
     it('still counts a prefix of a longer trigger as a fragment match', () => {
+      vi.stubEnv('OMC_SKILL_STRICT_FUZZY', '1');
       expect(fuzzyMatch('type something', 'typescript')).toBe(80);
       expect(fuzzyMatch('fix auth bug', 'authentication')).toBe(80);
       expect(fuzzyMatch('check the config', 'configuration')).toBe(80);
-    });
-
-    it('ignores empty and whitespace-only triggers and tags', () => {
-      expect(matchSkills('hello world', [{ id: 'empty', triggers: [''] }])).toEqual([]);
-      expect(matchSkills('hello world', [{ id: 'blank', triggers: [' '] }])).toEqual([]);
-      expect(matchSkills('hello world', [{ id: 'empty-tag', triggers: ['unrelated'], tags: [''] }])).toEqual([]);
     });
   });
 });

@@ -12,6 +12,7 @@
  * Masking is on by default (`--no-mask` turns it off). The masking pass has two costs for the reader of the evidence:
  * - When redaction or masking changes the plain text, the ANSI file and the HTML are written from the sanitized plain text with
  *   no colour, and `metadata.json` records `ansi: false`. An escape sequence inside a secret would split it for the patterns.
+ *   Escape sequences other than SGR colour codes are dropped from the sanitized ANSI files.
  * - It also masks any run of 32 or more letters, digits, `+`, `_` and `-` that holds both a letter and a digit (a UUID,
  *   a 32-character hash, a long mixed identifier) as `***`. Such an id is gone from the evidence unless `--no-mask` is given.
  *
@@ -33,6 +34,8 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { redactTokens } from '../../notifications/redact.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
@@ -326,7 +329,7 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
 async function runInPrivatePane(
   out: string,
   settings: RunSettings,
-  sanitize: TextSanitizer,
+  sanitize: TextSanitizer | undefined,
 ): Promise<{ capture: TerminalCapture; serverKilled: boolean }> {
   mkdirSync(out, { recursive: true });
   const streamFile = join(out, RAW_FILE);
@@ -367,8 +370,8 @@ async function runInPrivatePane(
       console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
     }
     rmSync(doneFile, { force: true });
-    if (drained) writeFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
-    else rmSync(streamFile, { force: true });
+    if (!drained) rmSync(streamFile, { force: true });
+    else if (sanitize) atomicWriteFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
   };
   const onSignal = (signal: NodeJS.Signals): void => {
     try {
@@ -451,9 +454,9 @@ function readFixture(file: string, cols: number, rows: number): TerminalCapture 
 
 function writeTextEvidence(out: string, capture: TerminalCapture): void {
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'terminal.txt'), capture.plain);
-  writeFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
-  writeFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
+  atomicWriteFileSync(join(out, 'terminal.txt'), capture.plain);
+  atomicWriteFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
+  atomicWriteFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
 }
 
 function writeMetadata(out: string, capture: TerminalCapture, extra: Record<string, unknown>): void {
@@ -466,46 +469,45 @@ function writeMetadata(out: string, capture: TerminalCapture, extra: Record<stri
     ansi: capture.ansiPreserved,
     ...extra,
   };
-  writeFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
+  atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
 const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+
+/** The only escape sequences the sanitized ANSI evidence keeps: SGR colour and style codes. */
+const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 
 type TextSanitizer = (text: string) => string;
 
 /**
  * Sanitizes ANSI text in two passes: each text piece between the escape sequences, where an escape is a word boundary for the
  * patterns (so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits would
- * pass), and then the text with the sequences removed, where a secret split by an escape is joined. The sequences stay as they
- * are. The result is never weaker than either pass: `text` is the sanitized plain text, and `ansi` is the input unchanged when
- * neither pass changes anything (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split.
+ * pass), and then the text with the sequences removed, where a secret split by an escape is joined. The result is never weaker
+ * than either pass: `text` is the sanitized plain text, and `ansi` is the input when neither pass changes any text
+ * (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split. A preserved `ansi`
+ * keeps only the SGR sequences: the payload of any other escape (an OSC 8 hyperlink URL, for example) is not part of the
+ * plain text that the patterns see and could carry a credential into the evidence.
  */
 function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; text: string; preserved: boolean } {
-  const segmented = ansi
-    .split(ESCAPE_SEQUENCE)
+  const parts = ansi.split(ESCAPE_SEQUENCE);
+  const segmented = parts
     .map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part))
     .join('');
   const text = sanitizeText(stripAnsi(segmented));
   const preserved = segmented === ansi && text === stripAnsi(ansi);
-  return { ansi: preserved ? ansi : text, text, preserved };
+  if (!preserved) return { ansi: text, text, preserved };
+  return { ansi: parts.filter((part, index) => index % 2 === 0 || SGR_SEQUENCE.test(part)).join(''), text, preserved };
 }
 
 /**
- * Sanitizes the evidence. Colour is kept only when sanitizing leaves the plain text as it was; otherwise the ANSI file and
- * the HTML carry the sanitized plain text, with no colour. A capture whose ANSI text the escape-aware pass changes takes its
- * plain text from that pass, because the plain text of a fixture is the ANSI text with the sequences removed.
+ * Sanitizes the evidence. The plain text comes from the ANSI snapshot that is written, because a live pane can change between
+ * the plain and ANSI reads. Colour is kept only when sanitizing leaves that text as it was; otherwise the ANSI file and the
+ * HTML carry the sanitized plain text, with no colour.
  */
 function sanitizeCapture(capture: TerminalCapture, sanitizeText: TextSanitizer): TerminalCapture {
-  const ansi = sanitizeAnsi(capture.ansi, sanitizeText);
-  const plain = ansi.preserved ? sanitizeText(capture.plain) : ansi.text;
-  const colourSafe = plain === capture.plain && ansi.preserved;
-  return {
-    ...capture,
-    plain,
-    ansi: colourSafe ? ansi.ansi : plain,
-    ansiPreserved: capture.ansiPreserved && colourSafe,
-  };
+  const { ansi, text, preserved } = sanitizeAnsi(capture.ansi, sanitizeText);
+  return { ...capture, plain: text, ansi, ansiPreserved: capture.ansiPreserved && preserved };
 }
 
 function usageError(message: string): number {
@@ -534,7 +536,13 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
   } catch (error) {
     return usageError(`invalid --redact or --redact-regex: ${errorMessage(error)}`);
   }
-  const sanitize = (text: string): string => (options.mask === false ? redact(text) : maskSecrets(redact(text)));
+  const mask = options.mask !== false;
+  const redacting = (options.redact?.length ?? 0) > 0 || (options.redactRegex?.length ?? 0) > 0;
+  // Undefined with --no-mask and nothing to redact: the capture is written as it was read.
+  const sanitize: TextSanitizer | undefined =
+    mask || redacting
+      ? (text) => (mask ? maskSecrets(redactTokens(redact(text), { prose: true })) : redact(text))
+      : undefined;
   try {
     let capture: TerminalCapture;
     const extra: Record<string, unknown> = {};
@@ -570,7 +578,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     } else {
       return usageError('give --pane or --from-file');
     }
-    const evidence = sanitizeCapture(capture, sanitize);
+    const evidence = sanitize ? sanitizeCapture(capture, sanitize) : capture;
     writeTextEvidence(out, evidence);
     // The metadata is written before a failed render is reported, so the run leaves its record: png is false with the reason.
     let renderError: string | undefined;

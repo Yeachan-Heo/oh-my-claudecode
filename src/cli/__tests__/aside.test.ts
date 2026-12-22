@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { spawnSync } from 'child_process';
@@ -199,6 +199,17 @@ describe('omc aside', () => {
       status: 0,
       argv: ['exec', 'help me refactor'],
     });
+  });
+
+  it('the skill account example is an invocation the wrapper routes to account', () => {
+    const skill = readFileSync(join(REPO_ROOT, 'skills', 'aside', 'SKILL.md'), 'utf8');
+    const example = skill.split('\n').find((line) => line.startsWith('/oh-my-claudecode:aside account'));
+
+    expect(example).toBeDefined();
+    const words = example!.trim().split(/\s+/);
+    expect(words[0]).toBe('/oh-my-claudecode:aside');
+    expect(words[1]).toBe('account');
+    expect(words.slice(2).every((word) => word.startsWith('-'))).toBe(true);
   });
 
   it('takes the words after account as a prompt, so the external LLM gate applies to it', () => {
