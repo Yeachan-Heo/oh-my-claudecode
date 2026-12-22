@@ -23,7 +23,7 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';

@@ -48,14 +48,15 @@ const CODE_EXTENSIONS = new Set([
 ]);
 
 function findTerms(text, stems) {
+  const matchedStems = [];
   const words = new Set();
   for (const stem of stems) {
     const found = text.match(new RegExp(`(?<!\\p{L})${stem}\\p{L}*`, 'gu'));
     if (!found) continue;
+    matchedStems.push(stem);
     for (const word of found) words.add(word);
   }
-  const uniqueWords = [...words];
-  return { count: uniqueWords.length, words: uniqueWords };
+  return { count: matchedStems.length, words: [...words] };
 }
 
 function fileSignals(files) {
@@ -129,7 +130,8 @@ export function projectScanDirectory(directory) {
 
 /**
  * Project file paths relative to the project root, with forward slashes. The scan is breadth first, so the root's files
- * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read.
+ * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and
+ * scheduled.
  * It goes two directory levels down; dot directories and node_modules are skipped.
  */
 export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
@@ -149,7 +151,7 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
       if (entry.isFile()) {
         if (files.length >= limit) return files;
         files.push(path);
-      } else if (entry.isDirectory() && depth < SCAN_DEPTH) {
+      } else if (entry.isDirectory() && depth < SCAN_DEPTH && queue.length < SCAN_DIRECTORY_LIMIT) {
         queue.push({ dir: join(dir, entry.name), prefix: path, depth: depth + 1 });
       }
     }
