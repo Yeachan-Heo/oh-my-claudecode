@@ -34,6 +34,14 @@ export class AuthorizationRequired extends Error {
   }
 }
 
+/** A problem of this machine's setup, not a message of a skill server: its text is shown as it is, without the untrusted frame. */
+export class LocalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LocalError';
+  }
+}
+
 interface StoredState {
   clientInformation?: OAuthClientInformationFull;
   tokens?: OAuthTokens;
@@ -53,6 +61,10 @@ export class FileOAuthProvider implements OAuthClientProvider {
   pendingUrl: string | undefined;
   private expectedState: string | null = null;
   private verifier: string | undefined;
+  /** A registration made for a new authorization. It is saved with its tokens when that authorization completes. */
+  private pending: OAuthClientInformationFull | undefined;
+  /** The refresh token that the last tokens() call handed to the SDK. */
+  private sentRefresh: string | undefined;
 
   constructor(
     private readonly file: string,
@@ -73,39 +85,60 @@ export class FileOAuthProvider implements OAuthClientProvider {
     };
   }
 
-  /** A registration whose redirect is another listener's port is not returned, so the SDK registers this listener again. */
+  /**
+   * The stored registration serves when it redirects here, and also when it has a refresh token: the refresh sends no
+   * redirect, and the tokens belong to that registration. Only a new authorization needs a registration of its own.
+   */
   clientInformation(): OAuthClientInformationFull | undefined {
-    const information = this.read().clientInformation;
-    return information && this.bindsHere(information) ? information : undefined;
+    if (this.pending) return this.pending;
+    const state = this.read();
+    const information = state.clientInformation;
+    if (!information) return undefined;
+    return this.bindsHere(information) || state.tokens?.refresh_token !== undefined ? information : undefined;
   }
 
+  /**
+   * A registration that matches the stored one updates it. Another one waits in memory until its authorization saves tokens,
+   * so the tokens of the stored registration stay valid until then.
+   */
   saveClientInformation(information: OAuthClientInformationFull): void {
-    // Tokens belong to the registration that got them, so a different registration starts without them.
     const state = this.read();
-    this.write(
-      state.clientInformation?.client_id === information.client_id
-        ? { ...state, clientInformation: information }
-        : { clientInformation: information },
-    );
+    if (state.clientInformation?.client_id === information.client_id) {
+      this.pending = undefined;
+      this.write({ ...state, clientInformation: information });
+    } else {
+      this.pending = information;
+    }
   }
 
-  /** Tokens of a registration whose redirect is another port are not returned: the SDK then asks for authorization. */
+  /**
+   * The stored tokens. While a new registration waits for its authorization, the stored tokens belong to another one, so none
+   * are returned.
+   */
   tokens(): OAuthTokens | undefined {
-    const state = this.read();
-    if (state.clientInformation && !this.bindsHere(state.clientInformation)) return undefined;
-    return state.tokens;
+    if (this.pending) return undefined;
+    const tokens = this.read().tokens;
+    this.sentRefresh = tokens?.refresh_token;
+    return tokens;
   }
 
-  /** The SDK calls this when the server refuses the tokens or the registration; the next authorization starts over. */
+  /**
+   * The SDK calls this when the server refuses the tokens or the registration; the next authorization starts over. A refused
+   * refresh token removes the tokens only while it is still the stored one: a parallel refresh may have saved newer tokens.
+   */
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
     if (scope === 'verifier') {
       this.verifier = undefined;
     } else if (scope === 'tokens') {
+      if (this.pending) return;
       const state = this.read();
+      if (!state.tokens || state.tokens.refresh_token !== this.sentRefresh) return;
       delete state.tokens;
       this.write(state);
     } else if (scope === 'all' || scope === 'client') {
-      this.write({});
+      // A refused new registration leaves the stored tokens of another one alone.
+      if (this.pending) this.pending = undefined;
+      else this.write({});
     }
   }
 
@@ -113,11 +146,22 @@ export class FileOAuthProvider implements OAuthClientProvider {
     return information.redirect_uris.includes(this.redirect);
   }
 
+  /** The tokens go with the registration that got them: the pending one when its authorization has just completed. */
   saveTokens(tokens: OAuthTokens): void {
-    this.write({ ...this.read(), tokens });
+    this.write({ clientInformation: this.pending ?? this.read().clientInformation, tokens });
+    this.pending = undefined;
   }
 
   redirectToAuthorization(url: URL): void {
+    // Without a new registration, the SDK authorizes with the stored one. The server refuses a redirect that the registration
+    // does not name, so this session cannot authorize while the stored registration names another listener.
+    const stored = this.read().clientInformation;
+    if (!this.pending && stored && !this.bindsHere(stored)) {
+      throw new LocalError(
+        `the OAuth registration of this MCP server redirects to ${stored.redirect_uris.join(', ')}; ` +
+          'this session can authorize once that port is free',
+      );
+    }
     this.pendingUrl = url.toString();
     this.expectedState = url.searchParams.get('state');
   }

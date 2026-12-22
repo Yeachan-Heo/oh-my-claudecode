@@ -61,7 +61,7 @@ Rules for live sessions:
 
 - Give each debugger its own port. Two inspectors on one port collide, and `NODE_OPTIONS=--inspect-brk` passes the inspector to child processes, so each child needs its own port.
 - Bind every inspector and debug server to `127.0.0.1`. Confirm the target with `/json/list` before you attach.
-- Cleanup before commit: remove only the debugger lines this session added: `git diff -U0 -- '*.py' | rg -n '^\+.*(\bbreakpoint\(|pdb\.set_trace|debugpy\.)'`, then remove those lines. Breakpoints, listeners and functions that were in the repo before the session stay.
+- Cleanup before commit: remove only the debugger lines this session added. In tracked files, `git diff -U0 HEAD -- '*.py' | rg -n '^\+.*(\bbreakpoint\(|pdb\.set_trace|debugpy\.)'` (HEAD also covers lines already staged). New files this session created are not in `git diff`: search each one with `rg -n '\bbreakpoint\(|pdb\.set_trace|debugpy\.' <file>`. Then remove those lines. Breakpoints, listeners and functions that were in the repo before the session stay.
 - Rerun the normal test command without the debugger, with `PYTHONBREAKPOINT=0` set, so a leftover `breakpoint()` cannot pause the run.
 
 ## Checklist

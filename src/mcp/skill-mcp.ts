@@ -19,7 +19,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
 import { redactTokens } from '../notifications/redact.js';
-import { AuthorizationRequired, closeOAuthSessions, oauthSessionFor } from './skill-mcp-oauth.js';
+import { AuthorizationRequired, LocalError, closeOAuthSessions, oauthSessionFor } from './skill-mcp-oauth.js';
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -66,8 +66,9 @@ function redactSecrets(text: string): string {
 
 function failure(error: unknown, tool: string): ToolResult {
   // The authorization address is what the user needs, and it carries no secret: it is not masked and not framed.
-  if (error instanceof AuthorizationRequired) return errorResult(error.message);
-  // The text of an error comes from the server, so it is masked, framed and capped like a result.
+  // A problem of this machine's setup (an unknown skill or server) is not from the server, so it is not framed either.
+  if (error instanceof AuthorizationRequired || error instanceof LocalError) return errorResult(error.message);
+  // The text of any other error may come from the server, so it is masked, framed and capped like a result.
   return errorResult(frameServerResult(redactSecrets(`Error: ${errorMessage(error)}`), tool));
 }
 
@@ -128,16 +129,16 @@ export function skillMcpServers(skill: string, cwd: string = process.cwd()): Ski
   const builtinServers = getBuiltinSkill(skill)?.mcpConfig;
   if (builtinServers) return builtinServers;
   if (skippedProject) {
-    throw new Error(
+    throw new LocalError(
       `project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`,
     );
   }
-  throw new Error(`no skill named ${skill} declares MCP servers`);
+  throw new LocalError(`no skill named ${skill} declares MCP servers`);
 }
 
 function resolveServer(skill: string, server: string): SkillMcpServerConfig {
   const servers = skillMcpServers(skill);
-  if (!Object.hasOwn(servers, server)) throw new Error(`skill ${skill} has no MCP server ${server}`);
+  if (!Object.hasOwn(servers, server)) throw new LocalError(`skill ${skill} has no MCP server ${server}`);
   return servers[server];
 }
 
@@ -168,15 +169,38 @@ function createTransport(config: SkillMcpServerConfig, authProvider: OAuthClient
   return new StreamableHTTPClientTransport(new URL(config.url), { requestInit, authProvider });
 }
 
+/**
+ * Connects a client within the limit, which covers the transport's start and the initialize request. The SDK's start has no
+ * limit of its own, so a server that never sends its endpoint would hold the start forever. A server that misses the limit
+ * is closed, so its stream or child process does not stay open.
+ */
+export async function connectWithLimit(
+  client: Client,
+  transport: Transport,
+  limitMs: number = START_LIMIT_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`MCP server did not answer within ${limitMs} ms`)), limitMs);
+  });
+  try {
+    await Promise.race([client.connect(transport, { timeout: limitMs }), limit]);
+  } catch (error) {
+    await client.close().catch(() => undefined);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startConnection(key: string, config: SkillMcpServerConfig): Promise<Client> {
   const session = config.type === 'http' ? await oauthSessionFor(key, config.url) : undefined;
   if (session) session.provider.pendingUrl = undefined;
   const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
   const transport = createTransport(config, session?.provider);
   try {
-    await client.connect(transport, { timeout: START_LIMIT_MS });
+    await connectWithLimit(client, transport);
   } catch (error) {
-    await client.close().catch(() => undefined);
     if (error instanceof UnauthorizedError && session?.provider.pendingUrl) {
       throw new AuthorizationRequired(key, session.provider.pendingUrl, session.redirect);
     }
@@ -206,7 +230,7 @@ async function startWithRetries(key: string, config: SkillMcpServerConfig): Prom
       return await startConnection(key, config);
     } catch (error) {
       // An authorization that is pending is not retried: a new try would replace the flow the user is about to complete.
-      if (error instanceof AuthorizationRequired) throw error;
+      if (error instanceof AuthorizationRequired || error instanceof LocalError) throw error;
       lastError = error;
       if (attempt < START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
     }

@@ -6,12 +6,14 @@ import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
-import { FileOAuthProvider, oauthSessionFor } from '../skill-mcp-oauth.js';
+import { closeAllSkillMcp, connectWithLimit, skillMcpTools } from '../skill-mcp.js';
+import { FileOAuthProvider, LocalError, oauthSessionFor } from '../skill-mcp-oauth.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 import { frameUntrusted } from '../../tools/tool-output.js';
 
@@ -116,7 +118,10 @@ describe('skill MCP servers', () => {
       arguments: { text: 'hi' },
     });
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain('project skill not trusted');
+    // A setup error is shown as it is, without the untrusted frame.
+    expect(textOf(result)).toBe(
+      'project skill not trusted: fx (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)',
+    );
     expect(startCount()).toBe(0);
   });
 
@@ -478,11 +483,34 @@ describe('skill MCP servers over HTTP', () => {
         arguments: { text: 'hi' },
       });
       expect(result.isError).toBeFalsy();
-      expect(textOf(result)).toContain('web:hi');
+      expect(textOf(result)).toContain(type === 'sse' ? 'sse:hi' : 'web:hi');
     } finally {
       await web.close();
     }
   });
+
+  it('stops a server that never sends the endpoint event within the start limit, and closes its stream', async () => {
+    let markClosed = (): void => undefined;
+    const streamClosed = new Promise<void>((resolve) => {
+      markClosed = () => resolve();
+    });
+    const http: HttpServer = createServer((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      response.write(': waiting for the endpoint\n\n');
+      response.on('close', () => markClosed());
+    });
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = http.address() as AddressInfo;
+    try {
+      const client = new Client({ name: 'omc-skill-mcp-test', version: '1.0.0' });
+      const transport = new SSEClientTransport(new URL(`http://127.0.0.1:${port}/sse`));
+      await expect(connectWithLimit(client, transport, 300)).rejects.toThrow('did not answer within 300 ms');
+      await streamClosed;
+    } finally {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+  }, 10_000);
 });
 
 function sendJson(response: ServerResponse, status: number, body: unknown): void {
@@ -741,6 +769,7 @@ describe('skill MCP server with OAuth', () => {
       redirect_uris: ['http://127.0.0.1:41001/callback'],
     });
     expect(registered.clientInformation()?.client_id).toBe('omc-test-client');
+    registered.saveTokens({ access_token: 'tok-registered', token_type: 'Bearer' });
 
     const later = new FileOAuthProvider(file, 'http://127.0.0.1:41002/callback');
     expect(later.clientInformation()).toBeUndefined();
@@ -755,5 +784,70 @@ describe('skill MCP server with OAuth', () => {
     expect(provider.acceptsState(state)).toBe(true);
     expect(provider.acceptsState('not-the-state')).toBe(false);
     expect(provider.acceptsState(null)).toBe(false);
+  });
+
+  it('lets a second session on another port use the stored tokens, and keeps them while it authorizes', () => {
+    const file = join(root, 'two-ports.json');
+    const first = new FileOAuthProvider(file, 'http://127.0.0.1:41001/callback');
+    first.saveClientInformation({ client_id: 'client-a', redirect_uris: [first.redirectUrl] });
+    first.saveTokens({ access_token: 'tok-a', refresh_token: 'refresh-a', token_type: 'Bearer' });
+
+    const second = new FileOAuthProvider(file, 'http://127.0.0.1:41002/callback');
+    expect(second.tokens()?.access_token).toBe('tok-a');
+    expect(second.clientInformation()?.client_id).toBe('client-a');
+
+    // A new authorization of the second session registers its own client. The stored tokens wait for that authorization.
+    second.saveClientInformation({ client_id: 'client-b', redirect_uris: [second.redirectUrl] });
+    expect(second.tokens()).toBeUndefined();
+    expect(second.clientInformation()?.client_id).toBe('client-b');
+    expect(first.tokens()?.access_token).toBe('tok-a');
+    expect(first.clientInformation()?.client_id).toBe('client-a');
+
+    second.saveTokens({ access_token: 'tok-b', refresh_token: 'refresh-b', token_type: 'Bearer' });
+    expect(new FileOAuthProvider(file, first.redirectUrl).tokens()?.access_token).toBe('tok-b');
+  });
+
+  it('does not start an authorization with a registration that redirects to another port', () => {
+    const file = join(root, 'guard.json');
+    const registered = new FileOAuthProvider(file, 'http://127.0.0.1:41001/callback');
+    registered.saveClientInformation({ client_id: 'client-g', redirect_uris: [registered.redirectUrl] });
+    registered.saveTokens({ access_token: 'tok-g', refresh_token: 'refresh-g', token_type: 'Bearer' });
+
+    const later = new FileOAuthProvider(file, 'http://127.0.0.1:41002/callback');
+    expect(later.clientInformation()?.client_id).toBe('client-g');
+    expect(() => later.redirectToAuthorization(new URL('https://auth.example/authorize?state=s'))).toThrow(LocalError);
+    expect(() => later.redirectToAuthorization(new URL('https://auth.example/authorize?state=s'))).toThrow(
+      'redirects to http://127.0.0.1:41001/callback',
+    );
+    expect(later.pendingUrl).toBeUndefined();
+  });
+
+  it('keeps newer tokens when a refused refresh token is no longer the stored one', () => {
+    const file = join(root, 'rotation.json');
+    const session = new FileOAuthProvider(file, 'http://127.0.0.1:41001/callback');
+    session.saveClientInformation({ client_id: 'client-r', redirect_uris: [session.redirectUrl] });
+    session.saveTokens({ access_token: 'tok-1', refresh_token: 'refresh-1', token_type: 'Bearer' });
+    expect(session.tokens()?.refresh_token).toBe('refresh-1');
+
+    // A parallel refresh with refresh-1 got its answer first and saved refresh-2; the server then refuses refresh-1.
+    new FileOAuthProvider(file, session.redirectUrl).saveTokens({
+      access_token: 'tok-2',
+      refresh_token: 'refresh-2',
+      token_type: 'Bearer',
+    });
+    session.invalidateCredentials('tokens');
+
+    expect(new FileOAuthProvider(file, session.redirectUrl).tokens()?.refresh_token).toBe('refresh-2');
+  });
+
+  it('removes the tokens when the refused refresh token is still the stored one', () => {
+    const file = join(root, 'refused.json');
+    const session = new FileOAuthProvider(file, 'http://127.0.0.1:41001/callback');
+    session.saveClientInformation({ client_id: 'client-r', redirect_uris: [session.redirectUrl] });
+    session.saveTokens({ access_token: 'tok-1', refresh_token: 'refresh-1', token_type: 'Bearer' });
+    expect(session.tokens()?.refresh_token).toBe('refresh-1');
+
+    session.invalidateCredentials('tokens');
+    expect(session.tokens()).toBeUndefined();
   });
 });

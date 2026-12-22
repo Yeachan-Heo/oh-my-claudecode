@@ -42,10 +42,10 @@ describe('mcp-servers frontmatter of a skill', () => {
     expect(warn).toHaveBeenCalled();
   });
 
-  it('reads the sse alias as an http server', () => {
+  it('reads the sse type as an sse server, not as a streamable HTTP server', () => {
     const path = writeSkill(`mcp-servers: '{"web":{"type":"sse","url":"http://127.0.0.1:9/mcp"}}'\n`);
     const [entry] = loadSkillFromFile(path, 'fx');
-    expect(entry.mcpConfig).toEqual({ web: { type: 'http', url: 'http://127.0.0.1:9/mcp' } });
+    expect(entry.mcpConfig).toEqual({ web: { type: 'sse', url: 'http://127.0.0.1:9/mcp' } });
   });
 
   it('drops a stdio server without a command, and keeps the valid servers next to it', () => {
