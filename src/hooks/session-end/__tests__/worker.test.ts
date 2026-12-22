@@ -25,11 +25,12 @@ const processIdentity = vi.hoisted(() => ({
   getProcessStartIdentity: vi.fn(async () => 'test-process-start'),
   isProcessIdentityLive: vi.fn(async () => 'dead' as const),
 }));
+const actionRunnerDefault = vi.hoisted(() => async (_context: unknown, execute: () => Promise<void>) => {
+  await execute();
+  return { code: 'completed', completed: true };
+});
 const actionRunner = vi.hoisted(() => ({
-  runSessionEndAction: vi.fn(async (_context: unknown, execute: () => Promise<void>) => {
-    await execute();
-    return { code: 'completed', completed: true };
-  }),
+  runSessionEndAction: vi.fn(actionRunnerDefault),
 }));
 
 const releaseFaults = vi.hoisted(() => ({ remaining: 0, stallMs: 0, calls: 0 }));
@@ -102,6 +103,7 @@ afterEach(() => {
   releaseFaults.stallMs = 0;
   releaseFaults.calls = 0;
   reapHooks.afterReap = null;
+  actionRunner.runSessionEndAction.mockImplementation(actionRunnerDefault);
   processIdentity.getProcessStartIdentity.mockResolvedValue('test-process-start');
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.useRealTimers();
@@ -374,12 +376,6 @@ describe('SessionEnd durable worker', () => {
   it('producer-absent self-heal: enqueued chain advances via executeSpawnNext after grace', async () => {
     vi.useFakeTimers();
     vi.stubEnv(AFK_INCLUDE_USER_SETTINGS_ENV, '0');
-    // mockResolvedValue in earlier tests replaces the executing hoisted mock;
-    // restore the behavior that runs executeSessionEndAction's callback.
-    actionRunner.runSessionEndAction.mockImplementation(async (_context: unknown, execute: () => Promise<void>) => {
-      await execute();
-      return { code: 'completed', completed: true };
-    });
     const directory = project();
     const sessionId = 'selfheal-chain-advance';
     const chain = { outcome: 'success', reason: 'prompt_input_exit', routeTable: { 'success:*': { stage: 'launch', skill: 'launch' } }, sessionId, intentId: 'i-selfheal', includeUserSettings: true };
@@ -408,13 +404,12 @@ describe('SessionEnd durable worker', () => {
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledWith(chain, directory);
     expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed', attempts: 1 });
-    // Restore the mock shape later tests in this file inherit (mock
-    // implementations survive clearAllMocks).
-    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
   });
 
   it('fails closed after grace when a wiki-first manifest never receives core, without a 250ms recovery loop', async () => {
     vi.useFakeTimers();
+    // The expected wiki-capture outcome is the runner's completed result; the real action body is not run here.
+    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
     const directory = project();
     const sessionId = 'wiki-first-core-missing';
     expect(sealWikiManifest(directory, sessionId, { capture: 'sealed-wiki-payload' })).not.toBeNull();
@@ -632,12 +627,16 @@ describe('SessionEnd durable worker', () => {
     vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
     vi.stubEnv('OMC_NOTIFY_PROFILE', '');
     const real = await vi.importActual<typeof import('../index.js')>('../index.js');
-    actions.runSessionEndNotifications.mockImplementationOnce(real.runSessionEndNotifications);
     const directory = project();
     const sessionId = 'presence-reading-path';
     expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
 
     await processSessionEndWorker({ directory, sessionId });
 
@@ -653,15 +652,22 @@ describe('SessionEnd durable worker', () => {
     vi.stubEnv('OMC_NOTIFY_PROFILE', '');
     const directory = project();
     const sessionId = 'presence-switches-off';
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
     expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
 
     await processSessionEndWorker({ directory, sessionId });
 
     expect(readSessionEndPresence).not.toHaveBeenCalled();
     expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
-    expect(getNotificationConfig).not.toHaveBeenCalled();
+    // OMC_NOTIFY_PROFILE is set to '' here, so index.ts:980-981 returns that explicit value and no presence profile is chosen.
+    expect(getNotificationConfig).toHaveBeenCalledWith('');
   });
 
   describe('workerEnvironment()', () => {
