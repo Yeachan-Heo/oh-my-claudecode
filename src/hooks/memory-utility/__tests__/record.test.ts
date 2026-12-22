@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
+import { mkdirSync, realpathSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { wikiAddTool } from '../../../tools/wiki-tools.js';
+import { wikiClaimTool, wikiClaimsTool, wikiEvidenceTool } from '../../../tools/wiki-claims-tools.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { emptyState, writeState as writeRecallState } from '../../memory-recall/state.js';
+import { writePage } from '../../wiki/storage.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../wiki/types.js';
 import { recordFeedback, recordOwnerCorrection, recordPostTool, type PostToolEvent } from '../record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { loadProjection, utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -11,6 +18,7 @@ import { loadProjection, utilityEffects } from '../../../lib/memory-utility/proj
 const SESSION = 'session-utility-1';
 const TEST_COMMAND = 'npm test';
 const WIKI_QUERY = 'mcp__plugin_oh-my-claudecode_t__wiki_query';
+const WIKI_CLAIMS = 'mcp__plugin_oh-my-claudecode_t__wiki_claims';
 
 let root: string;
 let home: string;
@@ -18,8 +26,9 @@ let savedHome: string | undefined;
 let savedConfig: string | undefined;
 
 beforeEach(async () => {
-  root = await fsp.mkdtemp(path.join(os.tmpdir(), 'utility-root-'));
-  home = await fsp.mkdtemp(path.join(os.tmpdir(), 'utility-home-'));
+  // Projects that write OMC state live under the home directory, not under the system temp directory.
+  root = realpathSync(await fsp.mkdtemp(path.join(os.homedir(), 'utility-root-')));
+  home = await fsp.mkdtemp(path.join(os.homedir(), 'utility-home-'));
   savedHome = process.env.HOME;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
   process.env.HOME = home;
@@ -57,6 +66,24 @@ function queryEvent(file: string): PostToolEvent {
 
 function injected(id: string, turn: number) {
   return { [id]: { turn, sha256: 'a'.repeat(64), preview: 'Deploy notes.' } };
+}
+
+function wikiPage(filename: string, title: string, content: string): WikiPage {
+  return {
+    filename,
+    content,
+    frontmatter: {
+      title,
+      tags: [],
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      sources: [],
+      links: [],
+      category: 'decision',
+      confidence: 'high',
+      schemaVersion: WIKI_SCHEMA_VERSION,
+    },
+  };
 }
 
 function projectMemory() {
@@ -118,6 +145,76 @@ describe('post-tool observations', () => {
 
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
+
+  it('counts an item the judge or the reranker injected since the failure as recalled', async () => {
+    await saveProjectMemory(root, projectMemory());
+    await recordPostTool(root, bashEvent(TEST_COMMAND, true));
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 1, freeInjected: injected('wiki:deploy', 1) });
+    await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+  });
+
+  it('reads the claim ids of a real wiki_claims result', async () => {
+    const savedClaims = process.env.OMC_WIKI_CLAIMS;
+    const originalCwd = process.cwd();
+    process.env.OMC_WIKI_CLAIMS = '1';
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: root });
+      mkdirSync(path.join(root, 'docs'));
+      writeFileSync(path.join(root, 'docs', 'a.md'), 'one\ntwo\nthree\n');
+      execFileSync('git', ['add', 'docs/a.md'], { cwd: root });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: root });
+      process.chdir(root);
+      clearWorktreeCache();
+
+      await wikiAddTool.handler({ title: 'Auth', content: 'Login notes.', tags: ['memory'], workingDirectory: root });
+      const evidence = await wikiEvidenceTool.handler({
+        action: 'attach', kind: 'file', path: 'docs/a.md', privacyTier: 'internal', workingDirectory: root,
+      });
+      const evidenceId = (JSON.parse(evidence.content[0].text) as { id: string }).id;
+      const added = await wikiClaimTool.handler({
+        action: 'add',
+        requestId: 'utility-claim-1',
+        subject: 'auth.md',
+        text: 'Login is rate limited.',
+        claimKind: 'fact',
+        assertionOrigin: 'source',
+        evidence: [evidenceId],
+        workingDirectory: root,
+      });
+      const claimId = (JSON.parse(added.content[0].text) as { claimIds: string[] }).claimIds[0];
+      const found = await wikiClaimsTool.handler({ query: 'rate limited', mode: 'raw-claim', workingDirectory: root });
+      expect(JSON.parse(found.content[0].text)).toMatchObject({ claims: [{ matchedClaimId: claimId }] });
+
+      await saveProjectMemory(root, projectMemory());
+      await recordPostTool(root, bashEvent(TEST_COMMAND, true));
+      await recordPostTool(root, {
+        sessionId: SESSION,
+        toolName: WIKI_CLAIMS,
+        toolInput: { query: 'rate limited' },
+        responseText: JSON.stringify(found.content),
+        bashOutcome: 'inconclusive',
+      });
+      await recordPostTool(root, bashEvent(TEST_COMMAND, false));
+
+      expect(readObservations(root)).toEqual([
+        expect.objectContaining({
+          scope: 'set',
+          memory_ids: [`claim:${claimId}`],
+          label: 'helpful',
+          evidence: 'deterministic_effect',
+        }),
+      ]);
+    } finally {
+      process.chdir(originalCwd);
+      clearWorktreeCache();
+      if (savedClaims === undefined) delete process.env.OMC_WIKI_CLAIMS;
+      else process.env.OMC_WIKI_CLAIMS = savedClaims;
+    }
+  });
 });
 
 describe('owner corrections', () => {
@@ -145,9 +242,36 @@ describe('owner corrections', () => {
 
     expect(readObservations(root)).toEqual([]);
   });
+
+  it('records nothing when a correction phrase is about something else and only shares the page slug', () => {
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the deploy script output is wrong, fix it' });
+
+    expect(readObservations(root)).toEqual([]);
+  });
+
+  it('records a correction that names the injected item by its full id', () => {
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'the output from wiki:deploy is wrong, fix it' });
+
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
+  });
+
+  it('records a correction against an item the judge or the reranker injected', () => {
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, freeInjected: injected('wiki:deploy', 2) });
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
+  });
 });
 
 describe('owner feedback', () => {
+  beforeEach(() => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes.'));
+  });
+
   it('records the verdict as an owner correction on one item, outdated counting as harmful', () => {
     recordFeedback(root, { id: 'wiki:deploy', verdict: 'outdated' });
     recordFeedback(root, { id: 'note:1700000000000', verdict: 'helpful' });
@@ -160,6 +284,18 @@ describe('owner feedback', () => {
 
   it('refuses an id that is not a memory item id', () => {
     expect(() => recordFeedback(root, { id: 'deploy', verdict: 'harmful' })).toThrow(/memory item id/);
+  });
+
+  it('refuses a wiki id whose page does not exist, and a verdict outside helpful, harmful and outdated', () => {
+    expect(() => recordFeedback(root, { id: 'wiki:missing', verdict: 'harmful' })).toThrow(/no wiki page for wiki:missing/);
+    expect(() => recordFeedback(root, { id: 'wiki:deploy', verdict: 'useful' as never })).toThrow(/verdict must be/);
+    expect(readObservations(root)).toEqual([]);
+  });
+
+  it('takes a page id written with its .md name as the same item', () => {
+    recordFeedback(root, { id: 'wiki:deploy.md', verdict: 'helpful' });
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
 
   it('rebuilds the projection after each recorded observation', () => {
