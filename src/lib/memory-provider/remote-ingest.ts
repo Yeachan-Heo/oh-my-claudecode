@@ -7,8 +7,8 @@
  * envelope; an envelope that finds the lock taken waits in the inbox for the next call. Nothing is sent or written for an
  * off-record session. A failed send keeps the spool for the next call; the capture never fails.
  *
- * Source of the request shape and the answers (202 removes the batch, 413 splits it, 400 and 422 split it down to the
- * envelope the service rejects, 429 waits Retry-After): claude-mem (Apache-2.0), cowork/PRO-ENDPOINT-SPEC.md, section 1.
+ * Source of the request shape and the answers (202 removes the batch, 413 splits it, 400 and 422 split it down to
+ * single envelopes, 429 waits Retry-After): claude-mem (Apache-2.0), cowork/PRO-ENDPOINT-SPEC.md, section 1.
  */
 
 import { randomBytes } from 'crypto';
@@ -30,6 +30,8 @@ const BATCH_ENVELOPES = 20;
 const REQUEST_TIMEOUT_MS = 2000;
 /** The whole capture (lock wait and send included), so that the hook stays within its time limit of 3 s. */
 const CAPTURE_BUDGET_MS = 2000;
+/** A new batch starts only when the budget left holds it: at least this much, and at least as long as the last batch took. */
+const MIN_NEXT_BATCH_MS = 500;
 /** A lock left by a hook that was killed is reaped after this age, once its holder is gone. */
 const LOCK_STALE_MS = 5000;
 /** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
@@ -240,35 +242,69 @@ interface SendResult {
   stop: { retryAfterS?: number } | null;
 }
 
-// A batch the service refuses as too large, or with 400 or 422 (a malformed envelope), is split in halves, down to one
-// envelope, which is dropped with a row. The envelopes of a batch are sent in order, so the done part is always a prefix.
-async function sendBatch(root: string, config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<SendResult> {
+// How the service answered one envelope of a batch: accepted, refused as malformed (400 or 422), or refused as too large (413).
+type Verdict = { outcome: 'accepted' } | { outcome: 'rejected'; status: 400 | 422 } | { outcome: 'too_large' };
+
+interface Probe {
+  /** The leading envelopes that were resolved, in order. */
+  verdicts: Verdict[];
+  /** Set when sending must stop: a failure, or a wait the service asked for. */
+  stop: { retryAfterS?: number } | null;
+}
+
+// A batch the service refuses as too large, or with 400 or 422, is split in halves, down to one envelope. The resolved part
+// is always a prefix, because the left half is resolved before the right one is sent.
+async function probe(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<Probe> {
   const answer = await post(config, lines, fetchImpl, deadline);
-  if (answer.status === 202) return { done: lines.length, stop: null };
-  if (answer.status === 429) return { done: 0, stop: { retryAfterS: answer.retryAfterS } };
-  if (answer.status === 'failed') return { done: 0, stop: {} };
+  if (answer.status === 202) return { verdicts: lines.map((): Verdict => ({ outcome: 'accepted' })), stop: null };
+  if (answer.status === 429) return { verdicts: [], stop: { retryAfterS: answer.retryAfterS } };
+  if (answer.status === 'failed') return { verdicts: [], stop: {} };
   if (lines.length === 1) {
-    appendRow(root, { ts: new Date().toISOString(), event: 'remote_dropped', reason: answer.status === 413 ? 'too_large' : 'rejected', http_status: answer.status });
-    return { done: 1, stop: null };
+    const verdict: Verdict = answer.status === 413 ? { outcome: 'too_large' } : { outcome: 'rejected', status: answer.status === 400 ? 400 : 422 };
+    return { verdicts: [verdict], stop: null };
   }
   const middle = Math.ceil(lines.length / 2);
-  const left = await sendBatch(root, config, lines.slice(0, middle), fetchImpl, deadline);
-  if (left.stop) return { done: left.done, stop: left.stop };
-  const right = await sendBatch(root, config, lines.slice(middle), fetchImpl, deadline);
-  return { done: left.done + right.done, stop: right.stop };
+  const left = await probe(config, lines.slice(0, middle), fetchImpl, deadline);
+  if (left.stop) return left;
+  const right = await probe(config, lines.slice(middle), fetchImpl, deadline);
+  return { verdicts: [...left.verdicts, ...right.verdicts], stop: right.stop };
+}
+
+// The envelopes of a batch leave the spool when the service accepted one of them; a refused envelope is dropped with a row
+// only then, so the refusal is about that envelope and not about the service. A batch refused with 400 or 422 and no accepted
+// envelope stays whole: nothing in it is known to be bad, and the service may refuse every envelope (an incompatible version).
+async function sendBatch(root: string, config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<SendResult> {
+  const { verdicts, stop } = await probe(config, lines, fetchImpl, deadline);
+  const accepted = verdicts.some(verdict => verdict.outcome === 'accepted');
+  if (!accepted && verdicts.some(verdict => verdict.outcome === 'rejected')) return { done: 0, stop: stop ?? {} };
+  for (const verdict of verdicts) {
+    if (verdict.outcome === 'accepted') continue;
+    appendRow(root, {
+      ts: new Date().toISOString(),
+      event: 'remote_dropped',
+      reason: verdict.outcome === 'too_large' ? 'too_large' : 'rejected',
+      http_status: verdict.outcome === 'too_large' ? 413 : verdict.status,
+    });
+  }
+  return { done: verdicts.length, stop };
 }
 
 /**
- * Sends the spool, oldest first, in batches, until the deadline. An accepted batch leaves the spool. A wait from a 429
+ * Sends the spool, oldest first, in batches, while the budget left holds the next batch (MIN_NEXT_BATCH_MS). An accepted batch leaves the spool. A wait from a 429
  * answer is kept in the state file: nothing is sent before it ends. Caller holds the spool lock.
  */
 export async function flushRemoteSpool(root: string, config: RemoteIngestConfig, now: number, fetchImpl: typeof fetch, deadline: number): Promise<void> {
   mergeInbox(root);
   if (readRemoteState(root).retryAfter > now) return;
-  while (Date.now() < deadline) {
+  let lastBatchMs = 0;
+  // A request cut off by the deadline may still be received by the service and answered to no one, and the spool would then
+  // send it again. So a batch starts only when the budget left holds at least the time the last batch took.
+  while (deadline - Date.now() >= Math.max(lastBatchMs, MIN_NEXT_BATCH_MS)) {
     const pending = readSpool(root);
     if (pending.length === 0) return;
+    const started = Date.now();
     const result = await sendBatch(root, config, pending.slice(0, BATCH_ENVELOPES), fetchImpl, deadline);
+    lastBatchMs = Date.now() - started;
     if (result.done > 0) writeSpool(root, pending.slice(result.done));
     if (result.stop) {
       if (result.stop.retryAfterS !== undefined) {

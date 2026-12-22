@@ -371,6 +371,11 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const hook = await runObservation(bashPayload(cwd, 'ingest-budget', 'tu-budget', 'echo b'), ingestEnv(server.url));
     expect(hook.status).toBe(0);
     expect(spoolLines(cwd).length).toBeGreaterThan(0);
+    // An envelope the service received is not left in the spool: a request cut off by the budget is never sent twice.
+    const received = server.requests.flatMap(request => JSON.parse(request.body).batch.map(envelope => envelope.payload.tool_use_id));
+    const left = spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id);
+    expect(received.filter(id => left.includes(id))).toEqual([]);
+    expect([...received, ...left].sort()).toEqual([...Array.from({ length: 45 }, (_, i) => `pre-${i}`), 'tu-budget'].sort());
   });
 
   it('drops an envelope the service rejects with 400 and sends the rest', async () => {
@@ -389,6 +394,18 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     await runObservation(bashPayload(cwd, 'ingest-400', 'tu-400', 'echo ok'), ingestEnv(server.url));
     expect(spoolLines(cwd)).toEqual([]);
     expect(readFileSync(join(dirname(spool), 'dropped.jsonl'), 'utf-8')).toContain('"reason":"rejected"');
+  });
+
+  it('keeps the whole spool when the service refuses every envelope with 422, since no envelope is shown to be bad', async () => {
+    const server = await startServer(() => ({ status: 422, body: '{}' }));
+    const cwd = tempDir('remote-422-');
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    writeFileSync(spool, `${preEnvelope(cwd, 'pre-a')}\n${preEnvelope(cwd, 'pre-b')}\n`);
+    await runObservation(bashPayload(cwd, 'ingest-422', 'tu-422', 'echo new'), ingestEnv(server.url));
+    expect(server.requests.length).toBeGreaterThan(0);
+    expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['pre-a', 'pre-b', 'tu-422']);
+    expect(existsSync(join(dirname(spool), 'dropped.jsonl'))).toBe(false);
   });
 
   it('writes nothing and sends nothing for an off-record session', async () => {
