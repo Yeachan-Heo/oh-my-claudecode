@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -69,7 +69,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     const cwd = options.cwd ?? dir;
     const stdout = execFileSync(process.execPath, [HOOK_PATH], {
       cwd,
-      input: JSON.stringify({ tool_name: 'Read', toolInput, cwd, session_id: 'session-image', permission_mode: options.permissionMode }),
+      input: JSON.stringify({ tool_name: 'Read', tool_input: toolInput, cwd, session_id: 'session-image', permission_mode: options.permissionMode }),
       encoding: 'utf-8',
       timeout: 20000,
       env: {
@@ -128,6 +128,26 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(context).toContain(source);
     expect(context).toContain('2400x1600');
     expect(context).toContain('768x512');
+  });
+
+  it('reads a managed-settings.json deny rule and gives the Read to the host unchanged', () => {
+    const source = writePng('managed-wide.png', 2400, 1600);
+    writeFileSync(join(home, 'managed-settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secrets/**)'] } }));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+  });
+
+  it('reads the policy under settings of the server-managed cache (remote-settings.json in the config directory) and gives the Read to the host unchanged', () => {
+    const source = writePng('cached-wide.png', 2400, 1600);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify({ organizationUuid: 'org', settings: { permissions: { deny: ['Read(./secrets/**)'] } }, fetchedAt: 0 }));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+  });
+
+  it('keeps the downscale when the server-managed cache holds no Read rule', () => {
+    const source = writePng('cached-clean.png', 2400, 1600);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify({ organizationUuid: 'org', settings: { env: {} }, fetchedAt: 0 }));
+    expect(String(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))?.file_path)).toMatch(/[\\/]images[\\/][0-9a-f]{12}\.png$/);
   });
 
   it('leaves a PNG within the bound alone', () => {
@@ -388,6 +408,19 @@ describe('png-resize codec', () => {
     expect(decodePng(pngFrom(4, 5, 0, raw))).toEqual({ width: 4, height: 5, data: expected });
   });
 
+  it('takes the up-left pixel when the Paeth predictor picks it, past the first column', () => {
+    // Row 0 [10 12]; row 1 [8 13]. At x = 1 the predictor is a = 8, b = 12, c = 10: p = 10, pa = 2, pb = 2, pc = 0, so c = 10 and the filter byte is 13 - 10 = 3.
+    // At x = 0 the predictor is b = 10 (a and c are 0), so the filter byte is 8 - 10 = 254.
+    const raw = Buffer.from([0, 10, 12, 4, 254, 3]);
+    expect(decodePng(pngFrom(2, 2, 0, raw))).toEqual({ width: 2, height: 2, data: Uint8Array.from([10, 10, 10, 255, 12, 12, 12, 255, 8, 8, 8, 255, 13, 13, 13, 255]) });
+  });
+
+  it('decodes a hand-built gray image with alpha (colour type 4)', () => {
+    // Two pixels, grey 50 with alpha 255 and grey 60 with alpha 128, filter None.
+    const raw = Buffer.from([0, 50, 255, 60, 128]);
+    expect(decodePng(pngFrom(2, 1, 4, raw))).toEqual({ width: 2, height: 1, data: Uint8Array.from([50, 50, 50, 255, 60, 60, 60, 128]) });
+  });
+
   it('decodes hand-built RGB pixels with the filters Sub, Up, Average and Paeth', () => {
     // Rows: [10,20,30 | 40,50,60], [12,22,32 | 42,52,62], [20,30,40 | 50,60,70], [100,110,120 | 130,140,150].
     const raw = Buffer.from([
@@ -436,6 +469,16 @@ describe('png-resize codec', () => {
       expect(first?.original).toBe(source);
       const second = downscaledReadInput(input);
       expect(second?.toolInput.file_path).toBe(first?.toolInput.file_path);
+      // A reused copy gets a fresh mtime; a copy of another image written next runs the cleanup of old copies and must keep it.
+      const copy = String(first?.toolInput.file_path);
+      const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      utimesSync(copy, eightDaysAgo, eightDaysAgo);
+      expect(downscaledReadInput(input)?.toolInput.file_path).toBe(copy);
+      expect(statSync(copy).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
+      const other = join(dir, 'other.png');
+      writeFileSync(other, encodePng(solid(1000, 600, [200, 10, 10, 255])));
+      expect(downscaledReadInput({ ...input, toolInput: { file_path: other } })).not.toBeNull();
+      expect(existsSync(copy)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

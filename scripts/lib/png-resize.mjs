@@ -6,7 +6,7 @@
 
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -297,7 +297,13 @@ export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = 
     const dir = join(stateDir, 'images');
     if (!isPlainDirectoryOrAbsent(dir)) return null;
     const target = join(dir, `${sha12}.png`);
-    if (!isRegularFile(target)) writeCopy(dir, target, encodePng(copy));
+    if (isRegularFile(target)) {
+      // A reused copy gets a fresh mtime, so the cleanup of writeCopy (copies older than COPY_MAX_AGE_MS) cannot remove it before the host reads it.
+      const now = new Date();
+      utimesSync(target, now, now);
+    } else {
+      writeCopy(dir, target, encodePng(copy));
+    }
     return {
       toolInput: { ...input, file_path: target },
       original,

@@ -2887,7 +2887,7 @@ function isWithin(path, root) {
 // Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
 // file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
 // without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file the host reads
-// for this project, the user or the managed level (any such rule switches the function off for every read), when the file or its real path is a private
+// for this project, the user or the managed level, or the server-managed settings cache (remote-settings.json in the config directory) (any such rule switches the function off for every read), when a macOS managed preferences plist of the host exists (its policy is not read), when the file or its real path is a private
 // path of OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
 function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
   if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
@@ -2902,11 +2902,13 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
   try {
     const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
+    if (settings.macosManagedPreferencesPresent()) return null;
     const files = [join(getClaudeConfigDir(), 'settings.json'), ...settings.managedSettingsFiles()];
     for (const source of new Set([projectDir, cwd])) {
       for (const entry of settings.projectSettingSources(source)) files.push(entry.file);
     }
     if (files.some((file) => settings.settingsReadRules(file, 'settings').length > 0)) return null;
+    if (settings.settingsReadRules(join(getClaudeConfigDir(), 'remote-settings.json'), 'server-managed', 'settings').length > 0) return null;
   } catch {
     return null;
   }

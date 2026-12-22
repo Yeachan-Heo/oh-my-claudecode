@@ -572,7 +572,7 @@ function readRulesOf(rules, source) {
 // is not an object throws, like projectRestrictions: the start is refused instead of running a worker
 // on a Read boundary it could not judge. A permissions block, a list or a rule of another shape
 // throws too (see permissionsOf).
-function settingsReadRules(file, label) {
+function settingsReadRules(file, label, envelope) {
   let text = readSettingsText(file, label);
   if (text === null) return [];
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
@@ -580,7 +580,11 @@ function settingsReadRules(file, label) {
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON; fix the JSON or remove the file`); }
   if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
-  const permissions = permissionsOf(data, label, file);
+  // An envelope (the server-managed cache, { organizationUuid, settings, fetchedAt }) holds its policy under the key `envelope`; no policy is no rule.
+  const policy = envelope ? data[envelope] : data;
+  if (policy === undefined || policy === null) return [];
+  if (!plainObject(policy)) throw new Error(`${label} settings file ${file} has no ${envelope} object; fix the file or remove it`);
+  const permissions = permissionsOf(policy, label, file);
   return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
 // The managed settings file of the host: the path the host documents per system (the file applies
@@ -606,6 +610,12 @@ function managedSettingsFiles(env = process.env) {
     throw new Error(`managed settings directory ${dropIns} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
   }
   return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
+}
+// The macOS managed preferences of the host (the MDM profile of the domain com.anthropic.claudecode). This module does not read that policy, so the
+// presence of the plist makes the caller give up the judgment of the Read rules: it is true when that file exists on macOS.
+const MACOS_MANAGED_PREFERENCES = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
+function macosManagedPreferencesPresent(platform = process.platform) {
+  return platform === 'darwin' && require('node:fs').existsSync(MACOS_MANAGED_PREFERENCES);
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -765,6 +775,7 @@ module.exports = {
   settingsReadRules,
   managedSettingsFile,
   managedSettingsFiles,
+  macosManagedPreferencesPresent,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,
