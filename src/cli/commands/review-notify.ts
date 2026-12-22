@@ -475,6 +475,7 @@ function trackedByGit(path: string): boolean {
     cwd: dirname(path),
     encoding: "utf8",
     timeout: 10_000,
+    windowsHide: true,
   });
   // Outside a repository, or without git, the status is not 0: the file is then not tracked.
   return result.status === 0;
