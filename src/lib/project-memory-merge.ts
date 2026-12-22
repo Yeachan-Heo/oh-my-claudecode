@@ -33,13 +33,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * The winner of two directives with one text keeps the offline tuner's fields of both: the rejected corrections (union)
- * and the newest check time.
+ * and the newest check time; the waiting proposal of either copy, unless the rejected list names its text.
  */
 function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirective): UserDirective {
   const rejected = [...new Set([...(a.rejected ?? []), ...(b.rejected ?? [])])];
   const checkedAt = Math.max(a.checkedAt ?? -Infinity, b.checkedAt ?? -Infinity);
+  const proposal = [winner, a, b].find((copy) => copy.provisional && !rejected.includes(copy.provisional.text))?.provisional;
+  const merged: UserDirective = { ...winner };
+  delete merged.provisional;
   return {
-    ...winner,
+    ...merged,
+    ...(proposal ? { provisional: proposal } : {}),
     ...(rejected.length > 0 ? { rejected } : {}),
     ...(Number.isFinite(checkedAt) ? { checkedAt } : {}),
   };

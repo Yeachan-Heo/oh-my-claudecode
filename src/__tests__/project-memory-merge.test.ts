@@ -133,6 +133,38 @@ describe('deepMerge', () => {
 // ===========================================================================
 
 describe('mergeProjectMemory', () => {
+  it('keeps the waiting tuner proposal of the other copy when the winner has none', () => {
+    const existing = baseMemory({
+      userDirectives: [{
+        id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', checkedAt: 150,
+        provisional: { id: 'prv-11111111', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 150 },
+      }],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [{ id: 'dir-tabs', timestamp: 200, directive: 'Use tabs', context: 'later', source: 'explicit', priority: 'normal' }],
+    });
+
+    expect(merged.userDirectives[0].provisional?.text).toBe('Use spaces');
+    expect(merged.userDirectives[0].checkedAt).toBe(150);
+  });
+
+  it('drops a proposal from either copy when the rejected list names its text', () => {
+    const existing = baseMemory({
+      userDirectives: [{ id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', rejected: ['Use spaces'] }],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [{
+        id: 'dir-tabs', timestamp: 200, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal',
+        provisional: { id: 'prv-22222222', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 180 },
+      }],
+    });
+
+    expect(merged.userDirectives[0].provisional).toBeUndefined();
+    expect(merged.userDirectives[0].rejected).toEqual(['Use spaces']);
+  });
+
   // -------------------------------------------------------------------------
   // Scalar / metadata fields
   // -------------------------------------------------------------------------
