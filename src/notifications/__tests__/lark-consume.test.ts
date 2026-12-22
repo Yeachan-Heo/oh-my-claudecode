@@ -187,9 +187,18 @@ describe("feishuMessageFromEvent", () => {
       create_time: "1700000000000",
       chat_id: "oc_group",
       sender: { id: "ou_owner", sender_type: "user" },
-      body: { content: JSON.stringify({ text: "@Bot status" }) },
+      body: { content: JSON.stringify({ text: "status" }) },
       parent_id: undefined,
       mentions: [{ key: "@_user_1", id: "ou_bot", name: "Bot" }],
+    });
+  });
+
+  it("removes the rendered mention name from the text, so a command after the mention is read as a command", () => {
+    expect(feishuMessageFromEvent({ ...line, content: "@Bot /activation always" })?.body).toEqual({
+      content: JSON.stringify({ text: "/activation always" }),
+    });
+    expect(feishuMessageFromEvent({ ...line, content: "@Bot approve" })?.body).toEqual({
+      content: JSON.stringify({ text: "approve" }),
     });
   });
 

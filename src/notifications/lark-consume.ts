@@ -126,6 +126,19 @@ export function startLarkEventConsumer(options: {
 }
 
 /**
+ * lark-cli renders each mention of the text as `@<name>`. The mentioned names are removed here, as the `@_user_N` keys are
+ * removed from the history, so the reply reads as the text the user typed: "@Bot approve" is "approve".
+ */
+function stripMentionNames(content: string, mentions: unknown): string {
+  let text = content;
+  for (const mention of Array.isArray(mentions) ? mentions : []) {
+    const name = (mention as { name?: unknown } | null)?.name;
+    if (typeof name === "string" && name !== "") text = text.split(`@${name}`).join("");
+  }
+  return text.trim();
+}
+
+/**
  * The `im.message.receive_v1` line of `lark-cli event consume` as the message shape the reply listener reads; undefined for
  * any other line. The line is the flat ImMessageReceiveOutput of lark-cli v1.0.101: `content` is the rendered text of the
  * message, `reply_to` the parent message and `mentions[].id` the mentioned open_id.
@@ -154,7 +167,7 @@ export function feishuMessageFromEvent(event: unknown): FeishuMessage | undefine
     chat_id: line.chat_id,
     sender: { id: line.sender_id, sender_type: typeof line.sender_type === "string" ? line.sender_type : undefined },
     // The reply path parses the JSON body of a text message, so the rendered text is wrapped in that shape
-    body: typeof line.content === "string" ? { content: JSON.stringify({ text: line.content }) } : undefined,
+    body: typeof line.content === "string" ? { content: JSON.stringify({ text: stripMentionNames(line.content, line.mentions) }) } : undefined,
     parent_id: typeof line.reply_to === "string" && line.reply_to !== "" ? line.reply_to : undefined,
     mentions: Array.isArray(line.mentions) ? line.mentions : undefined,
   };
