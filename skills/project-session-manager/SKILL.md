@@ -206,9 +206,9 @@ Parse `{{ARGUMENTS}}` to determine:
    if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
      precheck_rc=0
      precheck_json=""
-     precheck_script="${CLAUDE_PLUGIN_ROOT:-}/scripts/pr-safety-precheck.mjs"
-     if [[ -n "${CLAUDE_PLUGIN_ROOT:-}" && -f "$precheck_script" ]]; then
-       precheck_json=$(node "$precheck_script" <pr_number> --repo <repo> --json) || precheck_rc=$?
+     for H in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -n "$H" ] && [ "$H" != "/../.." ] && [ -f "$H/scripts/pr-safety-precheck.mjs" ] && break; H=; done
+     if [ -n "$H" ]; then
+       precheck_json=$(node "$H/scripts/pr-safety-precheck.mjs" <pr_number> --repo <repo> --json) || precheck_rc=$?
      elif command -v omc >/dev/null 2>&1; then
        precheck_json=$(omc pr-precheck <pr_number> --repo <repo> --json) || precheck_rc=$?
      else

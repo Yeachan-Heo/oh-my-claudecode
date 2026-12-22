@@ -58,7 +58,8 @@ describe.skipIf(process.platform === 'win32')('psm review, the precheck block of
 
   // Runs the block with PATH holding only stubs (node, omc as the case needs) and jq. The stubs log their arguments and print the JSON
   // a real precheck prints; the plugin root is a temp dir that holds the script or not.
-  function runBlock(options: { pluginScript: boolean; stubs: Array<'node' | 'omc'>; json: object; rc: number }) {
+  // host: the host replaces the exact tokens ${CLAUDE_SKILL_DIR} and ${CLAUDE_PLUGIN_ROOT} in the skill text; omcPluginRoot: OMC_PLUGIN_ROOT is set.
+  function runBlock(options: { pluginScript: boolean; stubs: Array<'node' | 'omc'>; json: object; rc: number; host?: boolean; omcPluginRoot?: boolean }) {
     const dir = mkdtempSync(join(tmpdir(), 'psm-precheck-'));
     try {
       const bin = join(dir, 'bin');
@@ -74,11 +75,15 @@ describe.skipIf(process.platform === 'win32')('psm review, the precheck block of
         );
         chmodSync(join(bin, name), 0o755);
       }
-      const result = spawnSync('/bin/bash', ['-c', precheckBlock(skill)], {
-        encoding: 'utf8',
-        env: { PATH: bin, OMC_PSM_PR_PRECHECK: '1', CLAUDE_PLUGIN_ROOT: plugin },
-        timeout: 30000,
-      });
+      const text = options.host
+        ? precheckBlock(skill)
+            .split('${CLAUDE_SKILL_DIR}').join(join(plugin, 'skills', 'project-session-manager'))
+            .split('${CLAUDE_PLUGIN_ROOT}').join(plugin)
+        : precheckBlock(skill);
+      // The shell gets no CLAUDE_* variable: the host does not export them.
+      const env: Record<string, string> = { PATH: bin, OMC_PSM_PR_PRECHECK: '1' };
+      if (options.omcPluginRoot) env.OMC_PLUGIN_ROOT = plugin;
+      const result = spawnSync('/bin/bash', ['-c', text], { encoding: 'utf8', env, timeout: 30000 });
       const log = (name: string) => (existsSync(join(dir, `${name}.log`)) ? readFileSync(join(dir, `${name}.log`), 'utf8').trim() : null);
       return { output: result.stdout, stderr: result.stderr, node: log('node'), omc: log('omc') };
     } finally {
@@ -89,12 +94,26 @@ describe.skipIf(process.platform === 'win32')('psm review, the precheck block of
   const ALLOW = { decision: 'allow_triage', head_sha: 'abc123', reason_codes: [] };
   const MANUAL = { decision: 'manual_required', head_sha: 'abc123', reason_codes: ['protected_path:authority_surface'] };
 
-  it('uses the plugin script when it exists, even with omc on PATH', () => {
-    const run = runBlock({ pluginScript: true, stubs: ['node', 'omc'], json: ALLOW, rc: 0 });
+  it('runs the plugin script after the host substitutes the plugin root in the skill text, even with omc on PATH', () => {
+    const run = runBlock({ pluginScript: true, stubs: ['node', 'omc'], json: ALLOW, rc: 0, host: true });
     expect(run.node).toMatch(/scripts\/pr-safety-precheck\.mjs 7 --repo o\/r --json$/);
     expect(run.omc).toBeNull();
     expect(run.output).toContain('precheck_rc=0');
     expect(run.output).toContain('head_sha=abc123');
+  });
+
+  it('finds the plugin script through OMC_PLUGIN_ROOT when the skill text is not substituted', () => {
+    const run = runBlock({ pluginScript: true, stubs: ['node', 'omc'], json: ALLOW, rc: 0, omcPluginRoot: true });
+    expect(run.node).toMatch(/scripts\/pr-safety-precheck\.mjs 7 --repo o\/r --json$/);
+    expect(run.omc).toBeNull();
+    expect(run.output).toContain('precheck_rc=0');
+  });
+
+  it('does not read the plugin script without a plugin variable, and falls back to omc', () => {
+    const run = runBlock({ pluginScript: true, stubs: ['node', 'omc'], json: ALLOW, rc: 0 });
+    expect(run.node).toBeNull();
+    expect(run.omc).toBe('pr-precheck 7 --repo o/r --json');
+    expect(run.output).toContain('precheck_rc=0');
   });
 
   it('falls back to omc pr-precheck when the plugin has no script, and keeps its exit code', () => {
