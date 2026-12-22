@@ -46,7 +46,7 @@ import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeC
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
-import { ralphLoopCommand } from './ralph-loop.js';
+import { ralphLoopCommand, type LoopGate } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -190,7 +190,8 @@ Examples:
       workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
       prepareSkill: prepareRalphSkill,
       gateCommands: loopGateCommands,
-      verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands }, directory),
+      // loopGateCommands rejects an invalid timeout before the first session, so the fallback is never taken.
+      verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands, timeoutMs: resolveFeedbackTimeoutMs() ?? undefined }, directory),
       feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
     });
   }
@@ -474,12 +475,23 @@ export function resolveFeedbackTimeoutMs(raw?: string): number | null {
  * a command such as `npm test` still runs the package.json script, which a worker
  * can rewrite. Package scripts are not read as a gate source.
  */
-export function loopGateCommands(directory: string): { commands: string[]; prdError?: string } {
+export function loopGateCommands(directory: string): LoopGate {
+  if (resolveFeedbackTimeoutMs() === null) {
+    return { commands: [], prd: null, error: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS must be a positive number of seconds' };
+  }
   const prdPath = findPrdPath(directory);
-  if (!prdPath) return { commands: [] };
+  if (!prdPath) return { commands: [], prd: null };
   const { prd, error } = readPrdFromPath(prdPath);
-  if (error) return { commands: [], prdError: error };
-  return { commands: afkFeedbackCommands(prd?.feedbackCommands ?? []) };
+  if (error) return { commands: [], prd: null, error };
+  const declared = prd?.feedbackCommands ?? [];
+  const commands = afkFeedbackCommands(declared);
+  if (commands.length !== declared.length) {
+    // A command the gate would not run is an error, not a silent drop: the loop never passes with fewer checks than the PRD declares.
+    const rejected = declared.filter((command) => afkFeedbackCommands([command]).length === 0);
+    const reason = rejected.length > 0 ? rejected.join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
+    return { commands: [], prd: prd ?? null, error: `the PRD's feedbackCommands are not all accepted by the loop gate (${reason})` };
+  }
+  return { commands, prd: prd ?? null };
 }
 
 /** Run one feedback command on the current tree and fingerprint its failures. */
@@ -516,7 +528,7 @@ export function runFeedbackCommand(
     // the work starts: once the check passes, printing "all checks passed"
     // must not read as a NEW failure.
     if (result.status === 0 && !result.error) {
-      return { signatures: [] };
+      return { signatures: [], exitCode: 0 };
     }
     const outputWithExecutionError = errorCode && errorCode !== 'ENOENT'
       ? `${output}\nCommand execution failed: ${errorCode}`
@@ -695,12 +707,17 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   }
   const commands = resolution.commands;
 
+  // The loop's SHIP gate (trustedCommands) judges exit codes only. A worker can rewrite the baseline and the closeout record, and the
+  // loop's reviewer closes the iteration, so neither applies; a gate run is never reused from memory.
+  const strictGate = options.trustedCommands !== undefined;
   const runGate = (): number => {
     // Re-read under the lock: a concurrent run may have re-recorded it.
-    const gateBaseline = readCurrentBaseline();
-    const closeout = evaluateCloseoutGate(directory, stateRoot, sessionId || '');
+    const gateBaseline = strictGate ? null : readCurrentBaseline();
+    const closeout: ReturnType<typeof evaluateCloseoutGate> = strictGate
+      ? { required: false, satisfied: true, criteriaRevision: null, deslop: null }
+      : evaluateCloseoutGate(directory, stateRoot, sessionId || '');
     // A full run is owed for --fresh, for the baseline write, and while the closeout gate applies.
-    const reuse = process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
+    const reuse = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
     const cachePath = path ? verifyCachePath(path) : '';
     const remembered: VerifyCache = reuse ? readVerifyCache(cachePath) : {};
     const reusedCommands: string[] = [];
@@ -726,6 +743,26 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (reuse) writeVerifyCache(cachePath, remembered);
     const unrunnableCommands = Object.entries(current).filter(([, entry]) => entry.unrunnable).map(([command]) => command);
     const timedOutCommands = Object.entries(current).filter(([, entry]) => entry.timedOut).map(([command]) => command);
+    if (strictGate) {
+      if (commands.length === 0) {
+        console.log('ralph verify: no gate commands were given; nothing ran');
+        return 1;
+      }
+      // Every gate command must exit 0 with no execution error. A command that could not run or timed out has no exit code, so it fails too.
+      const failing = commands.filter((command) => current[command].exitCode !== 0 || current[command].signatures.length > 0);
+      if (failing.length === 0) {
+        console.log(`ralph verify: all ${commands.length} gate command(s) exited 0`);
+        return 0;
+      }
+      console.log(`ralph verify: ${failing.length} gate command(s) did not exit 0`);
+      for (const command of failing) {
+        const entry = current[command];
+        const state = entry.timedOut ? 'timed out' : entry.unrunnable ? 'could not run' : entry.exitCode !== undefined ? `exit ${entry.exitCode}` : 'no exit code';
+        console.log(`  failed (${state}): ${command}`);
+        for (const signature of entry.signatures) console.log(`    ${signature}`);
+      }
+      return 1;
+    }
     if (options.writeBaseline) {
       const result = path ? recordBaseline(path, current, now) : { written: false, added: 0, removed: 0 };
       const { written, previousPath } = result;

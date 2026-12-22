@@ -6,14 +6,14 @@
  * in files under `.omc/ralph-loop/<loop-id>/`. The layout follows goose's
  * ralph-loop tutorial (goose/documentation/docs/tutorials/ralph-loop.md,
  * Apache-2.0). The SHIP gate is an addition: a SHIP ends the loop only when
- * `omc ralph verify` passes for the iteration's session.
+ * `omc ralph verify` passes for the iteration's session, with every PRD gate command exiting 0.
  *
  * Exit codes: 0 a SHIP the gate verified, 1 iteration limit or a failed
  * session, 2 the worker wrote RALPH-BLOCKED.md.
  */
 
 import { randomUUID } from 'crypto';
-import { spawnSync } from 'child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'child_process';
 import { createInterface } from 'readline/promises';
 import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
@@ -21,7 +21,8 @@ import type { Command } from 'commander';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
 import { FEEDBACK_BASELINE_FILENAME } from '../../hooks/ralph/feedback-baseline.js';
-import { getSessionPrdPath, PRD_FILENAME, readPrdFromPath, type PRD } from '../../hooks/ralph/prd.js';
+import { PRD_FILENAME, type PRD } from '../../hooks/ralph/prd.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 export const RALPH_LOOP_DEFAULT_MAX_ITERATIONS = 10;
 /** Hard ceiling on iterations, whatever --max-iterations asks for. */
@@ -45,6 +46,16 @@ const SESSION_TIMEOUT_ENV = 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS';
 
 type Verdict = 'SHIP' | 'REVISE';
 
+/** What the SHIP gate needs, read once before the first session. */
+export interface LoopGate {
+  /** The PRD's feedbackCommands through the gate's boundary check; the SHIP gate runs exactly these. */
+  commands: string[];
+  /** The PRD as it stood before the loop: the reviewer's acceptance criteria. Null when there is none. */
+  prd: PRD | null;
+  /** Why the loop must not start. */
+  error?: string;
+}
+
 export interface ReviewJudgment {
   verdict: Verdict;
   /** The reviewer's output without the verdict line, or the reason a verdict was missing. */
@@ -60,8 +71,8 @@ export interface RalphLoopDeps {
   workerArgv: (task: string, sessionId: string) => string[];
   /** Materializes the ralph skill into the project before the first session. */
   prepareSkill: (directory: string) => { status: string; path: string } | null;
-  /** The SHIP gate's commands, read once before the first session: a worker can rewrite the PRD later. */
-  gateCommands: (directory: string) => { commands: string[]; prdError?: string };
+  /** The SHIP gate's inputs, read once before the first session: a worker can rewrite the PRD later. */
+  gateCommands: (directory: string) => LoopGate;
   /** `omc ralph verify` for one session, run with the gate commands. Its console output is captured as the gate report. */
   verify: (sessionId: string, directory: string, commands: string[]) => number;
   /** Env var that pins a session's own `omc ralph verify` to no commands (ralph's AFK feedback env). */
@@ -121,20 +132,20 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
     console.error(`omc ralph loop: ${SESSION_TIMEOUT_ENV} must be a whole number of seconds, at least 1`);
     return 1;
   }
-  let gateCommands: ReturnType<RalphLoopDeps['gateCommands']>;
+  let gateSetup: LoopGate;
   try {
-    gateCommands = deps.gateCommands(directory);
+    gateSetup = deps.gateCommands(directory);
   } catch (error) {
     console.error(`omc ralph loop refused: could not read the PRD gate commands (${error instanceof Error ? error.message : String(error)})`);
     return 1;
   }
-  if (gateCommands.prdError) {
-    console.error(`omc ralph loop refused: ${gateCommands.prdError}`);
+  if (gateSetup.error) {
+    console.error(`omc ralph loop refused: ${gateSetup.error}`);
     return 1;
   }
   // The SHIP gate runs only the commands the PRD declared before the loop. With none, the gate would pass without running anything,
   // so the loop does not start: no session is paid for.
-  if (gateCommands.commands.length === 0) {
+  if (gateSetup.commands.length === 0) {
     console.error('omc ralph loop refused: the PRD declares no feedbackCommands before the loop starts; declare them in the PRD first (package scripts are not used as the gate)');
     return 1;
   }
@@ -189,7 +200,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
     const reviewerId = randomUUID();
     const review = runSession(
       options.claude,
-      [...reviewerArgv(reviewPrompt(task, readSessionPrd(directory, sessionId)), reviewerId), ...modelArgs(reviewerModel)],
+      [...reviewerArgv(reviewPrompt(task, gateSetup.prd), reviewerId), ...modelArgs(reviewerModel)],
       directory,
       { ...process.env, OMC_SESSION_ID: reviewerId },
       sessionTimeoutMs,
@@ -204,7 +215,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
     let verdict = judged.verdict;
     let notes = judged.notes;
     if (verdict === 'SHIP') {
-      const gate = captureConsole(() => deps.verify(sessionId, directory, gateCommands.commands));
+      const gate = captureConsole(() => deps.verify(sessionId, directory, gateSetup.commands));
       if (gate.value === 0) {
         console.log(`omc ralph loop: SHIP verified by omc ralph verify in iteration ${iteration}`);
         return 0;
@@ -332,10 +343,6 @@ function capBytes(text: string, maxBytes: number): string {
   return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/u, '');
 }
 
-function readSessionPrd(directory: string, sessionId: string): PRD | null {
-  return readPrdFromPath(getSessionPrdPath(directory, sessionId)).prd ?? null;
-}
-
 function reviewPrompt(task: string, prd: PRD | null): string {
   const criteria = prd
     ? prd.userStories.flatMap((story) => [`- ${story.id} ${story.title}`, ...story.acceptanceCriteria.map((criterion) => `  - ${criterion}`)])
@@ -371,16 +378,39 @@ function parseSessionTimeoutMs(raw: string | undefined): number | undefined | nu
   return Number(trimmed) * 1000;
 }
 
+/**
+ * The argv and stdin for `claude` on Windows. The npm-installed claude is a .cmd shim, which CreateProcess cannot start, so it runs
+ * through cmd.exe with the prompt on stdin, the way defaultSpawnFn runs it for the factory chain.
+ */
+export function claudeCmdInvocation(args: string[]): { file: string; args: string[]; input: string | undefined } {
+  const pIdx = args.indexOf('-p');
+  const prompt = pIdx === -1 ? undefined : args[pIdx + 1];
+  const rest = prompt === undefined ? args : [...args.slice(0, pIdx + 1), ...args.slice(pIdx + 2)];
+  return { file: 'cmd.exe', args: ['/d', '/s', '/c', `"claude ${rest.map(quoteForCmd).join(' ')}"`], input: prompt };
+}
+
+function spawnClaudeOnWindows(args: string[], options: SpawnSyncOptionsWithStringEncoding): SpawnSyncReturns<string> {
+  const invocation = claudeCmdInvocation(args);
+  return spawnSync(invocation.file, invocation.args, {
+    ...options,
+    stdio: ['pipe', 'pipe', 'inherit'],
+    input: invocation.input,
+    windowsVerbatimArguments: true,
+  });
+}
+
 function runSession(bin: string, args: string[], directory: string, env: NodeJS.ProcessEnv, timeoutMs: number | undefined): SessionRun {
-  const result = spawnSync(bin, args, {
+  const options: SpawnSyncOptionsWithStringEncoding = {
     cwd: directory,
     env,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'inherit'],
     maxBuffer: SESSION_MAX_BUFFER_BYTES,
     timeout: timeoutMs,
     killSignal: 'SIGKILL',
-  });
+  };
+  const result = process.platform === 'win32' && bin === 'claude'
+    ? spawnClaudeOnWindows(args, options)
+    : spawnSync(bin, args, { ...options, stdio: ['ignore', 'pipe', 'inherit'] });
   const stdout = result.stdout ?? '';
   if (result.error && (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
     return { stdout, failure: `${bin} timed out after ${Math.round((timeoutMs ?? 0) / 1000)}s (${SESSION_TIMEOUT_ENV})` };
