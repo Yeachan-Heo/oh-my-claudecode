@@ -5,9 +5,10 @@
  * status block of omc budget. Reservations live in the pool (scripts/lib/jev-pool.mjs), so agent launches and team
  * starts count against one ceiling. The admission rules are in scripts/lib/spend-admission.mjs.
  *
- * A team holds one reservation (teamSpendToken) from its start until its shutdown. After a successful start the
- * reservation is committed as alive, so it counts while the workers run; a team that is gone without a shutdown
- * expires with the alive TTL of the pool.
+ * A team holds one reservation (teamSpendToken) from its admission until its shutdown. The reservation is alive from the
+ * admission on, so a start longer than the pending TTL keeps its bound. A team that is gone without a shutdown expires with
+ * the alive TTL of the pool (24 hours); a start that dies before its release keeps the bound until then, so the ceiling
+ * over-counts rather than under-counts.
  */
 
 import { join } from 'node:path';
@@ -33,8 +34,8 @@ function reservedTokensOf(pool, unit) {
  * Admission of a team start: every worker reserves one launch bound, so the start is admitted with N bounds at once.
  * A worker that is not Claude Code is not in the usage ledger: hard mode refuses such a team, soft mode admits it with a
  * warning. A ceiling variable set to an invalid value refuses the start in hard mode and warns in soft mode.
- * Returns {ok: true, warnings}, or {ok: false, code, reason}. Commit the reservation with commitTeamStart once the start
- * succeeded, and release it with releaseTeamStart at the team's shutdown or when the start fails.
+ * Returns {ok: true, warnings}, or {ok: false, code, reason}. The reservation is alive from here on: release it with
+ * releaseTeamStart when the start fails, and at the team's shutdown (shutdownTeamV2).
  */
 export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamName = 'team', nowMs = Date.now() }) {
   const invalid = invalidCeilingsOf(env);
@@ -65,7 +66,7 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
       env,
       spend: {
         ...policy,
-        observed: measured.error ? { error: measured.error, model: measured.model ?? null } : measured.observed,
+        observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed,
         bound: policy.bound === null ? null : policy.bound * workers,
       },
     });
@@ -76,19 +77,16 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
     return refusal(result.spend.code, spendReason(result.spend.code, result.spend, policy.unit));
   }
   if (result.ok === false) return refusal('agent_pool_full', refusalText(result.occupied, result.limit));
+  // Alive at once: a pending reservation expires after 2 minutes, and a start can run longer. A commit that cannot be made
+  // refuses the start, since the team would run without its bound.
+  if (!commitAgent(dir, token, nowMs, { agentType: 'team', label: teamName, agentId: token })) {
+    releaseTeamStart({ stateRoot, env, teamName });
+    return refusal('spend_pool_lock_busy', spendReason('spend_pool_lock_busy'));
+  }
   const warnings = [...invalidWarnings];
   if (result.warning) warnings.push(spendReason(result.warning, {}, policy.unit));
   if (unmeasured.length > 0) warnings.push(spendReason('spend_measurement_incomplete', {}, policy.unit));
   return { ok: true, warnings };
-}
-
-/**
- * Makes the reservation of a team alive once its start succeeded: it then counts until the team is shut down, not only
- * until the start is over. False when the team holds no reservation (no ceiling, or none was admitted).
- */
-export function commitTeamStart({ stateRoot, env = process.env, teamName, nowMs = Date.now() }) {
-  const token = teamSpendToken(teamName);
-  return commitAgent(poolDir(env, join(stateRoot, 'state')), token, nowMs, { agentType: 'team', label: teamName, agentId: token });
 }
 
 /** Releases the reservation of a team at its shutdown, or when its start failed. False when there is none. */

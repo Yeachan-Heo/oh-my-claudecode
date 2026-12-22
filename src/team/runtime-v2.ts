@@ -10735,7 +10735,7 @@ export async function cleanupStaleReservations(
  * 4. Force kill remaining tmux panes
  * 5. Clean up state
  */
-export async function shutdownTeamV2(
+async function shutdownTeamState(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
@@ -11807,6 +11807,23 @@ export async function shutdownTeamV2(
       return { outcome: "cleaned" };
     },
   );
+}
+
+/**
+ * Shuts a team down. Every shutdown path ends here: the CLI, the session end, the API and the MCP server. A cleaned team
+ * releases its spend reservation (scripts/lib/spend-launch.mjs), which counts until the team is cleaned.
+ */
+export async function shutdownTeamV2(
+  teamName: string,
+  cwd: string,
+  options: ShutdownOptionsV2 = {},
+): Promise<ShutdownTeamV2Result> {
+  const result = await shutdownTeamState(teamName, cwd, options);
+  if (result.outcome === "cleaned") {
+    const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
+    await releaseTeamStartOf(getOmcRoot(cwd), teamName);
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

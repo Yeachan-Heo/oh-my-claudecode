@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -27,7 +27,7 @@ const SPEND_ENV = ['OMC_SPEND_CEILING_TOKENS', 'OMC_SPEND_LAUNCH_BOUND_TOKENS', 
 
 /** A git repo whose usage ledger holds `tokens` tokens in the last hour (none when 0). */
 function workspace(tokens: number): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-team-spend-'));
+  const dir = mkdtempSync(join(homedir(), 'omc-team-spend-'));
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   if (tokens > 0) {
     mkdirSync(join(dir, '.omc', 'usage'), { recursive: true });
@@ -139,6 +139,49 @@ describe('omc team start against the spend ceiling', () => {
 
     expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('spend_measurement_incomplete'));
+  });
+
+  it('refuses in hard mode a start whose workers team.roleRouting sends to an unmeasured CLI', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000', OMC_SPEND_MODE: 'hard' });
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({ team: { roleRouting: { executor: { provider: 'codex' } } } }));
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['2:claude', 'do the thing']);
+
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('spend_measurement_incomplete'));
+  });
+
+  it('keeps the reservation of a team whose start outlasts the pending TTL', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      runtimeV2Mocks.startTeamV2.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 3 * 60 * 1000);
+        return { teamName: 'spend-team', sessionName: 'team-session', instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', config: { worker_count: 2 }, startupFailures: [] };
+      });
+      const { teamCommand } = await import('../team.js');
+      await teamCommand(['2:claude', 'fix the login bug']);
+    } finally {
+      vi.useRealTimers();
+    }
+    const reservations = readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+    expect(reservations).toMatchObject([{ state: 'alive', subagent_type: 'team', bound_tokens: 20000 }]);
+  });
+
+  it('releases the reservation when shutdown finds no team state', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    const { teamCommand } = await import('../team.js');
+    await teamCommand(['2:claude', 'fix the login bug']);
+    const [reservation] = readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+
+    await teamCommand(['shutdown', reservation.label]);
+
+    expect(logSpy.mock.calls.flat().join('\n')).toContain('No team state found');
+    expect(readdirSync(folder)).toEqual([]);
   });
 
   it('starts an unchanged team when no ceiling is set', async () => {

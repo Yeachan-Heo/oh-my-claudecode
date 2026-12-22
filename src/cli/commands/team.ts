@@ -859,9 +859,9 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
   // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker, for the agent types the runtime
-  // starts (team.roleRouting can send a worker to another CLI). The reservation is committed once the start succeeded and is
-  // released at the team's shutdown.
-  const { admitTeamStartOf, commitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+  // starts (team.roleRouting can send a worker to another CLI). The reservation is alive from its admission and is released when
+  // the start fails or when the team is shut down (shutdownTeamV2).
+  const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
   const stateRoot = getOmcRoot(cwd);
   const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
   const spend = await admitTeamStartOf(stateRoot, {
@@ -890,7 +890,6 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
   }
-  await commitTeamStartOf(stateRoot, launchTeamName);
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
@@ -1025,6 +1024,9 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   
   // If team doesn't exist, report cleanly without error (like team status)
   if (!config) {
+    // With the state gone, no shutdown is left to release the team's spend reservation.
+    const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+    await releaseTeamStartOf(getOmcRoot(cwd), teamName);
     console.log(`No team state found for ${teamName}`);
     return;
   }
@@ -1047,9 +1049,6 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
       : `${shutdown.reason}:${shutdown.detail}`;
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
   }
-  // The spend reservation of the team counts until its shutdown; a cleaned team holds no workers.
-  const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-  await releaseTeamStartOf(getOmcRoot(cwd), teamName);
   console.log(`Team shutdown complete: ${teamName}`);
 }
 

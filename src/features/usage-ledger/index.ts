@@ -72,7 +72,6 @@ export interface TeamStartAdmission {
 interface SpendLaunchModule {
   spendStatusOf(options: { stateRoot: string; env?: NodeJS.ProcessEnv; nowMs?: number }): SpendCeilingStatus | null;
   admitTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; agentTypes: string[]; teamName: string; nowMs?: number }): TeamStartAdmission;
-  commitTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; teamName: string; nowMs?: number }): boolean;
   releaseTeamStart(options: { stateRoot: string; env?: NodeJS.ProcessEnv; teamName: string }): boolean;
 }
 
@@ -141,11 +140,6 @@ export async function spendCeilingStatusOf(stateRoot: string, nowMs?: number): P
 /** Admits a team start against the spend ceiling (its workers reserve launch bounds in the agent pool). */
 export async function admitTeamStartOf(stateRoot: string, input: { agentTypes: string[]; teamName: string }): Promise<TeamStartAdmission> {
   return (await spendLaunch()).admitTeamStart({ stateRoot, env: process.env, ...input });
-}
-
-/** Makes a team's reservation alive once its start succeeded: it counts until the team is shut down. */
-export async function commitTeamStartOf(stateRoot: string, teamName: string): Promise<void> {
-  (await spendLaunch()).commitTeamStart({ stateRoot, env: process.env, teamName });
 }
 
 /** Releases a team's reservation at its shutdown, or when its start failed. */
