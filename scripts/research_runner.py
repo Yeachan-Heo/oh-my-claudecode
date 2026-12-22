@@ -18,6 +18,17 @@ import traceback
 # Per stream of one cell. A longer output keeps its head and its tail, with the number of bytes cut between them.
 CAPTURE_MAX_BYTES = 1024 * 1024
 
+# Per text of a reply: stdout, stderr, the error message and the traceback. The reply is one JSON line, and json.dumps
+# writes a non-ASCII character as up to 12 bytes, so four texts of this size stay under the reply limit of the server.
+TEXT_MAX_CHARS = 256 * 1024
+
+
+def clip(text):
+    if len(text) <= TEXT_MAX_CHARS:
+        return text
+    half = TEXT_MAX_CHARS // 2
+    return f"{text[:half]}\n[truncated {len(text) - 2 * half} characters]\n{text[-half:]}"
+
 
 def read_capture(capture):
     size = capture.seek(0, os.SEEK_END)
@@ -57,8 +68,8 @@ def run_code(request_id, code, namespace):
             os.dup2(saved_err, 2)
             os.close(saved_out)
             os.close(saved_err)
-        stdout = read_capture(out_file)
-        stderr = read_capture(err_file)
+        stdout = clip(read_capture(out_file))
+        stderr = clip(read_capture(err_file))
     if error is None:
         return {"id": request_id, "success": True, "stdout": stdout, "stderr": stderr, "error": None}
     tb = error.__traceback__
@@ -71,8 +82,8 @@ def run_code(request_id, code, namespace):
         "stderr": stderr,
         "error": {
             "name": type(error).__name__,
-            "message": str(error),
-            "traceback": "".join(traceback.format_exception(type(error), error, tb)),
+            "message": clip(str(error)),
+            "traceback": clip("".join(traceback.format_exception(type(error), error, tb))),
         },
     }
 

@@ -232,6 +232,14 @@ describe('research_exec', () => {
     expect(textOf(await exec('print(1 + 1)'))).toContain('2');
   });
 
+  it('keeps the interpreter when one print is over the reply limit', async () => {
+    await start('run-1');
+    await exec('value = 5');
+    // Non-ASCII text takes up to 12 bytes of JSON per character: 3 MiB of it is over the 16 MiB reply limit unclipped.
+    expect((await exec("print('\u0105' * (3 * 1024 * 1024))")).isError).toBeUndefined();
+    expect(textOf(await exec('print(value)'))).toContain('5');
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');
