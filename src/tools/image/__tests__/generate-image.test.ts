@@ -186,6 +186,12 @@ describe('generate_image: OpenAI Images API', () => {
     expect(body.output_format).toBe('png');
   });
 
+  it('sends the request with redirect set to error, so the key is not sent on to a host a redirect names', async () => {
+    await tool().handler({ subject: 'a fox' });
+    const init = (fetchMock.mock.calls[0] as [string, RequestInit])[1];
+    expect(init.redirect).toBe('error');
+  });
+
   it('writes the saved file with mode 0600', async () => {
     fetchMock.mockResolvedValueOnce(imageReply(PNG_BYTES));
     const result = await tool().handler({ subject: 'a fox', output_format: 'png' });

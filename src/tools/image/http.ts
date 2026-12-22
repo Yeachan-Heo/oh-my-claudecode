@@ -64,6 +64,8 @@ export async function postRequest(
 ): Promise<string> {
   const response = await fetch(url, {
     method: 'POST',
+    // A redirect is an error: the key, the prompt and the input images are not sent on to the host it names.
+    redirect: 'error',
     headers: typeof body === 'string' ? { ...headers, 'content-type': 'application/json' } : headers,
     body,
     signal,
