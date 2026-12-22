@@ -307,6 +307,27 @@ describe('whats-new consent', () => {
     expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
   });
 
+  it('record on counts compaction:abc as listing compaction in the released reading only', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "compaction:abc"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
+  it('record on with OMC_JEV_SESSION_STRICT=1 in settings.json does not count an unknown suffix as listing compaction', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "compaction:abc",\n    "OMC_JEV_SESSION_STRICT": "1"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('compaction:abc');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
   it('record on names the --force hazard when the existing value is a list of points', () => {
     const settings = join(config, 'settings.json');
     const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"\n  }\n}\n';

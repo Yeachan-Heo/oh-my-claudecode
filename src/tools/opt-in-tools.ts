@@ -7,6 +7,9 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { ocPathTool } from './oc-path-tools.js';
+import { ipLookupTool } from './geoip-tools.js';
+import { sshTools } from './ssh-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
@@ -17,6 +20,8 @@ import { binaryTools } from './binary/tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
@@ -38,16 +43,18 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip, tar, tar.gz.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve: merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect: memory server.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent once.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open loads a binary in Ghidra first.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive deletes by id.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import, _query: Vitest JSON.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search returns untrusted text.',
   [TOOL_CATEGORIES.REVIEW]: 'review: report_findings records review findings.',
@@ -62,6 +69,18 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ipLookupTool as unknown as ToolDef], TOOL_CATEGORIES.GEOIP)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
       : []),
@@ -70,6 +89,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)
@@ -96,15 +118,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
-      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
       : []),

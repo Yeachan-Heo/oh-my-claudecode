@@ -268,7 +268,12 @@ function iso(now = new Date()): string {
 
 export function ultragoalDir(cwd: string, planId?: string): string {
   const omcRoot = getOmcRoot(cwd);
-  if (planId) return join(omcRoot, 'ultragoal', ULTRAGOAL_PLANS_SUBDIR, planId);
+  if (planId) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(planId)) {
+      throw new UltragoalError(`Invalid plan id: ${planId}. Allowed chars: a-z, 0-9, dot, underscore, hyphen.`);
+    }
+    return join(omcRoot, 'ultragoal', ULTRAGOAL_PLANS_SUBDIR, planId);
+  }
   return join(omcRoot, 'ultragoal');
 }
 
@@ -570,10 +575,8 @@ export function deriveGoalCandidates(brief: string): Array<{ title: string; obje
   const bulletGoals = lines
     .map((line) => ({ original: line, cleaned: cleanLine(line) }))
     .filter(({ cleaned }) => cleaned.length > 0 && cleaned.length <= 1200)
-    .filter(({ original, cleaned }, index, all) => (
-      /^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(original)
-      && all.findIndex((candidate) => candidate.cleaned === cleaned) === index
-    ))
+    .filter(({ original }) => /^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(original))
+    .filter(({ cleaned }, index, bullets) => bullets.findIndex((candidate) => candidate.cleaned === cleaned) === index)
     .map(({ cleaned }) => cleaned);
 
   const objectives = bulletGoals.length > 0
@@ -630,7 +633,8 @@ export async function readUltragoalPlan(cwd: string, planId?: string): Promise<U
   }
   // Hydrate planId on the plan from the resolved location for downstream
   // path computations (so callers don't need to pass planId again).
-  if (planId && !parsed.planId) parsed.planId = planId;
+  // The resolved location wins over a planId stored in goals.json, so writes stay in the plan they were read from.
+  parsed.planId = planId;
   return parsed;
 }
 
@@ -736,7 +740,13 @@ function assertNonEmpty(value: string | undefined, label: string): string {
   return trimmed;
 }
 
+const REFUSE_APPEND_AFTER_AGGREGATE_ENV = 'OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE';
+
 function appendGoalToPlan(plan: UltragoalPlan, options: AddUltragoalGoalOptions, now: string): UltragoalItem {
+  // Opt-in: by default a goal is appended to a plan already complete through aggregate reconciliation, as on dev.
+  if (plan.aggregateCompletion?.status === 'complete' && process.env[REFUSE_APPEND_AFTER_AGGREGATE_ENV] === '1') {
+    throw new UltragoalError('Cannot add an ultragoal to a plan already complete through aggregate Claude /goal reconciliation.');
+  }
   const title = assertNonEmpty(options.title, '--title');
   const objective = assertNonEmpty(options.objective, '--objective');
   const goal: UltragoalItem = {
@@ -991,10 +1001,8 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
   }
   const finalRunCheckpoint = isFinalRunCompletionCandidate(plan, goal);
   const statusOutputProof = plan.claudeObjectiveProof === 'status-output';
-  // A status-output plan validates the gate at every final candidate: the /goal may still be active there.
-  const finalGateCheckpoint = options.status === 'complete'
-    && finalRunCheckpoint
-    && (statusOutputProof || !options.allowActiveFinalClaudeGoal);
+  // Every final candidate validates the quality gate, also when allowActiveFinalClaudeGoal lets the /goal still be active.
+  const finalGateCheckpoint = options.status === 'complete' && finalRunCheckpoint;
   let aggregateCompletion: UltragoalAggregateCompletion | undefined;
   if (options.status === 'complete') {
     assertActiveInProgressCheckpoint(plan, goal, 'complete');
