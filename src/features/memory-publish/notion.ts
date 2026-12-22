@@ -5,7 +5,7 @@
  * Apache-2.0): 2022-06-28 API version, 100 children per request, at least 334 ms between requests, 200,000 characters per property,
  * and a 500 KB request cap that shortens the longest text and never the key.
  */
-import type { PublishResult, PublishSink } from './drain.js';
+import type { PublishProgress, PublishResult, PublishSink } from './drain.js';
 import { projectSegment, type PublishEntry } from './queue.js';
 
 export const NOTION_API_BASE = 'https://api.notion.com/v1';
@@ -234,23 +234,6 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     return typeof id === 'string' ? id : null;
   }
 
-  /** The blocks of a page, counted through every page of its children. */
-  async function countBlocks(pageId: string): Promise<number> {
-    let count = 0;
-    let cursor: string | undefined;
-    do {
-      const start = cursor === undefined ? '' : `&start_cursor=${encodeURIComponent(cursor)}`;
-      const page = await request('GET', `/blocks/${pageId}/children?page_size=${NOTION_BLOCK_BATCH}${start}`) as {
-        results?: unknown[];
-        has_more?: boolean;
-        next_cursor?: unknown;
-      };
-      count += page.results?.length ?? 0;
-      cursor = page.has_more === true && typeof page.next_cursor === 'string' ? page.next_cursor : undefined;
-    } while (cursor !== undefined);
-    return count;
-  }
-
   /** One block batch, retried in place on 429 and 5xx with the Retry-After hint or a doubling wait. */
   async function sendBlockBatch(pageId: string, children: Json[]): Promise<void> {
     for (let attempt = 0; ; attempt++) {
@@ -266,29 +249,34 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     }
   }
 
-  async function createPage(entry: PublishEntry, exportKey: string, current: Schema): Promise<void> {
+  async function createPage(entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
     const blocks = blocksOf(entry.body);
     const created = await request('POST', '/pages', {
       parent: { database_id: options.databaseId },
       properties: pageProperties(entry, exportKey, current),
       children: blocks.slice(0, NOTION_BLOCK_BATCH),
     }, exportKey) as { id?: string };
-    if (!created.id) return;
+    const pageId = created.id;
+    if (!pageId || blocks.length <= NOTION_BLOCK_BATCH) return;
+    // Recorded before the next batch: an attempt that dies from here on leaves the page to the next attempt, which archives it.
+    progress?.({ notionPage: pageId });
     for (let sent = NOTION_BLOCK_BATCH; sent < blocks.length; sent += NOTION_BLOCK_BATCH) {
       try {
-        await sendBlockBatch(created.id as string, blocks.slice(sent, sent + NOTION_BLOCK_BATCH));
+        await sendBlockBatch(pageId, blocks.slice(sent, sent + NOTION_BLOCK_BATCH));
       } catch (error) {
         // The page holds only some of its blocks. Archive it, so the retry creates the page whole: a database query skips archived pages.
-        await request('PATCH', `/pages/${created.id}`, { archived: true }).catch(() => undefined);
-        log(`[memory-publish] notion page ${exportKey}: a block batch was not written; the page is archived and the entry retried`);
+        const archived = await request('PATCH', `/pages/${pageId}`, { archived: true }).then(() => true, () => false);
+        if (archived) progress?.({ notionPage: undefined });
+        log(`[memory-publish] notion page ${exportKey}: a block batch was not written; ${archived ? 'the page is archived and the entry retried' : 'the page could not be archived, so the next attempt archives it'}`);
         throw error;
       }
     }
+    progress?.({ notionPage: undefined });
   }
 
   return {
     name: 'notion',
-    async publish(entry: PublishEntry): Promise<PublishResult> {
+    async publish(entry: PublishEntry, progress?: PublishProgress): Promise<PublishResult> {
       const exportKey = `${options.sourceId}:${projectSegment(entry.project)}:${entry.key}`;
       let current: Schema;
       let existing: string | null;
@@ -303,13 +291,14 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
       }
       try {
         if (existing === null) {
-          await createPage(entry, exportKey, current);
+          await createPage(entry, exportKey, current, progress);
           return { kind: 'done' };
         }
-        if (await countBlocks(existing) === blocksOf(entry.body).length) return { kind: 'done' };
-        // An earlier attempt died between its requests and left a page with only some blocks: archive it, so the retry creates it whole.
+        // Only the page this entry was writing (its queue file names it) is archived. Any other row is left as it is, whatever its blocks.
+        if (existing !== entry.notionPage) return { kind: 'done' };
         await request('PATCH', `/pages/${existing}`, { archived: true });
-        return { kind: 'retry', reason: `Notion page ${exportKey} held only some of its blocks; it is archived for a retry` };
+        progress?.({ notionPage: undefined });
+        return { kind: 'retry', reason: `Notion page ${exportKey} was left half written by an earlier attempt; it is archived for a retry` };
       } catch (error) {
         return notionFailure(error, false);
       }

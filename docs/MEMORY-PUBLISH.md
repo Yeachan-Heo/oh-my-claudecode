@@ -40,8 +40,9 @@ property that is missing and cannot be added, or a token the API refuses (401, 4
 of the page content, and a command that cannot start. The entries stay queued until the configuration is fixed. A refusal of the content
 itself (`too_large`, `validation`, `slug`, `content`, `frontmatter`) skips that one entry, and the sink goes on.
 
-For Notion, a block batch that fails archives its page and the entry is retried. A page found with only some of its blocks is archived
-before it is counted as done.
+For Notion, a block batch that fails archives its page and the entry is retried. While the blocks of a long page are sent, its queue file
+names the page; a retry archives that page only when the page is the one the entry was writing. Any other row with the same key is left
+as it is, whatever its block count.
 
 Run the drain yourself with `omc memory publish drain`. It honours `OMC_MEMORY_PUBLISH` and `OMC_MEMORY_PUBLISH_EXCLUDE`: with publishing
 off it prints `published 0, skipped 0` and sends nothing.
@@ -85,7 +86,7 @@ takes the next pages, and a page that gbrain changed is taken again.
 
 Each imported page is a wiki page tagged `imported` and `gbrain`, and its `sources` carry the tag `import:gbrain:<digest>` of the gbrain page:
 
-- A page that an earlier import wrote is replaced with the new content. It is not appended to.
+- A page that an earlier import wrote is replaced with the new gbrain content. The `## Update` blocks added to it after the import are kept.
 - A page of another origin under the same title (written by hand or by another import) is never touched. The gbrain page is written beside
   it, under the title `<title> (<gbrain slug>)`.
 - If that name is also held by a page of another origin, the gbrain page is skipped and recorded as skipped. It is not retried until gbrain
@@ -94,8 +95,8 @@ Each imported page is a wiki page tagged `imported` and `gbrain`, and its `sourc
 
 Five `gbrain get` failures in a row stop the import with exit code 1. The pages taken before that stay taken.
 
-Imported pages are queued like any other wiki page. With `OMC_MEMORY_PUBLISH=1` and `OMC_MEMORY_PUBLISH_GBRAIN=1`, they are also written
-back to the gbrain sink as copies under the observation prefix. Switch `OMC_MEMORY_PUBLISH_GBRAIN` off while you import.
+Imported pages are queued like any other wiki page, for Obsidian and Notion. They are not queued for the gbrain sink: the import took them
+from gbrain, and a copy sent back would return to the import as a new page.
 
 ## Notion
 
@@ -118,7 +119,8 @@ node scripts/probe-memory-publish.mjs
 
 The probe reads the switches the way the worker does and makes read-only calls: the Notion database, one gbrain listing row, and the
 Obsidian marker directory. It prints one `ok` or `fail` line per check and exits 1 when any check fails. It fails `publish` when
-`OMC_MEMORY_PUBLISH` is not `1`. It fails Notion when `Export Key` is missing and `OMC_NOTION_AUTO_CREATE_PROPERTIES=false`.
+`OMC_MEMORY_PUBLISH` is not `1`. It fails Notion when `Export Key` is missing and `OMC_NOTION_AUTO_CREATE_PROPERTIES=false`. The database id
+is read as the worker reads it: from the end of the last path segment, so a URL with a title works.
 
 ## Disconnect
 

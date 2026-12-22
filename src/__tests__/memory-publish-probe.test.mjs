@@ -7,7 +7,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { runProbes } from '../../scripts/probe-memory-publish.mjs';
+import { notionDatabaseId, runProbes } from '../../scripts/probe-memory-publish.mjs';
 
 const DATABASE = '0123456789abcdef0123456789abcdef';
 const noNetwork = async () => {
@@ -33,6 +33,31 @@ async function probe(env, fetchImpl = noNetwork) {
   const ok = await runProbes({ env, fetchImpl, log: line => lines.push(line) });
   return { ok, lines };
 }
+
+describe('the Notion database id in the probe', () => {
+  it('reads the id the way the worker does: from the end of the last path segment, dashed or not', () => {
+    expect(notionDatabaseId(`https://www.notion.so/My-Database-${DATABASE}`)).toBe(DATABASE);
+    expect(notionDatabaseId(`https://www.notion.so/${DATABASE}?v=abc`)).toBe(DATABASE);
+    expect(notionDatabaseId('01234567-89ab-cdef-0123-456789abcdef')).toBe(DATABASE);
+    expect(notionDatabaseId('no id here')).toBeNull();
+  });
+
+  it('checks the database named by a URL with a title, not a 32-character run taken from the title', async () => {
+    const urls = [];
+    const fetchImpl = async url => {
+      urls.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ properties: { 'Export Key': {} } }) };
+    };
+    const { ok } = await probe({
+      OMC_MEMORY_PUBLISH: '1',
+      OMC_MEMORY_PUBLISH_NOTION: '1',
+      OMC_NOTION_TOKEN: 'ntn_token',
+      OMC_NOTION_DATABASE_ID: `https://www.notion.so/My-Database-${DATABASE}`,
+    }, fetchImpl);
+    expect(ok).toBe(true);
+    expect(urls).toEqual([`https://api.notion.com/v1/databases/${DATABASE}`]);
+  });
+});
 
 describe('memory publish probe', () => {
   it('fails without the main switch, even with a sink switched on', async () => {

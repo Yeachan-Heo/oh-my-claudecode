@@ -18,12 +18,22 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
+/**
+ * The 32-character id of a Notion database, read as normalizeNotionDatabaseId reads it (src/features/memory-publish/notion.ts): the id ends
+ * the last path segment, so a title may come before it. Null when there is none.
+ */
+export function notionDatabaseId(value) {
+  const last = value.trim().split(/[?#]/)[0].replace(/\/+$/, '').split('/').pop() ?? '';
+  const match = last.replace(/-/g, '').match(/[0-9a-fA-F]{32}$/);
+  return match ? match[0].toLowerCase() : null;
+}
+
 /** The worker's test for a switch that is on. */
 const isOn = value => value === '1';
 
 async function probeNotion(env, fetchImpl, report) {
   const token = (env.OMC_NOTION_TOKEN ?? '').trim();
-  const database = (env.OMC_NOTION_DATABASE_ID ?? '').replace(/-/g, '').match(/[0-9a-fA-F]{32}/)?.[0];
+  const database = notionDatabaseId(env.OMC_NOTION_DATABASE_ID ?? '');
   if (!isOn(env.OMC_MEMORY_PUBLISH_NOTION)) return report('notion', true, 'switched off');
   if (!/^(ntn_|secret_)/.test(token) || !database) return report('notion', false, 'OMC_NOTION_TOKEN or OMC_NOTION_DATABASE_ID is not set');
   const autoCreate = (env.OMC_NOTION_AUTO_CREATE_PROPERTIES ?? '').trim().toLowerCase() !== 'false';

@@ -25,6 +25,7 @@ import {
 } from '../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
+import { GBRAIN_IMPORT_SOURCE_PREFIX } from '../memory-publish/queue.js';
 import { normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
@@ -154,7 +155,7 @@ function keyOf(page: ListedPage): string {
 
 /** The sources tag of one gbrain page: a wiki page written from it carries this tag. */
 function sourceTagOf(page: ListedPage): string {
-  return `import:gbrain:${normalizedDigest(`${page.sourceId}\n${page.slug}`).slice(0, 12)}`;
+  return `${GBRAIN_IMPORT_SOURCE_PREFIX}${normalizedDigest(`${page.sourceId}\n${page.slug}`).slice(0, 12)}`;
 }
 
 function stateFile(projectRoot: string): string {
@@ -226,11 +227,25 @@ function pageText(page: FetchedPage, slug: string): string {
   return text.length > GBRAIN_IMPORT_MAX_CHARS ? `${text.slice(0, GBRAIN_IMPORT_MAX_CHARS)}\n[truncated]\n` : text;
 }
 
+/** The start of the text ingest adds to a page after it was written: mergePage (src/hooks/wiki/ingest.ts) appends each update after it. */
+const APPENDED_SEPARATOR = '\n\n---\n\n## Update (';
+
+/**
+ * The content of an imported page. A replaced page keeps the `## Update` blocks added after the import: only the gbrain part is replaced.
+ */
+function contentOf(title: string, body: string, previous: string | undefined): string {
+  const head = `\n# ${title}\n\n${body}\n`;
+  const at = previous === undefined ? -1 : previous.indexOf(APPENDED_SEPARATOR);
+  if (at === -1) return head;
+  return `${head.trimEnd()}${previous.slice(at).trimEnd()}\n`;
+}
+
 /**
  * Writes one gbrain page under its title. The page under that title is replaced only when this gbrain page wrote it (its sources hold the
  * tag). Any other page under the title, written by hand, by another import, or unreadable, is left alone, and the gbrain page goes under
  * `<title> (<gbrain slug>)`. When that name is taken by a page that is not this gbrain page's own, nothing is written: `title-taken`.
- * A replaced page keeps its creation time and its other frontmatter; its content is replaced, not appended to.
+ * A replaced page keeps its creation time and its other frontmatter; the gbrain part of its content is replaced, and the `## Update` blocks
+ * added after the import are kept.
  */
 function placePage(root: string, title: string, page: ListedPage, body: string, now: string): 'written' | 'title-taken' {
   const tag = sourceTagOf(page);
@@ -260,7 +275,7 @@ function placePage(root: string, title: string, page: ListedPage, body: string, 
         confidence: 'medium',
         schemaVersion: WIKI_SCHEMA_VERSION,
       };
-    const next: WikiPage = { filename: target.name, frontmatter, content: `\n# ${target.title}\n\n${body}\n` };
+    const next: WikiPage = { filename: target.name, frontmatter, content: contentOf(target.title, body, existing?.content) };
     writePageUnsafe(root, next);
     updateIndexUnsafe(root);
     appendLogUnsafe(root, {

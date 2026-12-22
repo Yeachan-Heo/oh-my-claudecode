@@ -131,21 +131,35 @@ describe('notion sink', () => {
     expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
   });
 
-  it('does not call a page done when it holds only some of its blocks, and archives it for a retry', async () => {
-    responder = request => {
-      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [{ id: 'partial' }] } };
-      if (request.method === 'GET' && request.path === '/v1/blocks/partial/children?page_size=100') {
-        return { status: 200, body: { results: Array.from({ length: 100 }, (_, index) => ({ id: `b${index}` })), has_more: false } };
-      }
-      return defaultResponder(request);
-    };
+  it('archives a page this entry left half written, and asks for a retry', async () => {
+    responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
+      ? { status: 200, body: { results: [{ id: 'partial' }] } }
+      : defaultResponder(request);
+    const progress = vi.fn();
     const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
-    expect(await sinkFor().publish(entry({ body }))).toMatchObject({ kind: 'retry' });
+    expect(await sinkFor().publish(entry({ body, notionPage: 'partial' }), progress)).toMatchObject({ kind: 'retry' });
     expect(writes().find(request => request.path === '/v1/pages/partial')?.body).toEqual({ archived: true });
     expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+    expect(progress).toHaveBeenCalledWith({ notionPage: undefined });
   });
 
-  it('counts the blocks of a page through every page of its children', async () => {
+  it('leaves a row alone when this entry did not write it, even when its block count differs', async () => {
+    responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
+      ? { status: 200, body: { results: [{ id: 'complete' }] } }
+      : defaultResponder(request);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }))).toEqual({ kind: 'done' });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('records its page before the next block batch, and clears the record once every block is in', async () => {
+    const progress = vi.fn();
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }), progress)).toEqual({ kind: 'done' });
+    expect(progress.mock.calls).toEqual([[{ notionPage: 'page-1' }], [{ notionPage: undefined }]]);
+  });
+
+  it('leaves a row alone and writes nothing, whatever its children hold', async () => {
     responder = request => {
       if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [{ id: 'whole' }] } };
       if (request.method === 'GET' && request.path === '/v1/blocks/whole/children?page_size=100') {

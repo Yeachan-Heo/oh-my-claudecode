@@ -140,6 +140,24 @@ describe('importGbrainPages', () => {
     expect(ana?.content).not.toContain('## Update');
   });
 
+  it('keeps the sections added after the import when gbrain changes the page, and replaces only the gbrain part', async () => {
+    await importGbrainPages({ ...base(), apply: true });
+    ingestKnowledge(project, { title: 'people-ana', content: 'Ana led the Q4 review.', tags: ['review'], category: 'reference', sources: ['session-2'] });
+    pageFile('people-ana', 'Ana now leads the team.');
+    listing([
+      { slug: 'people-ana', updated: '2026-12-09T10:00:00.000Z' },
+      { slug: 'deals-acme', updated: '2026-12-02T10:00:00.000Z' },
+      { slug: 'omc/obs/source/1', updated: '2026-12-03T10:00:00.000Z' },
+    ]);
+    const again = await importGbrainPages({ ...base(), apply: true });
+    expect(again.wikiPagesWritten).toBe(1);
+    const ana = readPage(project, resolvePageFilename(project, 'people-ana'));
+    expect(ana?.content).toContain('Ana now leads the team.');
+    expect(ana?.content).not.toContain('Ana runs the platform team.');
+    expect(ana?.content).toContain('## Update');
+    expect(ana?.content.split('Ana led the Q4 review.')).toHaveLength(2);
+  });
+
   it('writes a gbrain page beside a page of the same title that someone else wrote', async () => {
     ingestKnowledge(project, { title: 'Ana', content: 'Written by hand.', tags: ['manual'], category: 'reference', sources: ['manual'] });
     pageFile('people-ana', 'Ana runs the platform team.', '', 'Ana');
