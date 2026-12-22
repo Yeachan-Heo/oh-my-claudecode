@@ -101,6 +101,7 @@ describe("compaction notification gating", () => {
       "compact-start",
       expect.objectContaining({ event: "compact-start", message: expect.stringContaining("compaction started") }),
       undefined,
+      new Set(["webhook"]),
     );
   });
 

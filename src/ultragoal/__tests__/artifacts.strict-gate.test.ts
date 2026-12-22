@@ -351,4 +351,24 @@ describe('ultragoal final gate bound to the commit and the tree', () => {
       });
     });
   });
+
+  it('refuses an allowActiveFinalClaudeGoal final checkpoint without review records under the strict gate', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      await createUltragoalPlan(cwd, {
+        brief: 'b',
+        claudeGoalMode: 'per_story',
+        goals: [{ title: 'Only', objective: 'Do work' }],
+      });
+      const started = await startNextUltragoal(cwd);
+      await expect(checkpointUltragoal(cwd, {
+        goalId: started.goal!.id,
+        status: 'complete',
+        evidence: 'final audit passed',
+        claudeGoal: { goal: { objective: 'Do work', status: 'complete' } },
+        qualityGate: cleanQualityGate(),
+        allowActiveFinalClaudeGoal: true,
+        strict: true,
+      })).rejects.toThrow(/Strict final gate: no valid review record/);
+    });
+  });
 });
