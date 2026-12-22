@@ -204,6 +204,36 @@ describe('post-tool-rules-injector context dedup', () => {
     return { text, env, input };
   }
 
+  // A subagent's hook output goes to its own transcript, <session>/subagents/agent-<agent_id>.jsonl; transcript_path names the main one.
+  function subagentRead() {
+    const root = rulesProject();
+    const dir = tempDir('dedup-subagent-');
+    const home = tempDir('dedup-rules-home-');
+    const sessionId = 'rules-subagent';
+    const main = join(dir, `${sessionId}.jsonl`);
+    writeFileSync(main, attachment('Unrelated hook context that is long enough to be read.', 'PostToolUse'));
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, 'config'), OMC_STATE_DIR: join(home, 'omc-state') };
+    const input = { cwd: root, session_id: sessionId, agent_id: 'a1', transcript_path: main, tool_name: 'Read', tool_input: { file_path: 'a.js' } };
+    const text = runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext ?? '';
+    if (!text.includes('Use tabs for indentation.')) throw new Error('subagent read did not inject the rule');
+    return { dir, sessionId, main, env: { ...env, OMC_CONTEXT_DEDUP: '1' }, input, text };
+  }
+
+  it('does not inject a rule again in a subagent when its block is in the subagent transcript', () => {
+    const { dir, sessionId, env, input, text } = subagentRead();
+    mkdirSync(join(dir, sessionId, 'subagents'), { recursive: true });
+    writeFileSync(join(dir, sessionId, 'subagents', 'agent-a1.jsonl'), attachment(text, 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, input, env);
+    expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
+
+  it('checks the main transcript for a subagent when its own transcript is missing', () => {
+    const { main, env, input, text } = subagentRead();
+    writeFileSync(main, attachment(text, 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, input, env);
+    expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
+
   it('injects a stored rule again when its block is only before the last compact_boundary', () => {
     const root = rulesProject();
     const { text, env, input } = firstRead(root);
