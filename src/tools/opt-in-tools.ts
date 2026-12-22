@@ -27,9 +27,6 @@ import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
 import { testReportTools } from './test-report-tools.js';
 import { buildWebSearchTools } from './web-search-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sshTools } from './ssh-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 
@@ -40,7 +37,7 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only SQLite.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid draws diagrams as text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip, tar, tar.gz.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve for merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
@@ -51,7 +48,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
