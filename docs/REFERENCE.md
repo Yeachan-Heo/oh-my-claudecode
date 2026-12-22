@@ -887,18 +887,20 @@ omc finalize require --session <id>
 Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.
 
 ```bash
-omc ci-evidence collect --policy ci-policy.json --run <id> --attempt <n> --out bundle.json
-omc ci-evidence challenge --bundle bundle.json --out challenge.json
-omc ci-evidence sign --bundle bundle.json --challenge challenge.json --key key.pem --policy ci-policy.json --out signed.json
-omc ci-evidence verify --bundle bundle.json --signature signed.json --public-key pub.pem
+# Keep every file outside the repository: finalize run refuses untracked files in the working tree.
+EVIDENCE=~/evidence
+omc ci-evidence collect --policy $EVIDENCE/ci-policy.json --run <id> --attempt <n> --out $EVIDENCE/bundle.json
+omc ci-evidence challenge --bundle $EVIDENCE/bundle.json --out $EVIDENCE/challenge.json
+omc ci-evidence sign --bundle $EVIDENCE/bundle.json --challenge $EVIDENCE/challenge.json --key $EVIDENCE/key.pem --policy $EVIDENCE/ci-policy.json --out $EVIDENCE/signed.json
+omc ci-evidence verify --bundle $EVIDENCE/bundle.json --signature $EVIDENCE/signed.json --public-key $EVIDENCE/pub.pem
 ```
 
-- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. A missing field or an exceeded limit exits 2.
-- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256.
+- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. `pins` must include the workflow file at `workflowPath`, since the step names come from it. A missing field, a missing workflow pin or an exceeded limit exits 2.
+- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256. GitHub reports no completion time for the run attempt itself, so the bundle's `completed_at` is the latest `completed_at` of the attempt's jobs; `sign` reads the same value, and the 7-day limit is measured from it.
 - A challenge carries a 32-byte random nonce and is valid for one hour. Its nonce is journaled in `<state>/ci-evidence/nonces.jsonl`. `sign` accepts a challenge once.
-- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600.
+- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600. On Windows Node cannot report that mode, so the mode check is skipped there (as in `atomic-write.ts`); the single-link and regular-file checks still apply.
 - `collect`, `challenge` and `sign` exit 2 on a refused input and write no file. `verify` exits 0 when the record matches and 1 otherwise.
-- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. The public key is the one the caller names: the check shows that the bundle was signed by that key, not who holds it, so name a key you control; OMC does not pin it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
 - Boundaries: the evidence states what GitHub reports for the run. It does not show that the test set was complete or that the runner was not altered. Keep the signing key outside the agent's working directory. Evidence is not archived with immutable retention.
 
 ### `omc lookout`

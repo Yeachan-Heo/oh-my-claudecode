@@ -1767,8 +1767,9 @@ Examples:
 hookIntegrityCmd
   .command('store')
   .description('Write the baseline of the hook scripts, replacing an existing one')
-  .action(async () => {
-    const exitCode = await hookIntegrityStoreCommand();
+  .option('--root <path>', 'Hook directory to store, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
+  .action(async (options) => {
+    const exitCode = await hookIntegrityStoreCommand({ root: options.root });
     process.exit(exitCode);
   });
 
