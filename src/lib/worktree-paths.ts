@@ -1647,7 +1647,11 @@ export interface ResolveSessionStatePathsOptions {
   migrate?: boolean;
   /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
   fileName?: string;
-  /** Explicit OMC root for cwd-independent session state such as the session guard. */
+  /**
+   * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
+   * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
+   * does not resolve it twice (and stays inside its own time budget).
+   */
   omcRoot?: string;
   /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
   hashInvalidSessionId?: boolean;
@@ -1676,7 +1680,7 @@ export function resolveSessionStatePaths(
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = opts?.fileName ?? `${normalizedName}.json`;
   if (
-    opts?.fileName !== undefined
+    (opts?.fileName !== undefined || opts?.omcRoot !== undefined)
     && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);

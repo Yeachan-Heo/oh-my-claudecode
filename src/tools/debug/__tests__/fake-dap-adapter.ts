@@ -1,7 +1,7 @@
 // The fake DAP adapter that the DAP client tests run against: a Node script that speaks DAP over stdio. With
 // `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
 // `--listen-after-ms <n>`; `--pre-connect-log-bytes <n>` writes that many bytes to stderr before it listens. `--pid-file
-// <path>` records its pid, `--hang-before-listen` stays alive without listening, `--exit-before-listen-ms <n>` exits
+// <path>` records its pid, `--never-listen` stays alive without listening, `--exit-before-listen-ms <n>` exits
 // before listening, and `--orphan-stdout-ms <n>` leaves a child holding stdout after the adapter exits (`--orphan-pid-file
 // <path>` records that child's pid). Tests write it to a file and start it with node.
 //
@@ -12,9 +12,24 @@
 
 export const FAKE_ADAPTER = String.raw`
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
+// Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
+if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
+if (args.includes('--ignore-sigterm')) setInterval(() => {}, 1000);
+const pidFile = option('--pid-file');
+if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
+if (args.includes('--stay-after-disconnect') || args.includes('--silent-disconnect')) setInterval(() => {}, 1000);
+// A descendant that inherits stderr keeps the pipe open after this adapter exits.
+const grandchildPidFile = option('--grandchild-pid-file');
+if (grandchildPidFile !== undefined && !args.includes('--hand-off-socket')) {
+  spawn(
+    process.execPath,
+    ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', grandchildPidFile],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+}
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;
@@ -42,10 +57,26 @@ function serve(input, output) {
       case 'initialize':
         respond(request, { supportsConfigurationDoneRequest: true });
         emit('initialized');
+        if (args.includes('--hand-off-socket')) {
+          spawn(
+            process.execPath,
+            ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', option('--grandchild-pid-file')],
+            { stdio: ['ignore', input, 'inherit'] },
+          );
+          setTimeout(() => process.exit(0), 50);
+          return;
+        }
+        if (args.includes('--close-connection')) {
+          setTimeout(() => {
+            input.destroy();
+            if (output !== input) output.destroy();
+          }, 50);
+        }
         return;
       case 'disconnect':
+        if (args.includes('--silent-disconnect')) return;
         respond(request, {});
-        setTimeout(() => process.exit(0), 20);
+        if (!args.includes('--stay-after-disconnect')) setTimeout(() => process.exit(0), 20);
         return;
       case 'x-exit':
         respond(request, {});
@@ -99,8 +130,6 @@ function serve(input, output) {
 }
 const listenPort = option('--port');
 const listenSocket = option('--socket');
-const pidFile = option('--pid-file');
-if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 const orphanStdoutMs = option('--orphan-stdout-ms');
 if (orphanStdoutMs !== undefined) {
   const orphanPidFile = option('--orphan-pid-file');
@@ -111,8 +140,20 @@ if (orphanStdoutMs !== undefined) {
   spawn(process.execPath, ['-e', orphanScript], { stdio: ['ignore', 'inherit', 'inherit'] });
   process.exit(0);
 }
+// Flush a startup log before listening, as a native adapter would: a pipe with no reader fills and blocks this write.
+const startupLog = Number(option('--startup-log-bytes') ?? 0);
+if (startupLog > 0) {
+  const chunk = Buffer.alloc(64 * 1024, 'e');
+  let left = startupLog;
+  while (left > 0) {
+    const size = Math.min(left, chunk.length);
+    writeSync(2, size === chunk.length ? chunk : chunk.subarray(0, size));
+    left -= size;
+  }
+}
 const exitBeforeListenMs = option('--exit-before-listen-ms');
-if (option('--hang-before-listen') !== undefined) {
+if (args.includes('--never-listen')) {
+  // Start, write the pid, and stay up without ever accepting a connection.
   setInterval(() => {}, 1000);
 } else if (exitBeforeListenMs !== undefined) {
   setTimeout(() => process.exit(1), Number(exitBeforeListenMs));

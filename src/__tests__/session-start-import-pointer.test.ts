@@ -1,12 +1,12 @@
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveOmcPath } from '../lib/worktree-paths.js';
-import { importPointer } from '../../scripts/lib/session-import-pointer.mjs';
+import { clearPendingImport, importPointer, readPendingImport } from '../../scripts/lib/session-import-pointer.mjs';
 
 const HOOK = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
 const DOCUMENT = 'demo-12345678.md';
@@ -182,6 +182,32 @@ describe('session start points to a queued import', () => {
 });
 
 describe('session-import-pointer helper', () => {
+  it('acknowledges only the marker generation that was read', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-session-import-pointer-'));
+    try {
+      const importsDir = join(root, 'imports');
+      mkdirSync(importsDir, { recursive: true });
+      writeFileSync(join(importsDir, DOCUMENT), DOCUMENT_BODY);
+      writeFileSync(
+        join(importsDir, 'pending.json'),
+        markerFor({ queuedAt: new Date(Date.now() - 1000).toISOString() }),
+      );
+      const queued = readPendingImport(importsDir);
+      expect(queued).not.toBeNull();
+
+      const newer = markerFor({ queuedAt: new Date().toISOString() });
+      writeFileSync(join(importsDir, 'pending.json'), newer);
+      clearPendingImport(queued!.pendingPath, queued!.markerSha256);
+      expect(readFileSync(join(importsDir, 'pending.json'), 'utf8')).toBe(newer);
+
+      const current = readPendingImport(importsDir);
+      clearPendingImport(current!.pendingPath, current!.markerSha256);
+      expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('builds a pointer of at most 300 bytes and gives up when the path alone would not fit', () => {
     const short = importPointer('/state/imports/demo-12345678.md') as string;
     expect(Buffer.byteLength(short, 'utf8')).toBeLessThanOrEqual(300);

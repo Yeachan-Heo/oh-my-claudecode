@@ -161,6 +161,226 @@ describe('session import: Codex rollout', () => {
     expect(document).not.toContain('environment_context');
   });
 
+  it('keeps earlier response-item turns when later turns are event-message mirrors', () => {
+    const source = join(root, 'partly-mirrored.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'Earlier requirement'),
+        responseMessage('assistant', 'Earlier answer'),
+        mirror('user_message', 'Later requirement'),
+        mirror('agent_message', 'Later answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['Earlier requirement', 'Earlier answer', 'Later requirement', 'Later answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
+  it('keeps repeated mirrored turns in their original order', () => {
+    const source = join(root, 'repeated-turns.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 1'),
+        mirror('agent_message', 'answer 1'),
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 2'),
+        mirror('agent_message', 'answer 2'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    const turns = [...document.matchAll(/^### (User|Assistant)\n\n(.+)$/gm)].map((match) => `${match[1]}:${match[2]}`);
+    expect(turns).toEqual(['User:continue', 'Assistant:answer 1', 'User:continue', 'Assistant:answer 2']);
+  });
+
+  it('redacts decoded JSON values of a quarantined record before reserializing it', () => {
+    const source = join(root, 'quarantine-ansi.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the logs'),
+        {
+          type: 'event_msg',
+          payload: { type: 'error', message: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.quarantined).toBe(1);
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    const quarantine = readFileSync(result.quarantinePath!, 'utf8');
+    expect(quarantine).not.toContain('dXNlcjpwYXNz');
+    expect(quarantine).not.toContain('\\u001b');
+  });
+
+  it('redacts decoded string values of an object-valued tool output before serializing it', () => {
+    const source = join(root, 'object-output-ansi.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the output'),
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            output: { text: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+          },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\\u001b');
+  });
+
+  it('preserves JSON field context when redacting decoded secrets', () => {
+    const quarantineSource = join(root, 'json-password-quarantine.jsonl');
+    writeFileSync(
+      quarantineSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the config'),
+        { type: 'unknown-kind', password: 'violet-canary-quarantine' },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const quarantined = importSessionFile(quarantineSource, { importsDir });
+    expect(quarantined.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(quarantined.quarantinePath!, 'utf8')).not.toContain('violet-canary-quarantine');
+
+    const toolSource = join(root, 'json-password-tool.jsonl');
+    writeFileSync(
+      toolSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the output'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: { password: 'violet-canary-tool' } },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const tool = importSessionFile(toolSource, { importsDir });
+    expect(tool.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(tool.documentPath, 'utf8')).not.toContain('violet-canary-tool');
+  });
+
+  it('masks a quoted Authorization header value in imported text', () => {
+    const source = join(root, 'quoted-authorization.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'Authorization: "Basic dXNlcjpwYXNz"'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(result.documentPath, 'utf8')).not.toContain('dXNlcjpwYXNz');
+  });
+
+  it('redacts decoded fallback tool arguments before serializing them', () => {
+    const source = join(root, 'args-fallback.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'call the http tool'),
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'http',
+            arguments: JSON.stringify({ headers: { Authorization: 'Basic \x1b[31mdXNlcjpwYXNz\x1b[0m' } }),
+          },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\\u001b');
+  });
+
+  it('strips ANSI escapes before masking a coloured Authorization credential', () => {
+    const source = join(root, 'coloured-auth.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'show the header'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\x1b');
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+  });
+
+  it('matches response items to event mirrors per message within the same role', () => {
+    const source = join(root, 'mixed-mirror.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'First question'),
+        responseMessage('assistant', 'First answer'),
+        responseMessage('user', 'Second question'),
+        mirror('user_message', 'Second question'),
+        responseMessage('assistant', 'Second answer'),
+        mirror('agent_message', 'Second answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['First question', 'First answer', 'Second question', 'Second answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
   it('reads the response items of a rollout with no event messages and skips its preambles', () => {
     const source = join(root, 'response-only.jsonl');
     writeFileSync(
@@ -368,6 +588,31 @@ describe('session import: Claude', () => {
     );
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('imports only the active parent chain after a fork or rewind', () => {
+    const source = join(root, 'fork.jsonl');
+    writeFileSync(
+      source,
+      [
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', cwd: '/work/app', uuid: 'u1', parentUuid: null, message: { role: 'user', content: 'root question' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a1', parentUuid: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: 'root answer' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: 'discarded instructions' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a2', parentUuid: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: 'discarded answer' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', uuid: 'u3', parentUuid: 'a1', message: { role: 'user', content: 'current question' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a3', parentUuid: 'u3', message: { role: 'assistant', content: [{ type: 'text', text: 'current answer' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('discarded instructions');
+    expect(document).not.toContain('discarded answer');
+    for (const text of ['root question', 'root answer', 'current question', 'current answer']) {
+      expect(document).toContain(text);
+    }
   });
 
   it('does not quarantine the bookkeeping records of a current Claude Code transcript', () => {
