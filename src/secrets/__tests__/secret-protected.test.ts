@@ -19,6 +19,8 @@ const PROXY_MODULE = pathToFileURL(join(import.meta.dirname, '../../../scripts/l
 const VALUE = 'sk-protected-value-31337';
 const KEY = 'PROT_KEY';
 const MULTI_KEY = 'PROT_MULTI';
+const PAIR_A = 'PROT_PAIR_A';
+const PAIR_B = 'PROT_PAIR_B';
 
 let work: string;
 let dir: string;
@@ -35,6 +37,13 @@ let savedEnable: string | undefined;
 
 // Echoes what the upstream received: the authorization header, the Host header and the body. `/quiet` answers without echoing.
 function echoHandler(req: IncomingMessage, res: ServerResponse): void {
+  if (req.url === '/cut') {
+    // The start of a response, then the connection dropped before the rest: a client must not wait for it.
+    res.writeHead(200, { 'content-length': '100' });
+    res.write('part');
+    setTimeout(() => res.socket?.destroy(), 50);
+    return;
+  }
   if (req.url === '/quiet') {
     req.resume();
     res.end('ok\n');
@@ -127,6 +136,21 @@ function proxyStatus(port: number, method: string, path: string, headers: Record
     req.on('response', (res) => {
       res.resume();
       resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// One absolute-URI request to the egress proxy, as a client sends it to a plain HTTP proxy: the status and the body.
+function proxyGet(port: number, target: string, headers: Record<string, string>): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: target, headers });
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
     });
     req.on('error', reject);
     req.end();
@@ -226,6 +250,94 @@ describe('protected secrets through the egress proxy', () => {
     } finally {
       await proxy.close();
     }
+  });
+
+  it('substitutes every placeholder of a header that carries two secrets', async () => {
+    store.setSecret(dir, { name: PAIR_A, kind: 'protected', value: 'pair-alpha-7', allowedHosts: ['api.test'] });
+    store.setSecret(dir, { name: PAIR_B, kind: 'protected', value: 'pair-beta-8', allowedHosts: ['api.test'] });
+    await withProxy(async (env) => {
+      const result = await sh(`curl -sS -H "Authorization: $${PAIR_A}:$${PAIR_B}" https://api.test/v1`, env);
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout).auth).toBe('pair-alpha-7:pair-beta-8');
+    }, [PAIR_A, PAIR_B]);
+  });
+
+  it('gives git the same CA bundle as curl, so git trusts the local CA too', async () => {
+    await withProxy(async (env) => {
+      expect(env.GIT_SSL_CAINFO).toBeTruthy();
+      expect(env.GIT_SSL_CAINFO).toBe(env.CURL_CA_BUNDLE);
+    });
+  });
+
+  it('sends an absolute https URL over TLS, with the value substituted for an allowed host', async () => {
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const credential = `Basic ${Buffer.from(`omc:${new URL(proxy.env.HTTPS_PROXY as string).password}`).toString('base64')}`;
+      const result = await proxyGet(proxy.port, 'https://api.test/v1', {
+        host: 'api.test',
+        authorization: `Bearer ${placeholderOf(KEY)}`,
+        'proxy-authorization': credential,
+      });
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.body).auth).toBe(`Bearer ${VALUE}`);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('answers 400 to an absolute URL with a scheme other than http or https', async () => {
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const credential = `Basic ${Buffer.from(`omc:${new URL(proxy.env.HTTPS_PROXY as string).password}`).toString('base64')}`;
+      const result = await proxyGet(proxy.port, 'ftp://api.test/x', { host: 'api.test', 'proxy-authorization': credential });
+      expect(result.status).toBe(400);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('rejects an upstream certificate that the system CA bundle does not trust, and answers 502', async () => {
+    // No upstreamCa: the upstream is verified against the system bundle, which does not know the test server's certificate.
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf });
+    try {
+      const result = await sh(`curl -sS -w '\n%{http_code}' -H "Authorization: Bearer $${KEY}" https://api.test/v1`, { ...process.env, ...proxy.env });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('502');
+      expect(result.stdout).toContain('upstream did not answer');
+      expect(result.stdout).not.toContain(VALUE);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('refuses to start when a parent proxy is set in the environment', async () => {
+    const saved = process.env.HTTPS_PROXY;
+    process.env.HTTPS_PROXY = 'http://proxy.corp.test:3128';
+    try {
+      await expect(startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert })).rejects.toThrow(/HTTPS_PROXY is set/);
+    } finally {
+      if (saved === undefined) delete process.env.HTTPS_PROXY;
+      else process.env.HTTPS_PROXY = saved;
+    }
+  });
+
+  it('issues a certificate for a host name longer than 64 characters, and for an IP address', async () => {
+    const long = `${'a'.repeat(30)}.${'b'.repeat(30)}.test`;
+    await withProxy(async (env) => {
+      const longHost = await sh(`curl -sS -o /dev/null -w '%{http_code}' https://${long}/v1`, env);
+      expect(longHost.status).toBe(0);
+      expect(longHost.stdout).toBe('502');
+      const address = await sh("curl -sS -o /dev/null -w '%{http_code}' https://127.0.0.1:1/v1", env);
+      expect(address.status).toBe(0);
+      expect(address.stdout).toBe('502');
+    });
+  });
+
+  it('ends the response to the client when the upstream drops the connection in the middle of it', async () => {
+    await withProxy(async (env) => {
+      const result = await sh(`curl -sS -m 5 http://localhost:${httpPort}/cut`, env);
+      expect(result.status).not.toBe(28);
+    });
   });
 
   it('keeps the CA, the log and the command output free of the value when the service does not echo the request', async () => {

@@ -19,6 +19,8 @@ const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_REASON_CHARS = 500;
 // The pending requests kept: the newest. An agent that asks for many names cannot grow the store, which every hook reads.
 const MAX_REQUESTS = 32;
+// The hosts one secret may be allowed: a request from the agent cannot grow the store with a long list of them.
+const MAX_HOSTS = 32;
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
@@ -129,13 +131,15 @@ function validateKind(kind) {
   return kind;
 }
 
-/** Lowercased, de-duplicated host names. A host is a bare name: no scheme, port or path. */
+/** Lowercased, de-duplicated host names, at most MAX_HOSTS. A host is a bare name: no scheme, port or path. */
 export function normalizeHosts(hosts) {
   const out = [];
   for (const raw of hosts ?? []) {
     const host = String(raw).trim().toLowerCase();
     if (!HOST_PATTERN.test(host)) throw new SecretError(`invalid host "${host}": give a bare host name such as api.example.com`);
-    if (!out.includes(host)) out.push(host);
+    if (out.includes(host)) continue;
+    if (out.length === MAX_HOSTS) throw new SecretError(`too many hosts: at most ${MAX_HOSTS} hosts for one secret`);
+    out.push(host);
   }
   return out;
 }

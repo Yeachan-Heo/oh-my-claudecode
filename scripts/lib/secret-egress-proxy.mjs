@@ -13,10 +13,12 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream';
 import { TLSSocket } from 'node:tls';
-import { SecretError, loadEntries, secretsDir, withLock } from './secret-store.mjs';
+import { SecretError, loadEntries, normalizeHosts, secretsDir, withLock } from './secret-store.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const SYSTEM_BUNDLES = [
@@ -30,6 +32,7 @@ const AUTH_CHALLENGE = 'Basic realm="omc"';
 const HOP_BY_HOP = ['connection', 'proxy-connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'transfer-encoding'];
 const EC_KEY = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const PARENT_PROXY_VARS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
 
 /** The placeholder a command sees in place of the value of NAME. */
 export function placeholderOf(name) {
@@ -109,7 +112,7 @@ export function ensureCa(dir = secretsDir()) {
   const tmp = `${paths.bundle}.${process.pid}.tmp`;
   writeFileSync(tmp, `${readFileSync(roots, 'utf8')}\n${readFileSync(paths.pem, 'utf8')}`, { mode: 0o600 });
   renameSync(tmp, paths.bundle);
-  return paths;
+  return { ...paths, system: roots };
 }
 
 // A leaf certificate for one host, signed by the local CA. Made with openssl in a private temporary directory.
@@ -120,8 +123,12 @@ function makeLeaf(paths, host) {
     const csr = join(work, 'leaf.csr');
     const crt = join(work, 'leaf.crt');
     const ext = join(work, 'leaf.ext');
-    writeFileSync(ext, `subjectAltName=DNS:${host}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n`);
-    runOpenssl(['req', ...EC_KEY, '-keyout', key, '-out', csr, '-subj', `/CN=${host}`]);
+    // The name goes in subjectAltName, as an address for an IP literal. The common name is fixed: openssl refuses one over 64
+    // characters, which a long host name can be. The name is checked first, because it goes into the extension file.
+    const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    const san = isIP(bare) ? `IP:${bare}` : `DNS:${normalizeHosts([bare])[0]}`;
+    writeFileSync(ext, `subjectAltName=${san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n`);
+    runOpenssl(['req', ...EC_KEY, '-keyout', key, '-out', csr, '-subj', '/CN=OMC secret egress leaf']);
     const serial = `0x${Buffer.from(String(Date.now()) + host).toString('hex').slice(0, 30)}`;
     runOpenssl(['x509', '-req', '-in', csr, '-CA', paths.pem, '-CAkey', paths.key, '-set_serial', serial,
       '-days', '2', '-extfile', ext, '-out', crt]);
@@ -165,6 +172,11 @@ function replaceBytes(buffer, from, to) {
  * test server); the command line passes neither, and the upstream is the host and port the command named.
  */
 export async function startEgressProxy({ dir = secretsDir(), names, resolve = (host, port) => ({ host, port }), upstreamCa } = {}) {
+  // The upstream is reached directly: a parent proxy from the environment would be bypassed or would fail the request. Refuse.
+  const parents = PARENT_PROXY_VARS.filter((name) => process.env[name]?.trim());
+  if (parents.length > 0) {
+    throw new SecretError(`${parents.join(', ')} is set: the egress proxy connects to the upstream itself and cannot pass through a parent proxy; unset it in this shell`);
+  }
   const selected = new Map();
   const entries = new Map(loadEntries(dir).map((entry) => [entry.name, entry]));
   for (const name of names) {
@@ -174,6 +186,8 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     selected.set(name, entry);
   }
   const paths = ensureCa(dir);
+  // The upstream is verified against the system CA bundle, as the command's own clients are; a test passes the CA of its server.
+  const upstreamTrust = upstreamCa ?? readFileSync(paths.system, 'utf8');
   // One credential per run, carried in HTTP(S)_PROXY: another local process that reaches the port cannot use the secrets.
   const token = randomBytes(24).toString('hex');
   const expectedAuth = `Basic ${Buffer.from(`omc:${token}`).toString('base64')}`;
@@ -209,8 +223,10 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     for (const name of used) {
       const marker = placeholderOf(name);
       const value = selected.get(name).value;
-      for (const [key, raw] of headerEntries) {
-        if (String(raw).includes(marker)) headers[key] = String(raw).split(marker).join(value);
+      // The current value of each header: a header with two placeholders gets both, one after the other.
+      for (const key of Object.keys(headers)) {
+        const current = String(headers[key]);
+        if (current.includes(marker)) headers[key] = current.split(marker).join(value);
       }
       nextBody = replaceBytes(nextBody, marker, value);
     }
@@ -274,10 +290,11 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
         };
         const onResponse = (up) => {
           res.writeHead(up.statusCode ?? 502, up.headers);
-          up.pipe(res);
+          // A cut upstream ends the response to the client too: a plain pipe would leave the client waiting for the rest.
+          pipeline(up, res, () => {});
         };
         const upstream = scheme === 'https'
-          ? httpsRequest({ ...options, servername: host, ca: upstreamCa }, onResponse)
+          ? httpsRequest({ ...options, servername: host, ca: upstreamTrust }, onResponse)
           : httpRequest(options, onResponse);
         upstream.on('error', () => answer(res, 502, 'omc secret: the upstream did not answer\n'));
         upstream.end(verdict.body);
@@ -309,7 +326,14 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
       res.end('omc secret: send the absolute URL of the request\n');
       return;
     }
-    forward(req, res, { scheme: 'http', host: url.hostname.toLowerCase(), port: Number(url.port) || 80, path: `${url.pathname}${url.search}` });
+    // An absolute https URL goes over TLS, verified as a CONNECT tunnel is; an http URL goes out as http; any other scheme is refused.
+    const scheme = url.protocol === 'https:' ? 'https' : url.protocol === 'http:' ? 'http' : null;
+    if (!scheme) {
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      res.end('omc secret: send the absolute http or https URL of the request\n');
+      return;
+    }
+    forward(req, res, { scheme, host: url.hostname.toLowerCase(), port: Number(url.port) || (scheme === 'https' ? 443 : 80), path: `${url.pathname}${url.search}` });
   };
 
   const tunnels = createHttpServer(handler);
@@ -355,6 +379,7 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     CURL_CA_BUNDLE: bundle,
     REQUESTS_CA_BUNDLE: bundle,
     NODE_EXTRA_CA_CERTS: paths.pem,
+    GIT_SSL_CAINFO: bundle,
   };
   for (const name of selected.keys()) env[name] = placeholderOf(name);
   return {
