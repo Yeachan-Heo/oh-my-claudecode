@@ -60,6 +60,7 @@ Two consents come from the user through AskUserQuestion. Ask only at these point
 - Lead with the chair's recommendation, then the split between seats.
 - Name each blind seat and its reason: `fabricated_quote` (a quoted code line is not in the evidence) or `ungrounded_approve`.
 - Name each veto and its reason. A veto stands until the user overrules it at gate A.
+- Name each veto-role seat whose ratification gave `none` (no answer, a failed call, or no VERDICT line). The round can still read `complete` with such a seat, and its veto is unknown.
 - Do not count a blind seat's claims as evidence.
 - A `partial` round still has usable answers. A `failed` round does not; say so and do not present its text as a council view.
 

@@ -20,7 +20,7 @@ Seats take personas in order. A seat past the last `--persona` value is an `advi
 
 ## Ratification
 
-After the chair writes the synthesis, every veto-role seat receives it and answers with a reason and `VERDICT: APPROVE` (ratify) or `VERDICT: REJECT` (veto). A veto is written to `vetoes[]` in `summary.json` with the persona, the seat and the first line of its reason. A veto does not rewrite the synthesis; it is shown to the user, who decides at gate A.
+After the chair writes the synthesis, every veto-role seat that gave an advice answer receives it and answers with a reason and `VERDICT: APPROVE` (ratify) or `VERDICT: REJECT` (veto). A veto-role seat with no advice answer is not asked, and a run with no chair synthesis asks no seat; each such veto-role seat is recorded with verdict `none`. A veto is written to `vetoes[]` in `summary.json` with the persona, the seat and the first line of its reason. A veto does not rewrite the synthesis; it is shown to the user, who decides at gate A.
 
 ## Goals
 

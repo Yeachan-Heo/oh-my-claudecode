@@ -56,14 +56,14 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 
 ## summary.json
 
-- `command`, `run_id`, `status`: `complete`, `partial` (also when no chair answer was written) or `failed`; `error` and `status: "error"` when the worker crashed or could not start.
+- `command`, `run_id`, `status`: `complete`, `partial` (also when no chair answer was written) or `failed`; `dry-run` for a panel run with `--dry-run`, which calls no seat and writes no other field; `error` and `status: "error"` when the worker crashed or could not start.
 - `quorum`: `met` (at least two valid seats), `valid`, `blind_seats`.
 - `failed`: seat letters whose advice dispatch failed.
 - `seats[]`: `seat`, `provider`, `status` (`valid`, `blind`, `failed`), `grounding`.
 - `chair`: `seat`, `status` (the grounding status of the chair answer, or `failed`), `attempts`.
 - `usage`: `dispatches`, `bytes_in`, `bytes_out`, `ms` summed over `usage.jsonl`.
 - Debate runs add `mode: "debate"`, `rounds_completed`, and each seat's `flagged` and `answer` (the path of its accepted answer).
-- Panel runs add `goal`, `depth`, `vetoes[]` (`seat`, `persona`, `reason`) and `ratified[]` (`seat`, `persona`, `verdict`, `chair`, `blind`): one record per veto-role seat, with `verdict` `none` when its call failed or no VERDICT line exists. Only a `reject` verdict from a seat that is neither the chair nor blind is in `vetoes[]`.
+- Panel runs add `goal`, `depth`, `vetoes[]` (`seat`, `persona`, `reason`) and `ratified[]` (`seat`, `persona`, `verdict`, `chair`, `blind`): one record per veto-role seat, with `verdict` `none` when its call failed or no VERDICT line exists. A veto-role seat with no advice answer is not asked to ratify and gets `none`; so does every veto-role seat when the run has no chair synthesis. Only a `reject` verdict from a seat that is neither the chair nor blind is in `vetoes[]`.
 
 Token counts are not reported: provider CLIs in this path do not return them.
 
