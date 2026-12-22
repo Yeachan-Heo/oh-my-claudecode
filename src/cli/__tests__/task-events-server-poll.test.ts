@@ -64,17 +64,23 @@ afterAll(async () => {
   if (TMP) rmSync(TMP, { recursive: true, force: true });
 });
 
+/** `readdirSync` calls on the journal directory made after the first `from` calls. */
+const journalListingsSince = (from: number) =>
+  vi.mocked(readdirSync).mock.calls.slice(from).filter(([dir]) => String(dir).endsWith('journal'));
+
 describe('omc tasks events serve: idle streams', () => {
   it('does not list the journal directory on every poll of a stream that has nothing new', async () => {
+    const beforeOpen = vi.mocked(readdirSync).mock.calls.length;
     const stream = await open(server.port, '/v0/tasks/events:watch?since=2');
     expect(stream.status).toBe(200);
+    // Control: opening the stream reads the journal, so the mock does see the server's listings.
+    expect(journalListingsSince(beforeOpen)).not.toHaveLength(0);
     await sleep(100);
     const listed = vi.mocked(readdirSync).mock.calls.length;
 
     // Two poll intervals (POLL_MS is one second) with no new record.
     await sleep(2200);
 
-    const journalListings = vi.mocked(readdirSync).mock.calls.slice(listed).filter(([dir]) => String(dir).endsWith('journal'));
-    expect(journalListings).toHaveLength(0);
+    expect(journalListingsSince(listed)).toHaveLength(0);
   }, 10_000);
 });
