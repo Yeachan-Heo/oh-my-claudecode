@@ -15,6 +15,9 @@
 const { resolve } = require('node:path');
 const { ProfileError, profileStateDir } = require('./lib/profile.cjs');
 const catalog = require('./lib/model-catalog.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const DAY_MS = 24 * 3600 * 1000;
 const USAGE = 'usage: provider-catalog.cjs update [URL|PATH|embedded] | show | status [--json] | accept <id> [--profile NAME] [--file FILE]';
