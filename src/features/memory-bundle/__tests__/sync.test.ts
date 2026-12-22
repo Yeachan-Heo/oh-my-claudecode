@@ -1,7 +1,7 @@
 /**
  * Sub-step f: synchronisation of the memory bundles of several devices through a shared folder.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -497,5 +497,59 @@ describe('omc memory sync', () => {
     expect(readFileSync(bSkill, 'utf8')).toBe('review B\n');
     expect(readdirSync(join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts'))).toHaveLength(1);
     expect(conflictTexts(b)).toContain('review A');
+  });
+
+  it('keeps the local text in conflicts when the other device takes a page of the same updated time', async () => {
+    const a = tempDir('omc-sync-tie-live-a-');
+    const b = tempDir('omc-sync-tie-live-b-');
+    writePage(a, page('tie.md', 'base text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('tie.md', 'folder text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await pageText(b, 'tie.md')).toBe('folder text\n');
+    expect(conflictTexts(b)).toContain('base text');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the incoming text of a skill behind a linked parent folder in conflicts once, next to the local skill', async () => {
+    const a = tempDir('omc-sync-parent-link-a-');
+    const b = tempDir('omc-sync-parent-link-b-');
+    const outside = tempDir('omc-sync-parent-link-outside-');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint A\n');
+    utimesSync(join(a, '.agents', 'skills', 'lint.md'), new Date('2026-12-04T10:00:00.000Z'), new Date('2026-12-04T10:00:00.000Z'));
+    writeText(join(outside, 'skills', 'lint.md'), 'lint B\n');
+    utimesSync(join(outside, 'skills', 'lint.md'), new Date('2026-12-03T10:00:00.000Z'), new Date('2026-12-03T10:00:00.000Z'));
+    symlinkSync(outside, join(b, '.agents'));
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readFileSync(join(outside, 'skills', 'lint.md'), 'utf8')).toBe('lint B\n');
+    expect(errored.join('\n')).toContain('goes through a symbolic link');
+    expect(conflictTexts(b)).toContain('lint A');
+    const conflicts = join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts)).toHaveLength(1);
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readdirSync(conflicts)).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the skills a device pushed from a skill folder that is now a symbolic link, and warns about the folder', async () => {
+    const a = tempDir('omc-sync-push-link-a-');
+    const outside = tempDir('omc-sync-push-link-outside-');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const [deviceId] = readdirSync(shared);
+    const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
+    expect(readFileSync(pushed, 'utf8')).toBe('lint v1\n');
+
+    rmSync(join(a, '.agents', 'skills'), { recursive: true });
+    symlinkSync(outside, join(a, '.agents', 'skills'));
+    errored.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(pushed, 'utf8')).toBe('lint v1\n');
+    expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle');
+    expect(errored.join('\n')).toContain('symbolic link');
   });
 });

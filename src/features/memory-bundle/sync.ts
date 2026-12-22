@@ -4,8 +4,8 @@
  *
  * For each element and each device folder the sync compares three versions, each a digest of the element's masked body and meta:
  * `seen`, the version that folder held at the last pull from it; `live`, the local version now; and `incoming`, the version in the folder.
- * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version, unless that version is older than `live`, which then stays. In any other
- * case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to
+ * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version, unless that version
+ * is older than `live`, which then stays; on a tie of times the local text is kept as a conflict copy too. In any other case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to
  * `state/memory-sync/conflicts/`, and so is the local text that a masked version replaces, so no text a device wrote is lost.
  * A skill is matched by its location, not by its id: two skill files can share one folder name.
  * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
@@ -172,14 +172,17 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
   const seenFrom = state.devices[device] ?? {};
   for (const { path, key, element } of conflictElementsOf(incoming)) {
     const raw = local.get(key);
-    if (!raw) {
-      // A skill the import cannot write here is not in the local set either, so its text would be lost: it is kept once as a conflict copy.
-      // The version this folder held at the last pull stops a second copy on the next sync.
-      if (element.kind === 'skill' && !skillWritable(projectRoot, element) && versionOf(element) !== seenFrom[key]) {
+    if (element.kind === 'skill' && !skillWritable(projectRoot, element)) {
+      // The import leaves this skill out (a symbolic link on its location), so its text would be lost here: it is kept once as a conflict copy,
+      // unless the local element already has it or this folder held it at the last pull. It is not dropped from the import, so the import still warns.
+      const localVersion = raw === undefined ? undefined : versionOf(maskElement(raw));
+      const folderVersion = versionOf(element);
+      if (folderVersion !== seenFrom[key] && folderVersion !== localVersion) {
         plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
       }
-      continue; // new here: the import creates it
+      continue;
     }
+    if (!raw) continue; // new here: the import creates it
     const live = maskElement(raw);
     const liveVersion = versionOf(live);
     const incomingVersion = versionOf(element);
@@ -192,13 +195,16 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
     if (liveVersion === seen) {
       // Only this folder changed. An older version does not replace the newer local one: the local text stays and the folder's text is kept
       // once as a conflict copy. An unreadable time counts as older, as in the rule below.
-      if (!(Date.parse(element.updated) >= Date.parse(live.updated))) {
+      const incomingTime = Date.parse(element.updated);
+      const liveTime = Date.parse(live.updated);
+      if (!(incomingTime >= liveTime)) {
         plan.dropped.add(path);
         plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
         continue;
       }
-      // Otherwise take its version. The local text that the masking changes is kept first.
-      if (versionOf(raw) !== liveVersion) plan.copies.push(localCopy(raw, device, now, stamp));
+      // Otherwise take its version. The local text is kept first when the masking changes it, and also on a tie of times, where the
+      // folder's version wins and the local text would otherwise be lost.
+      if (versionOf(raw) !== liveVersion || incomingTime === liveTime) plan.copies.push(localCopy(raw, device, now, stamp));
       continue;
     }
     // Both sides changed. The strictly newer `updated` wins and an equal one takes the incoming version; an unreadable time keeps the
@@ -281,8 +287,18 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   }
 
   if (options.push) {
-    const files = await buildMemoryBundle({ projectRoot: options.projectRoot, bundleId: device, now });
-    const written = writeBundleDir(join(shared, device), files).written;
+    const deviceDir = join(shared, device);
+    const skipped: string[] = [];
+    // The earlier bundle of this device folder is passed, so a skill under a folder left out now stays in the folder.
+    const files = await buildMemoryBundle({
+      projectRoot: options.projectRoot,
+      bundleId: device,
+      now,
+      skipped,
+      previous: existsSync(deviceDir) ? readBundleDir(deviceDir) : undefined,
+    });
+    report.warnings.push(...skipped.map((item) => `push: skipped, not carried into the bundle: ${item}`));
+    const written = writeBundleDir(deviceDir, files).written;
     report.pushed = written;
     report.changed += written;
   }
