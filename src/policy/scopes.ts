@@ -8,7 +8,7 @@
 import { comparePolicies } from './compare.js';
 import type { PolicyDocument, PolicyScope } from './schema.js';
 import type { PolicyFinding } from './types.js';
-import { RULE_PATHS, readPath, writePath } from './vocabulary.js';
+import { allowListCovers, RULE_PATHS, readPath, writePath } from './vocabulary.js';
 
 /** What a scope rule applies to: one team role, or one reply channel. */
 export type PolicySelector = { role: string } | { channel: string };
@@ -18,6 +18,15 @@ const SECTIONS = ['permissions', 'sandbox', 'mcp', 'hooks', 'env', 'plugins', 'o
 function selects(scope: PolicyScope, selector: PolicySelector): boolean {
   if ('role' in selector) return scope.roles?.includes(selector.role) ?? false;
   return scope.channels?.includes(selector.channel) ?? false;
+}
+
+/** The entries that two allow-lists both allow: an entry of either list that the other list allows, each once. */
+function intersectAllowList(path: string, current: string[], allowed: string[]): string[] {
+  const kept = [
+    ...current.filter((entry) => allowListCovers(path, allowed, entry)),
+    ...allowed.filter((entry) => allowListCovers(path, current, entry)),
+  ];
+  return [...new Set(kept)];
 }
 
 function stringsAt(data: object, path: string): string[] | undefined {
@@ -44,7 +53,7 @@ export function effectiveDocument(policy: PolicyDocument, selector?: PolicySelec
       const allowed = stringsAt(scope, path);
       if (allowed === undefined) continue;
       const current = stringsAt(doc, path);
-      writePath(doc, path, current === undefined ? allowed : current.filter((entry) => allowed.includes(entry)));
+      writePath(doc, path, current === undefined ? allowed : intersectAllowList(path, current, allowed));
     }
     for (const path of [...RULE_PATHS.denyLists, ...RULE_PATHS.requireLists]) {
       const added = stringsAt(scope, path);

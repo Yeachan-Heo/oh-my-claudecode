@@ -6,8 +6,10 @@
 
 import { loadConfig } from '../config/loader.js';
 import { getReplyConfig, getReplyPlatforms, isFeishuReplyEnabled } from '../notifications/config.js';
+import type { TeamRoleAssignmentSpec } from '../shared/types.js';
+import { getRoleRoutingSpec } from '../team/stage-router.js';
 import { resolveWorkerPermission } from '../team/worker-permissions.js';
-import type { ReplyPlatform, WorkerProfile } from './vocabulary.js';
+import { CANONICAL_TEAM_ROLES, type ReplyPlatform, type WorkerProfile } from './vocabulary.js';
 
 export interface ReplyState {
   platforms: ReplyPlatform[];
@@ -18,7 +20,7 @@ export interface ReplyState {
 }
 
 export interface OmcStateSource {
-  /** The provider of each role that team.roleRouting sets. Throws when the configuration cannot be read. */
+  /** The provider of every canonical team role, as the runtime routes it. Throws when the configuration cannot be read. */
   roleRouting(): Record<string, string>;
   /** The permission profile a Claude team worker of this role gets under the current environment. */
   workerProfile(role: string): WorkerProfile;
@@ -29,11 +31,15 @@ export interface OmcStateSource {
 /** The state of the repository `cwd` and of the environment, read from the OMC configuration files. */
 export function defaultOmcState(cwd: string): OmcStateSource {
   const roleRouting = (): Record<string, string> => {
-    const routing = loadConfig(cwd).team?.roleRouting ?? {};
+    const team = loadConfig(cwd).team;
+    const routing = team?.roleRouting as Record<string, TeamRoleAssignmentSpec | undefined> | undefined;
+    const defaultProvider = team?.ops?.defaultAgentType ?? 'claude';
     const providers: Record<string, string> = {};
-    for (const [role, spec] of Object.entries(routing)) {
-      const provider: unknown = spec && typeof spec === 'object' && 'provider' in spec ? spec.provider : undefined;
-      if (typeof provider === 'string') providers[role] = provider;
+    for (const role of CANONICAL_TEAM_ROLES) {
+      // The runtime's own lookup: an alias such as reviewer counts for its canonical role, and the canonical key wins.
+      const spec = getRoleRoutingSpec(routing, role);
+      // The orchestrator is pinned to claude; any other role without an entry takes the team's default provider.
+      providers[role] = role === 'orchestrator' ? 'claude' : (spec?.provider ?? defaultProvider);
     }
     return providers;
   };
@@ -41,7 +47,7 @@ export function defaultOmcState(cwd: string): OmcStateSource {
     roleRouting,
     workerProfile(role) {
       // The worker runs on the provider its role is routed to; only Claude and Codex have profiles, so another provider keeps its bypass.
-      const provider = roleRouting()[role] ?? 'claude';
+      const provider = roleRouting()[role];
       if (provider !== 'claude' && provider !== 'codex') return 'bypass';
       return resolveWorkerPermission({ agentType: provider === 'codex' ? 'codex' : 'claude', role, cwd, env: process.env }).profile;
     },
