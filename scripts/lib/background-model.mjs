@@ -27,18 +27,29 @@ export function backgroundBackendOf(env = process.env) {
   return value;
 }
 
-/** The text and the cost of the answer of `claude --output-format json`, or null when the call failed or the answer is empty. */
-export function answerOf(result) {
-  if (!result || result.error || result.timedOut || result.code !== 0) return null;
-  const last = String(result.stdout || '').trim().split('\n').pop() ?? '';
-  let parsed;
+// The last line of the stdout of `claude --output-format json` as an object, or null when it is not one.
+function answerObjectOf(result) {
   try {
-    parsed = JSON.parse(last);
+    const parsed = JSON.parse(String(result.stdout || '').trim().split('\n').pop() ?? '');
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/** The text and the cost of the answer of `claude --output-format json`, or null when the call failed or the answer is empty or an error. */
+export function answerOf(result) {
+  if (!result || result.error || result.timedOut || result.code !== 0) return null;
+  const parsed = answerObjectOf(result);
   if (!parsed || parsed.is_error || typeof parsed.result !== 'string' || !parsed.result.trim()) return null;
   return { text: parsed.result.trim(), costUsd: typeof parsed.total_cost_usd === 'number' ? parsed.total_cost_usd : 0 };
+}
+
+// What became of a claude call without an answer: 'unstarted' (the binary did not start), 'failed' (the time limit ended it, it
+// exited with an error or its answer is an error, is_error) or 'empty' (the call worked, the answer is empty).
+function claudeCallOf(call) {
+  if (call.error) return 'unstarted';
+  return call.timedOut || call.code !== 0 || answerObjectOf(call)?.is_error === true ? 'failed' : 'empty';
 }
 
 /**
@@ -95,15 +106,16 @@ function announceFirstUse(profile, messages, purpose) {
 /**
  * One background call. `messages` is [{role, content}]. For the claude backend the system messages form the role and the
  * other messages the prompt. Resolves { text, costUsd, backend, profile? }; throws ProviderCallError (kind retriable,
- * exhausted, fatal or refused).
+ * exhausted, fatal or refused). An error of the claude backend also carries `claudeCall` (unstarted, failed or empty).
  */
 export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning }) {
   const outgoing = messages.map(({ role, content }) => ({ role, content: mask(String(content ?? '')) }));
   if (backgroundBackendOf(env) === 'claude') {
     const role = outgoing.filter((message) => message.role === 'system').map((message) => message.content).join('\n');
     const prompt = outgoing.filter((message) => message.role !== 'system').map((message) => message.content).join('\n');
-    const answer = answerOf(await runClaudeChild({ env, role, model, prompt, maxTurns }));
-    if (!answer) throw new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`);
+    const call = await runClaudeChild({ env, role, model, prompt, maxTurns });
+    const answer = answerOf(call);
+    if (!answer) throw Object.assign(new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`), { claudeCall: claudeCallOf(call) });
     return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
   }
   const pool = endpointPoolOf(env, onWarning);

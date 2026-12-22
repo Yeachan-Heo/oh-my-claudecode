@@ -548,11 +548,16 @@ describe('jev-compaction module: active compaction', () => {
         if (i === 5) return { task_id: 'bg-task-123' };
         return { command: `cat notes-${i}.txt` };
       },
+      result: (i) => (i === 5 ? `TASKOUT-HELD ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages);
     const [record] = run.records();
     // TaskOutput (at i=5) should be held conservatively
     expect(record.task_output_held).toBeGreaterThanOrEqual(1);
+    // The held result is never sent, stays whole in the conversation, and the sent results are the asked ones.
+    expect(JSON.stringify(run.calls.fetch.map((c) => c.body))).not.toContain('TASKOUT-HELD');
+    expect(resultOf(run.out.messages, 't5')?.text).toBe(resultOf(messages, 't5').text);
+    expect(sentResults(run.calls)).toHaveLength(record.asked);
   });
 
   it('reads a run of a million slashes or backslashes in linear time, in a private-path check and in a command\'s file names', async () => {
@@ -3115,6 +3120,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_NOTIFICATIONS', '1', (c) => c.notifications, true, false],
     ['OMC_JEV_COMPACT_HOOK_ROWS', '1', (c) => Boolean(c.hookRows), true, false],
     ['OMC_JEV_COMPACT_SHORT_TAIL', '1', (c) => c.shortTail, true, false],
+    ['OMC_JEV_COMPACT_THINKING_SUMMARY', '1', (c) => c.thinkingSummary, true, false],
     ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', '150000', (c) => c.autoCompactWindow, '150000', undefined],
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
     ['OMC_JEV_COMPACT_PASTES', 'active', (c) => c.pastes, 'active', 'off'],
@@ -3619,6 +3625,15 @@ describe('jev-compaction module: what the host sends after the compaction', () =
     const message = hostRequest(last.written).filter((m) => m.role === 'assistant').pop();
     expect(message.blocks.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
     expect(last.written.filter((r) => JSON.stringify(r.blocks).includes('REPORT-OF-COORDINATOR'))).toHaveLength(1);
+  });
+
+  it('OMC_JEV_COMPACT_THINKING_SUMMARY set to 1 runs the summary whenever the kept rows hold thinking, and is off by default', async () => {
+    const loop = [...opening, ...singles(20, 1), U('Now check one more.'), T('mo'), C('mo', 'oa'), needed('oa')];
+    const off = await compactHost(loop);
+    expect(off.records()[0]).toMatchObject({ result: 'jev', kept_from: 3, kept_thinking: 1 });
+    const on = await compactHost(loop, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_THINKING_SUMMARY: '1' } });
+    expect(on.records()[0]).toMatchObject({ result: 'fallback', reason: 'thinking_in_tail', kept_from: 3, kept_thinking: 1 });
+    expect(on.calls.fetch).toHaveLength(0);
   });
 
   it('inside an open tool loop redacted thinking in the kept message or a server block among the kept rows runs the summary before any request', async () => {
