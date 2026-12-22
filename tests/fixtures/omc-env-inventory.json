@@ -470,12 +470,12 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_LOOP_RELEASE_TEXT",
-      "class": "internal"
-    },
-    {
       "name": "OMC_JEV_LOG_MAX_MB",
       "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOOP_RELEASE_TEXT",
+      "class": "internal"
     },
     {
       "name": "OMC_JEV_MAX_REQUESTS",
