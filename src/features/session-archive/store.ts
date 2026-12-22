@@ -130,7 +130,9 @@ export function listTranscripts(): TranscriptFile[] {
       }
       const filePath = join(dir, entry.name);
       const stats = statSync(filePath);
-      transcripts.push({ sessionId, project, filePath, mtimeMs: stats.mtimeMs, size: stats.size });
+      // The newest change of the session: its transcript or one of its subagent transcripts. Selection, --move and the hook read it.
+      const newest = subagentFiles(project, sessionId).reduce((latest, sub) => Math.max(latest, statSync(sub.filePath).mtimeMs), stats.mtimeMs);
+      transcripts.push({ sessionId, project, filePath, mtimeMs: newest, size: stats.size });
     }
   }
   return transcripts;
@@ -175,34 +177,62 @@ function verifyWritten(file: string, bytes: Uint8Array): void {
   }
 }
 
+// Refuses to replace an archived file with a shorter or different one: the new bytes must start with the archived bytes.
+// An archive that does not verify against its own meta is not a reliable copy, so it is replaced.
+function assertNotShortened(gzFile: string, archivedSha256: string, bytes: Buffer, label: string): void {
+  if (!existsSync(gzFile)) return;
+  let archived: Buffer;
+  try {
+    archived = gunzipSync(readFileSync(gzFile));
+  } catch {
+    return;
+  }
+  if (sha256Hex(archived) !== archivedSha256) return;
+  if (bytes.length >= archived.length && archived.equals(bytes.subarray(0, archived.length))) return;
+  throw new SessionArchiveError('integrity', `${label} is archived as a longer copy that the file on disk does not extend, archive kept: ${gzFile}`);
+}
+
 function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   const { sessionId, project } = transcript;
   const source = statSync(transcript.filePath);
-  if (move && Date.now() - source.mtimeMs < MOVE_ACTIVE_WINDOW_MS) {
+  if (move && Date.now() - transcript.mtimeMs < MOVE_ACTIVE_WINDOW_MS) {
     throw new SessionArchiveError('invalid', `session changed within the last 10 minutes, --move refused: ${sessionId}`);
   }
   const bytes = readFileSync(transcript.filePath);
   const gz = gzipSync(bytes);
   const dir = join(archiveRoot(), project);
-  mkdirSync(dir, { recursive: true });
+  const subDir = join(dir, sessionId, 'subagents');
   const gzFile = join(dir, `${sessionId}.jsonl.gz`);
-  atomicWriteFileSync(gzFile, gz);
-  if (move) verifyWritten(gzFile, bytes);
+  const existing = readArchiveMeta(project, sessionId);
+  if (existing) assertNotShortened(gzFile, existing.sha256, bytes, `transcript ${sessionId}`);
+
   // Only the files archived here are removed by --move; anything else in the session directory stays.
   const removable = [{ filePath: transcript.filePath, size: source.size, mtimeMs: source.mtimeMs }];
-
-  const subagents = subagentFiles(project, sessionId).map(({ name, filePath }) => {
+  // Every check that can refuse runs before the first archive file is written, so a refusal leaves the archive as it was.
+  const subagentReads = subagentFiles(project, sessionId).map(({ name, filePath }) => {
     const subSource = statSync(filePath);
     const subBytes = readFileSync(filePath);
+    const previous = existing?.subagents.find((sub) => sub.name === name);
+    if (previous) assertNotShortened(join(subDir, `${name}.gz`), previous.sha256, subBytes, `subagent ${name} of ${sessionId}`);
+    removable.push({ filePath, size: subSource.size, mtimeMs: subSource.mtimeMs });
+    return { name, bytes: subBytes };
+  });
+
+  mkdirSync(dir, { recursive: true });
+  atomicWriteFileSync(gzFile, gz);
+  if (move) verifyWritten(gzFile, bytes);
+
+  const subagents = subagentReads.map(({ name, bytes: subBytes }) => {
     const subGz = gzipSync(subBytes);
-    const subDir = join(dir, sessionId, 'subagents');
     mkdirSync(subDir, { recursive: true });
     const subGzFile = join(subDir, `${name}.gz`);
     atomicWriteFileSync(subGzFile, subGz);
     if (move) verifyWritten(subGzFile, subBytes);
-    removable.push({ filePath, size: subSource.size, mtimeMs: subSource.mtimeMs });
     return { name, bytes: subBytes.length, sha256: sha256Hex(subBytes), archiveSha256: sha256Hex(subGz) };
   });
+  // Subagent transcripts archived earlier and no longer in the session directory keep their meta entries and archive files.
+  const present = new Set(subagents.map((sub) => sub.name));
+  subagents.push(...(existing?.subagents ?? []).filter((sub) => !present.has(sub.name)));
 
   // A file written after it was read is not in the archive: nothing is listed as archived, and every original is kept.
   if (move) {
@@ -399,5 +429,6 @@ export function deleteArchives(metas: ArchiveMeta[]): void {
     rmSync(join(dir, `${meta.sessionId}.meta.json`), { force: true });
     rmSync(join(dir, `${meta.sessionId}.jsonl.gz`), { force: true });
     rmSync(join(dir, meta.sessionId), { recursive: true, force: true });
+    rmSync(join(archiveRoot(), OPEN_DIR, `${meta.sessionId}.jsonl`), { force: true });
   }
 }
