@@ -198,6 +198,18 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
     expect(host.forkAt).toEqual(sec(270));
   });
 
+  it('a turn end with no request of the main loop (the keep-warm answer) arms no new pause', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    const handlers = hooksWith();
+    await turn(handlers, host, WROTE_5M);
+    await vi.advanceTimersByTimeAsync(270 * 1000);
+    expect(host.forkAt).toEqual(sec(270));
+    await handlers['turn.complete'](host.$, { isAborted: false }, async () => 'ok');
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+    expect(host.$.clock.every).toHaveBeenCalledTimes(1);
+  });
+
   it('a compaction of the main loop ends the pause', async () => {
     const host = hostWith({ OMC_CACHE_WARM: '1', OMC_JEV: undefined });
     const handlers = hooksWith();

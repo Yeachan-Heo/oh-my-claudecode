@@ -9212,9 +9212,14 @@ function stopCacheWarm() {
 }
 
 function armCacheWarm($, cfg) {
+  // The usage of the last request of the main loop arms once: a turn end that follows no such request (the answer of a keep-warm fork) neither arms
+  // a new pause nor ends the running one.
+  const usage = session.lastMainUsage;
+  session.lastMainUsage = undefined;
+  if (!usage) return;
   stopCacheWarm();
   if (!cfg.cacheWarm) return;
-  if (!cacheWarmArms(session.lastMainUsage)) return;
+  if (!cacheWarmArms(usage)) return;
   const warm = { count: 0, turnEnd: Date.now(), lastAsk: undefined, timer: undefined };
   session.warm = warm;
   warm.timer = $.clock.every(CACHE_WARM_TICK_MS, () => { void cacheWarmAsk($, cfg, warm); });
