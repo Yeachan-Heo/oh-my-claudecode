@@ -1235,7 +1235,7 @@ Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
 
 #### `document_read`
 
-Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. The text is capped at 32 KB.
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Tabs and line breaks in the text are kept as a tab and a new line. Each sheet of a workbook is a table under its name, and a number whose cell style shows a date or a time is written as ISO 8601 (the `date1904` date system is honoured). Each slide is a section with its text and its notes. The text is capped at 32 KB. A table or a sheet that does not fit is cut after its last whole row that fits, and a sheet keeps its name even when no row fits; any other section that does not fit is left out whole. A read that reaches the cap ends with a note that the rest of the document is not read. Control characters are removed from the text.
 
 ```
 document_read(path="reports/q4.docx")

@@ -14,8 +14,14 @@ const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 const MAX_XML_DEPTH = 256;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
-/** The most cells of a worksheet grid (rows times width, gaps included). A sheet that is wider than this is refused. */
-const MAX_SHEET_CELLS = 2_000_000;
+/** The line that ends a read stopped by the output limit. Its bytes are kept back from the limit, so it always fits. */
+const CUT_NOTE = '[The text is cut at the output limit: the rest of the document is not read.]';
+/** The most characters of a number format code. Excel refuses a longer code, so a longer one shows no date. */
+const MAX_FORMAT_CODE_CHARS = 255;
+const SECONDS_PER_DAY = 86_400;
+const DAY_MS = 86_400_000;
+/** Control characters other than tab, line feed and carriage return. A numeric reference may name one (&#27;). */
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
 
@@ -33,12 +39,131 @@ interface Relationship {
   part: string;
 }
 
+/** How a number is shown by its cell style: as a date, as a time, or as both. */
+interface DateShape {
+  date: boolean;
+  time: boolean;
+  /** An elapsed time such as [h]:mm:ss, which is not wrapped at 24 hours. */
+  elapsed: boolean;
+  /** A value under one day is a time, and the date shows its time only when the value has a fraction (VALUE_DECIDED_IDS). */
+  byValue: boolean;
+}
+
+/** The number formats of a workbook: the date shape of each cell style (its index in cellXfs), and the date system. */
+interface NumberFormats {
+  shapes: Array<DateShape | undefined>;
+  date1904: boolean;
+}
+
 const NO_NAMES: ReadonlySet<string> = new Set<string>();
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
+/**
+ * The CJK ids that are a date in one locale and a time in another (ECMA-376 18.8.30). They are read by value: a value under
+ * one day is a time, a larger value is a date, and the date shows a time only when the value has a fraction.
+ */
+const VALUE_DECIDED_IDS: ReadonlySet<number> = new Set([34, 35, 55, 56]);
+const VALUE_DECIDED_SHAPE: DateShape = { date: true, time: true, elapsed: false, byValue: true };
 
-/** The text of a package, as Markdown. The package must be a zip, opened by the caller. */
-export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<string> {
+/**
+ * The text of one package, built section by section. A section is kept only while the limit holds: the first one that
+ * does not fit ends the read, and the text then ends with CUT_NOTE.
+ */
+class Output {
+  private readonly sections: string[] = [];
+  private readonly limit: number;
+  private used = 0;
+  private cut = false;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  /** True once the read has stopped: no further section is read. */
+  get done(): boolean {
+    return this.cut;
+  }
+
+  /** The bytes one section may take: what the limit leaves, less the separator that follows a section. */
+  room(): number {
+    return this.limit - this.used - 2;
+  }
+
+  /** Adds a section without its control characters. An empty section is skipped; one that does not fit ends the read. */
+  add(section: string): void {
+    if (this.cut) return;
+    const clean = section.replace(CONTROL_CHARS, '');
+    if (clean === '') return;
+    const bytes = Buffer.byteLength(clean);
+    if (bytes > this.room()) {
+      this.cut = true;
+      return;
+    }
+    this.sections.push(clean);
+    this.used += bytes + 2;
+  }
+
+  /** Ends the read, because a part of a section was left out. */
+  stop(): void {
+    this.cut = true;
+  }
+
+  text(): string {
+    return this.cut ? [...this.sections, CUT_NOTE].join('\n\n') : this.sections.join('\n\n');
+  }
+}
+
+/**
+ * The rows of one Markdown table, taken whole and only while the table fits the room given to it. A table is padded to its
+ * widest row, so a row costs the width of the whole table, and the cost is counted in the bytes of the rendered table.
+ */
+class TableRows {
+  private readonly rows: string[][] = [];
+  private readonly room: number;
+  private textBytes = 0;
+  private width = 0;
+
+  constructor(room: number) {
+    this.room = room;
+  }
+
+  get count(): number {
+    return this.rows.length;
+  }
+
+  /** Whether one more row, of `bytes` of escaped cell text in `columns` cells, keeps the table within the room. */
+  fits(bytes: number, columns: number): boolean {
+    return tableBytes(this.rows.length + 1, this.textBytes + bytes, Math.max(this.width, columns)) <= this.room;
+  }
+
+  /** Takes a row that `fits` has accepted: its cells, and the bytes of their escaped text. */
+  take(cells: string[], bytes: number): void {
+    this.rows.push(cells);
+    this.textBytes += bytes;
+    this.width = Math.max(this.width, cells.length);
+  }
+
+  markdown(): string {
+    return markdownTable(this.rows);
+  }
+}
+
+/**
+ * The bytes of a Markdown table of `rows` rows, `width` columns and `textBytes` of escaped cell text in all. A line has its
+ * cells, a separator between each pair of them and a bar at each end; the divider is one line of six bytes per column. A
+ * break follows each line but the last.
+ */
+function tableBytes(rows: number, textBytes: number, width: number): number {
+  return textBytes + rows * (3 * width + 2) + 6 * width + 1;
+}
+
+/** The text without control characters other than tab, line feed and carriage return. */
+export function withoutControls(text: string): string {
+  return text.replace(CONTROL_CHARS, '');
+}
+
+/** The text of a package, as Markdown, cut at `maxBytes`. The package must be a zip, opened by the caller. */
+export async function readOoxml(archive: OpenArchive, kind: OoxmlKind, maxBytes: number): Promise<string> {
   let total = 0;
   const load: PartLoader = async (name) => {
     const entry = archive.entries.get(name);
@@ -54,32 +179,33 @@ export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<
     if (!root) throw malformedXml(name);
     return root;
   };
-  const readers: Record<OoxmlKind, (load: PartLoader) => Promise<string>> = {
+  const readers: Record<OoxmlKind, (load: PartLoader, out: Output) => Promise<void>> = {
     docx: readDocx,
     xlsx: readXlsx,
     pptx: readPptx,
   };
-  return readers[kind](load);
+  const out = new Output(maxBytes - Buffer.byteLength(CUT_NOTE) - 2);
+  await readers[kind](load, out);
+  return out.text();
 }
 
 // ---------------------------------------------------------------------------
 // docx: word/document.xml. Headings Heading1 to Heading6 become # to ######, tables become Markdown tables.
 // ---------------------------------------------------------------------------
 
-async function readDocx(load: PartLoader): Promise<string> {
+async function readDocx(load: PartLoader, out: Output): Promise<void> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
-  const blocks: string[] = [];
-  docxBlocks(body, blocks);
-  return blocks.filter((block) => block !== '').join('\n\n');
+  docxBlocks(body, out);
 }
 
 /** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
-function docxBlocks(container: XmlElement, out: string[]): void {
+function docxBlocks(container: XmlElement, out: Output): void {
   for (const child of elements(container)) {
-    if (child.name === 'p') out.push(paragraphMarkdown(child));
-    else if (child.name === 'tbl') out.push(tableMarkdown(child));
+    if (out.done) return;
+    if (child.name === 'p') out.add(paragraphMarkdown(child));
+    else if (child.name === 'tbl') docxTable(child, out);
     else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, out);
   }
 }
@@ -92,67 +218,86 @@ function paragraphMarkdown(p: XmlElement): string {
   return heading ? `${'#'.repeat(Number(heading[1]))} ${text}` : text;
 }
 
-function tableMarkdown(tbl: XmlElement): string {
-  const rows = elements(tbl, 'tr').map((tr) =>
-    elements(tr, 'tc').map((tc) =>
+/**
+ * A table of a docx, written row by row: whole rows only, within the room the output has left. The read stops at the first
+ * row that does not fit, so the padded table is never built in full.
+ */
+function docxTable(tbl: XmlElement, out: Output): void {
+  const table = new TableRows(out.room());
+  let complete = true;
+  for (const tr of wrappedElements(tbl, 'tr')) {
+    const cells = wrappedElements(tr, 'tc').map((tc) =>
       descendants(tc, 'p')
         .map((p) => textOf(p, 't').trim())
         .filter((text) => text !== '')
         .join(' '),
-    ),
-  );
-  return markdownTable(rows);
+    );
+    if (cells.length === 0) continue;
+    const bytes = cells.reduce((sum, cell) => sum + Buffer.byteLength(escapeCell(cell)), 0);
+    if (!table.fits(bytes, cells.length)) {
+      complete = false;
+      break;
+    }
+    table.take(cells, bytes);
+  }
+  if (table.count > 0) out.add(table.markdown());
+  if (!complete) out.stop();
 }
 
 // ---------------------------------------------------------------------------
 // xlsx: every sheet of the workbook, in workbook order, as a table under its name.
 // ---------------------------------------------------------------------------
 
-async function readXlsx(load: PartLoader): Promise<string> {
+async function readXlsx(load: PartLoader, out: Output): Promise<void> {
   const workbookPart = 'xl/workbook.xml';
   const workbook = await requirePart(load, workbookPart, 'xlsx');
   const relations = await relationshipsOf(load, workbookPart);
   const sharedRoot = await load('xl/sharedStrings.xml');
-  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => sharedStringText(si)) : [];
-  const sections: string[] = [];
+  // Each shared string is cleaned once, here: one string is the text of many cells.
+  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => withoutControls(sharedStringText(si))) : [];
+  const formats = await numberFormatsOf(load, workbook);
   for (const sheet of descendants(workbook, 'sheet')) {
+    if (out.done) return;
     const name = sheet.attrs.get('name') ?? '';
     const relation = relations.find((rel) => rel.id === sheet.attrs.get('r:id'));
     if (!relation) throw new Error(`Not an xlsx file: sheet ${name} has no relationship`);
-    const rows = sheetRows(await requirePart(load, relation.part, 'xlsx'), name, strings);
-    sections.push(`## ${name}\n\n${rows.length === 0 ? '(empty sheet)' : markdownTable(rows)}`);
+    const heading = `## ${withoutControls(name)}`;
+    const table = new TableRows(out.room() - Buffer.byteLength(heading) - 2);
+    const complete = sheetRows(await requirePart(load, relation.part, 'xlsx'), strings, formats, table);
+    const body = table.count > 0 ? table.markdown() : complete ? '(empty sheet)' : '';
+    out.add(body === '' ? heading : `${heading}\n\n${body}`);
+    if (!complete) out.stop();
   }
-  return sections.join('\n\n');
 }
 
 /**
- * The rows of a worksheet that hold a value. Cells are placed by their reference, and gaps are empty cells. The table is padded
- * to its widest row, so the grid (rows times width) is checked against MAX_SHEET_CELLS before each row is allocated.
+ * Takes the rows of a worksheet into `table`. Cells are placed by their reference, and gaps are empty cells. A row with a
+ * value is taken whole. Returns false at the first such row that does not fit: the rest of the sheet is then left out.
  */
-function sheetRows(sheet: XmlElement, name: string, strings: string[]): string[][] {
-  const rows: string[][] = [];
-  let width = 0;
+function sheetRows(sheet: XmlElement, strings: string[], formats: NumberFormats, table: TableRows): boolean {
   for (const row of descendants(sheet, 'row')) {
     const placed = new Map<number, string>();
     let rowWidth = 0;
+    let rowBytes = 0;
     for (const cell of elements(row, 'c')) {
       const ref = cell.attrs.get('r');
       const column = ref === undefined ? rowWidth : columnIndex(ref);
-      placed.set(column, cellText(cell, strings));
+      const text = cellText(cell, strings, formats);
+      // Every cell counts, also one that repeats a column: a long text shared by many cells stops the read at its first cell.
+      rowBytes += Buffer.byteLength(escapeCell(text));
+      placed.set(column, text);
       rowWidth = Math.max(rowWidth, column + 1);
+      // One shared string can be the text of many cells, so the read stops at the first value that cannot fit.
+      if (text !== '' && !table.fits(rowBytes, rowWidth)) return false;
     }
     if (![...placed.values()].some((text) => text !== '')) continue;
-    const grid = (rows.length + 1) * Math.max(width, rowWidth);
-    if (grid > MAX_SHEET_CELLS) {
-      throw new Error(
-        `Sheet ${name} is too large: its table needs ${grid} cells, the limit is ${MAX_SHEET_CELLS}. ` +
-          'Every row is padded to the widest row, so one cell far to the right makes the whole table wide.',
-      );
-    }
-    width = Math.max(width, rowWidth);
-    rows.push(Array.from({ length: rowWidth }, (_, index) => placed.get(index) ?? ''));
+    if (!table.fits(rowBytes, rowWidth)) return false;
+    table.take(
+      Array.from({ length: rowWidth }, (_, index) => placed.get(index) ?? ''),
+      rowBytes,
+    );
   }
-  return rows;
+  return true;
 }
 
 /** The 0-based column of a cell reference such as B3. */
@@ -167,16 +312,24 @@ function columnIndex(ref: string): number {
   return index - 1;
 }
 
-/** The value of a cell: a shared string, an inline string, or the cached value of a formula or a number. */
-function cellText(cell: XmlElement, strings: string[]): string {
+/**
+ * The value of a cell: a shared string, an inline string, the cached value of a formula, or a number. A number whose
+ * cell style shows a date or a time is written as ISO 8601.
+ */
+function cellText(cell: XmlElement, strings: string[], formats: NumberFormats): string {
   const type = cell.attrs.get('t');
   if (type === 'inlineStr') {
     const inline = elements(cell, 'is')[0];
-    return inline ? sharedStringText(inline) : '';
+    return inline ? withoutControls(sharedStringText(inline)) : '';
   }
   const value = elements(cell, 'v')[0];
   const text = value ? plainText(value) : '';
-  return type === 's' ? (strings[Number(text)] ?? '') : text;
+  // A shared string is already without control characters: readXlsx cleans each one once.
+  if (type === 's') return strings[Number(text)] ?? '';
+  if (type !== undefined && type !== 'n') return withoutControls(text);
+  const style = cell.attrs.get('s');
+  const shape = style === undefined ? undefined : formats.shapes[Number(style)];
+  return withoutControls(dateText(text, shape, formats.date1904));
 }
 
 /** The text of a shared or inline string: its text runs. A phonetic run is not part of the string. */
@@ -184,31 +337,150 @@ function sharedStringText(si: XmlElement): string {
   return textOf(si, 't', PHONETIC_RUNS);
 }
 
+/** The date and time shapes of the cell styles of a workbook, and its date system (workbookPr date1904). */
+async function numberFormatsOf(load: PartLoader, workbook: XmlElement): Promise<NumberFormats> {
+  const styles = await load('xl/styles.xml');
+  // Only the formats of the style sheet count: a number format of dxfs (conditional formatting) does not change a cell.
+  const custom = new Map<number, string>();
+  for (const list of styles ? elements(styles, 'numFmts') : []) {
+    for (const format of descendants(list, 'numFmt')) {
+      const code = format.attrs.get('formatCode') ?? '';
+      custom.set(Number(format.attrs.get('numFmtId')), code.length > MAX_FORMAT_CODE_CHARS ? '' : code);
+    }
+  }
+  const xfs = styles ? elements(styles, 'cellXfs').flatMap((list) => elements(list, 'xf')) : [];
+  // The shape of a format is read once per format id, not once per cell style that uses it.
+  const shapeById = new Map<number, DateShape | undefined>();
+  const shapes = xfs.map((xf) => {
+    const id = Number(xf.attrs.get('numFmtId') ?? 0);
+    if (!shapeById.has(id)) {
+      if (VALUE_DECIDED_IDS.has(id) && !custom.has(id)) {
+        shapeById.set(id, VALUE_DECIDED_SHAPE);
+      } else {
+        const code = custom.get(id) ?? builtinFormat(id);
+        shapeById.set(id, code === undefined ? undefined : dateShape(code));
+      }
+    }
+    return shapeById.get(id);
+  });
+  const date1904 = descendants(workbook, 'workbookPr')[0]?.attrs.get('date1904');
+  return { shapes, date1904: date1904 === '1' || date1904 === 'true' };
+}
+
+/**
+ * The built-in number formats that show a date or a time, by id, where the code is known. Ids 32 and 33 are times in every
+ * locale. The CJK ids 34, 35, 55 and 56 are not here: they are read by value (VALUE_DECIDED_IDS).
+ */
+const BUILTIN_TIMES: ReadonlyMap<number, string> = new Map([
+  [14, 'm/d/yyyy'],
+  [15, 'd-mmm-yy'],
+  [16, 'd-mmm'],
+  [17, 'mmm-yy'],
+  [18, 'h:mm AM/PM'],
+  [19, 'h:mm:ss AM/PM'],
+  [20, 'h:mm'],
+  [21, 'h:mm:ss'],
+  [22, 'm/d/yyyy h:mm'],
+  [32, 'h:mm'],
+  [33, 'h:mm:ss'],
+  [45, 'mm:ss'],
+  [46, '[h]:mm:ss'],
+  [47, 'mmss.0'],
+]);
+
+/**
+ * The format code of a built-in number format id, when it shows a date or a time. The CJK ids 27 to 36 and 50 to 58 are
+ * dates, except those of VALUE_DECIDED_IDS.
+ */
+function builtinFormat(id: number): string | undefined {
+  const time = BUILTIN_TIMES.get(id);
+  if (time !== undefined) return time;
+  if ((id >= 27 && id <= 36) || (id >= 50 && id <= 58)) return 'yyyy-mm-dd';
+  return undefined;
+}
+
+/**
+ * The date and time parts of a number format, or undefined for a format that shows neither. Quoted text, escaped
+ * characters and colour or locale brackets are not codes; the brackets of an elapsed time ([h], [mm], [ss]) are.
+ */
+function dateShape(code: string): DateShape | undefined {
+  const elapsed = /\[[hms]+\]/i.test(code);
+  const body = code
+    .replace(/"[^"]*"|\\./g, '')
+    .replace(/\[[^\]]*\]/g, (bracket) => (/^\[[hms]+\]$/i.test(bracket) ? bracket : ''));
+  const time = /[hs]/i.test(body);
+  const date = /[yd]/i.test(body) || (!time && /m/i.test(body));
+  return date || time ? { date, time, elapsed, byValue: false } : undefined;
+}
+
+/**
+ * A number as ISO 8601 text, when its cell style shows a date or a time. Any other value is returned as written. The
+ * 1900 system counts a day 1900-02-29 that does not exist, so from day 61 on the count starts one day later.
+ */
+function dateText(text: string, shape: DateShape | undefined, date1904: boolean): string {
+  const serial = Number(text);
+  if (shape === undefined || text.trim() === '' || !Number.isFinite(serial) || serial < 0) return text;
+  if (shape.elapsed) {
+    const total = Math.round(serial * SECONDS_PER_DAY);
+    return clock(Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60);
+  }
+  let days = Math.floor(serial);
+  let seconds = Math.round((serial - days) * SECONDS_PER_DAY);
+  if (seconds === SECONDS_PER_DAY) {
+    days += 1;
+    seconds = 0;
+  }
+  const time = clock(Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60);
+  if (shape.byValue && days === 0) return time;
+  if (!shape.date) return time;
+  // The 1900 system counts a day 1900-02-29 that did not exist: serial 60 is that day, which JS Date cannot name.
+  let iso = '1900-02-29';
+  if (date1904 || days !== 60) {
+    const day = new Date(serialDayMs(days, date1904));
+    const year = day.getUTCFullYear();
+    if (!(year >= 1 && year <= 9999)) return text;
+    iso = day.toISOString().slice(0, 10);
+  }
+  const withTime = shape.time && (!shape.byValue || seconds > 0);
+  return withTime ? `${iso} ${time}` : iso;
+}
+
+/** The UTC milliseconds at the start of a serial day. */
+function serialDayMs(days: number, date1904: boolean): number {
+  if (date1904) return Date.UTC(1904, 0, 1) + days * DAY_MS;
+  return (days < 61 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30)) + days * DAY_MS;
+}
+
+function clock(hours: number, minutes: number, seconds: number): string {
+  return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+}
+
 // ---------------------------------------------------------------------------
 // pptx: the slides in presentation order, each as a section with its text and its notes.
 // ---------------------------------------------------------------------------
 
-async function readPptx(load: PartLoader): Promise<string> {
+async function readPptx(load: PartLoader, out: Output): Promise<void> {
   const presentationPart = 'ppt/presentation.xml';
   const presentation = await requirePart(load, presentationPart, 'pptx');
   const relations = await relationshipsOf(load, presentationPart);
-  const slideParts = descendants(presentation, 'sldId').map((slideId) => {
+  // The slide list is a direct child of the presentation. A section list (p14:sectionLst) names the same slides again.
+  const slideIds = elements(presentation, 'sldIdLst').flatMap((list) => elements(list, 'sldId'));
+  const slideParts = slideIds.map((slideId) => {
     const relation = relations.find(
       (rel) => rel.type.endsWith('/slide') && rel.id === slideId.attrs.get('r:id'),
     );
     if (!relation) throw new Error('Not a pptx file: a slide has no relationship');
     return relation.part;
   });
-  const sections: string[] = [];
   for (const [index, part] of slideParts.entries()) {
+    if (out.done) return;
     const slide = await requirePart(load, part, 'pptx');
     const notes = await notesText(load, part);
     const body = paragraphTexts(slide).join('\n');
-    sections.push(
+    out.add(
       [`## Slide ${index + 1}`, body, notes === '' ? '' : `Notes:\n${notes}`].filter((block) => block !== '').join('\n\n'),
     );
   }
-  return sections.join('\n\n');
 }
 
 async function notesText(load: PartLoader, slidePart: string): Promise<string> {
@@ -283,8 +555,9 @@ function markdownTable(rows: string[][]): string {
   return [line(header), divider, ...body.map(line)].join('\n');
 }
 
+/** A cell as Markdown: without control characters, on one line, with its pipes escaped. */
 function escapeCell(text: string): string {
-  return text.replace(/\r\n|\r|\n/g, ' ').replace(/\|/g, '\\|');
+  return withoutControls(text).replace(/\r\n|\r|\n/g, ' ').replace(/\t/g, ' ').replace(/\|/g, '\\|');
 }
 
 // ---------------------------------------------------------------------------
@@ -298,14 +571,17 @@ function malformedXml(part: string): Error {
 /**
  * Parses a part into a tree under a root with an empty name. Comments, processing instructions and declarations are
  * dropped. A closing tag must match the open element, and every element must close before the end of the part.
+ * The token pattern is sticky: each token must start where the previous one ended. A name never starts with '<', '!' or
+ * '?', so an unclosed comment, CDATA section or processing instruction is refused at its first character, and the scan
+ * stays linear.
  */
 function parseXml(xml: string, part: string): XmlElement {
-  const token = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<(\/?)([^\s\/>]+)((?:\s+[^\s=\/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
+  const token =
+    /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!(?!--|\[CDATA\[)[^>]*>|<(\/?)([^\s\/<>!?][^\s\/<>]*)((?:\s+[^\s=\/<>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/y;
   const root: XmlElement = { name: '', attrs: new Map(), children: [] };
   const open: XmlElement[] = [root];
   let position = 0;
   for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
-    if (match.index !== position) throw malformedXml(part);
     position = token.lastIndex;
     const [, cdata, closing, qname, attrs, selfClosing, text] = match;
     const parent = open[open.length - 1];
@@ -373,11 +649,37 @@ function elements(el: XmlElement, name?: string): XmlElement[] {
   return found;
 }
 
+/** The elements named `name` among the children of `el`, and among those that content controls (sdt, sdtContent) wrap. */
+function wrappedElements(el: XmlElement, name: string): XmlElement[] {
+  const found: XmlElement[] = [];
+  const visit = (node: XmlElement): void => {
+    for (const child of elements(node)) {
+      if (child.name === name) found.push(child);
+      else if (child.name === 'sdt' || child.name === 'sdtContent') visit(child);
+    }
+  };
+  visit(el);
+  return found;
+}
+
+/**
+ * The branch of an mc:AlternateContent that is read: the first Choice, or else the Fallback. The other branch repeats the
+ * same content for a reader that does not know the Choice, so it is not read.
+ */
+function chosenBranch(alternate: XmlElement): XmlElement | undefined {
+  return elements(alternate, 'Choice')[0] ?? elements(alternate, 'Fallback')[0];
+}
+
 /** Every element named `name` under `el`, in document order. */
 function descendants(el: XmlElement, name: string): XmlElement[] {
   const found: XmlElement[] = [];
   const visit = (node: XmlElement): void => {
     for (const child of elements(node)) {
+      if (child.name === 'AlternateContent') {
+        const branch = chosenBranch(child);
+        if (branch) visit(branch);
+        continue;
+      }
       if (child.name === name) found.push(child);
       visit(child);
     }
@@ -392,15 +694,32 @@ function plainText(el: XmlElement): string {
 }
 
 /**
- * The character data of the elements named `textName` under `el`, in order. The elements named in `skip` are left
- * out with everything under them.
+ * The character data of the elements named `textName` under `el`, in order. A tab element is a tab, and a break or a
+ * carriage return is a line break. Paragraph properties (pPr) hold tab stops, not text, and are left out with the elements
+ * named in `skip`. Of an AlternateContent only one branch is read: see alternateText.
  */
 function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
   let text = '';
   for (const child of el.children) {
     if (typeof child === 'string') continue;
     if (child.name === textName) text += plainText(child);
-    else if (!skip.has(child.name)) text += textOf(child, textName, skip);
+    else if (child.name === 'tab') text += '\t';
+    else if (child.name === 'br' || child.name === 'cr') text += '\n';
+    else if (child.name === 'AlternateContent') text += alternateText(child, textName, skip);
+    else if (child.name !== 'pPr' && !skip.has(child.name)) text += textOf(child, textName, skip);
   }
   return text;
+}
+
+/**
+ * The text of an mc:AlternateContent: the first Choice that has text, else the Fallback. A Choice for a newer format can hold
+ * no text of its own, as an emoji is written in its Fallback, so the Fallback then carries it.
+ */
+function alternateText(alternate: XmlElement, textName: string, skip: ReadonlySet<string>): string {
+  for (const choice of elements(alternate, 'Choice')) {
+    const text = textOf(choice, textName, skip);
+    if (text !== '') return text;
+  }
+  const fallback = elements(alternate, 'Fallback')[0];
+  return fallback ? textOf(fallback, textName, skip) : '';
 }
