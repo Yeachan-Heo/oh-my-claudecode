@@ -161,6 +161,22 @@ describe('state mutation lock fallback', () => {
     expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
   });
 
+  it('reports contention for an extended SQLite busy code as for SQLITE_BUSY', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_SQLITE_OPEN_BUSY = 'SQLITE_BUSY_RECOVERY';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-busy-extended-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+
+    try {
+      expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    } finally {
+      delete process.env.OMC_TEST_SQLITE_OPEN_BUSY;
+    }
+    expect(getStateMutationLockFailureMessage()).toContain('contention');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
+  });
+
   it('keeps a mutation and releases cleanly when the file-backed lock artifact disappears before release', () => {
     process.env.NODE_ENV = 'test';
     process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';

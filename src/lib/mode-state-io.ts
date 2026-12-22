@@ -319,8 +319,9 @@ function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'tran
         }
       }
     }
-    if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_SQLITE_OPEN_BUSY === '1') {
-      throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    const injectedBusy = process.env.NODE_ENV === 'test' ? process.env.OMC_TEST_SQLITE_OPEN_BUSY : undefined;
+    if (injectedBusy) {
+      throw Object.assign(new Error('database is locked'), { code: injectedBusy === '1' ? 'SQLITE_BUSY' : injectedBusy });
     }
     db = new Database(dbPath);
     // Short wait for the open and schema steps only. The 2 s wait is restored for
@@ -340,13 +341,18 @@ function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'tran
     // SQLITE_BUSY/SQLITE_LOCKED is contention from a concurrent owner, not a
     // missing backend: retry without recording a process-wide failure.
     const code = (error as { code?: string } | null)?.code;
-    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return 'busy';
+    if (isSqliteContention(code)) return 'busy';
     const detail = isNativeBindingError(error)
       ? errorMessage(error)
       : `SQLite backend initialization failed: ${errorMessage(error)}`;
     sqliteBindingLoadError = nativeBindingDiagnostic(detail);
     return 'unavailable';
   }
+}
+
+// SQLITE_BUSY and SQLITE_LOCKED, and their extended codes (SQLITE_BUSY_RECOVERY, SQLITE_LOCKED_SHAREDCACHE, ...), are contention from a concurrent owner.
+function isSqliteContention(code: string | undefined): boolean {
+  return code?.startsWith('SQLITE_BUSY') === true || code?.startsWith('SQLITE_LOCKED') === true;
 }
 
 function acquireFileLockAt(path: string, attempts: number): MutationLock | null {
@@ -576,11 +582,11 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
     // fails closed immediately.
     const code = (error as { code?: string } | null)?.code;
     if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] acquireLockAt caught-error ${path} code=${code} msg=${(error as Error)?.message}`);
-    if ((code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') && attempts > 1) {
+    if (isSqliteContention(code) && attempts > 1) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       return acquireLockAt(path, attempts - 1);
     }
-    lastMutationLockFailure = code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED'
+    lastMutationLockFailure = isSqliteContention(code)
       ? 'contention'
       : 'unverifiable';
     return null;
