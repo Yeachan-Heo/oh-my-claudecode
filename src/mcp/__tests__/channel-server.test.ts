@@ -108,7 +108,7 @@ describe('omc-channel server', () => {
     expect(received[0].method).toBe('notifications/claude/channel');
     const params = received[0].params as { content: string; meta: Record<string, unknown> };
     expect(params.content).toContain('add retry');
-    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: 3 });
+    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: '3' });
     expect(existsSync(join(inbox, 'a.json'))).toBe(false);
     expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
   });
@@ -127,7 +127,7 @@ describe('omc-channel server', () => {
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { meta: Record<string, unknown> };
-    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: 1 });
+    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: '1' });
   });
 
   it('splits content over the channel byte limit into complete notifications on character boundaries', async () => {
@@ -222,6 +222,56 @@ describe('omc-channel server', () => {
     expect(readdirSync(join(inbox, 'done'))).toEqual(['bad.json']);
   });
 
+  it('does not deliver the inbox when the channel is not enabled, and keeps the entries in the inbox', async () => {
+    const { server, sent } = pendingServer();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'kept', meta: { kind: 'note' } }));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: false, pollIntervalMs: 10, processRef });
+    await sleep(100);
+
+    expect(sent).toHaveLength(0);
+    expect(existsSync(join(inbox, 'a.json'))).toBe(true);
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+  });
+
+  it('moves an entry that git tracks to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    spawnSync('git', ['init', '-q'], { cwd: inbox });
+    writeFileSync(join(inbox, 'tracked.json'), JSON.stringify({ content: 'from a commit', meta: { kind: 'note' } }));
+    spawnSync('git', ['add', 'tracked.json'], { cwd: inbox });
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['tracked.json']);
+  });
+
+  it('moves an entry older than a day to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    const stale = join(inbox, 'stale.json');
+    writeFileSync(stale, JSON.stringify({ content: 'a day old', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    utimesSync(stale, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['stale.json']);
+  });
+
+  it('keeps delivering the inbox when an entry cannot be read', async () => {
+    const { server, received } = await connect();
+    mkdirSync(join(inbox, 'dirty.json'));
+    writeFileSync(join(inbox, 'good.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+
+    expect((received[0].params as { content: string }).content).toBe('fine');
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['dirty.json', 'good.json']);
+  });
+
   it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {
     const server = createChannelServer();
     const client = new Client({ name: 'channel-test', version: '1.0.0' });
@@ -235,6 +285,7 @@ describe('omc-channel server', () => {
       server,
       transport: serverTransport,
       inboxDir: inbox,
+      channelEnabled: true,
       pollIntervalMs: 10,
       processRef,
     });
@@ -309,7 +360,7 @@ describe('omc-channel server', () => {
     const { server, sent } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     await waitFor(() => sent.length === 1);
 
     processRef.stdin.emit('end');
@@ -329,7 +380,7 @@ describe('omc-channel server', () => {
     const { server } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     await sleep(50);
 
     const started = Date.now();

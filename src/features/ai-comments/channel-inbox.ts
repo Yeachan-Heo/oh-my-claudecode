@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripControl } from './detect.js';
 import type { AiCommentDelivery } from './watch.js';
 
 /** One inbox file per AI comment batch. The channel server reads these files. */
 export interface ChannelInboxEntry {
   content: string;
-  meta: Record<string, string | number>;
+  meta: Record<string, string>;
 }
 
 export function channelInboxDir(omcRoot: string): string {
@@ -36,8 +37,8 @@ export function deliverToChannelInbox(omcRoot: string, delivery: AiCommentDelive
     content: delivery.prompt,
     meta: {
       kind: delivery.trigger.kind,
-      file: delivery.trigger.file,
-      line: delivery.trigger.line,
+      file: stripControl(delivery.trigger.file),
+      line: String(delivery.trigger.line),
       origin: delivery.origin,
     },
   });

@@ -1,5 +1,6 @@
 import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,6 +14,8 @@ const SHUTDOWN_WAIT_MS = 2000;
 const CLAIM_NAME = /^(.+\.json)\.(\d+)-[0-9a-f]+\.claim$/;
 /** A claim older than this is released whatever its pid says: a send takes seconds, so an older claim is one whose server is gone. */
 const CLAIM_STALE_MS = 5 * 60_000;
+/** An entry older than this is not sent: comments written a day ago are not delivered to a session now. */
+const STALE_ENTRY_MS = 24 * 60 * 60_000;
 /** Claims whose release failed, reported once each. */
 const reportedClaims = new Set<string>();
 
@@ -29,7 +32,7 @@ const INSTRUCTIONS = [
 
 interface InboxEntry {
   content: string;
-  meta: Record<string, string | number>;
+  meta: Record<string, string>;
 }
 
 /** MCP server that pushes AI comments from the inbox into a Claude Code session. */
@@ -63,9 +66,14 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
   const doneDir = join(inboxDir, 'done');
   let sent = 0;
   for (const name of names) {
+    const path = join(inboxDir, name);
+    const rejected = rejectionOf(inboxDir, name, path);
+    if (rejected !== null) {
+      moveRejected(path, name, rejected, doneDir);
+      continue;
+    }
     // The entry is claimed by a rename before anything is sent. A rename has one winner, so two servers on one inbox never both deliver
     // it; the loser finds the entry gone and skips it. A claim name does not end in .json, so no poll lists it again.
-    const path = join(inboxDir, name);
     const claim = `${path}.${process.pid}-${randomBytes(6).toString('hex')}.claim`;
     try {
       renameSync(path, claim);
@@ -78,7 +86,7 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
       // would reclaim a live claim for an entry that waited in the inbox longer than the stale bound.
       const acquired = new Date();
       utimesSync(claim, acquired, acquired);
-      const entry = parseInboxEntry(readFileSync(claim, 'utf8'));
+      const entry = readEntry(claim, name);
       if (entry) {
         for (const content of splitUtf8(entry.content, CHANNEL_CONTENT_MAX_BYTES)) {
           const notification = {
@@ -109,6 +117,42 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
     }
   }
   return sent;
+}
+
+/** Why an entry is not sent, or null: a commit tracks it (the watcher never writes a tracked file), or it is older than a day. */
+function rejectionOf(inboxDir: string, name: string, path: string): string | null {
+  if (spawnSync('git', ['ls-files', '--error-unmatch', '--', name], { cwd: inboxDir, stdio: 'ignore', windowsHide: true }).status === 0) {
+    return 'tracked by git';
+  }
+  try {
+    if (Date.now() - statSync(path).mtimeMs > STALE_ENTRY_MS) return 'older than a day';
+  } catch {
+    // gone already: the claim finds nothing and skips it
+  }
+  return null;
+}
+
+/** Moves an entry that is not sent to done/, with the reason in the log. An entry another server has claimed is left to it. */
+function moveRejected(path: string, name: string, reason: string, doneDir: string): void {
+  console.error(`[omc-channel] ${name} is not sent: ${reason}; moved to done/`);
+  try {
+    mkdirSync(doneDir, { recursive: true, mode: 0o700 });
+    renameSync(path, join(doneDir, name));
+  } catch (error) {
+    if (!isNotFound(error)) console.error(`[omc-channel] ${name} cannot be moved to done/: ${errorText(error)}`);
+  }
+}
+
+/** The entry of a claimed file. A file that cannot be read is moved to done/ without a notification, so it does not hold up the inbox. */
+function readEntry(claim: string, name: string): InboxEntry | null {
+  let text: string;
+  try {
+    text = readFileSync(claim, 'utf8');
+  } catch (error) {
+    console.error(`[omc-channel] ${name} cannot be read: ${errorText(error)}; moved to done/ without a notification`);
+    return null;
+  }
+  return parseInboxEntry(text);
 }
 
 function errorText(error: unknown): string {
@@ -166,6 +210,8 @@ export interface RunChannelServerOptions {
   server: Server;
   transport: Parameters<Server['connect']>[0];
   inboxDir: string;
+  /** Whether this session runs with the channel enabled (OMC_CHANNEL=1). When it does not, the entries stay in the inbox. */
+  channelEnabled: boolean;
   pollIntervalMs?: number;
   /** The process whose signals and stdin end the server; the current process when omitted. */
   processRef?: ShutdownProcessLike;
@@ -185,7 +231,7 @@ export async function runChannelServer(options: RunChannelServerOptions): Promis
   });
   let inFlight: Promise<void> = Promise.resolve();
   const timer = setInterval(() => {
-    if (running) return;
+    if (!options.channelEnabled || running) return;
     running = true;
     inFlight = deliverChannelInbox(server, inboxDir)
       .then(() => undefined)
@@ -225,10 +271,10 @@ function parseInboxEntry(text: string): InboxEntry | null {
   }
   if (!isRecord(raw) || typeof raw.content !== 'string' || !isRecord(raw.meta)) return null;
 
-  const meta: Record<string, string | number> = {};
+  const meta: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw.meta)) {
     if (META_KEY.test(key) && (typeof value === 'string' || typeof value === 'number')) {
-      meta[key] = value;
+      meta[key] = String(value);
     }
   }
   return { content: raw.content, meta };
