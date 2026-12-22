@@ -1,3 +1,7 @@
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
 import type { ToolDef } from '../../mcp/tool-registry.js';
@@ -62,6 +66,31 @@ describe('code tool group', () => {
     const result = await codeTool('code_search').handler({ query: '' });
     expect(result.isError).toBe(true);
     expect(refreshCodeIndex).not.toHaveBeenCalled();
+  });
+
+  it('code_enclosing and code_search take an absolute path under the repository root', async () => {
+    // The handlers index the repository of the working directory, so the test runs in a temporary repository.
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-tools-'));
+    try {
+      mkdirSync(join(repo, 'uploads'), { recursive: true });
+      writeFileSync(join(repo, 'uploads', 'retry.ts'), 'export function retryUpload(): void {}\n');
+      const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+      execFileSync('git', ['add', '-A'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo, env });
+      const previous = process.cwd();
+      process.chdir(repo);
+      try {
+        const enclosing = await codeTool('code_enclosing').handler({ file: join(repo, 'uploads', 'retry.ts'), line: 1 });
+        expect(enclosing.content[0].text).toContain('retryUpload');
+        const search = await codeTool('code_search').handler({ query: 'retry upload', path: join(repo, 'uploads') });
+        expect(search.content[0].text).toContain('retryUpload');
+      } finally {
+        process.chdir(previous);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   it('code_search in semantic mode says how to switch the index on, without indexing', async () => {
