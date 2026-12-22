@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 
 vi.mock("../session-registry.js", () => ({
   registerMessage: vi.fn(),
@@ -70,14 +71,14 @@ describe("notify() presence gate and profile choice", () => {
   it("skips session-idle while the user is active and writes one log line", async () => {
     vi.stubEnv("OMC_PRESENCE_GATE", "1");
     vi.stubEnv("OMC_PRESENCE_CMD", "echo 3");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
     const result = await notify("session-idle", { sessionId: "s1" });
 
     expect(result).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toContain("skipped session-idle");
+    // The line goes to the state directory, where a detached sender leaves it for the user to find.
+    const log = readFileSync(join(getGlobalOmcStateRoot(), "presence-gate.log"), "utf-8").trim().split("\n");
+    expect(log).toHaveLength(1);
+    expect(log[0]).toContain("skipped session-idle");
   });
 
   it("sends session-idle when the user is away", async () => {

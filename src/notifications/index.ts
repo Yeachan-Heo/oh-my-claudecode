@@ -133,6 +133,8 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { appendFileSync, mkdirSync } from "fs";
 import {
   presenceGateEnabled,
   presenceProfileForState,
@@ -141,6 +143,18 @@ import {
   readPresence,
   type PresenceReading,
 } from "../lib/presence.js";
+
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
+  }
+}
 
 // Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
 // surrogate, so the cut moves one unit back in that case.
@@ -211,9 +225,7 @@ export async function notify(
     if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
       const reading = await currentPresence();
       if (reading.state === "active") {
-        console.warn(
-          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
-        );
+        logPresenceSkip(`skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`);
         return null;
       }
     }
