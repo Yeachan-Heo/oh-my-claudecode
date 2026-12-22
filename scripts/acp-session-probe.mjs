@@ -8,6 +8,9 @@
  */
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const argv = process.argv.slice(2);
 const split = argv.indexOf('--');
@@ -20,6 +23,10 @@ const [program, ...args] = command;
 const child = spawn(program, args, {
   env: { ...process.env, OMC_ACP_AGENT: '1' },
   stdio: ['pipe', 'pipe', 'inherit'],
+});
+child.on('error', (error) => {
+  console.error(`cannot start ${program}: ${error.message}`);
+  process.exit(1);
 });
 
 let buffer = '';
