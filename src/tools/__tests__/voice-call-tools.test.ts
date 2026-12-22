@@ -99,7 +99,7 @@ describe('voice group wiring', () => {
     expect(names({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1' })).toEqual(['voice_call']);
     expect(names({ OMC_ENABLE_TOOLS: 'voice' })).toEqual([]);
     expect(names({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1', OMC_DISABLE_TOOLS: 'voice' })).toEqual([]);
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1' })).toContain('voice: voice_call');
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'voice' })).toBeUndefined();
+    expect(optInInstructions(buildOptInTools({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1' }))).toBe('Opt-in tool groups on: voice');
+    expect(optInInstructions(buildOptInTools({ OMC_ENABLE_TOOLS: 'voice' }))).toBeUndefined();
   });
 });
