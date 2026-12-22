@@ -197,6 +197,108 @@ describe('omc mcp add', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('on Windows starts claude through COMSPEC with every argument quoted for cmd.exe', async () => {
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true })
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(code).toBe(0);
+    const quotedJson = `"${JSON.stringify(plainConfig).replace(/"/g, '""')}"`;
+    expect(claudeCalls()).toEqual([['/d', '/s', '/c', `claude mcp add-json --scope project acme-plain ${quotedJson}`]]);
+  });
+
+  it('stops a hung claude mcp add-json at the timeout and adds nothing', async () => {
+    writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\nexec sleep 5\n');
+    chmodSync(join(root, 'bin', 'claude'), 0o755);
+
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true }, { claudeTimeoutMs: 200 });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('did not finish within 0.2 s; nothing was added.'));
+  });
+
+  it('stops the first add before writing the registry when the Claude config is not valid JSON', async () => {
+    writeFileSync(claudeConfigPath(), '{"mcpServers": {');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(existsSync(registryPath())).toBe(false);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining(claudeConfigPath()));
+    expect(readFileSync(claudeConfigPath(), 'utf8')).toBe('{"mcpServers": {');
+  });
+
+  it('exits 1 and names the Claude config when it is not valid JSON and the registry exists', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ keep: { command: 'keep-cmd' } }));
+    writeFileSync(claudeConfigPath(), '{"mcpServers": {');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('acme-plain');
+    expect(readFileSync(claudeConfigPath(), 'utf8')).toBe('{"mcpServers": {');
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`${claudeConfigPath()}: not valid JSON`));
+    expect(printed()).not.toContain('synced Claude and Codex config');
+  });
+
+  it('exits 1 and names config.toml when a manual Codex table already holds the name', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('manual [mcp_servers.acme-plain] table kept'));
+    expect(printed()).not.toContain('synced Claude and Codex config');
+  });
+
+  it('names the Claude config in the replace question when it already holds an entry of the same name', async () => {
+    writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { 'acme-plain': { command: 'hand-tuned' } } }));
+    const confirm = vi.fn(async () => false);
+
+    const code = await runMcpAdd('@acme/plain', { yes: false }, { confirm });
+
+    expect(code).toBe(1);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Replace existing entry acme-plain in ${claudeConfigPath()}`));
+    expect(printed()).toContain(`this replaces existing entry acme-plain in ${claudeConfigPath()}`);
+  });
+
+  it('warns with the file name before a sensitive value goes into a Codex config other users can read', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    const codex = join(root, '.codex', 'config.toml');
+    writeFileSync(codex, 'model = "gpt-5"\n');
+    chmodSync(codex, 0o644);
+
+    const code = await runMcpAdd('@acme/mailer', { input: ['apiKey=sk-live'], yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain(`sensitive input apiKey will be written to ${codex}, which other local users can read`);
+    expect(statSync(codex).mode & 0o777).toBe(0o644);
+  });
+
+  it('treats a URL value with a password as sensitive under any input key', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/dburl',
+      connections: [{ type: 'stdio', configSchema: { required: ['endpoint'], properties: { endpoint: { type: 'string' } } } }],
+    }), { status: 200 })));
+    const input = ['endpoint=postgres://admin:haslo@db/x'];
+
+    const refused = await runMcpAdd('@acme/dburl', { scope: 'project', input, yes: true });
+    expect(refused).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Sensitive input endpoint cannot be used with --scope project'));
+    expect(claudeCalls()).toEqual([]);
+
+    const added = await runMcpAdd('@acme/dburl', { input, yes: true });
+    expect(added).toBe(0);
+    expect(printed()).not.toContain('haslo');
+  });
+
   it('with --scope project and --yes calls claude mcp add-json with the config JSON', async () => {
     const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true });
 

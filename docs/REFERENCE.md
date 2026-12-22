@@ -789,7 +789,7 @@ omc mcp search github --limit 5 --json
 - Up to three result pages are read; results are sorted by use count, highest first
 - Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
 - Each request times out after 15 seconds; a response larger than 2 MB is rejected
-- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `--json` prints the full result list; exit code `1` when the registry answers with an error, or when every server-details read fails and nothing matches
 - `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
 
 ### `omc mcp add`
@@ -802,13 +802,13 @@ omc mcp add @owner/server --input apiKey=... --yes          # required input, no
 omc mcp add @owner/server --scope project --yes             # Claude Code project scope
 ```
 
-- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
+- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it. An entry of the same name in the registry or in the Claude config is overwritten, and the question and a warning name those files. A manual `[mcp_servers.<name>]` table in Codex's `config.toml` is kept: Codex gets no entry from the add, and the command exits `1`. A Claude config that is not valid JSON stops a first add before anything is written; on a later add the registry is written, the Claude config is left unchanged, and the command exits `1`. Each such file is named in the output
 - `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
 - The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
 - A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
 - `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
-- Sensitive input values are never printed
-- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
+- Sensitive input values are never printed. An input is sensitive when its name or schema says so (for example `apiKey`, `privateKey`, `accessKey`, `passphrase`, `credentials`, `authorization`, `cookie`, `connectionString`, `dsn`, `databaseUrl`), or when its value is a URL with a password in it (`scheme://user:password@host`), whatever the input is called
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry is always written with mode `0600`; a Claude or Codex config file that the add creates is `0600` too, and a directory created for them is `0700`. An existing Claude or Codex config keeps its mode, so when one of them is readable by other local users the command warns with its path before the value is written; run `chmod 600` on that file to keep the value from them
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
 

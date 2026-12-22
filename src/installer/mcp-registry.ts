@@ -33,6 +33,8 @@ export interface UnifiedMcpRegistrySyncResult {
   claudeChanged: boolean;
   codexChanged: boolean;
   unreadablePaths: string[];
+  /** Registry names that Codex keeps from its own manual `[mcp_servers.<name>]` table, so they are not synced there. */
+  codexSkippedNames: string[];
 }
 
 export interface UnifiedMcpRegistryStatus {
@@ -262,9 +264,9 @@ function readRawRegistryFileStrict(path: string): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf-8'));
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`MCP registry ${path} is not valid JSON (${reason}); fix or remove it. Nothing was written.`);
+  } catch {
+    // The parser message quotes part of the file, which can hold a secret, so only the path is reported.
+    throw new Error(`MCP registry ${path} is not valid JSON; fix or remove it. Nothing was written.`);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`MCP registry ${path} must hold a JSON object; fix or remove it. Nothing was written.`);
@@ -1065,9 +1067,15 @@ export function renderManagedCodexMcpBlock(registry: UnifiedMcpRegistry): string
   return [MANAGED_START, '', ...blocks.flatMap((block, index) => index === 0 ? [block] : ['', block]), '', MANAGED_END].join('\n');
 }
 
-export function syncCodexConfigToml(existingContent: string, registry: UnifiedMcpRegistry): { content: string; changed: boolean } {
+export function syncCodexConfigToml(
+  existingContent: string,
+  registry: UnifiedMcpRegistry,
+): { content: string; changed: boolean; skipped: string[] } {
   const base = stripManagedCodexBlock(existingContent);
   const existingServerNames = parseCodexMcpServerNames(base);
+  const skipped = Object.keys(registry).filter((name) => (
+    CODEX_MCP_SERVER_NAME_PATTERN.test(name) && existingServerNames.has(name)
+  ));
   const managedRegistry = Object.fromEntries(
     Object.entries(registry).filter(([name]) => (
       CODEX_MCP_SERVER_NAME_PATTERN.test(name) && !existingServerNames.has(name)
@@ -1081,6 +1089,7 @@ export function syncCodexConfigToml(existingContent: string, registry: UnifiedMc
   return {
     content: nextContent,
     changed: nextContent !== existingContent,
+    skipped,
   };
 }
 
@@ -1331,6 +1340,7 @@ export function syncUnifiedMcpRegistryTargets(
       claudeChanged: cleanedSettings.changed || claudeNeedsWrite,
       codexChanged,
       unreadablePaths,
+      codexSkippedNames: nextCodexConfig.skipped,
     },
   };
 }
@@ -1362,9 +1372,15 @@ export function addUnifiedMcpRegistryEntry(
   if (!normalized) {
     throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
   }
-  const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
-  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
+  const claudeConfigPath = getClaudeMcpConfigPath();
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  // The first add bootstraps the registry from the Claude config. Read as {}, a corrupt Claude config would bootstrap an
+  // empty registry whose servers never come back, so it stops the add before anything is written.
+  if (!existingPath && existsSync(claudeConfigPath) && !isReadableJsonFile(claudeConfigPath)) {
+    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
+  }
+  const currentClaudeConfig = readJsonObject(claudeConfigPath);
+  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
   // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
   // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
   const registry = existingPath
@@ -1376,6 +1392,33 @@ export function addUnifiedMcpRegistryEntry(
   writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
 
   return syncUnifiedMcpRegistryTargets({}).result;
+}
+
+export interface UnifiedMcpEntryLocation {
+  target: 'registry' | 'claude' | 'codex';
+  path: string;
+}
+
+/**
+ * The files that already hold an entry under this name. An add overwrites it in the OMC registry and in the Claude config;
+ * a manual `[mcp_servers.<name>]` table in the Codex config is kept, so the add does not reach Codex.
+ */
+export function findUnifiedMcpEntryLocations(name: string): UnifiedMcpEntryLocation[] {
+  const locations: UnifiedMcpEntryLocation[] = [];
+  if (getUnifiedMcpRegistryEntry(name) !== undefined) {
+    locations.push({ target: 'registry', path: findExistingUnifiedMcpRegistryPath() ?? getUnifiedMcpRegistryPath() });
+  }
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const claudeServers = readJsonObject(claudeConfigPath).mcpServers as Record<string, unknown> | undefined;
+  if (claudeServers && Object.prototype.hasOwnProperty.call(claudeServers, name)) {
+    locations.push({ target: 'claude', path: claudeConfigPath });
+  }
+  const codexConfigPath = getCodexConfigPath();
+  if (existsSync(codexConfigPath)) {
+    const manualNames = parseCodexMcpServerNames(stripManagedCodexBlock(readFileSync(codexConfigPath, 'utf-8')));
+    if (manualNames.has(name)) locations.push({ target: 'codex', path: codexConfigPath });
+  }
+  return locations;
 }
 
 function readJsonObject(path: string): Record<string, unknown> {

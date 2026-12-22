@@ -6,6 +6,7 @@ import { dirname, join } from 'path';
 import {
   addUnifiedMcpRegistryEntry,
   applyRegistryToClaudeSettings,
+  findUnifiedMcpEntryLocations,
   getClaudeMcpConfigPath,
   getUnifiedMcpRegistryEntry,
   getUnifiedMcpRegistryPath,
@@ -47,6 +48,44 @@ describe('unified MCP registry sync', () => {
     if (existsSync(testRoot)) {
       rmSync(testRoot, { recursive: true, force: true });
     }
+  });
+
+  it('stops the first add before any write when the Claude config is not valid JSON', () => {
+    const claudePath = getClaudeMcpConfigPath();
+    writeFileSync(claudePath, '{"mcpServers": {');
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' })).toThrow(`${claudePath} is not valid JSON`);
+    expect(existsSync(getUnifiedMcpRegistryPath())).toBe(false);
+    expect(readFileSync(claudePath, 'utf-8')).toBe('{"mcpServers": {');
+  });
+
+  it('does not quote the registry content in the error for an invalid registry file', () => {
+    const registryPath = getUnifiedMcpRegistryPath();
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, '{"a":{"env":{"K":sk-live-abc}}}');
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' })).toThrow('is not valid JSON');
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' })).not.toThrow(/sk-live/);
+  });
+
+  it('reports a manual Codex table of the same name as skipped and leaves it as it is', () => {
+    writeFileSync(getCodexConfigPath(), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
+
+    const result = addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' });
+
+    expect(result.codexSkippedNames).toEqual(['acme-plain']);
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).toBe('[mcp_servers.acme-plain]\ncommand = "manual"\n');
+  });
+
+  it('finds the Claude config and the manual Codex table that already hold an entry of the name', () => {
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { 'acme-plain': { command: 'hand-tuned' } } }));
+    writeFileSync(getCodexConfigPath(), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
+
+    expect(findUnifiedMcpEntryLocations('acme-plain')).toEqual([
+      { target: 'claude', path: getClaudeMcpConfigPath() },
+      { target: 'codex', path: getCodexConfigPath() },
+    ]);
+    expect(findUnifiedMcpEntryLocations('other')).toEqual([]);
   });
 
   it('bootstraps the registry from legacy Claude settings, migrates to .claude.json, and syncs Codex config.toml', () => {
