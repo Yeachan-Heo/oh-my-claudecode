@@ -45,7 +45,8 @@ function gitStatus(text) {
       continue;
     }
     const short = SHORT_ENTRY.exec(line);
-    if (short) {
+    // A rebase line (`   pick abc1234 ...`) matches the shape with a blank two-letter code: git never writes one for a path.
+    if (short && short[1] !== '  ') {
       const code = short[1];
       const [staged, worktree] = code;
       if (code === '??') add('untracked', short[2]);
