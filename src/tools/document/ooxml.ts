@@ -14,6 +14,8 @@ const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 const MAX_XML_DEPTH = 256;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
+/** The most cells of a worksheet grid (rows times width, gaps included). A sheet that is wider than this is refused. */
+const MAX_SHEET_CELLS = 2_000_000;
 
 export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
 
@@ -117,24 +119,38 @@ async function readXlsx(load: PartLoader): Promise<string> {
     const name = sheet.attrs.get('name') ?? '';
     const relation = relations.find((rel) => rel.id === sheet.attrs.get('r:id'));
     if (!relation) throw new Error(`Not an xlsx file: sheet ${name} has no relationship`);
-    const rows = sheetRows(await requirePart(load, relation.part, 'xlsx'), strings);
+    const rows = sheetRows(await requirePart(load, relation.part, 'xlsx'), name, strings);
     sections.push(`## ${name}\n\n${rows.length === 0 ? '(empty sheet)' : markdownTable(rows)}`);
   }
   return sections.join('\n\n');
 }
 
-/** The rows of a worksheet that hold a value. Cells are placed by their reference, and gaps are empty cells. */
-function sheetRows(sheet: XmlElement, strings: string[]): string[][] {
+/**
+ * The rows of a worksheet that hold a value. Cells are placed by their reference, and gaps are empty cells. The table is padded
+ * to its widest row, so the grid (rows times width) is checked against MAX_SHEET_CELLS before each row is allocated.
+ */
+function sheetRows(sheet: XmlElement, name: string, strings: string[]): string[][] {
   const rows: string[][] = [];
+  let width = 0;
   for (const row of descendants(sheet, 'row')) {
-    const cells: string[] = [];
+    const placed = new Map<number, string>();
+    let rowWidth = 0;
     for (const cell of elements(row, 'c')) {
       const ref = cell.attrs.get('r');
-      const column = ref === undefined ? cells.length : columnIndex(ref);
-      cells[column] = cellText(cell, strings);
+      const column = ref === undefined ? rowWidth : columnIndex(ref);
+      placed.set(column, cellText(cell, strings));
+      rowWidth = Math.max(rowWidth, column + 1);
     }
-    const filled = Array.from({ length: cells.length }, (_, index) => cells[index] ?? '');
-    if (filled.some((text) => text !== '')) rows.push(filled);
+    if (![...placed.values()].some((text) => text !== '')) continue;
+    const grid = (rows.length + 1) * Math.max(width, rowWidth);
+    if (grid > MAX_SHEET_CELLS) {
+      throw new Error(
+        `Sheet ${name} is too large: its table needs ${grid} cells, the limit is ${MAX_SHEET_CELLS}. ` +
+          'Every row is padded to the widest row, so one cell far to the right makes the whole table wide.',
+      );
+    }
+    width = Math.max(width, rowWidth);
+    rows.push(Array.from({ length: rowWidth }, (_, index) => placed.get(index) ?? ''));
   }
   return rows;
 }
