@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
+import { BISECT_LABEL } from '../../../lib/tracker/bisect.js';
 import { defaultGhRunner, type GhRunner } from '../../../lib/tracker/gh.js';
 import { runBisectCommand, runCalibrateCommand, runDupcheckCommand } from '../tracker.js';
 
@@ -141,6 +143,40 @@ describe('omc tracker commands', () => {
 
     expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain('not a repository: acme tool');
+  });
+
+  it('bisect prints the ranking as JSON with its label, and a frame warning on stderr', async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'omc-tracker-bisect-'));
+    try {
+      const git = (args: string[]): string =>
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {
+          cwd: repoDir,
+          encoding: 'utf8',
+        });
+      git(['init', '-q']);
+      mkdirSync(join(repoDir, 'src'));
+      writeFileSync(join(repoDir, 'src', 'a.py'), 'x = 1\n');
+      git(['add', '.']);
+      git(['commit', '-q', '-m', 'first']);
+      const good = git(['rev-parse', 'HEAD']).trim();
+      writeFileSync(join(repoDir, 'src', 'a.py'), 'x = 2\n');
+      git(['commit', '-q', '-am', 'change a']);
+      writeFileSync(join(repoDir, 'frames.txt'), 'src/missing.py:3\n');
+
+      const result = await runBisectCommand(
+        { good, bad: 'HEAD', frames: 'frames.txt', json: true },
+        { cwd: repoDir, env: { OMC_TRACKER: '1' } },
+      );
+
+      expect(result.exitCode).toBe(0);
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.label).toBe(BISECT_LABEL);
+      expect(parsed.candidates).toHaveLength(1);
+      expect(parsed.candidates[0].subject).toBe('change a');
+      expect(result.stderr).toContain('no frame names a file changed');
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === 'win32')('parses --repo in the real program and passes it to every gh call', async () => {
