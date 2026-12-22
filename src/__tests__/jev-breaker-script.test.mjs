@@ -1356,9 +1356,10 @@ describe('active hook and its resolver process', () => {
     await runEnforcer('session-a', env);
     const after = Date.now();
     const seen = JSON.parse(readFileSync(env.TEST_RESOLVER_SEEN, 'utf8'));
-    // kill time = spawn + OMC_JEV_TIMEOUT_MS (1000) + 500 ms buffer, less 100 ms
-    expect(Number(seen.deadline)).toBeGreaterThanOrEqual(before + 1400);
-    expect(Number(seen.deadline)).toBeLessThanOrEqual(after + 1400);
+    // kill time = spawn + OMC_JEV_TIMEOUT_MS (1000) + 500 ms buffer + 3000 ms extra for model-routing
+    // (activeResolverBufferMs), less 100 ms (HOOK_KILL_AFTER_DEADLINE_MS)
+    expect(Number(seen.deadline)).toBeGreaterThanOrEqual(before + 4400);
+    expect(Number(seen.deadline)).toBeLessThanOrEqual(after + 4400);
     rmSync(env.TEST_RESOLVER_SEEN);
     await runEnforcer('session-b', { ...env, OMC_JEV_BREAKER: '' });
     expect(JSON.parse(readFileSync(env.TEST_RESOLVER_SEEN, 'utf8')).deadline).toBeNull();
