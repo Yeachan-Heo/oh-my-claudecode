@@ -16,7 +16,7 @@ import {
   writeFileSync,
   chmodSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -46,6 +46,8 @@ let CALL_LOG = "";
 let STDIN_FILE = "";
 let HANG_FLAG = "";
 let KUBECONFIG_LOG = "";
+let ENV_LOG = "";
+let FAIL_FLAG = "";
 let counter = 0;
 const savedPath = process.env.PATH;
 
@@ -58,10 +60,15 @@ function fakeScript(): string {
   return `#!/bin/sh
 { basename "$0"; printf '%s\\n' "$@"; echo '---'; } >> "${CALL_LOG}"
 printf '%s\\n' "$KUBECONFIG" >> "${KUBECONFIG_LOG}"
+printf '%s=%s\\n' GRAPH_TEST_SECRET "$GRAPH_TEST_SECRET" CONTAINER_HOST "$CONTAINER_HOST" >> "${ENV_LOG}"
 case " $* " in
   *" run "*)
     cat > "${STDIN_FILE}"
     if [ -f "${HANG_FLAG}" ]; then sleep 30; fi
+    ;;
+  *" rm "*|*" delete "*)
+    # FAIL_FLAG holds the stderr text of a removal that fails.
+    if [ -s "${FAIL_FLAG}" ]; then cat "${FAIL_FLAG}" >&2; exit 1; fi
     ;;
 esac
 exit 0
@@ -180,12 +187,14 @@ function valueAfter(argv: readonly string[], flag: string): string {
 
 describe.skipIf(!POSIX)("graph execution targets", () => {
   beforeAll(() => {
-    ROOT = realpathSync(mkdtempSync(join(tmpdir(), "graph-targets-test-")));
+    ROOT = realpathSync(mkdtempSync(join(homedir(), "graph-targets-test-")));
     BIN = join(ROOT, "bin");
     CALL_LOG = join(ROOT, "calls.log");
     STDIN_FILE = join(ROOT, "stdin.bin");
     HANG_FLAG = join(ROOT, "hang");
     KUBECONFIG_LOG = join(ROOT, "kubeconfig.log");
+    ENV_LOG = join(ROOT, "env.log");
+    FAIL_FLAG = join(ROOT, "fail");
     mkdirSync(BIN, { recursive: true });
     for (const binary of FAKE_BINARIES) {
       writeFileSync(join(BIN, binary), fakeScript());
@@ -202,12 +211,15 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     rmSync(CALL_LOG, { force: true });
     rmSync(STDIN_FILE, { force: true });
     rmSync(KUBECONFIG_LOG, { force: true });
+    rmSync(ENV_LOG, { force: true });
   });
 
   afterEach(() => {
     process.env.PATH = savedPath;
     rmSync(HANG_FLAG, { force: true });
+    rmSync(FAIL_FLAG, { force: true });
     delete process.env.GRAPH_TEST_SECRET;
+    delete process.env.CONTAINER_HOST;
     delete process.env.KUBECONFIG;
   });
 
@@ -322,6 +334,63 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(() => prepareIn("run-third")).toThrow(/uncommitted changes/);
     });
 
+    it("keeps the state of a start below the repo root out of the dirty check, but not a stray untracked file", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const runsRoot = join(fx.repo, "sub", ".omc", "graph-runs");
+      mkdirSync(join(runsRoot, "old-run", "workspace"), { recursive: true });
+      writeFileSync(join(runsRoot, "old-run", "workspace", "a.txt"), "old\n");
+      const startIn = (runId: string): ResolvedGraphTarget | undefined =>
+        prepareGraphTarget({
+          env: ENABLED,
+          targetName: "box",
+          runsRoot,
+          runId,
+          repoDir: join(fx.repo, "sub"),
+          registryPath: fx.registry,
+        });
+
+      expect(startIn(RUN)!.subdir).toBe("sub");
+      writeFileSync(join(fx.repo, "stray.txt"), "mine\n");
+      expect(() => startIn("run-stray")).toThrow(/uncommitted changes/);
+    });
+
+    it("does not overflow the git status buffer on the files of earlier runs, but still refuses a stray untracked file", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const oldWorkspace = join(fx.repo, ".omc", "graph-runs", "old-run", "workspace");
+      mkdirSync(oldWorkspace, { recursive: true });
+      const padding = "x".repeat(90);
+      for (let index = 0; index < 12_000; index += 1) {
+        writeFileSync(join(oldWorkspace, `${String(index).padStart(5, "0")}-${padding}`), "");
+      }
+      const startIn = (runId: string): ResolvedGraphTarget | undefined =>
+        prepareGraphTarget({
+          env: ENABLED,
+          targetName: "box",
+          runsRoot: join(fx.repo, ".omc", "graph-runs"),
+          runId,
+          repoDir: fx.repo,
+          registryPath: fx.registry,
+        });
+
+      expect(existsSync(join(startIn(RUN)!.workspace, "hello.txt"))).toBe(true);
+      writeFileSync(join(fx.repo, "stray.txt"), "mine\n");
+      expect(() => startIn("run-stray")).toThrow(/uncommitted changes/);
+    });
+
+    it("keeps an existing workspace when a first start finds no target record yet", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const first = prepareFor(fx, RUN, "box")!;
+      writeFileSync(join(first.workspace, "node-output.txt"), "written by a node\n");
+      rmSync(join(fx.runsRoot, RUN, "target.json"));
+
+      const second = prepareFor(fx, RUN, "box")!;
+
+      expect(readFileSync(join(second.workspace, "node-output.txt"), "utf8")).toBe("written by a node\n");
+    });
+
     it("still refuses an edited tracked file under a runs root inside the repo", () => {
       const fx = fixture();
       addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
@@ -358,7 +427,8 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(run).toEqual(expect.arrayContaining(["--rm", "--cap-drop", "ALL", "-w", "/work"]));
       expect(valueAfter(run, "-v")).toBe(`${resolved.workspace}:/work:rw`);
       expect(run[run.indexOf("--name") + 1]).toMatch(/^omc-graph-/);
-      expect(run.slice(-4)).toEqual(["img:1", "sh", "-c", "echo hi"]);
+      expect(valueAfter(run, "--entrypoint")).toBe("sh");
+      expect(run.slice(-3)).toEqual(["img:1", "-c", "echo hi"]);
     });
 
     it("runs a podman command the same way when the target kind is podman", async () => {
@@ -372,11 +442,83 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(callsOf("docker")).toEqual([]);
       const run = callsOf("podman").find((argv) => argv[0] === "run")!;
       expect(valueAfter(run, "-v")).toBe(`${resolved.workspace}:/work:rw`);
-      expect(run.slice(-4)).toEqual(["img:1", "sh", "-c", "echo hi"]);
+      expect(valueAfter(run, "--entrypoint")).toBe("sh");
+      expect(run.slice(-3)).toEqual(["img:1", "-c", "echo hi"]);
+    });
+
+    it("starts a command node in the same subdirectory of the workspace when the run starts below the repo root", async () => {
+      const fx = fixture();
+      mkdirSync(join(fx.repo, "sub"));
+      writeFileSync(join(fx.repo, "sub", "inner.txt"), "inner\n");
+      git(fx.repo, ["add", "sub/inner.txt"]);
+      git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub"]);
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareGraphTarget({
+        env: ENABLED,
+        targetName: "box",
+        runsRoot: fx.runsRoot,
+        runId: RUN,
+        repoDir: join(fx.repo, "sub"),
+        registryPath: fx.registry,
+      })!;
+
+      expect(resolved.subdir).toBe("sub");
+      expect(readFileSync(join(resolved.workspace, "hello.txt"), "utf8")).toBe("committed\n");
+      expect(readFileSync(join(resolved.workdir, "inner.txt"), "utf8")).toBe("inner\n");
+
+      const output = await executeCommand(resolved, commandDescriptor(RUN, "echo hi"));
+
+      expect(output.outcome).toBe("succeeded");
+      const run = callsOf("docker").find((argv) => argv[0] === "run")!;
+      expect(valueAfter(run, "-w")).toBe("/work/sub");
+      expect(valueAfter(run, "-v")).toBe(`${resolved.workspace}:/work:rw`);
+    });
+
+    it("adds --userns=keep-id to a podman run of a non-root caller, and to no other run", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "pm", { kind: "podman", image: "img:1" });
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const uid = vi.spyOn(process, "getuid").mockReturnValue(1000);
+      try {
+        await executeCommand(prepareFor(fx, RUN, "pm")!, commandDescriptor(RUN, "echo hi"));
+        await executeCommand(prepareFor(fx, "run-docker", "box")!, commandDescriptor("run-docker", "echo hi"));
+        uid.mockReturnValue(0);
+        await executeCommand(prepareFor(fx, "run-root", "pm")!, commandDescriptor("run-root", "echo hi"));
+      } finally {
+        uid.mockRestore();
+      }
+
+      const [nonRoot, root] = callsOf("podman").filter((argv) => argv[0] === "run");
+      expect(nonRoot).toContain("--userns=keep-id");
+      expect(root).not.toContain("--userns=keep-id");
+      const docker = callsOf("docker").find((argv) => argv[0] === "run")!;
+      expect(docker).not.toContain("--userns=keep-id");
+    });
+
+    it("reports in the node result that a timed-out container may still run when its removal fails, but not when it is already gone", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
+      writeFileSync(FAIL_FLAG, "Error response from daemon: removal refused\n");
+
+      const failed = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+      expect(failed.outcome).toBe("failed");
+      const run = callsOf("docker").find((argv) => argv[0] === "run")!;
+      const name = run[run.indexOf("--name") + 1]!;
+      expect(failed.output_summary).toContain(`removing ${name} failed`);
+      expect(failed.output_summary).toContain("removal refused");
+
+      writeFileSync(FAIL_FLAG, "Error: no such container: gone\n");
+      const gone = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+      expect(gone.output_summary).not.toContain("may still be running");
     });
 
     it("forwards GRAPH_* variables by name only, so their values never appear in argv", async () => {
       process.env.GRAPH_TEST_SECRET = "sekret123";
+      process.env.CONTAINER_HOST = "ssh://client-only";
       const fx = fixture();
       addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
       const resolved = prepareFor(fx, RUN, "box")!;
@@ -386,6 +528,10 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const run = callsOf("docker").find((argv) => argv[0] === "run")!;
       expect(run[run.indexOf("GRAPH_TEST_SECRET") - 1]).toBe("-e");
       expect(run.join(" ")).not.toContain("sekret123");
+      // The client reads the values from its own environment; the container gets the names only.
+      expect(readFileSync(ENV_LOG, "utf8")).toContain("GRAPH_TEST_SECRET=sekret123");
+      expect(readFileSync(ENV_LOG, "utf8")).toContain("CONTAINER_HOST=ssh://client-only");
+      expect(run.join(" ")).not.toContain("CONTAINER_HOST");
     });
 
     it("runs a kubernetes command through kubectl run with the revision archive on stdin", async () => {
@@ -414,7 +560,8 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
           "--image=img:1",
         ]),
       );
-      expect(run.slice(-5)).toEqual(["sh", "-c", expect.any(String), "sh", "echo hi"]);
+      expect(run).toContain("--pod-running-timeout=60s");
+      expect(run.slice(-7)).toEqual(["sh", "-c", expect.any(String), "sh", "/tmp/omc-work", "", "echo hi"]);
       const stdin = readFileSync(STDIN_FILE).toString("latin1");
       expect(stdin).toContain("hello.txt");
       expect(stdin).toContain("committed");
@@ -590,6 +737,15 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-am", "next"]);
 
       expect(() => prepareFor(fx, RUN, "box")).toThrow(/revision/);
+    });
+
+    it("refuses to resume a run after its target was redefined under the same name", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      prepareFor(fx, RUN, "box");
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:2" });
+
+      expect(() => prepareFor(fx, RUN, "box")).toThrow(/changed since run/);
     });
 
     it("refuses a local run resumed on a target and a target run resumed locally", async () => {

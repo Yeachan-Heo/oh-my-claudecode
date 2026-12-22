@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sealGraphDescriptor } from '../../descriptor.js';
 import type { SealedGraphDescriptor } from '../../types.js';
@@ -441,7 +441,7 @@ describe('graphCommand target wiring', () => {
   let previousSwitch: string | undefined;
 
   beforeEach(() => {
-    base = mkdtempSync(join(realpathSync(tmpdir()), 'omc-cli-graph-target-'));
+    base = mkdtempSync(join(realpathSync(homedir()), 'omc-cli-graph-target-'));
     repo = join(base, 'repo');
     mkdirSync(repo);
     execFileSync('git', ['init', '-q'], { cwd: repo });
@@ -506,6 +506,7 @@ describe('graphCommand target wiring', () => {
   });
 
   it('refuses a run with --target without OMC_GRAPH_TARGETS=1 and starts nothing', async () => {
+    await parseCli(['target', 'add', 'box', '--kind', 'docker', '--image', 'img:1']);
     delete process.env.OMC_GRAPH_TARGETS;
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fixturePath = join(base, 'descriptor.json');
@@ -515,6 +516,23 @@ describe('graphCommand target wiring', () => {
 
     expect(process.exitCode).toBe(1);
     expect(mocks.runGraph).not.toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalled();
+    expect(errorSpy.mock.calls.join(' ')).toContain('OMC_GRAPH_TARGETS=1');
+  });
+
+  it('refuses to resume a run started on a target when --target is left out', async () => {
+    await parseCli(['target', 'add', 'box', '--kind', 'docker', '--image', 'img:1']);
+    const runsRoot = join(repo, '.omc', 'graph-runs');
+    const fixturePath = join(base, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-resume', 'CLI resume')));
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot, '--target', 'box']);
+    expect(mocks.runGraph).toHaveBeenCalledTimes(1);
+    process.exitCode = undefined;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    expect(process.exitCode).toBe(1);
+    expect(mocks.runGraph).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls.join(' ')).toContain('was started on graph target "box"');
   });
 });
