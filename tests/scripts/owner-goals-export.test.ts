@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -226,6 +226,20 @@ describe('owner-goals export: owner prompts', () => {
     const probe = `Object.defineProperty(process, 'platform', { value: 'win32' }); import(${JSON.stringify(pathToFileURL(EXPORT).href)}).then(() => process.stdout.write(String(process.env.NoDefaultCurrentDirectoryInExePath)));`;
 
     expect(execFileSync(process.execPath, ['-e', probe], { encoding: 'utf-8' })).toBe('1');
+  });
+
+  it('runs when the script is started through a symbolic link', () => {
+    const link = join(root, 'export-link.mjs');
+    symlinkSync(EXPORT, link);
+    writeTranscript('main', fixtureTurns());
+
+    const stdout = execFileSync(process.execPath, [link, '--out', out, '--days', '31'], {
+      encoding: 'utf-8',
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+    });
+
+    expect(JSON.parse(stdout)).toMatchObject({ owner_prompts: 2 });
+    expect(existsSync(join(out, 'owner-prompts.md'))).toBe(true);
   });
 
   it('adds the output folder to the checkout exclude file when it sits inside a git worktree', () => {
