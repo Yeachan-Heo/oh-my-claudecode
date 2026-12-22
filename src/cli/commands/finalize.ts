@@ -9,7 +9,6 @@ import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { projectRoot, proposeFinalizeCommands, readProjectFinalizeSection, stripControlChars, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { stripLeadingUtf8Bom } from "../../../scripts/lib/utf8-bom.mjs";
 
 export interface FinalizeCommand {
