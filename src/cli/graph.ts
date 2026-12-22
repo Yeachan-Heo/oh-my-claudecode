@@ -26,6 +26,7 @@ import {
   createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
+  readRecordedApprovalDecision,
   writeApprovalDecision,
   writeHumanAnswer,
 } from '../graph/runtime/remote-approval.js';
@@ -489,8 +490,17 @@ Exit codes:
             `Recorded ${chalk.bold(record.decision)} for ${chalk.cyan(activationId)} (run ${runId}).`,
           );
         } catch (error) {
-          fail(`cannot record decision: ${errorMessage(error)}`, 1);
-          return;
+          // A repeated denial that asks for a rollback goes on to the rollback: the recorded denial stands.
+          // Any other decision, or a repeat without --rollback, is still refused.
+          if (
+            options.rollback === undefined
+            || decision !== 'denied'
+            || readRecordedApprovalDecision(options.runsRoot, runId, activationId) !== 'denied'
+          ) {
+            fail(`cannot record decision: ${errorMessage(error)}`, 1);
+            return;
+          }
+          console.log(`Denial for ${chalk.cyan(activationId)} (run ${runId}) is already recorded.`);
         }
         if (options.rollback !== undefined) {
           if (decision === 'approved') {
