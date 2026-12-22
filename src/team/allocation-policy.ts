@@ -136,9 +136,11 @@ function pickLeastLoaded(
  * Score each worker by role match + load penalty, pick the best.
  *
  * Scoring:
- * - Role exact match: +1.0
- * - No role hint on task (any worker acceptable): +0.5 base
- * - Load penalty: -0.2 per unit of current load
+ * - Role exact match: +10
+ * - No role hint on task (any worker acceptable): +5 base
+ * - Load penalty: -2 per unit of current load
+ *
+ * Integer scores keep exact ties exact; fractional scores drift in floating point.
  */
 function pickBestWorker(
   task: TaskAllocationInput,
@@ -148,9 +150,9 @@ function pickBestWorker(
   const scored = workers.map(w => {
     const load = loadMap.get(w.name) ?? 0;
     const roleScore = task.role
-      ? w.role === task.role ? 1.0 : 0.0
-      : 0.5; // no role hint — neutral
-    const score = roleScore - load * 0.2 + profileScore(task, w.profile) + trustScore(task, w.trust);
+      ? w.role === task.role ? 10 : 0
+      : 5; // no role hint — neutral
+    const score = roleScore - load * 2 + profileScore(task, w.profile) + trustScore(task, w.trust);
     return { worker: w, score };
   });
 
@@ -160,9 +162,9 @@ function pickBestWorker(
   return scored[0].worker;
 }
 
-/** Critical tasks take a proven worker (+0.5); low-risk tasks take a tentative or operational one (+0.3). */
-const CRITICAL_PROVEN_POINTS = 0.5;
-const LOW_RISK_TRUSTED_POINTS = 0.3;
+/** Critical tasks take a proven worker (+5); low-risk tasks take a tentative or operational one (+3). */
+const CRITICAL_PROVEN_POINTS = 5;
+const LOW_RISK_TRUSTED_POINTS = 3;
 
 function trustScore(task: TaskAllocationInput, trust: TrustLevel | undefined): number {
   if (task.risk === 'critical') return trust === 'proven' ? CRITICAL_PROVEN_POINTS : 0;
@@ -172,10 +174,10 @@ function trustScore(task: TaskAllocationInput, trust: TrustLevel | undefined): n
   return 0;
 }
 
-/** Each handled keyword found in the task adds 0.4 (capped at 0.8); each excluded keyword found subtracts 1.0. */
-const HANDLES_POINTS_PER_HIT = 0.4;
-const HANDLES_POINTS_CAP = 0.8;
-const DOES_NOT_HANDLE_POINTS_PER_HIT = 1.0;
+/** Each handled keyword found in the task adds 4 (capped at 8); each excluded keyword found subtracts 10. */
+const HANDLES_POINTS_PER_HIT = 4;
+const HANDLES_POINTS_CAP = 8;
+const DOES_NOT_HANDLE_POINTS_PER_HIT = 10;
 
 function profileScore(task: TaskAllocationInput, profile: WorkerProfile | undefined): number {
   if (!profile) return 0;
