@@ -7,14 +7,18 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
+import { saveProjectMemory } from '../hooks/project-memory/storage.js';
+import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
+import { writeEntry } from '../lib/shared-memory.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 import { memoryIndexPath } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
-import { clearWorktreeCache } from '../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const REPLY_MAX_BYTES = 3000;
@@ -36,7 +40,7 @@ let saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   saved = Object.fromEntries(SWITCHES.map((name) => [name, process.env[name]]));
   for (const name of SWITCHES) delete process.env[name];
-  tempRoot = mkdtempSync(join(tmpdir(), 'recall-search-'));
+  tempRoot = mkdtempSync(join(homedir(), '.recall-search-'));
   claudeDir = join(tempRoot, 'claude');
   process.env.CLAUDE_CONFIG_DIR = claudeDir;
   root = realpathSync(mkdtempSync(join(tempRoot, 'repo-')));
@@ -157,6 +161,57 @@ describe('recall_search: scopes over the real stores', () => {
 
     expect(replyText(reply)).toContain('scope=wiki ');
     expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+});
+
+describe('recall_search: the words of each store', () => {
+  it('finds the words in project memory, in a multi-line shared value and in the output index', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      projectRoot: root,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      notes: 'deploy uses blue green rollout',
+    } as unknown as Parameters<typeof saveProjectMemory>[1]);
+    writeEntry('release', 'steps', 'Steps:\ndeploy blue\ngreen', undefined, root);
+    const store = openStore(OUTPUT_INDEX_NAME, { stateRoot: getOmcRoot(root), retentionDays: 7 });
+    if (!store) throw new Error('output index unavailable');
+    try {
+      add(store, { sourceKey: 'recall-words', kind: 'tool:Bash', tool: 'Bash', text: 'blue green deploy finished with 0 errors' });
+    } finally {
+      closeStore(store);
+    }
+
+    const reply = await (await recallHandler())({ query: QUERY, workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    for (const scope of ['project-memory', 'shared-memory', 'outputs']) expect(text, scope).toContain(`scope=${scope} `);
+  });
+
+  it('counts the words of a long wiki page, not only of the snippet around the first one', async () => {
+    const filler = 'lorem ipsum dolor sit amet '.repeat(30);
+    await wikiAddTool.handler({
+      title: 'Release process',
+      content: `The database is PostgreSQL 15. ${filler}To undo a schema migration, ${filler}run the rollback script.`,
+      workingDirectory: root,
+    });
+
+    const reply = await (await recallHandler())({ query: 'database migration rollback', scopes: ['wiki'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('scope=wiki ');
+  });
+
+  it('does not answer with the recall_search call that the session history holds', async () => {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), 'session-b.jsonl'), [{
+      sessionId: 'session-b',
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'tool_use', name: 'mcp__t__recall_search', input: { query: QUERY } }] },
+    }]);
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['sessions'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('no hit');
   });
 });
 

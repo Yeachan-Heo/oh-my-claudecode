@@ -1,7 +1,8 @@
 /**
  * recall_search: one query over the context stores. Each scope is read in parallel (notepad, project memory, wiki, shared
- * memory, the output index and session history), gets 3 s to answer, and keeps only the hits that contain at least half of the
- * query words. Hits are de-duplicated by their normalized text; project scopes come before session history. A scope that fails
+ * memory, the output index and session history), gets 3 s to answer, and keeps the keyword hits that contain at least half of the
+ * query words, counted over the whole text; the output index and session history keep what their own search matched.
+ * Hits are de-duplicated by their normalized text; project scopes come before session history. A scope that fails
  * or runs late is named in scope_errors and the other scopes still answer.
  * Registered only when OMC_RECALL_SEARCH=1 is set when the server starts: in the standalone registry (tool-registry.ts), in the
  * in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts).
@@ -21,7 +22,7 @@ import {
   type MemoryKind,
 } from '../hooks/wiki/memory-index.js';
 import { isSharedMemoryEnabled, listEntries, listNamespaces, readEntry } from '../lib/shared-memory.js';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getOmcRoot, validateWorkingDirectory, validateWorkingDirectoryOrLinkedWorktree } from '../lib/worktree-paths.js';
 import { searchSessionHistory } from '../features/session-history-search/index.js';
 import {
   closeStore,
@@ -56,16 +57,22 @@ const SCOPE_RANK: Record<RecallScope, number> = {
 };
 /** Top-level project memory fields that hold no recallable facts. */
 const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot']);
+/** A session transcript holds a recall_search call as a tool_use block: its name, then its input. */
+const RECALL_CALL = /^…?(?:\S*__)?recall_search /;
 
 export interface RecallHit {
   scope: RecallScope;
   /** Where the hit is: a page id, a notepad line, a session id, a memory key or an output sha. */
   ref: string;
   text: string;
+  /** The whole text the query words are counted in, when `text` is only an excerpt of it. Defaults to `text`. */
+  countText?: string;
+  /** Set by a reader whose store decided the match (output index, session history): the hit is kept, with this score. */
+  storeScore?: number;
 }
 
 export interface RankedRecallHit extends RecallHit {
-  /** Share of the query words the hit contains, from 0.5 up to 1. */
+  /** Share of the query words the hit contains: at least 0.5 for a keyword hit; for a store-matched hit, the literal share. */
   score: number;
 }
 
@@ -125,6 +132,19 @@ function normalizedKey(text: string): string {
   return tokensOf(foldText(text)).join(' ');
 }
 
+/** How many of the query words the text contains, each as a part of it: a stem, a longer word or a CJK run counts. */
+function countWords(text: string, words: string[]): number {
+  const folded = foldText(text);
+  return words.filter((word) => folded.includes(word)).length;
+}
+
+/** The plain words of a stored value, one line per leaf: numbers and booleans count as their text. */
+function plainText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(plainText).join('\n');
+  if (value && typeof value === 'object') return Object.values(value).map(plainText).join('\n');
+  return value === null || value === undefined ? '' : String(value);
+}
+
 function leafStrings(value: unknown, path = ''): Array<{ ref: string; text: string }> {
   if (typeof value === 'string') return [{ ref: path || 'project-memory', text: value }];
   if (Array.isArray(value)) return value.flatMap((item, index) => leafStrings(item, `${path}[${index}]`));
@@ -145,6 +165,7 @@ async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: R
     scope,
     ref: match.doc.id,
     text: `${match.doc.title}. ${match.preview.text}`,
+    countText: `${match.doc.title}\n${match.doc.content}`,
   }));
 }
 
@@ -180,6 +201,7 @@ async function wikiReader(ctx: RecallContext): Promise<RecallHit[]> {
     scope: 'wiki' as const,
     ref: `wiki:${match.page.filename.replace(/\.md$/, '')}`,
     text: `${match.page.frontmatter.title}. ${match.snippet}`,
+    countText: `${match.page.frontmatter.title}\n${match.page.content}`,
   }));
 }
 
@@ -189,17 +211,35 @@ async function sharedMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
   for (const namespace of listNamespaces(ctx.root)) {
     for (const item of listEntries(namespace, ctx.root)) {
       const entry = readEntry(namespace, item.key, ctx.root);
-      if (entry) hits.push({ scope: 'shared-memory', ref: `shared-memory:${namespace}/${item.key}`, text: `${item.key}: ${JSON.stringify(entry.value)}` });
+      if (entry) {
+        hits.push({
+          scope: 'shared-memory',
+          ref: `shared-memory:${namespace}/${item.key}`,
+          text: `${item.key}: ${JSON.stringify(entry.value)}`,
+          countText: `${item.key}\n${plainText(entry.value)}`,
+        });
+      }
     }
   }
   return hits;
 }
 
 async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
-  const store = openStore(OUTPUT_INDEX_NAME, { stateRoot: getOmcRoot(ctx.root), retentionDays: OUTPUT_RETENTION_DAYS });
+  const store = openStore(OUTPUT_INDEX_NAME, {
+    stateRoot: getOmcRoot(validateWorkingDirectoryOrLinkedWorktree(ctx.workingDirectory)),
+    retentionDays: OUTPUT_RETENTION_DAYS,
+  });
   if (!store) throw new Error(ftsStoreUnavailableReason() ?? 'the output index is unavailable');
   try {
-    return searchOutputs(store, ctx.query, { limit: ctx.limit }).map((hit) => ({ scope: 'outputs' as const, ref: `output:${hit.sha}`, text: hit.text }));
+    // The index matched these hits with its own rules (stems, substrings, any word), so they are not filtered again; the score is
+    // the literal share of the query words.
+    const words = wordsOf(ctx.query);
+    return searchOutputs(store, ctx.query, { limit: ctx.limit }).map((hit) => ({
+      scope: 'outputs' as const,
+      ref: `output:${hit.sha}`,
+      text: hit.text,
+      storeScore: countWords(hit.text, words) / words.length,
+    }));
   } finally {
     closeStore(store);
   }
@@ -207,7 +247,10 @@ async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
 
 async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
   const report = await searchSessionHistory({ query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root });
-  return report.results.map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt }));
+  // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.
+  return report.results
+    .filter((result) => !RECALL_CALL.test(result.excerpt))
+    .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1 }));
 }
 
 const DEFAULT_READERS: Record<RecallScope, RecallReader> = {
@@ -236,7 +279,7 @@ async function runScope(reader: RecallReader, ctx: RecallContext): Promise<Recal
 }
 
 /**
- * Searches the chosen scopes in parallel and merges the answers: a hit needs at least half of the query words, project
+ * Searches the chosen scopes in parallel and merges the answers: a keyword hit needs at least half of the query words, project
  * scopes come first, and a text found twice keeps its first (highest-ranked) hit.
  * Throws when the query has no words.
  */
@@ -259,8 +302,8 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
     try {
       const hits = await runScope(readers[scope], ctx);
       const kept = hits.flatMap((hit): RankedRecallHit[] => {
-        const hitWords = new Set(wordsOf(hit.text));
-        const matched = queryWords.filter((word) => hitWords.has(word)).length;
+        if (hit.storeScore !== undefined) return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore }];
+        const matched = countWords(hit.countText ?? hit.text, queryWords);
         return matched >= minimum ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length }] : [];
       });
       return { scope, kept, failed: false };
