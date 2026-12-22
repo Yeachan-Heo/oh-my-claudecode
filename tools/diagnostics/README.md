@@ -411,18 +411,18 @@ node tools/diagnostics/jev_outcome_labels.mjs --journal <journal dir> [--from <I
 
 | Option | Meaning |
 |---|---|
-| `--journal <dir>` | directory with `applied.jsonl` (required) and `agent-type.jsonl` (optional), plus rotated files |
+| `--journal <dir>` | directory with `agent-type.jsonl` (required) and `applied.jsonl` (optional), plus rotated files named `<name>-YYYYMMDD-HHmmss.jsonl` or `<name>-YYYYMMDD-HHmmss-<pid>.jsonl` (UTC) |
 | `--from`, `--to` | period filter on `ts` |
-| `--session <id>` | the decision timeline of one session instead of the summary |
-| `--tsv <file>` | the labelled rows as TSV, the input of `wilson_threshold.mjs` (columns `result`, `confidence`, `mode`, `point`, `spec_version`, `jev_model`, `session`, `ts`) |
+| `--session <id>` | the decision timeline of one session (applied and agent-type rows, in `ts` order) instead of the summary |
+| `--tsv <file>` | the labelled rows as TSV, the input of `wilson_threshold.mjs` (columns `result`, `confidence`, `mode`, `point`, `spec_version`, `jev_model`, `session`, `ts`); `confidence`, `spec_version` and `jev_model` are always empty, because the enforcer rows carry none of them; rows with mode `shadow` are not written |
 | `--json` | JSON output |
 
-Exit codes: `0` valid run, `2` argument or input error, including a `--journal` directory or a journal file in it that cannot be read.
+Exit codes: `0` valid run, `2` argument or input error, including a `--journal` directory or a journal file in it that cannot be read, and a `--journal` directory without a readable `agent-type.jsonl`.
 
 ## Label rules
 
 - `undetermined` (denials): no `session_id`, no next row of the same session, or an unreadable `ts`. Outside the denominator of the executed share.
-- Agent-type denials take the label from the next `agent-type` row of the same session: `allow` = executed, `deny` or `would-deny` = ignored, otherwise undetermined.
+- Agent-type denials take the label from the next `agent-type` row of the same session (and the same `agent_id`, when the deny row has one): `allow` = executed, `deny` or `would-deny` = ignored, `unparsed` or any other value = undetermined.
 - Rows with `mode` `breaker`, `limit` or `degraded` get no label and are counted separately. `would-deny` rows stay out of the TSV.
 - Sample-size markers: 20 labels (`DEEP`) and 30 labels (`min_support`); below 30 the executed share is reported as `too little data`.
 
