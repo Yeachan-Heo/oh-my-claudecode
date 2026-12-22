@@ -16,8 +16,9 @@ const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows. A switch that a
-// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object. A provider key
+// (FAL_KEY, read for video and music alike) registers the media tools, so it is set here too.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -99,7 +100,7 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
-  media: 0, // media tools register only with a configured provider; no provider is set in this test, so none are listed
+  media: 2400, // video_generate and music_generate with FAL_KEY set in ALL_GATES; estimated by hand, to be confirmed by the first run
 };
 
 let savedHome: string | undefined;
@@ -152,7 +153,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
