@@ -19,6 +19,7 @@ const MODULE_EXTENSIONS = new Set(['.js', '.cjs', '.mjs']);
 const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
+  'bridge/channel-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
