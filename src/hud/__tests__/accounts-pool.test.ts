@@ -160,7 +160,7 @@ describe('accountPoolView and renderAccountPool', () => {
     writeJournal([]);
     writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2' });
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
-    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2' });
+    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2', file: join(accounts, 'notices', 's2.json') });
     expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue: provider-accounts-launch --resume-on b --session s2');
   });
 

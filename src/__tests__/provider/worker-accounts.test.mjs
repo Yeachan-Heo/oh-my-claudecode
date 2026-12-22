@@ -131,6 +131,17 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(Object.keys(f.leasesOnDisk())).toEqual(['other-worker']);
   });
 
+  it('gateway transport without CLAUDE_CONFIG_DIR or OMC_CLAUDE_CONFIG_DIR: the child gets no CLAUDE_CONFIG_DIR, so Claude Code reads ~/.claude.json', () => {
+    const f = fixture([account('a', { file: keyFile('FAKE-KEY-A-0123456789') })]);
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: undefined });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const seen = f.seen();
+    expect(seen.env.CLAUDE_CONFIG_DIR).toBeNull();
+    expect(seen.env.OMC_CLAUDE_CONFIG_DIR).toBe(join(f.home, '.claude'));
+    expect(seen.hookConfigDir).toBe(join(f.home, '.claude'));
+  });
+
   it('process transport: the leased account token reaches the child environment only, with the scrub switch and the lead config directory', () => {
     const token = 'oauth-fixture-TOKEN-0123456789';
     const f = fixture([account('sub', { file: keyFile(token) }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
