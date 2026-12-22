@@ -34,7 +34,7 @@ interface IrcStub {
 
 /** A loopback IRC server: answers NICK and USER with 001, echoes JOIN unless told not to. */
 async function startIrcStub(
-  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean } = {},
+  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
   const sockets: Socket[] = [];
@@ -66,6 +66,7 @@ async function startIrcStub(
         if (command === "USER" && nick !== options.takenNick) socket.write(`:irc.test 001 ${nick} :Welcome\r\n`);
         if (command === "JOIN" && options.refuseJoin) socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
         else if (command === "JOIN" && (options.echoJoin ?? true)) socket.write(`:${nick}!u@irc.test JOIN ${rest[0]}\r\n`);
+        if (command === "CAP" && options.accountTag && rest[0] === "REQ") socket.write(":irc.test CAP * ACK :account-tag\r\n");
         if (command === "PING" && options.answerPing !== false) socket.write(`:irc.test PONG irc.test ${rest[0]}\r\n`);
         if (command === "QUIT") socket.end();
       }
@@ -217,6 +218,49 @@ describe("irc inbound", () => {
     });
     await stub.close();
     expect(pauses).toEqual([2000, 5000, 10000]);
+  });
+
+  it("takes the sender from the account the server reports, and drops a message with no account", async () => {
+    const stub = await startIrcStub({ accountTag: true });
+    const controller = new AbortController();
+    const received: Array<{ senderId: string; sender: string }> = [];
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: (message) => {
+        received.push({ senderId: message.senderId, sender: message.sender });
+        if (received.length === 2) controller.abort();
+      },
+      signal: controller.signal,
+      log: vi.fn(),
+    });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    stub.push("@account=alice :mallory!m@h PRIVMSG #omc :one");
+    stub.push(":alice!a@h PRIVMSG #omc :two");
+    stub.push("@account=bob :bob!b@h PRIVMSG #omc :three");
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(stub.lines).toContain("CAP REQ :account-tag");
+    expect(received).toEqual([
+      { senderId: "alice", sender: "mallory" },
+      { senderId: "bob", sender: "bob" },
+    ]);
+  });
+
+  it("warns once at start when the server does not confirm account-tag", async () => {
+    const stub = await startIrcStub();
+    const controller = new AbortController();
+    const log = vi.fn();
+    const run = runIrcInbound({ settings: ircSettings(ircEnv(stub.port))!, onMessage: vi.fn(), signal: controller.signal, log });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    controller.abort();
+    await run;
+    await stub.close();
+
+    const warnings = log.mock.calls.filter(([text]) => String(text).includes("account-tag"));
+    expect(warnings).toHaveLength(1);
   });
 
   it("drops a connection that goes silent without closing, and reconnects", async () => {

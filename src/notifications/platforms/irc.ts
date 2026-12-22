@@ -4,9 +4,11 @@
  * hermes-agent (MIT): apps/docs/content/en/user-guide/messaging/irc.md.
  * Settings come from the environment: OMC_IRC_SERVER, OMC_IRC_CHANNEL (comma-separated), OMC_IRC_NICK, OMC_IRC_PORT,
  * OMC_IRC_TLS=0 for plain text (TLS is the default), OMC_IRC_SERVER_PASSWORD, OMC_IRC_NICKSERV_PASSWORD.
- * The senders are the nicks in OMC_IRC_ALLOWED_USERS, checked by the listener; nicks compare without case. A nick is
- * not proof of identity: anyone can take a nick the owner is not using. NickServ enforcement must be on for every nick
- * in OMC_IRC_ALLOWED_USERS, or the allow list trusts whoever holds the nick. IRC has no message ids and never redelivers a line, so every
+ * The senders are the names in OMC_IRC_ALLOWED_USERS, checked by the listener; names compare without case. When the
+ * server confirms the account-tag capability, a sender is the NickServ account it reports, and a message without one is
+ * dropped. Without that capability a sender is its nick, which is not proof of identity: anyone can take a nick the owner
+ * is not using, so the listener logs a warning at start. NickServ enforcement must be on for every account in
+ * OMC_IRC_ALLOWED_USERS. IRC has no message ids and never redelivers a line, so every
  * received line gets its own message id. A send connects as the nick plus a suffix, so it does not clash with the inbound
  * connection that holds the plain nick.
  */
@@ -39,6 +41,7 @@ export interface IrcIdleTimings {
 const IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
 const IDLE_PING_TOKEN = "omc-idle";
 const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
+const ACCOUNT_TAG_CAP = "account-tag";
 const SETTINGS_ERROR =
   "OMC_IRC_SERVER, OMC_IRC_CHANNEL and OMC_IRC_NICK must be set; OMC_IRC_PORT must be a port number from 1 to 65535";
 
@@ -100,11 +103,31 @@ export interface IrcMessage {
   prefix?: string;
   command: string;
   params: string[];
+  /** IRCv3 message tags, present only on a line that carries them. */
+  tags?: Map<string, string>;
+}
+
+/** IRCv3 message tags ("a=1;b"); a tag without a value maps to "". Values are kept as sent: account names need no escapes. */
+function parseTags(text: string): Map<string, string> {
+  const tags = new Map<string, string>();
+  for (const item of text.split(";")) {
+    if (item === "") continue;
+    const eq = item.indexOf("=");
+    tags.set(eq < 0 ? item : item.slice(0, eq), eq < 0 ? "" : item.slice(eq + 1));
+  }
+  return tags;
 }
 
 /** Parse one IRC line (without CRLF): optional ":prefix", the command, and the parameters; a trailing ":x" is one parameter. */
 export function parseIrcLine(line: string): IrcMessage | null {
   let rest = line;
+  let tags: Map<string, string> | undefined;
+  if (rest.startsWith("@")) {
+    const space = rest.indexOf(" ");
+    if (space < 0) return null;
+    tags = parseTags(rest.slice(1, space));
+    rest = rest.slice(space + 1).replace(/^ +/, "");
+  }
   let prefix: string | undefined;
   if (rest.startsWith(":")) {
     const space = rest.indexOf(" ");
@@ -118,7 +141,7 @@ export function parseIrcLine(line: string): IrcMessage | null {
   const command = words.shift();
   if (command === undefined) return null;
   const params = trailingAt >= 0 ? [...words, rest.slice(trailingAt + 2)] : words;
-  return { prefix, command: command.toUpperCase(), params };
+  return { prefix, command: command.toUpperCase(), params, tags };
 }
 
 /** The nick of a user prefix ("nick!user@host"); undefined for a server prefix. */
@@ -142,6 +165,10 @@ function isOwnSendNick(name: string, nick: string): boolean {
 }
 
 interface IrcSession {
+  /** The nick the server registered this connection under; it can be shorter than the nick asked for. */
+  nick: string;
+  /** True once the server confirmed account-tag: each message then carries its sender's account. */
+  accountTags: boolean;
   /** Write one line; CRLF is added. */
   write(line: string): void;
   /** Send QUIT and close once the line is flushed. */
@@ -176,6 +203,8 @@ function runIrcSession(
       if (!socket.destroyed) socket.write(`${line}\r\n`);
     };
     const session: IrcSession = {
+      nick,
+      accountTags: false,
       write,
       quit: (reason) => socket.end(`QUIT :${reason}\r\n`),
     };
@@ -212,8 +241,10 @@ function runIrcSession(
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       if (settings.serverPassword) write(`PASS ${settings.serverPassword}`);
+      write(`CAP REQ :${ACCOUNT_TAG_CAP}`);
       write(`NICK ${nick}`);
       write(`USER ${nick} 0 * :${nick}`);
+      write("CAP END");
     });
     socket.on("data", (chunk: string) => {
       pingSent = false;
@@ -229,8 +260,15 @@ function runIrcSession(
         if (message.command === "PING") {
           write(`PONG :${message.params[0] ?? ""}`);
         } else if (message.command === "001") {
+          session.nick = message.params[0] ?? nick;
           if (settings.nickservPassword) write(`PRIVMSG NickServ :IDENTIFY ${settings.nickservPassword}`);
           for (const channel of settings.channels) write(`JOIN ${channel}`);
+          onLine(message, session);
+        } else if (message.command === "CAP") {
+          // CAP <nick> ACK|NAK :<capabilities>; the answer to our REQ arrives before the server registers the connection.
+          if (message.params[1] === "ACK" && (message.params[2] ?? "").split(" ").includes(ACCOUNT_TAG_CAP)) {
+            session.accountTags = true;
+          }
         } else if (message.command === "432" || message.command === "433") {
           finish(new Error(`IRC rejected the nick ${nick} (${message.command})`));
           socket.destroy();
@@ -273,7 +311,7 @@ export interface IrcInboundOptions {
 }
 
 /** A PRIVMSG to a configured channel from another nick becomes an inbound message; anything else is ignored. */
-function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMessage | null {
+function inboundMessage(settings: IrcSettings, message: IrcMessage, accountTags: boolean): InboundMessage | null {
   if (message.command !== "PRIVMSG") return null;
   const sender = nickOf(message.prefix);
   const target = message.params[0];
@@ -283,7 +321,14 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMess
   if (sameName(sender, settings.nick) || isOwnSendNick(sender, settings.nick)) return null;
   const chat = settings.channels.find((channel) => sameName(target, channel));
   if (chat === undefined) return null;
-  return { platform: "irc", chat, senderId: sender, sender, messageId: randomUUID(), text };
+  let senderId = sender;
+  if (accountTags) {
+    // The server names the account only for a logged in sender; a message without one is not identified.
+    const account = message.tags?.get("account");
+    if (account === undefined) return null;
+    senderId = account;
+  }
+  return { platform: "irc", chat, senderId, sender, messageId: randomUUID(), text };
 }
 
 /** Run the listener until the signal aborts. A connection that ends on its own is reopened after the first pause. */
@@ -292,14 +337,19 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const sleep = options.sleep ?? delay;
   const idle = options.idle ?? IDLE_TIMINGS;
   let failures = 0;
+  let warnedNoAccountTag = false;
   while (!signal.aborted) {
     const started = Date.now();
     try {
       await runIrcSession(
         settings,
         settings.nick,
-        (message) => {
-          const inbound = inboundMessage(settings, message);
+        (message, session) => {
+          if (message.command === "001" && !session.accountTags && !warnedNoAccountTag) {
+            warnedNoAccountTag = true;
+            log("WARN: irc server did not confirm account-tag; senders are matched by nick, and anyone can take a nick");
+          }
+          const inbound = inboundMessage(settings, message, session.accountTags);
           if (inbound) onMessage(inbound);
         },
         signal,
