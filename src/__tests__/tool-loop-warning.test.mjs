@@ -21,6 +21,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const HOOK = join(ROOT, 'scripts', 'tool-loop-warning.mjs');
+// The hook file has no entry point: the tests run its main, the code path a stdin hook used to run.
+const HOOK_RUN = [
+  '--input-type=module',
+  '-e',
+  `const { main } = await import(${JSON.stringify(pathToFileURL(HOOK).href)});
+let stdin = '';
+for await (const chunk of process.stdin) stdin += chunk;
+process.exit(await main([], stdin));`,
+];
 const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const MARKER_INPUT = 'MARKER-INPUT-LOOP';
 const MARKER_RESULT = 'MARKER-RESULT-LOOP';
@@ -35,7 +44,7 @@ const laneOf = (name) => {
 };
 
 /** Run the hook the way Claude Code runs it: stdin JSON, temp state dir. */
-const run = (data, stateDir, extraEnv = {}) => spawnSync(process.execPath, [HOOK], {
+const run = (data, stateDir, extraEnv = {}) => spawnSync(process.execPath, HOOK_RUN, {
   input: typeof data === 'string' ? data : JSON.stringify({
     session_id: 's-loop',
     transcript_path: '/never/opened/transcript.jsonl',
@@ -349,6 +358,26 @@ describe('tool-loop warning hook', () => {
     expect(existsSync(join(laneDir, 'tool-loop-warnings.jsonl'))).toBe(false);
   });
 
+  it('has no entry point: run as a PostToolUse command it counts nothing, so a registration adds no second count', () => {
+    const laneDir = laneOf('no-entry');
+    const state = join(laneDir, 'state');
+    const input = JSON.stringify({
+      session_id: 's-entry', transcript_path: '/never/opened/transcript.jsonl', cwd: '/tmp/project', hook_event_name: 'PostToolUse',
+      tool_name: 'Read', tool_input: { file_path: '/tmp/x.md' }, tool_response: 'shared-ok-result', tool_use_id: 'e',
+    });
+    for (let n = 1; n <= 3; n += 1) {
+      const r = spawnSync(process.execPath, [HOOK], {
+        input,
+        encoding: 'utf8',
+        env: { ...process.env, OMC_JEV_LOOP_WARNING: '1', OMC_JEV_LOOP_WARNING_STATE_DIR: state },
+      });
+      expect(r.status).toBe(0);
+      expect(r.stdout.trim()).toBe('');
+    }
+    expect(existsSync(stateFileOf(laneDir, 's-entry'))).toBe(false);
+    expect(journal(laneDir)).toHaveLength(0);
+  });
+
   it('threshold from the environment: OMC_JEV_LOOP_WARNING_THRESHOLD=2 warns at the 2nd call', () => {
     const laneDir = laneOf('threshold-env');
     const state = join(laneDir, 'state');
@@ -419,7 +448,7 @@ describe('session state path (OMC_JEV_LOOP_WARNING_STATE_DIR unset)', () => {
   const runDefault = (data, { home, extraEnv = {} }) => {
     const env = { ...process.env, OMC_JEV_LOOP_WARNING: '1', HOME: home, USERPROFILE: home, ...extraEnv };
     for (const key of ['OMC_JEV_LOOP_WARNING_STATE_DIR', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_DISABLE_MULTIREPO']) if (!(key in extraEnv)) delete env[key];
-    return spawnSync(process.execPath, [HOOK], {
+    return spawnSync(process.execPath, HOOK_RUN, {
       input: JSON.stringify({
         session_id: 's-loop', transcript_path: '/never/opened/transcript.jsonl', cwd: home, hook_event_name: 'PostToolUse',
         tool_name: 'Read', tool_input: { file_path: '/tmp/x.md' }, tool_response: 'shared-ok-result', tool_use_id: 'tool-1', ...data,
