@@ -204,6 +204,10 @@ export async function decideHeldTask(options: {
     throw new Error(`no held task ${options.taskId}`);
   }
   if (!options.approve) return tasks.update(held.taskId, { state: 'cancelled', message: undefined, note: undefined });
+  // A task stored before its directory was recorded has none: its run would start in the caller's directory, so approve refuses it.
+  if (!held.cwd) {
+    throw new Error(`task ${held.taskId} has no recorded working directory, so approve cannot run it where it was accepted; reject it instead`);
+  }
   // The guard held this message, so its reply is checked whatever the owner's shell says about OMC_A2A_GUARD.
   await answerTask({
     tasks,

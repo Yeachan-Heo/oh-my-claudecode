@@ -27,6 +27,20 @@ import {
   type A2aCommandContext,
 } from '../../a2a/commands.js';
 
+/**
+ * Writes C0 and C1 control characters, ESC and DEL as \xNN, so a held message cannot hide or rewrite what the owner reads before
+ * approving it. Newline and tab stay as they are.
+ */
+function visibleControls(text: string): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const control = (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+    out += control ? `\\x${code.toString(16).padStart(2, '0')}` : char;
+  }
+  return out;
+}
+
 function commandContext(): A2aCommandContext {
   return {
     cwd: process.cwd(),
@@ -155,7 +169,7 @@ Examples:
       }
       for (const task of new TaskStore(tasksFileOf(getGlobalOmcStatePath('a2a'))).list()) {
         ctx.out(`${task.taskId} ${task.state} ${task.peer} ${task.updatedAt}`);
-        if (task.message !== undefined) ctx.out(task.message.split('\n').map((line) => `  ${line}`).join('\n'));
+        if (task.message !== undefined) ctx.out(visibleControls(task.message).split('\n').map((line) => `  ${line}`).join('\n'));
       }
     });
 

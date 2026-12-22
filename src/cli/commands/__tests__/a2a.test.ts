@@ -125,13 +125,78 @@ describe('omc a2a serve, knock and tasks through the command tree', () => {
     try {
       const store = new TaskStore(file);
       const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
-      store.update(task.taskId, { message: 'first held line\nsecond held line' });
+      store.update(task.taskId, { state: 'held', message: 'first held line\nsecond held line' });
 
       await a2aCommand().parseAsync(['tasks', 'list'], { from: 'user' });
 
       expect(process.exitCode).toBeFalsy();
-      expect(logs.some((line) => line.startsWith(`${task.taskId} `) && line.includes(' alpha '))).toBe(true);
+      expect(logs.some((line) => line.startsWith(`${task.taskId} `) && line.includes(' held alpha '))).toBe(true);
       expect(logs.join('\n')).toContain('  first held line\n  second held line');
+    } finally {
+      if (before === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, before);
+    }
+  });
+
+  it('tasks list shows control characters of a held message as visible escapes', async () => {
+    setEnv({ OMC_A2A: '1' });
+    const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
+    const before = existsSync(file) ? readFileSync(file) : undefined;
+    try {
+      const store = new TaskStore(file);
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
+      store.update(task.taskId, { state: 'held', message: 'ok\u001b[2Jdone\rX\u0007' });
+
+      await a2aCommand().parseAsync(['tasks', 'list'], { from: 'user' });
+
+      const shown = logs.join('\n');
+      expect(shown).toContain('  ok\\x1b[2Jdone\\x0dX\\x07');
+      expect(shown).not.toContain('\u001b');
+      expect(shown).not.toContain('\r');
+    } finally {
+      if (before === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, before);
+    }
+  });
+
+  it('tasks reject cancels a held message and drops its text', async () => {
+    setEnv({ OMC_A2A: '1' });
+    const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
+    const before = existsSync(file) ? readFileSync(file) : undefined;
+    try {
+      const store = new TaskStore(file);
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
+      store.update(task.taskId, { state: 'held', message: 'held text for the owner' });
+
+      await a2aCommand().parseAsync(['tasks', 'reject', task.taskId], { from: 'user' });
+
+      expect(process.exitCode).toBeFalsy();
+      expect(logs.join('\n')).toContain(`task ${task.taskId} is cancelled`);
+      expect(store.get(task.taskId)).toMatchObject({ state: 'cancelled' });
+      expect(store.get(task.taskId)?.message).toBeUndefined();
+    } finally {
+      if (before === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, before);
+    }
+  });
+
+  it('tasks approve refuses a held task with no recorded directory, exits 1 and keeps the text', async () => {
+    setEnv({ OMC_A2A: '1' });
+    const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
+    const before = existsSync(file) ? readFileSync(file) : undefined;
+    try {
+      const store = new TaskStore(file);
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
+      store.update(task.taskId, { state: 'held', message: 'held text for the owner' });
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as { tasks: Array<Record<string, unknown>> };
+      for (const entry of raw.tasks) if (entry.taskId === task.taskId) delete entry.cwd;
+      writeFileSync(file, JSON.stringify(raw));
+
+      await a2aCommand().parseAsync(['tasks', 'approve', task.taskId], { from: 'user' });
+
+      expect(process.exitCode).toBe(1);
+      expect(errors.join('\n')).toContain('no recorded working directory');
+      expect(store.get(task.taskId)).toMatchObject({ state: 'held', message: 'held text for the owner' });
     } finally {
       if (before === undefined) rmSync(file, { force: true });
       else writeFileSync(file, before);
