@@ -68,9 +68,15 @@ const OPTION_PREFIXES = new Set(['command', 'builtin', 'time']);
 const WRAPPER_PREFIXES = new Set(['sudo', 'env', 'nohup', 'nice', 'timeout']);
 /** The options of each wrapper that take their value in the next word (`sudo -u root`, `env -C dir`, `timeout -s KILL 5`). */
 const WRAPPER_VALUE_OPTIONS = new Map([
-  ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T'])],
+  ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-R', '-t', '-U', '-T'])],
   ['env', new Set(['-u', '-C'])],
   ['timeout', new Set(['-s', '-k'])],
+]);
+/** The long options of each wrapper that take their value in the next word (`sudo --user root`); `--user=root` takes it attached. */
+const WRAPPER_LONG_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['--user', '--group', '--chdir', '--chroot', '--host', '--prompt', '--role', '--type', '--other-user', '--command-timeout', '--close-from'])],
+  ['env', new Set(['--unset', '--chdir'])],
+  ['timeout', new Set(['--signal', '--kill-after'])],
 ]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
@@ -109,16 +115,33 @@ function commandName(word) {
 }
 
 /**
+ * The words a wrapper option takes: the option itself, and the next word when a value letter ends a short cluster (`-nu root`, `-vs KILL`)
+ * or the long option takes its value in the next word (`--user root`). A digit or a plain word is one word.
+ */
+function wrapperOptionWidth(word, wrapper) {
+  if (!word.startsWith('-')) return 1;
+  if (word.startsWith('--')) return WRAPPER_LONG_VALUE_OPTIONS.get(wrapper)?.has(word) ? 2 : 1;
+  const values = WRAPPER_VALUE_OPTIONS.get(wrapper);
+  for (let i = 1; i < word.length; i++) {
+    if (values?.has(`-${word[i]}`)) return i === word.length - 1 ? 2 : 1;
+  }
+  return 1;
+}
+
+/**
  * A simple command: its words without the reserved words, assignments and option words before the command word, and its redirections.
  * A wrapper (`sudo`, `env`, `nohup`, `nice`, `timeout 60`) and the options and numbers after it are set aside: the command it runs is the verb.
  */
 function commandAt(words, targets) {
   let k = 0;
   let wrapper;
+  const skipped = [];
   while (k < words.length) {
     const word = words[k];
     if (wrapper !== undefined && (word.startsWith('-') || /^\d/.test(word))) {
-      k += WRAPPER_VALUE_OPTIONS.get(wrapper)?.has(word) ? 2 : 1;
+      const width = wrapperOptionWidth(word, wrapper);
+      skipped.push(...words.slice(k, k + width));
+      k += width;
       continue;
     }
     if (WRAPPER_PREFIXES.has(commandName(word))) {
@@ -134,8 +157,9 @@ function commandAt(words, targets) {
   return {
     verb: commandName(rest[0] ?? ''),
     args: rest.slice(1),
-    values: [...rest, ...targets.map((target) => target.value)],
+    values: [...rest, ...skipped, ...targets.map((target) => target.value)],
     targets,
+    prefixed: words.slice(0, k).some((word) => ASSIGNMENT.test(word)),
   };
 }
 
@@ -159,7 +183,7 @@ function simpleCommands(src, tokens, powershell) {
       if (target?.type === 'word') {
         const value = wordOf(target, src, powershell);
         // PowerShell's $null is its null sink, as /dev/null is in bash.
-        targets.push({ op: token.value, value: powershell && value === '$null' ? '/dev/null' : value });
+        targets.push({ op: token.value, value: powershell && value.toLowerCase() === '$null' ? '/dev/null' : value });
         i += 1;
       }
     } else if (token.type === 'op') {
@@ -307,6 +331,45 @@ function isDirectoryWideCleanup(command) {
   return force && (directories || ignored) && !namedPath;
 }
 
+/** The redirections that write no file: a descriptor, /dev/null and, in PowerShell, $null (any case). The arrows of the journal text test. */
+const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?![\w./\\-])/g;
+const DEVNULL_REDIRECTION = /(?:&|\d)?>>?\s*\/dev\/null(?![\w./\\-])/g;
+const POWERSHELL_NULL_REDIRECTION = /(?:&|\d)?>>?\s*\$null(?![\w./\\-])/gi;
+const ARROW = /[-=]>/g;
+/** Verbs that print or search their words and run nothing: a `->` among their words is text. */
+const TEXT_VERBS = new Set(['echo', 'printf', 'grep']);
+
+/**
+ * Whether the arrows of a shell text are text, not a redirection. They are only when no command in it runs a script (a shell, a wrapper,
+ * `find -exec`, `git -c`, an assignment before a command), no here-document or substitution is nested in it, and each command only prints or
+ * searches its words or is a `git commit` without `-c`. Then a `->` or `=>` the parser does not read as a redirection is inside a quoted word.
+ */
+function arrowsAreText(command, commands) {
+  if (commands.length === 0) return false;
+  const { tokens } = tokenizeBash(command);
+  if (tokens.some((token) => token.type === 'redir' && HEREDOC_OPERATORS.has(token.value))) return false;
+  let nested = false;
+  walkBashParts(tokens, (part) => {
+    if (part.kind === 'cmdsub' || part.kind === 'procsub' || part.kind === 'backtick') nested = true;
+  });
+  if (nested) return false;
+  return commands.every(
+    (c) =>
+      !c.prefixed &&
+      (TEXT_VERBS.has(c.verb) || (c.verb === 'git' && gitSubcommand(c) === 'commit' && !c.args.some((arg) => arg.startsWith('-c')))),
+  );
+}
+
+/**
+ * The text the journal test reads: the redirections that write no file are taken out, and so are the arrows when they are text. Every other
+ * `>` stays, so a redirection inside a script, a here-document or a substitution still counts.
+ */
+function journalText(command, powershell, commands) {
+  let text = command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ');
+  if (powershell) text = text.replace(POWERSHELL_NULL_REDIRECTION, ' ');
+  return arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
+}
+
 /**
  * Whether a destructive command names a record or permission below the journal directory, among the absolute `paths` it names. While
  * effect state exists (`enabled`), it also names the journal directory, one of its ancestors or the state directory that holds it:
@@ -404,8 +467,10 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
     return undefined;
   }
   if (shellPaths !== undefined) {
-    // A redirection writes only where the parser reads one (`>`, `>>`, `>|`), not `2>&1` or `2>/dev/null`; the text test takes no `>`.
-    const writes = shellCommands.some((c) => isRemoval(c) || isWrite(c)) || WRITE_OR_REMOVE.test(input.command.replace(/>/g, ' '));
+    // The parser reads the redirections it sees; the text test reads the rest of the text, where a `>` in a script is a redirection too.
+    const writes =
+      shellCommands.some((c) => isRemoval(c) || isWrite(c)) ||
+      WRITE_OR_REMOVE.test(journalText(input.command, toolName === 'PowerShell', shellCommands));
     if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
