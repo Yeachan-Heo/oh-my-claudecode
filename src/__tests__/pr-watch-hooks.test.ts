@@ -161,8 +161,9 @@ describe('pr-watch hooks, through run.cjs', () => {
   }, 60_000);
 
   it('the wake hook exits 2 with the event on stderr and marks it delivered', async () => {
-    const result = await run(hook('pr-watch-wake.mjs'), { ...env, OMC_PR_WATCH_WAKE_MAX_MS: '20000' }, wakePayload, 30_000);
+    const result = await run(hook('pr-watch-wake.mjs'), { ...env, OMC_PR_WATCH_WAKE_MAX_MS: '20000', OMC_UNTRUSTED_ENVELOPE: '1' }, wakePayload, 30_000);
     expect(result.code).toBe(2);
+    expect(result.stderr).toContain(ENVELOPE_END);
     expect(result.stderr).toContain('[omc pr-watch]');
     expect(result.stderr).toContain('ci_failure');
     expect(result.stderr).toContain('#12');
