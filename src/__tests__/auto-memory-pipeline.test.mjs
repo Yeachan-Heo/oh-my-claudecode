@@ -252,7 +252,7 @@ describe('auto memory pipeline: skill drafts and CLI commands', () => {
     expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
     expect(run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]).status).toBe(0);
     const promoted = readFileSync(join(box.project, '.omc', 'skills', 'release-checklist.md'), 'utf8');
-    expect(promoted).toMatch(/^triggers:\n  - 'release-checklist'\n  - 'release'\n  - 'checklist'$/m);
+    expect(promoted).toMatch(/^triggers:\n {2}- 'release-checklist'\n {2}- 'release'\n {2}- 'checklist'$/m);
   });
 
   it('writes skill drafts to skills/ outside .omc/skills, lists them, promotes one once, and masks the drafts', () => {
