@@ -52,33 +52,36 @@ describe('python_repl calls cancelled through their signal', () => {
   itUnixSocket('a cancelled call that waits for the lock runs no code and leaves the running execute alone', async () => {
     const sessionId = 'cancel-queued';
     sessions.push(sessionId);
-    // Longer than the 5 s an interrupt waits before it escalates to signals. An interrupt sent for the queued call
-    // would then stop this execute, and the asserts on "first done" and "first 1" would fail.
-    const running = pythonReplHandler({
-      action: 'execute',
-      researchSessionID: sessionId,
-      code: 'import time\ntime.sleep(8)\nfirst = 1\nprint("first done")',
-    });
-    await waitForBridge(sessionId);
-
-    const controller = new AbortController();
-    const queued = pythonReplHandler(
-      { action: 'execute', researchSessionID: sessionId, code: 'second = 1' },
-      { signal: controller.signal },
+    const queuedMarker = path.join(runtimeRoot, 'queued-ran.txt');
+    const runController = new AbortController();
+    // Never ends on its own, and runs past the 5 s an interrupt waits before it escalates to signals. An interrupt sent
+    // for the queued call would stop it, and the race below would see it finish.
+    const running = pythonReplHandler(
+      { action: 'execute', researchSessionID: sessionId, code: 'while True: pass' },
+      { signal: runController.signal },
     );
-    await sleep(200);
-    controller.abort();
+    let runOutput: string | undefined;
+    try {
+      await waitForBridge(sessionId);
 
-    expect(await queued).toContain('Status: cancelled');
-    expect(await running).toContain('first done');
-    const state = await pythonReplHandler({
-      action: 'execute',
-      researchSessionID: sessionId,
-      code: "try:\n  second\n  print('second present')\nexcept NameError:\n  print('second absent')\nprint('first', first)",
-    });
-    expect(state).toContain('second absent');
-    expect(state).toContain('first 1');
-  }, 60_000);
+      const controller = new AbortController();
+      const queued = pythonReplHandler(
+        { action: 'execute', researchSessionID: sessionId, code: `open(${JSON.stringify(queuedMarker)}, 'w').close()` },
+        { signal: controller.signal },
+      );
+      await sleep(200);
+      controller.abort();
+
+      expect(await queued).toContain('Status: cancelled');
+      const outcome = await Promise.race([running.then(() => 'finished'), sleep(6000).then(() => 'still running')]);
+      expect(outcome).toBe('still running');
+    } finally {
+      runController.abort();
+      runOutput = await running.catch(() => undefined);
+    }
+    expect(runOutput).toContain('Status: cancelled');
+    expect(fs.existsSync(queuedMarker)).toBe(false);
+  }, 90_000);
 
   itUnixSocket('a call cancelled before it takes the session starts no bridge and runs no code', async () => {
     const sessionId = 'cancel-before-start';

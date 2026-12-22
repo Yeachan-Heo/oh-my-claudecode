@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelcontextprotocol/server';
 import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
 import { ServerClient } from '../../__tests__/helpers/standalone-client.js';
+import { killBridgeWithEscalation } from '../../tools/python-repl/bridge-manager.js';
 import { notifySshHostsChanged, onSshHostsChanged } from '../../lib/ssh-hosts.js';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
@@ -165,17 +166,33 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
   let root: string;
   let repo: string;
   let client: ServerClient | undefined;
+  let originalXdgRuntimeDir: string | undefined;
 
   beforeEach(() => {
     root = mkdtempSync(join(homedir(), '.omc-sdk2-standalone-'));
     repo = join(root, 'repo');
     mkdirSync(repo);
     execFileSync('git', ['init', '-q'], { cwd: repo });
+    // The server's bridges use this runtime dir, so afterEach can stop a bridge that a failed test left running.
+    const runtime = join(root, 'xdg-runtime');
+    mkdirSync(runtime, { mode: 0o700 });
+    originalXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    process.env.XDG_RUNTIME_DIR = runtime;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     client?.close();
     client = undefined;
+    for (const sessionId of ['standalone-task', 'standalone-cancel']) {
+      await killBridgeWithEscalation(sessionId, { gracePeriodMs: 200, sigtermGraceMs: 200, finalWaitMs: 200 }).catch(
+        () => undefined,
+      );
+    }
+    if (originalXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = originalXdgRuntimeDir;
+    }
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -225,15 +242,9 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     expect(cancelled.result?.resultType).toBe('complete');
   }, 150_000);
 
-  it('cancels a running python execute of a task, so the code writes no trace after its sleep', async () => {
+  it('cancels a running python execute of a task, and the session then runs a new execute', async () => {
     const started = join(root, 'started.txt');
-    const finished = join(root, 'finished.txt');
-    const code = [
-      'import pathlib, time',
-      `pathlib.Path(${JSON.stringify(started)}).write_text('started')`,
-      'time.sleep(3)',
-      `pathlib.Path(${JSON.stringify(finished)}).write_text('finished')`,
-    ].join('\n');
+    const code = [`open(${JSON.stringify(started)}, 'w').close()`, 'while True: pass'].join('\n');
     const server = new ServerClient(
       { OMC_MCP_SDK: '2', OMC_HOME: join(root, 'omc-home'), HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
       repo,
@@ -253,8 +264,21 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     const cancelled = await call(server, 2, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
     expect(cancelled.result?.resultType).toBe('complete');
 
-    // The sleep ends 3 s after the code started. Code that was not stopped would have written its trace by now.
-    await sleep(5000);
-    expect(existsSync(finished)).toBe(false);
+    // The cancel stops the bridge, which frees the session lock. A new execute in the session then completes; without
+    // the stop it would wait for the lock until its queue timeout, and the task would not complete.
+    const next = await call(server, 3, 'tools/call', {
+      name: 'python_repl',
+      arguments: { action: 'execute', researchSessionID: 'standalone-cancel', code: 'print(1)' },
+      _meta: envelope(tasksExtension),
+    });
+    expect(next.result?.resultType).toBe('task');
+    let status: any;
+    for (let id = 4; id < 604; id++) {
+      status = await call(server, id, 'tasks/get', { taskId: next.result.taskId, _meta: envelope(tasksExtension) });
+      if (status.result?.status !== 'working') break;
+      await sleep(100);
+    }
+    expect(status.result?.status).toBe('completed');
+    expect(status.result.result.content[0].text).toMatch(/^1$/m);
   }, 150_000);
 });
