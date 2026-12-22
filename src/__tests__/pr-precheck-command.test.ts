@@ -3,7 +3,7 @@
  * gh is a shell stub on PATH; it answers from files the test writes, so no network and no token are involved.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ vi.unmock('node:child_process');
 import { prPrecheckCommand } from '../cli/commands/pr-precheck.js';
 
 const GH_STUB = `#!/bin/sh
+echo "$*" >> "$STUB_DIR/gh.log"
 case "$1" in
   pr)
     case "$2" in
@@ -73,6 +74,7 @@ beforeEach(() => {
   delete process.env.STUB_PERMISSION;
   delete process.env.STUB_API_FAIL;
   delete process.env.STUB_PR_FAIL;
+  rmSync(join(stubDir, 'gh.log'), { force: true });
   writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
     headRefOid: 'abc123',
     title: 'Tidy docs',
@@ -92,6 +94,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// The arguments of every gh call this test made, one call per line.
+function readGhLog(): string {
+  return existsSync(join(stubDir, 'gh.log')) ? readFileSync(join(stubDir, 'gh.log'), 'utf8') : '';
+}
+
 function captureOutput(): string[] {
   const lines: string[] = [];
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
@@ -99,7 +106,7 @@ function captureOutput(): string[] {
   return lines;
 }
 
-describe('omc pr-precheck', () => {
+describe.skipIf(process.platform === 'win32')('omc pr-precheck', () => {
   it('refuses a workflow change from an author with read access, exit 3', async () => {
     process.env.STUB_PERMISSION = 'read';
     const lines = captureOutput();
@@ -157,5 +164,49 @@ describe('omc pr-precheck', () => {
     const result = JSON.parse(lines.join('\n'));
     expect(result.reason_codes).toContain('input:diff_truncated');
     expect(result.reason_codes).not.toContain('protected_path:authority_surface');
+  });
+
+  it('reads the pull request of owner/repo#number with the number and --repo, as gh needs them', async () => {
+    process.env.STUB_PERMISSION = 'admin';
+    captureOutput();
+    expect(await prPrecheckCommand({ pr: 'owner/repo#7' })).toBe(0);
+    expect(readGhLog()).toContain('pr view 7 --repo owner/repo ');
+  });
+
+  it('refuses owner/repo#number with a different --repo, exit 2, before any gh call', async () => {
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: 'owner/repo#7', repo: 'other/repo' })).toBe(2);
+    expect(lines.join('\n')).toContain('does not match');
+    expect(readGhLog()).toBe('');
+  });
+
+  it('reads the permission of the repository the pull request URL names, not the --repo one', async () => {
+    process.env.STUB_PERMISSION = 'admin';
+    writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
+      headRefOid: 'abc123',
+      title: 'Tidy docs',
+      body: '',
+      isCrossRepository: true,
+      author: { login: 'mallory' },
+      url: 'https://github.com/upstream/app/pull/7',
+    }));
+    captureOutput();
+    expect(await prPrecheckCommand({ pr: 'https://github.com/upstream/app/pull/7', repo: 'mallory/app' })).toBe(0);
+    expect(readGhLog()).toContain('api --hostname github.com repos/upstream/app/collaborators/mallory/permission');
+  });
+
+  it('asks the host the pull request URL names for the permission, on GitHub Enterprise too', async () => {
+    process.env.STUB_PERMISSION = 'admin';
+    writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
+      headRefOid: 'abc123',
+      title: 'Tidy docs',
+      body: '',
+      isCrossRepository: false,
+      author: { login: 'alice' },
+      url: 'https://ghes.example.com/upstream/app/pull/7',
+    }));
+    captureOutput();
+    expect(await prPrecheckCommand({ pr: 'https://ghes.example.com/upstream/app/pull/7' })).toBe(0);
+    expect(readGhLog()).toContain('api --hostname ghes.example.com repos/upstream/app/collaborators/alice/permission');
   });
 });

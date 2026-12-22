@@ -3,7 +3,7 @@
  * gh is a shell stub on PATH, as in pr-precheck-command.test.ts; the pull request is a workflow change by a read-only author, exit 3.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -12,6 +12,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 const GH_STUB = `#!/bin/sh
+echo "$*" >> "$STUB_DIR/gh.log"
 case "$1" in
   pr)
     case "$2" in
@@ -70,7 +71,7 @@ afterAll(() => {
   rmSync(stubDir, { recursive: true, force: true });
 });
 
-describe('omc pr-precheck command registration', () => {
+describe.skipIf(process.platform === 'win32')('omc pr-precheck command registration', () => {
   it('exits 3 with the JSON assessment on stdout for `pr-precheck 7 --repo owner/repo --json`', async () => {
     const { buildProgram } = await import('../cli/index.js');
     const lines: string[] = [];
@@ -80,6 +81,10 @@ describe('omc pr-precheck command registration', () => {
     try {
       await buildProgram().parseAsync(['node', 'omc', 'pr-precheck', '7', '--repo', 'owner/repo', '--json'], { from: 'node' });
       expect(exit).toHaveBeenCalledWith(3);
+      const ghCalls = readFileSync(join(stubDir, 'gh.log'), 'utf8');
+      expect(ghCalls).toContain('pr view 7 --repo owner/repo ');
+      expect(ghCalls).toContain('api --hostname github.com repos/owner/repo/collaborators/alice/permission');
+      expect(ghCalls).toContain('pr diff 7 --repo owner/repo');
       expect(JSON.parse(lines.join('\n'))).toMatchObject({ decision: 'manual_required', head_sha: 'abc123' });
     } finally {
       vi.restoreAllMocks();
