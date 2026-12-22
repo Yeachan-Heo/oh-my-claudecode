@@ -626,6 +626,81 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('refuses a removal or a write that a descriptor or null redirection beside a command other than a read leaves in place', () => {
+    writeRules([RELEASE_RULE]);
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const command of [
+      'find .omc/state/effects -delete 2>&1',
+      `curl -s -o ${journal} https://x.invalid/r 2>&1`,
+      `shred -u ${journal} 2>/dev/null`,
+      `git checkout HEAD -- ${journal} 2>/dev/null`,
+      `echo {} >/dev/null ${journal}`,
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+    for (const command of [
+      `curl.exe -s -o ${journal} https://x.invalid/r 2>$null`,
+      `Invoke-WebRequest https://x.invalid/r -OutFile ${journal} 2>$null`,
+    ]) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('refuses a dollar, a backquote or a here-document that hides a journal write from the arrow test', () => {
+    writeRules([RELEASE_RULE]);
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const command of [
+      `grep "\${x:=\\$(echo {} -> ${journal})}" "\${x@P}" /dev/null`,
+      `git commit -m "\${x:=\\$(echo {} -> ${journal})}\${x@P}"`,
+      `grep "\${x:='a[\\$(echo {} -> ${journal})]'}" "\${y[x]}" f`,
+      `git commit -m "\`grep x\` -> ${journal}"`,
+      `git commit -F - <<EOF\n$(echo {} -> ${journal})\nEOF`,
+      `git commit -F - <<EOF\n-> ${journal}\nEOF`,
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('refuses a descriptor redirection that a script ends with a sign or a quote', () => {
+    writeRules([RELEASE_RULE]);
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const command of [`bash -lc "echo {} >&1+/../${journal}"`, `bash -lc "echo {} >&1''/../${journal}"`]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('lets a read beside the journal pass, and a plain git commit or grep whose arrow is text', () => {
+    writeRules([RELEASE_RULE]);
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const command of [
+      `cat ${journal} 2>&1 | jq .`,
+      `cat ${journal} > /dev/null`,
+      'ls .omc/state/effects >/dev/null 2>&1',
+      `grep -rn "x" ${journal} 2>/dev/null`,
+      `git commit -m "docs: a -> ${journal}" 2>/dev/null`,
+      'cd .omc && cat state/effects/release/f.json 2>&1',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+    const read = runHook({ tool_name: 'PowerShell', tool_input: { command: `Get-Content ${journal} 2>$null` } });
+    expect(read.status, read.detail).toBe(0);
+    expect(read.denied).toBe(false);
+  });
+
   it('denies a model call that writes the rules file, by file tool or shell', () => {
     writeRules([RELEASE_RULE]);
 

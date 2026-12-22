@@ -332,38 +332,51 @@ function isDirectoryWideCleanup(command) {
 }
 
 /** The redirections that write no file: a descriptor, /dev/null and, in PowerShell, $null (any case). The arrows of the journal text test. */
-const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?!["']*[\w./\\$-])/g;
+const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?=["']*(?:[\s;&|()<>`]|$))/g;
 const DEVNULL_REDIRECTION = /(?:&|\d)?>>?\s*\/dev\/null(?![\w./\\-])/g;
 const POWERSHELL_NULL_REDIRECTION = /(?:&|\d)?>>?\s*\$null(?![\w./\\-])/gi;
 const ARROW = /[-=]>/g;
-/**
- * Whether the arrows of a Bash text are text, not a redirection. They are only when every simple command is a plain `grep`, or a plain
- * `git commit` with no option before `commit` and no `-c`: no wrapper, reserved word or assignment stands before the command, and the text has
- * no here-document, no substitution and no tokenizer error. Then a `->` or `=>` the parser does not read as a redirection is inside a quoted word.
- * A PowerShell text never has text arrows: its quotes do not follow the bash tokenizer that reads the command.
- */
-function arrowsAreText(command, commands) {
-  if (commands.length === 0) return false;
-  const { tokens, errors } = tokenizeBash(command);
-  if (errors.length > 0) return false;
-  if (tokens.some((token) => token.type === 'redir' && HEREDOC_OPERATORS.has(token.value))) return false;
-  let nested = false;
-  walkBashParts(tokens, (part) => {
-    if (part.kind === 'cmdsub' || part.kind === 'procsub' || part.kind === 'backtick') nested = true;
-  });
-  if (nested) return false;
-  return commands.every(
-    (c) => c.plain && (c.verb === 'grep' || (c.verb === 'git' && c.args[0] === 'commit' && !c.args.some((arg) => arg.startsWith('-c')))),
-  );
+/** A plain `git commit`: no option before `commit`, and no `-c` that could name a program. */
+function isPlainGitCommit(c) {
+  return c.verb === 'git' && c.args[0] === 'commit' && !c.args.some((arg) => arg.startsWith('-c'));
 }
 
 /**
- * The text the journal test reads: the redirections that write no file are taken out, and so are the arrows when they are text. Every other
- * `>` stays, so a redirection inside a script, a here-document or a substitution still counts.
+ * Whether the arrows of a Bash text are text, not a redirection. They are only when every simple command is a plain `grep` or a plain
+ * `git commit`, with no wrapper, reserved word or assignment before it, and the text has no `$`, no backquote, no `<(` or `>(` (substitutions
+ * and expansions the shell reads later), no here-document and no tokenizer error. Then a `->` or `=>` the parser does not read as a redirection
+ * is inside a quoted word. A PowerShell text never has text arrows: its quotes do not follow the bash tokenizer that reads the command.
+ */
+function arrowsAreText(command, commands) {
+  if (commands.length === 0 || /[$`]|[<>]\(/.test(command)) return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0) return false;
+  if (tokens.some((token) => token.type === 'redir' && HEREDOC_OPERATORS.has(token.value))) return false;
+  return commands.every((c) => c.plain && (c.verb === 'grep' || isPlainGitCommit(c)));
+}
+
+/** The commands that only read files. A descriptor or /dev/null redirection beside them writes nothing (`cd` only changes the directory). */
+const READ_VERBS = new Set(['cat', 'grep', 'ls', 'jq', 'get-content', 'cd', 'pushd', 'set-location']);
+
+/**
+ * Whether every simple command of a shell text only reads, or is a plain `git commit`, with no wrapper before it. Only then are its descriptor
+ * and null redirections taken out of the journal text. Any other command may write the file it names (`curl -s -o J URL 2>&1`,
+ * `echo {} >/dev/null J`), so its redirections stay in the text and count as a write.
+ */
+function readsOnly(commands) {
+  return commands.length > 0 && commands.every((c) => c.plain && (READ_VERBS.has(c.verb) || isPlainGitCommit(c)));
+}
+
+/**
+ * The text the journal test reads: on a call that only reads, the redirections that write no file are taken out, and so are the arrows when
+ * they are text. Every other `>` stays, so a redirection inside a script, a here-document or a substitution still counts.
  */
 function journalText(command, powershell, commands) {
-  let text = command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ');
-  if (powershell) text = text.replace(POWERSHELL_NULL_REDIRECTION, ' ');
+  let text = command;
+  if (readsOnly(commands)) {
+    text = text.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ');
+    if (powershell) text = text.replace(POWERSHELL_NULL_REDIRECTION, ' ');
+  }
   return !powershell && arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
 }
 
