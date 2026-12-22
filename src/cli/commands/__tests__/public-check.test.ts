@@ -129,22 +129,28 @@ describe('omc public-check, tracked files (default)', () => {
 
 describe('omc public-check, staged and ranged content', () => {
   it('scans only added lines of the staged diff', () => {
-    write('notes.md', 'clean\n');
+    write('notes.md', 'see /home/ala/old\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
-    write('notes.md', 'clean\nsee /home/ala/proj/x\n');
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
     git(['add', 'notes.md']);
+    write('notes.md', 'see /home/ala/old\nclean\n');
     expect(run({ staged: true })).toBe(1);
     expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
   });
 
-  it('scans the added lines of a revision range against the working tree', () => {
-    write('notes.md', 'clean\n');
+  it('scans the added lines of a revision range and not the working tree', () => {
+    write('notes.md', 'see /home/ala/old\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
-    write('notes.md', 'clean\n/home/ala/proj/x\n');
-    expect(run({ range: 'HEAD' })).toBe(1);
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'change']);
+    write('notes.md', 'see /home/ala/old\nclean\n');
+    expect(run({ range: 'HEAD~1..HEAD' })).toBe(1);
     expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
   });
 
   it('exits 0 for a staged change without private text', () => {

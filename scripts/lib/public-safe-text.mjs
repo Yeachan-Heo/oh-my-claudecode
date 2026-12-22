@@ -41,36 +41,41 @@ const TOKEN_RUN = String.raw`[^\s\x60'"<>]`;
 const LABEL = '(?:Bearer|token|password|secret)';
 const HTTP_STATUS_EXCLUSION = String.raw`(?!(?:Bearer|token)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))`;
 const CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*`;
-const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/=-]+`;
+// A value never starts with '=' (`token = getToken();` is code: the '=' would otherwise be the whole shaped value).
+const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/-][A-Za-z0-9._~+/=-]*`;
 const OPAQUE_VALUE_RUN = '[A-Za-z]{16,}';
+// The value an assignment label carries: a quoted literal or a value with a digit or base64-only character. A bare word
+// after the label (`token: string;`, `const token = getToken();`) is code, not a credential, so it is not matched here.
+const ASSIGNED_SECRET_VALUE = String.raw`(?:["'][^"'\n]+["']|${SHAPE_VALUE_TOKEN})`;
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
 const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
 
 // Provider-issued token shapes: the issuer prefix makes them recognizable without a label.
-const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b`;
+const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b|\bglpat-[a-z0-9_-]{20,}|\bhf_[a-z0-9]{30,}`;
 
 const SECRET_LIKE = new RegExp(
   String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` +
-    String.raw`\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*["']?${TOKEN_RUN}+|` +
-    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*["']?${TOKEN_RUN}+|` +
+    String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
+    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` +
     `(?:${PROVIDER_TOKEN})|` +
-    String.raw`\b(?:access|refresh)[_-]?token["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,}|` +
-    String.raw`\b(?:password|secret)["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,}|` +
+    String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
-    String.raw`\btoken["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,})`,
+    String.raw`token["']?\s*[=:]\s*${ASSIGNED_SECRET_VALUE})`,
   'gi',
 );
 
 const LOCAL_PATH_SURFACE = new RegExp(
-  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]+\\${TOKEN_RUN}+)`,
+  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\${TOKEN_RUN}+)`,
   'gi',
 );
 const MULTI_SLASH_LOCAL_PATH = new RegExp(
   String.raw`(?<![:/A-Za-z0-9])(?:/{2,})(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?`,
   'gi',
 );
+// An explicit `file:` or `path:` locator names a local path after one or more slashes or backslashes, whatever its root.
+const EXPLICIT_LOCAL_PATH = new RegExp(String.raw`(?<![A-Za-z0-9_])(?:file|path):[\\/]+(?:${LOCAL_ROOTS})[\\/]`, 'gi');
 const REMOTE_LOCATION = /\b(?:https?|file|s3|gs|tos|hdfs):\/\//gi;
 // A home path starts a path, so `/Users/` inside a repository path (`src/models/Users/x.ts`, `/api/Users/42`) is not one.
 const CATEGORIZED_LOCAL_PATH = /(?<![A-Za-z0-9_.-])\/Users\//g;
@@ -84,7 +89,7 @@ const CATEGORIZED_RULES = [
   { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}["'][^"'\n]+["']`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
-  { pattern: /\b(?:Bearer|token|password|secret)["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
   { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'bearer auth scheme word' },
   { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'password word' },
   { pattern: /\bsecret\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'secret word' },
@@ -94,6 +99,7 @@ const SHAPE_RULES = [
   { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
   { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
   { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
+  { pattern: EXPLICIT_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'file or path: local location', subject: 'masked' },
   { pattern: REMOTE_LOCATION, category: CATEGORY_REMOTE_LOCATION, reason: 'raw remote location URL' },
 ];
 

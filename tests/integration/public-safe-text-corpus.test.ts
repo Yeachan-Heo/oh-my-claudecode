@@ -59,7 +59,12 @@ function render(template: string): string {
 
 // The reason each contract signal may be answered with (the reason names the arm that owns the signal).
 const SIGNAL_REASONS: Record<string, string[]> = {
-  assignment_punctuation: ['credential-word assignment shape', 'authorization header/assignment shape'],
+  assignment_punctuation: [
+    'credential-word assignment shape',
+    'authorization header/assignment shape',
+    'credential-like value shape',
+  ],
+  plain_assignment_value: ['bearer auth scheme word', 'password word', 'secret word'],
   shaped_value_token: ['credential label carrying a shaped value'],
   quoted_value: ['credential label carrying a quoted value'],
   opaque_value_run: ['credential label carrying a shaped value'],
@@ -148,6 +153,9 @@ describe('public-safe text corpus', () => {
 });
 
 describe('classifyPrivateText', () => {
+  // Backslashes are built from a char code, so no test string carries a literal UNC prefix.
+  const BS = String.fromCharCode(92);
+
   it('reports a home-directory path as local_path', () => {
     const hits = classifyPrivateText('see /home/ala/proj/x', PUBLIC_BOUNDARY_CATEGORIES);
     expect(hits.map((m) => m.category)).toEqual(['local_path']);
@@ -182,6 +190,31 @@ describe('classifyPrivateText', () => {
     expect(classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES)).toEqual([]);
     const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES, { orgMarkers: ['ACME-\\d+'] });
     expect(hits.map((m) => m.category)).toEqual(['org_marker']);
+  });
+
+  it.each([
+    ['URL userinfo', ['https://', 'user', ':', 'pass', '@', 'host.example.test'].join(''), 'credential'],
+    ['GitHub fine-grained token', ['github', '_pat_', '11AAAAAAA0', 'abcdefghijklmnop'].join(''), 'credential'],
+    ['AWS access key id', ['AKIA', 'IOSFODNN7', 'EXAMPLE'].join(''), 'credential'],
+    ['Anthropic key', ['sk-ant-', 'api03-', 'abcdefghijklmnopqrstuv'].join(''), 'credential'],
+    ['OpenAI project key', ['sk-proj-', 'abcdefghijklmnopqrstuv'].join(''), 'credential'],
+    ['npm token', ['npm_', 'abcdefghijklmnopqrst1234'].join(''), 'credential'],
+    ['JWT', ['eyJ', 'hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', '.', 'eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0', '.', 'dozjgNryP4J3', 'jVmNHl0w5N'].join(''), 'credential'],
+    ['secret access key', ['aws_secret', '_access_key=', 'wJalrXUtnFEMI/', 'K7MDENG'].join(''), 'credential'],
+    ['API key', ['OPENAI_API', '_KEY=', '0123456789', 'abcdef0123456789abcdef'].join(''), 'credential'],
+    ['ak assignment', ['ak', ': ', 'AB12', 'cd34EF'].join(''), 'credential'],
+    ['sk assignment', ['sk', ' = ', 'Xk9', '2mQpLw'].join(''), 'credential'],
+    ['access token', ['access', '_token=', 'ya29.a0AfH6', 'SMBxyz123'].join(''), 'credential'],
+    ['refresh token', ['refresh', '_token: ', 'ya29.a0AfH6', 'SMBxyz123'].join(''), 'credential'],
+    ['UNC share', [BS, BS, 'fileserver', BS, 'share', BS, 'notes.txt'].join(''), 'local_path'],
+  ])('reports the %s shape under a boundary category', (_name, text, category) => {
+    expect(classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES).map((m) => m.category)).toContain(category);
+  });
+
+  it('reports no boundary category for plain code that names a credential key', () => {
+    for (const code of ['  token: string;', 'const token = getToken();', 'password: process.env.DB_PASSWORD,']) {
+      expect(classifyPrivateText(code, PUBLIC_BOUNDARY_CATEGORIES), code).toEqual([]);
+    }
   });
 
   it('reports a PEM private key block as credential', () => {
