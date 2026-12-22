@@ -141,6 +141,8 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
         // leaves abandoned branches in the file: only the active parent chain is conversation.
         if (record.isMeta === true || record.isSidechain === true) break;
         if (activeUuids && (typeof record.uuid !== 'string' || !activeUuids.has(record.uuid))) break;
+        // A compaction summary restates the history before its boundary. When that history is in the file, it is a repeat.
+        if (record.isCompactSummary === true && builder.messages.length > 0) break;
         const visible = extractTranscriptTexts(record, { visibleTextOnly: true }).join('\n\n');
         if (visible.trim()) builder.pushMessage(record.type, visible);
         break;

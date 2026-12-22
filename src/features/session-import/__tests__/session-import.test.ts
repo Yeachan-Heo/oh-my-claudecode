@@ -724,6 +724,23 @@ describe('session import: Claude', () => {
     expect(result).toMatchObject({ messages: 2, quarantined: 0 });
   });
 
+  it('skips a compaction summary when the history before it is in the file, and keeps it when it is not', () => {
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-summary', uuid: 's2', parentUuid: 's1', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+      transcriptLine({ type: 'system', subtype: 'compact_boundary', sessionId: 'cc-summary', uuid: 's3', parentUuid: null, logicalParentUuid: 's2', content: 'Conversation compacted' }),
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's4', parentUuid: 's3', isCompactSummary: true, message: { role: 'user', content: 'SUMMARY-MARKER restates the earlier turns' } }),
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's5', parentUuid: 's4', message: { role: 'user', content: 'after compaction' } }),
+    ].join('\n') + '\n';
+
+    const messages = parseClaudeCodeTranscript(text).conversation.messages.map((message) => message.text);
+    expect(messages).toEqual(['first question', 'first answer', 'after compaction']);
+
+    const summaryOnly = transcriptLine({ type: 'user', sessionId: 'cc-summary-only', uuid: 'o1', parentUuid: null, isCompactSummary: true, message: { role: 'user', content: 'SUMMARY-MARKER only' } });
+    const kept = parseClaudeCodeTranscript(`${summaryOnly}\n`).conversation.messages.map((message) => message.text);
+    expect(kept).toEqual(['SUMMARY-MARKER only']);
+  });
+
   it('skips meta and sidechain entries, takes the summary as the title, and counts every record it maps', () => {
     const text = rolloutLines([
       { type: 'summary', summary: 'Fix the parser', leafUuid: 'leaf-1' },
@@ -1133,10 +1150,18 @@ describe('session import: limits and errors', () => {
       JSON.stringify({ uuid: 'secret-export', name: `Export ${KEY}`, chat_messages: [{ sender: 'human', text: 'hello' }] }),
     );
 
-    for (const source of [codex, claude, exported]) {
+    // The title and the workspace are kept, with the secret masked: the assertions below check that they are imported at all.
+    const expectedVisible: Array<[string, string[]]> = [
+      [codex, ['titled "Debug ', 'Original workspace: /work/']],
+      [claude, ['titled "Fix ', 'Original workspace: /work/']],
+      [exported, []],
+    ];
+    for (const [source, visible] of expectedVisible) {
       const result = importSessionFile(source, { importsDir });
-      expect(readFileSync(result.documentPath, 'utf8')).not.toContain(KEY);
+      const document = readFileSync(result.documentPath, 'utf8');
+      expect(document).not.toContain(KEY);
       expect(readFileSync(result.provenancePath, 'utf8')).not.toContain(KEY);
+      for (const text of visible) expect(document).toContain(text);
     }
   });
 
@@ -1152,6 +1177,22 @@ describe('session import: limits and errors', () => {
     }
 
     expect(caught).toMatchObject({ code: 'no_messages' });
+    expect(existsSync(importsDir)).toBe(false);
+  });
+
+  it('names the quarantined record count when no message can be imported', () => {
+    const source = join(root, 'quarantined-only.jsonl');
+    writeFileSync(source, rolloutLines([SESSION_META, { type: 'unknown-kind', password: 'quarantine-only-canary' }]));
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ code: 'no_messages' });
+    expect((caught as Error).message).toContain('(1 record(s) quarantined)');
     expect(existsSync(importsDir)).toBe(false);
   });
 

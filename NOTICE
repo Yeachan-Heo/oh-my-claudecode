@@ -11,6 +11,11 @@ hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
 
 gajae-code (https://github.com/Yeachan-Heo/gajae-code), MIT License
-  The ui-design-qa skill (skills/ui-design-qa/SKILL.md) is adapted from
-  docs/ui-design-visual-qa.md in gajae-code. Copyright 2025-2026 Yeachan-Heo and
+  The parts listed below are ported from or adapted from gajae-code. Copyright 2025-2026 Yeachan-Heo and
   Gajae Code Contributors.
+  - src/cli/aside.ts (the aside helper);
+  - src/features/session-import/ (claude, codex, detect, discover, render, types);
+  - src/lib/github-view-cache.ts, src/lib/research-ledger.ts, src/lib/ssh-host-info.ts;
+  - src/tools/archive-reader.ts, src/tools/codegraph-tools.ts, src/tools/github-tools.ts,
+    src/tools/sqlite-sql.ts, src/tools/ssh-tools.ts;
+  - skills/ui-design-qa/SKILL.md (adapted from docs/ui-design-visual-qa.md).

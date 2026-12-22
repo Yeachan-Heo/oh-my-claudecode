@@ -122,6 +122,21 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
   });
 
+  it('masks a short Bot value of an Authorization header written with =, in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'headers.Authorization = "Bot abc123def456ghi"\nBot is the name of the service\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abc123def456ghi');
+    }
+    // The control: the word Bot in prose, with no header before it, is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Bot is the name of the service');
+  });
+
   it('drops the charset escape ESC ( that tput sgr0 writes, from every evidence file', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

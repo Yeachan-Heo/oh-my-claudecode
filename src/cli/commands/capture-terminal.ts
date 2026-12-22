@@ -263,8 +263,10 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
  * other escape sequence is dropped, because its payload (an OSC 8 hyperlink URL, for example) is not part of the plain
  * text that masking sees and could carry a credential into the ANSI evidence.
  */
+// The prose pass masks the value of an Authorization header that names Bot or Bearer, of any length. The token-shaped pass
+// masks a bare Bot or Bearer token that has no header word before it.
 function maskTerminalText(text: string): string {
-  return maskSecrets(redactTokens(text, { tokenShapedAuthorization: true }));
+  return maskSecrets(redactTokens(redactTokens(text, { prose: true }), { tokenShapedAuthorization: true }));
 }
 
 function maskAnsiText(ansi: string): string {
