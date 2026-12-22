@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from '../../__tests__/fakes.js';
 import { prepareRound, type PrepareContext } from '../../prepare.js';
 import { parseVmConfig, type VmConfig } from '../plan.js';
 import { runVmRound } from '../runner.js';
-import { installFakeVmm, readFakeVmmEnv, setFakeGuest } from './fakes-vm.js';
+import { installFakeVmm, readFakeVmmEnv, readFakeVmmRun, setFakeGuest } from './fakes-vm.js';
 
 const GUEST = fileURLToPath(new URL('../../../../../scripts/verify-pr-vm-guest.py', import.meta.url));
 const HAS_PYTHON = spawnSync('python3', ['--version']).status === 0;
@@ -20,6 +20,19 @@ const SCENARIO = [
   'exit 0',
   '',
 ].join('\n');
+
+/** Polls until the process is gone: a killed child is reaped a moment after the kill. */
+async function gone(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
 
 describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest client)', () => {
   let root: string;
@@ -76,17 +89,27 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     ...extra,
   }));
 
-  it('runs the scenario in head and base and writes head.log and base.log into the round', async () => {
+  it('runs the scenario in head and base and writes the logs of exec 1 into the round', async () => {
     const result = await runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath });
     expect(result.headExit).toBe(3);
     expect(result.baseExit).toBe(0);
-    const head = readFileSync(join(roundDir, 'logs', 'head.log'), 'utf8');
-    const base = readFileSync(join(roundDir, 'logs', 'base.log'), 'utf8');
+    expect(result.logs).toEqual({ head: 'logs/exec-1-head.log', base: 'logs/exec-1-base.log' });
+    const head = readFileSync(join(roundDir, result.logs.head), 'utf8');
+    const base = readFileSync(join(roundDir, result.logs.base), 'utf8');
     expect(head).toContain('has-head');
     expect(head).toContain('exit 3');
+    expect(head).toContain(`manifest-sha256: ${result.manifestSha256}`);
     expect(base).toContain('base-only');
     expect(base).not.toContain('has-head');
     expect(base).toContain('exit 0');
+  });
+
+  it('numbers the logs per exec and never overwrites an earlier exec', async () => {
+    const first = await runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath });
+    const firstHead = readFileSync(join(roundDir, first.logs.head), 'utf8');
+    const second = await runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath });
+    expect(second.logs.head).toBe('logs/exec-2-head.log');
+    expect(readFileSync(join(roundDir, first.logs.head), 'utf8')).toBe(firstHead);
   });
 
   it('starts the VMM with PATH as the only environment variable', async () => {
@@ -113,5 +136,63 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     const host = { ...context, executionApproval: { ...context.executionApproval, mode: 'host' as const } };
     await expect(runVmRound({ roundDir, context: host, config: config(), scriptPath: scenarioPath })).rejects.toThrow(/not a vm round/);
     expect(existsSync(join(binDir, 'firecracker-env.json'))).toBe(false);
+  });
+
+  it('fetches a base commit that landed after the cache was made', async () => {
+    // main moves on after prepareRound made the cache; the round is for the new base commit.
+    execFileSync('git', ['-C', origin.url, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'main moves on']);
+    const newBase = execFileSync('git', ['-C', origin.url, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const result = await runVmRound({ roundDir, context: { ...context, baseSha: newBase }, config: config(), scriptPath: scenarioPath });
+    expect(result.baseExit).toBe(0);
+  });
+
+  it('fetches a base commit that is not a descendant of the one an earlier round fetched into the cache', async () => {
+    const git = (...args: string[]) => execFileSync('git', ['-C', origin.url, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+    git('commit', '-q', '--allow-empty', '-m', 'main moves on');
+    const firstBase = git('rev-parse', 'HEAD');
+    await runVmRound({ roundDir, context: { ...context, baseSha: firstBase }, config: config(), scriptPath: scenarioPath });
+    const unrelated = git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated base');
+    git('update-ref', 'refs/heads/unrelated', unrelated);
+    const result = await runVmRound({ roundDir, context: { ...context, baseSha: unrelated }, config: config(), scriptPath: scenarioPath });
+    expect(result.baseExit).toBe(0);
+  });
+
+  it('kills a scenario that runs past timeoutSec: exit 124 with a timeout line, and base still runs', async () => {
+    const slowPath = join(root, 'slow.sh');
+    writeFileSync(slowPath, 'sleep 30\n');
+    const result = await runVmRound({ roundDir, context, config: config({ timeoutSec: 1 }), scriptPath: slowPath });
+    expect(result.headExit).toBe(124);
+    expect(result.baseExit).toBe(124);
+    expect(readFileSync(join(roundDir, result.logs.head), 'utf8')).toContain('timed out after 1s');
+  });
+
+  it('kills what a scenario leaves running, so a background child writes nothing into the run', async () => {
+    const marker = join(root, 'late-marker');
+    const latePath = join(root, 'late.sh');
+    writeFileSync(latePath, `(sleep 1; echo late > '${marker}') &\necho started\n`);
+    const result = await runVmRound({ roundDir, context, config: config(), scriptPath: latePath });
+    expect(result.headExit).toBe(0);
+    expect(readFileSync(join(roundDir, result.logs.head), 'utf8')).toContain('started');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('rejects a round past its deadline, kills the VMM and removes its work directory', async () => {
+    setFakeGuest(binDir, { script: GUEST, work: join(root, 'guest'), mode: 'hang' });
+    await expect(runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath, deadlineMs: 500 }))
+      .rejects.toThrow(/VM round timed out after 0.5s/);
+    const run = readFakeVmmRun(binDir);
+    expect(run).toBeDefined();
+    expect(await gone(run!.pid)).toBe(true);
+    expect(existsSync(dirname(run!.uds))).toBe(false);
+  });
+
+  it('refuses a VMM that exits before the guest returns its logs, and removes its work directory', async () => {
+    setFakeGuest(binDir, { script: GUEST, work: join(root, 'guest'), mode: 'silent' });
+    await expect(runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath }))
+      .rejects.toThrow(/the VMM exited before the guest returned its logs/);
+    const run = readFakeVmmRun(binDir);
+    expect(run).toBeDefined();
+    expect(existsSync(dirname(run!.uds))).toBe(false);
   });
 });

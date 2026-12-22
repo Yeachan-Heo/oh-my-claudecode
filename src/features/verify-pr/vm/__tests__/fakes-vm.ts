@@ -1,7 +1,8 @@
 /**
- * Test double for the VMM: a `firecracker` executable that records the environment it was started with, then runs
- * the real guest client (`scripts/verify-pr-vm-guest.py run`) against the host channel named in its config file.
- * No VM is started; the guest client is the only code under test on the guest side.
+ * Test double for the VMM: a `firecracker` executable that records the environment it was started with and its
+ * socket base, then runs the real guest client (`scripts/verify-pr-vm-guest.py run`) against the host channel named
+ * in its config file. No VM is started; the guest client is the only code under test on the guest side.
+ * Mode `silent` exits before any guest connects; mode `hang` never starts a guest and never exits.
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,10 +17,16 @@ const args = process.argv.slice(2);
 const config = JSON.parse(fs.readFileSync(args[args.indexOf('--config-file') + 1], 'utf8'));
 const guest = JSON.parse(fs.readFileSync(path.join(dir, 'fake-guest.json'), 'utf8'));
 const uds = config.vsock.uds_path;
-// Each boot gets a fresh work directory, as the guest's tmpfs does; the guest refuses a directory it did not create.
-const work = guest.work + '-' + require('crypto').randomBytes(4).toString('hex');
-const child = cp.spawn('python3', [guest.script, 'run', '--input', 'unix:' + uds + '_5000', '--output', 'unix:' + uds + '_5001', '--work', work, '--timeout', '60'], { stdio: ['ignore', 'ignore', 'inherit'] });
-child.on('exit', (code) => process.exit(code === null ? 1 : code));
+fs.writeFileSync(path.join(dir, 'vmm-run.json'), JSON.stringify({ pid: process.pid, uds: uds }));
+function boot() {
+  // Each boot gets a fresh work directory, as the guest's tmpfs does; the guest refuses a directory it did not create.
+  const work = guest.work + '-' + require('crypto').randomBytes(4).toString('hex');
+  const child = cp.spawn('python3', [guest.script, 'run', '--input', 'unix:' + uds + '_5000', '--output', 'unix:' + uds + '_5001', '--work', work], { stdio: ['ignore', 'ignore', 'inherit'] });
+  child.on('exit', (code) => process.exit(code === null ? 1 : code));
+}
+if (guest.mode === 'hang') setInterval(() => {}, 1000);
+else if (guest.mode === 'silent') process.exit(0);
+else boot();
 `;
 
 /** Writes the fake `firecracker` executable into `binDir`. */
@@ -30,8 +37,8 @@ export function installFakeVmm(binDir: string): void {
   chmodSync(file, 0o755);
 }
 
-/** Tells the fake VMM which guest client to run and where the guest work directory is. */
-export function setFakeGuest(binDir: string, guest: { script: string; work: string }): void {
+/** Tells the fake VMM which guest client to run, where the guest work directory is, and how the VMM misbehaves. */
+export function setFakeGuest(binDir: string, guest: { script: string; work: string; mode?: 'hang' | 'silent' }): void {
   writeFileSync(join(binDir, 'fake-guest.json'), JSON.stringify(guest));
 }
 
@@ -39,6 +46,15 @@ export function setFakeGuest(binDir: string, guest: { script: string; work: stri
 export function readFakeVmmEnv(binDir: string): string[] | undefined {
   try {
     return JSON.parse(readFileSync(join(binDir, 'firecracker-env.json'), 'utf8')) as string[];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The pid of the fake VMM and the socket base it was given; undefined when it was never started. */
+export function readFakeVmmRun(binDir: string): { pid: number; uds: string } | undefined {
+  try {
+    return JSON.parse(readFileSync(join(binDir, 'vmm-run.json'), 'utf8')) as { pid: number; uds: string };
   } catch {
     return undefined;
   }

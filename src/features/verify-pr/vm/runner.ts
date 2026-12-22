@@ -1,10 +1,11 @@
 /**
  * One VM round. The host stages the round bundle, fixes the manifest (and checks an optional digest pin before
  * anything starts), serves the inputs and collects the output over the host channels, and launches the VMM with an
- * environment that holds PATH only. The guest's logs are written into the round as logs/head.log and logs/base.log.
+ * environment that holds PATH only. The guest's logs are written into the round as logs/exec-N-head.log and
+ * logs/exec-N-base.log, one pair per exec.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, join } from 'node:path';
 import type { PrepareContext } from '../prepare.js';
 import { listenForOutput, serveInputs, stageBundle, type ChannelServer, type GuestLog, type GuestOutput, type OutputChannel } from './channel.js';
@@ -18,6 +19,7 @@ import {
   newEntropyHex,
   OUTPUT_PORT,
   parseManifest,
+  roundDeadlineMs,
   type VmConfig,
 } from './plan.js';
 
@@ -28,7 +30,7 @@ export interface VmRunResult {
   manifestSha256: string;
   headExit: number;
   baseExit: number;
-  /** Round-relative names of the log files. */
+  /** Round-relative names of this exec's log files. */
   logs: { head: string; base: string };
 }
 
@@ -38,6 +40,8 @@ export interface VmRunOptions {
   config: VmConfig;
   /** Scenario script: run with sh in the head checkout and again in the base checkout. */
   scriptPath: string;
+  /** Deadline for the whole round; defaults to roundDeadlineMs(config.timeoutSec). */
+  deadlineMs?: number;
 }
 
 /** Runs the scenario in both checkouts of one prepared round. Protocol and VMM failures throw; the scenario's own exit codes are returned. */
@@ -61,23 +65,28 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
   let outputs: OutputChannel | undefined;
   let vmm: RunningVmm | undefined;
   try {
+    const clone = join(roundDir, 'clone');
+    ensureBaseCommit(clone, context.baseSha);
     const bundle = await stageBundle({
-      clone: join(roundDir, 'clone'),
+      clone,
       baseOid: context.baseSha,
       headOid: context.headSha,
       dest: join(work, 'round.bundle'),
       budgetBytes: config.maxBundleBytes,
     });
+    // The run id comes from the entropy, not from the round directory, so a pinned manifest digest holds across rounds.
+    const entropyHex = config.entropyHex ?? newEntropyHex();
     const manifest = parseManifest({
       schemaVersion: INPUT_SCHEMA,
-      runId: basename(roundDir),
+      runId: `pr${context.pr}-${entropyHex.slice(0, 16)}`,
       repository: context.repo,
       pr: context.pr,
       baseOid: context.baseSha,
       headOid: context.headSha,
       bundleSha256: bundle.sha256,
       bundleBytes: bundle.bytes,
-      entropyHex: config.entropyHex ?? newEntropyHex(),
+      entropyHex,
+      timeoutSec: config.timeoutSec,
     });
     const digest = manifestSha256(manifest);
     if (config.manifestSha256 !== undefined && config.manifestSha256 !== digest) {
@@ -91,9 +100,10 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
       bundlePath: bundle.path,
       bundleBytes: bundle.bytes,
     });
-    if (invocation.configText !== undefined) writeFileSync(configPath, invocation.configText, { mode: 0o600 });
+    writeFileSync(configPath, invocation.configText, { mode: 0o600 });
     vmm = launchVmm(config, invocation.args);
-    const output = await awaitOutput(outputs.result, vmm, config.timeoutSec * 1000);
+    const deadlineMs = options.deadlineMs ?? roundDeadlineMs(config.timeoutSec);
+    const output = await awaitOutput(outputs.result, vmm, deadlineMs);
     return writeLogs(roundDir, basename(options.scriptPath), output, digest);
   } finally {
     vmm?.stop();
@@ -101,6 +111,19 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
     await outputs?.close();
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+/**
+ * The round clone gets its refs from the cache, which holds the PR refs as they were when the cache was made. A base
+ * commit that landed later is not there, so the exact commit is fetched from the cache's origin (the PR repository)
+ * into the cache, then from the cache into the clone. The round then has the base commit whatever the cache holds.
+ * Both fetches are forced: the cache ref keeps the previous round's base, which need not be an ancestor of this one.
+ */
+function ensureBaseCommit(clone: string, baseOid: string): void {
+  if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${baseOid}^{commit}`], { stdio: 'ignore' }).status === 0) return;
+  const cache = execFileSync('git', ['-C', clone, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['-C', cache, 'fetch', '-q', '--', 'origin', `+${baseOid}:refs/omc/fetch/base`], { stdio: 'pipe' });
+  execFileSync('git', ['-C', clone, 'fetch', '-q', '--', cache, '+refs/omc/fetch/base:refs/omc/fetch/base'], { stdio: 'pipe' });
 }
 
 interface RunningVmm {
@@ -173,19 +196,23 @@ async function awaitOutput(result: Promise<GuestOutput>, vmm: RunningVmm, timeou
   }
 }
 
+/** Writes one exec's pair of logs. The number follows the pairs already in the round, and an existing log is never overwritten. */
 function writeLogs(roundDir: string, scriptName: string, output: GuestOutput, digest: string): VmRunResult {
   const dir = join(roundDir, 'logs');
   mkdirSync(dir, { recursive: true });
-  writeLog(join(dir, 'head.log'), scriptName, 'head', output.head);
-  writeLog(join(dir, 'base.log'), scriptName, 'base', output.base);
+  const exec = readdirSync(dir).filter((file) => /^exec-\d+-head\.log$/.test(file)).length + 1;
+  const head = `exec-${exec}-head.log`;
+  const base = `exec-${exec}-base.log`;
+  writeLog(join(dir, head), scriptName, 'head', output.head, digest);
+  writeLog(join(dir, base), scriptName, 'base', output.base, digest);
   return {
     manifestSha256: digest,
     headExit: output.head.exitCode,
     baseExit: output.base.exitCode,
-    logs: { head: 'logs/head.log', base: 'logs/base.log' },
+    logs: { head: `logs/${head}`, base: `logs/${base}` },
   };
 }
 
-function writeLog(path: string, scriptName: string, side: string, entry: GuestLog): void {
-  writeFileSync(path, [`$ sh ${scriptName} in ${side}`, entry.log, `exit ${entry.exitCode}`, ''].join('\n'));
+function writeLog(path: string, scriptName: string, side: string, entry: GuestLog, digest: string): void {
+  writeFileSync(path, [`$ sh ${scriptName} in ${side}`, `manifest-sha256: ${digest}`, entry.log, `exit ${entry.exitCode}`, ''].join('\n'), { flag: 'wx' });
 }
