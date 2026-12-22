@@ -180,7 +180,7 @@ describe("irc inbound", () => {
     expect(decisions).toEqual(["bob:drop", "alice:none"]);
   });
 
-  it("gives a repeated line the same message id: the id is the same for both deliveries", async () => {
+  it("gives every received line its own message id, so a repeated text is not dropped as a duplicate", async () => {
     const stub = await startIrcStub();
     const controller = new AbortController();
     const ids: string[] = [];
@@ -198,7 +198,7 @@ describe("irc inbound", () => {
     stub.push(":alice!a@h PRIVMSG #omc :continue");
     await run;
     await stub.close();
-    expect(ids[0]).toBe(ids[1]);
+    expect(ids[0]).not.toBe(ids[1]);
   });
 
   it("keeps the growing pause when the server closes each connection at once", async () => {
