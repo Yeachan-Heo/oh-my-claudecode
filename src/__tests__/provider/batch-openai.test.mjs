@@ -174,6 +174,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   const submit = async (name, body) => {
     writePlan(name, body);
     const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    expect(dry.status, dry.stderr).toBe(0);
     return run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
   };
   // The fake batch that belongs to the last upload: the one with the newest id.
@@ -199,6 +200,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   const submitIn = async (root, name, body) => {
     writeFileSync(join(root, name), `${JSON.stringify(body, null, 2)}\n`);
     const dry = await run(['run', name, '--dry-run'], { cwd: root, env });
+    expect(dry.status, dry.stderr).toBe(0);
     return run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: root, env });
   };
 
@@ -235,7 +237,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('run uploads one JSONL file with one line per item and creates one batch on the chat endpoint', async () => {
     const dry = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env });
     const out = await run(['run', ctx.abc, '--expect', digestOf(dry.stdout)], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
 
     const uploads = hitsOf(state, 'POST', '/v1/files');
     expect(uploads).toHaveLength(1);
@@ -254,13 +256,13 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const before = hitsOf(state, 'POST', '/v1/batches').length;
     const beforeUploads = hitsOf(state, 'POST', '/v1/files').length;
     const real = await submit('plan-unknown.json', plan([{ id: 'u', source: 'a.md', target: 'out/u.md' }]));
-    expect(real.status).toBe(1);
+    expect(real.status, real.stderr).toBe(1);
     expect(real.stderr + real.stdout).toContain('submit-unknown');
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
 
     const out = await run(['collect', task], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
     expect(out.stdout).toContain('adopted batch');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
     expect(hitsOf(state, 'POST', '/v1/files').length).toBe(beforeUploads + 1);
@@ -274,7 +276,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     state.upload = 'drop';
     const before = hitsOf(state, 'POST', '/v1/batches').length;
     const real = await submit('plan-upload.json', plan([{ id: 'v', source: 'a.md', target: 'out/v.md' }]));
-    expect(real.status).toBe(1);
+    expect(real.status, real.stderr).toBe(1);
     expect(`${real.stdout}${real.stderr}`).toContain('no batch was created, retry is safe');
     expect(`${real.stdout}${real.stderr}`).toContain('the input file may have been stored at the provider');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before);
@@ -292,7 +294,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
       { id: 'b', source: 'b.md', target: 'res/b.md' },
       { id: 'c', source: 'c.md', target: 'res/c.md' },
     ]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const id = lastBatch();
     complete(id, [
@@ -302,7 +304,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     ]);
 
     const first = await run(['collect', task], { cwd: project, env });
-    expect(first.status).toBe(0);
+    expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toContain('1 delivered, 2 failed');
     expect(readFileSync(join(project, 'res/c.md'), 'utf8')).toBe('C-OUT');
     expect(existsSync(join(project, 'res/a.md'))).toBe(false);
@@ -310,7 +312,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const record = readFileSync(join(tmp.dir, 'state', 'batch', task, 'task.json'), 'utf8');
 
     const second = await run(['collect', task], { cwd: project, env });
-    expect(second.status).toBe(0);
+    expect(second.status, second.stderr).toBe(0);
     expect(readFileSync(join(tmp.dir, 'state', 'batch', task, 'task.json'), 'utf8')).toBe(record);
     expect(readFileSync(join(project, 'res/c.md'), 'utf8')).toBe('C-OUT');
     expect(existsSync(join(project, 'res/a.md'))).toBe(false);
@@ -318,7 +320,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('clean deletes the remote input and output files of a settled task', async () => {
     const real = await submit('plan-clean.json', plan([{ id: 'c', source: 'a.md', target: 'clean/own-c.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const batchId = lastBatch();
     const inputFile = state.batches[batchId].input_file_id;
@@ -326,7 +328,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
     expect(state.files[inputFile]).toBeDefined();
     const out = await run(['clean', task], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
     expect(state.files[inputFile]).toBeUndefined();
     expect(state.outputs[`file-out-${batchId}`]).toBeUndefined();
   });
@@ -334,7 +336,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('the advisory line on session start: one line for a ready task, nothing without tasks, nothing with AUTOCOLLECT=0', async () => {
     const { batchAutocollectLine } = await import(ADVISORY);
     const fresh = await submit('plan-advisory.json', plan([{ id: 'h', source: 'a.md', target: 'hook/h.md' }]));
-    expect(fresh.status).toBe(0);
+    expect(fresh.status, fresh.stderr).toBe(0);
     const task = taskOf(fresh.stdout);
     complete(lastBatch(), [outputLine('h#1', { content: 'H-OUT' })]);
 
@@ -356,7 +358,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(await batchAutocollectLine({ directory: emptyDir, env: isolated })).toBeNull();
 
     const pending = await submit('plan-off.json', plan([{ id: 'o', source: 'a.md', target: 'off/o.md' }]));
-    expect(pending.status).toBe(0);
+    expect(pending.status, pending.stderr).toBe(0);
     const mark = state.hits.length;
     expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH_AUTOCOLLECT: '0' } })).toBeNull();
     expect(state.hits.length).toBe(mark);
@@ -365,7 +367,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('SessionStart shows the collect line as systemMessage with the switch on, and sends nothing with it off', async () => {
     const fresh = await submit('plan-session.json', plan([{ id: 's', source: 'a.md', target: 'session/s.md' }]));
-    expect(fresh.status).toBe(0);
+    expect(fresh.status, fresh.stderr).toBe(0);
     complete(lastBatch(), [outputLine('s#1', { content: 'S-OUT' })]);
     // SessionStart advisories run only in a workspace: the project carries the .omc-workspace marker.
     writeFileSync(join(project, '.omc-workspace'), '');
@@ -392,7 +394,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('SessionStart does not kill its collect at the budget: a slow collect finishes after the hook returned and the task settles', async () => {
     const fresh = await submit('plan-slow.json', plan([{ id: 'z', source: 'a.md', target: 'slow/z.md' }]));
-    expect(fresh.status).toBe(0);
+    expect(fresh.status, fresh.stderr).toBe(0);
     complete(lastBatch(), [outputLine('z#1', { content: 'Z-OUT' })]);
     const payload = { hook_event_name: 'SessionStart', session_id: 'batch-slow', source: 'startup', cwd: project };
     const slowEnv = { ...env, HOME: join(tmp.dir, 'slow-home'), OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9' };
@@ -423,7 +425,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('the SessionStart collect skips a task another command holds, with no line for the user', async () => {
     const { batchAutocollectLine } = await import(ADVISORY);
     const held = await submit('plan-busy.json', plan([{ id: 'k', source: 'a.md', target: 'busy/k.md' }]));
-    expect(held.status).toBe(0);
+    expect(held.status, held.stderr).toBe(0);
     const task = taskOf(held.stdout);
     complete(lastBatch(), [outputLine('k#1', { content: 'K-OUT' })]);
     // A live holder on this host: this test process.
@@ -445,7 +447,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('the SessionStart collect starts no task after its deadline', async () => {
     const { batchAutocollectLine } = await import(ADVISORY);
     const late = await submit('plan-deadline.json', plan([{ id: 'd', source: 'a.md', target: 'deadline/d.md' }]));
-    expect(late.status).toBe(0);
+    expect(late.status, late.stderr).toBe(0);
     const task = taskOf(late.stdout);
     complete(lastBatch(), [outputLine('d#1', { content: 'D-OUT' })]);
     const mark = state.hits.length;
@@ -457,7 +459,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('the SessionStart child stops at its hard bound: a collect still waiting on the provider does not outlive it', async () => {
     const hard = await submit('plan-hard.json', plan([{ id: 'x', source: 'a.md', target: 'hard/x.md' }]));
-    expect(hard.status).toBe(0);
+    expect(hard.status, hard.stderr).toBe(0);
     const task = taskOf(hard.stdout);
     const batchId = lastBatch();
     complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
@@ -491,7 +493,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const endings = [['failed', {}], ['expired', {}], ['cancelled', {}], ['completed', { errors: [errorLine('e#1', 'bad line')] }]];
     for (const [index, [status, ending]] of endings.entries()) {
       const real = await submit(`plan-end-${index}.json`, plan([{ id: 'e', source: 'a.md', target: `ends/${index}.md` }]));
-      expect(real.status).toBe(0);
+      expect(real.status, real.stderr).toBe(0);
       const task = taskOf(real.stdout);
       endWith(lastBatch(), status, ending);
       const out = await run(['collect', task], { cwd: project, env });
@@ -506,7 +508,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('results: tool_calls, function_call, content_filter and an unknown finish reason are not delivered; an error line or a status other than 200 is errored', async () => {
     const ids = ['t', 'f', 'c', 'u', 'e', 's'];
     const real = await submit('plan-mix.json', plan(ids.map((id) => ({ id, source: 'a.md', target: `mix/${id}.md` }))));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     complete(lastBatch(), [
       outputLine('t#1', { content: 'T-OUT', finish: 'tool_calls' }),
@@ -517,7 +519,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
       outputLine('s#1', { content: 'S-OUT', status: 500 }),
     ]);
     const out = await run(['collect', task], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
     expect(out.stdout).toContain('0 delivered, 6 failed');
     expect(out.stdout).toContain('stop_reason refusal');
     expect(out.stdout).toContain('stop_reason tool_use');
@@ -530,7 +532,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('a held submission is named with --batch on the OpenAI wire: the batch built on its input file is adopted and collected', async () => {
     state.create = 'drop';
     const real = await submit('plan-named.json', plan([{ id: 'w', source: 'a.md', target: 'named/w.md' }]));
-    expect(real.status).toBe(1);
+    expect(real.status, real.stderr).toBe(1);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
     const fileId = Object.keys(state.files).find((id) => state.files[id].includes('"custom_id":"w#1"'));
     // The lost create answer left a batch on the provider that this task cannot match: its input file is not the uploaded one.
@@ -559,13 +561,13 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('clean --force deletes a settled record after the key changed; without --force the record is kept', async () => {
     const real = await submit('plan-clean-key.json', plan([{ id: 'k', source: 'a.md', target: 'clean/k.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     complete(lastBatch(), [outputLine('k#1', { content: 'K-OUT' })]);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
     const rotated = { ...env, [KEY_ENV]: 'sk-rotated-placeholder' };
     const kept = await run(['clean', task], { cwd: project, env: rotated });
-    expect(kept.status).not.toBe(0);
+    expect(kept.status, kept.stderr).not.toBe(0);
     const forced = await run(['clean', task, '--force'], { cwd: project, env: rotated });
     expect(forced.status, forced.stderr).toBe(0);
     expect(forced.stdout).toContain('record deleted');
@@ -574,7 +576,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('clean removes the input file of a settled task whose batch is gone from the provider', async () => {
     const real = await submit('plan-clean-gone.json', plan([{ id: 'g', source: 'a.md', target: 'clean/g.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const batchId = lastBatch();
     const inputFile = state.batches[batchId].input_file_id;
@@ -616,12 +618,12 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
       { id: 'q', source: 'b.md', target: 'partial/q.md' },
       { id: 'r', source: 'c.md', target: 'partial/r.md' },
     ]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const bodyOnly = JSON.stringify({ custom_id: 'r#1', response: { status_code: 400, request_id: 'r-r', body: { error: { message: 'max_tokens too large' } } }, error: null });
     endWith(lastBatch(), 'completed', { lines: [outputLine('p#1', { content: 'P-OUT' })], errors: [errorLine('q#1', 'bad line'), bodyOnly] });
     const out = await run(['collect', task], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
     expect(out.stdout).toContain('1 delivered, 2 failed');
     expect(out.stdout).toContain('errored: bad line');
     expect(out.stdout).toContain('errored: max_tokens too large');
@@ -634,13 +636,13 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
       { id: 'p', source: 'a.md', target: 'noerr/p.md' },
       { id: 'q', source: 'b.md', target: 'noerr/q.md' },
     ]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const batch = lastBatch();
     complete(batch, [outputLine('p#1', { content: 'P-OUT' })]);
     state.batches[batch].error_file_id = `file-err-missing-${batch}`;
     const out = await run(['collect', task], { cwd: project, env });
-    expect(out.status).toBe(0);
+    expect(out.status, out.stderr).toBe(0);
     expect(out.stdout).toContain('1 delivered, 1 failed');
     expect(out.stdout).toContain('no result line');
     expect(readFileSync(join(project, 'noerr/p.md'), 'utf8')).toBe('P-OUT');
@@ -649,7 +651,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('a read of the batch stops at the collect timeout: a provider that answers late does not hold the collect', async () => {
     const real = await submit('plan-slow.json', plan([{ id: 'l', source: 'a.md', target: 'slow/l.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     state.delayStatus[lastBatch()] = 20000;
     const started = Date.now();
@@ -663,7 +665,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const { batchAutocollectLine } = await import(ADVISORY);
     const hook = { ...env, OMC_BATCH: '1' };
     const real = await submit('plan-notice.json', plan([{ id: 'n', source: 'a.md', target: 'notice/n.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const batch = lastBatch();
     complete(batch, [outputLine('n#1', { content: 'N-OUT' })]);
@@ -681,7 +683,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('a task that the manual collect settled is not announced at the next SessionStart', async () => {
     const { batchAutocollectLine } = await import(ADVISORY);
     const real = await submit('plan-manual.json', plan([{ id: 'm', source: 'a.md', target: 'manual/m.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     complete(lastBatch(), [outputLine('m#1', { content: 'M-OUT' })]);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
@@ -691,7 +693,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   it('a task that cannot be read at the session collect adds no line; its notice comes once the key is back', async () => {
     const { batchAutocollectLine } = await import(ADVISORY);
     const real = await submit('plan-nokey.json', plan([{ id: 'x', source: 'a.md', target: 'nokey/x.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     complete(lastBatch(), [outputLine('x#1', { content: 'X-OUT' })]);
     expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1', [KEY_ENV]: '' } })).toBeNull();
@@ -703,7 +705,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('clean removes the input file of a task whose record lost the input file id, and deletes it once', async () => {
     const real = await submit('plan-clean-ref.json', plan([{ id: 'r', source: 'a.md', target: 'clean/r.md' }]));
-    expect(real.status).toBe(0);
+    expect(real.status, real.stderr).toBe(0);
     const task = taskOf(real.stdout);
     const batchId = lastBatch();
     const inputFile = state.batches[batchId].input_file_id;
@@ -737,7 +739,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     complete(lastBatch(), [outputLine('h#1', { content: 'H-OUT' })]);
 
     const ready = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
-    expect(ready.status).toBe(0);
+    expect(ready.status, ready.stderr).toBe(0);
     expect(ready.stdout).toContain(`task ${taskOne}`);
     expect(ready.stdout).not.toContain(taskTwo);
     expect(readFileSync(join(project, 'filter/g.md'), 'utf8')).toBe('G-OUT');
@@ -761,7 +763,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     };
     const noWire = batchProfile(join(tmp.dir, 'override-wire'), { baseUrl: null, wireApi: null, apiKeyEnv: KEY_ENV });
     const unset = await run(['check'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: noWire } });
-    expect(unset.status).not.toBe(0);
+    expect(unset.status, unset.stderr).not.toBe(0);
     const wired = await run(['check'], {
       cwd: project,
       env: { ...env, OMC_PROVIDER_PROFILES_FILE: noWire, OMC_BATCH_PROVIDER: 'openai-compatible', OMC_BATCH_BASE_URL: `${state.origin}/v1` },
@@ -774,7 +776,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
       cwd: project,
       env: { ...env, OMC_PROVIDER_PROFILES_FILE: keyless, OMC_BATCH_API_KEY_ENV: 'OMC_TEST_BATCH_KEY_UNSET' },
     });
-    expect(missingVar.status).not.toBe(0);
+    expect(missingVar.status, missingVar.stderr).not.toBe(0);
     const named = await run(['check'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: keyless, OMC_BATCH_API_KEY_ENV: KEY_ENV } });
     expect(named.status, named.stderr).toBe(0);
     expect(state.hits.at(-1).auth).toBe(`Bearer ${KEY}`);

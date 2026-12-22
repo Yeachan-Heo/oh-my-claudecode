@@ -6,7 +6,7 @@
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,9 @@ const MODELS = {
 const PLAIN = { opus: { id: 'plain-model' }, sonnet: { id: 'plain-model' }, haiku: { id: 'plain-model' } };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+// The proxy's server.out of a case: the message of a failed assertion names what the server printed.
+const serverOut = (c) => (existsSync(join(c.stateDir, 'server.out')) ? readFileSync(join(c.stateDir, 'server.out'), 'utf8') : '<no server.out>');
 
 // Account of a request that reached the fake provider, by the key it carried.
 const accountOf = (record) => Object.keys(POOL_KEYS).find((id) => record.headers.authorization === `Bearer ${POOL_KEYS[id]}`) ?? 'unknown';
@@ -717,10 +720,10 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     const port = Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
     try {
       const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
-      expect(reply.status).toBe(200);
+      expect(reply.status, serverOut(c)).toBe(200);
       const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
-      expect(errors).toHaveLength(1);
-      expect(errors[0].data.error.message).toBe('upstream stream is silent');
+      expect(errors, serverOut(c)).toHaveLength(1);
+      expect(errors[0].data.error.message, serverOut(c)).toBe('upstream stream is silent');
     } finally {
       await c.stop();
     }
