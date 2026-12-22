@@ -38,15 +38,16 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
 <label>Name <input id="new-name"></label>
 <label>Permission mode <select id="new-permission"><option>default</option><option>acceptEdits</option><option>plan</option><option>auto</option><option>dontAsk</option></select></label>
 <label>First prompt <textarea id="new-prompt" rows="3" required></textarea></label>
-<button type="submit">Start</button>
+<button type="submit" id="start-button">Start</button>
 </form>
 </section>
 <section>
 <h2 id="selected">No session selected</h2>
 <pre id="tail"></pre>
+<p id="actionline"></p>
 <form id="send">
 <textarea id="send-prompt" rows="3" placeholder="Message to the selected session"></textarea>
-<button type="submit">Send</button>
+<button type="submit" id="send-button">Send</button>
 <button type="button" id="stop">Stop session</button>
 </form>
 </section>
@@ -65,6 +66,7 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   var lastSessions = [];
   var chosen = {};
   var lastQuestions = '';
+  var startAttempt = null;
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, className) {
@@ -92,8 +94,21 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       });
     });
   }
-  function run(action) {
-    return action().then(refresh).catch(function (error) { say(error.message || String(error)); });
+  function newKey() { return 'hub-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2); }
+  /** A failed action stays in #actionline until the next action; the periodic refresh only writes #statusline. */
+  function fail(text) { $('actionline').textContent = text; }
+  function run(action, done) {
+    fail('');
+    return action().then(function (data) {
+      if (done) done(data);
+      return refresh();
+    }).catch(function (error) { fail(error.message || String(error)); });
+  }
+  /** One press at a time: the button is disabled until the action settles. */
+  function locked(button, action, done) {
+    if (button.disabled) return;
+    button.disabled = true;
+    return run(action, done).then(function () { button.disabled = false; });
   }
 
   function renderSessions(data) {
@@ -201,17 +216,29 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     event.preventDefault();
     var body = { cwd: $('new-cwd').value, prompt: $('new-prompt').value, permission_mode: $('new-permission').value };
     if ($('new-name').value) body.name = $('new-name').value;
-    run(function () { return api('POST', '/api/sessions', body); });
+    // The same form keeps one idempotency key until a start succeeds, so a repeated start cannot make a second session.
+    var content = JSON.stringify(body);
+    if (!startAttempt || startAttempt.content !== content) startAttempt = { content: content, key: newKey() };
+    body.idempotency_key = startAttempt.key;
+    locked($('start-button'), function () { return api('POST', '/api/sessions', body); }, function () {
+      startAttempt = null;
+      $('new-cwd').value = '';
+      $('new-name').value = '';
+      $('new-prompt').value = '';
+    });
   });
   $('send').addEventListener('submit', function (event) {
     event.preventDefault();
-    if (!selected) return say('Select a session first.');
+    if (!selected) return fail('Select a session first.');
     var prompt = $('send-prompt').value;
-    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); });
+    locked($('send-button'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); }, function () {
+      $('send-prompt').value = '';
+      fail('Message sent.');
+    });
   });
   $('stop').addEventListener('click', function () {
-    if (!selected) return say('Select a session first.');
-    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
+    if (!selected) return fail('Select a session first.');
+    locked($('stop'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
   });
 
   refresh();

@@ -488,6 +488,7 @@ interface Element {
   appendChild(child: Element): Element;
   selected: boolean;
   multiple: boolean;
+  disabled: boolean;
   listeners: Record<string, Array<(event: unknown) => void>>;
   addEventListener(type: string, listener: (event: unknown) => void): void;
   click(): void;
@@ -525,6 +526,7 @@ function fakeDocument(html: string) {
       },
       selected: false,
       multiple: false,
+      disabled: false,
       listeners: {},
       addEventListener(type: string, listener: (event: unknown) => void) {
         this.listeners[type] = [...(this.listeners[type] ?? []), listener];
@@ -688,7 +690,7 @@ interface MountedPage {
 }
 
 /** Loads the page script into the fake DOM; `reply` answers every fetch the page makes. */
-async function mountPage(reply: (request: PageRequest) => PageReply): Promise<MountedPage> {
+async function mountPage(reply: (request: PageRequest) => PageReply | Promise<PageReply>): Promise<MountedPage> {
   const { port } = await start({}, { secret: SECRET });
   const page = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
   const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(page.body)?.[1] ?? '';
@@ -696,7 +698,7 @@ async function mountPage(reply: (request: PageRequest) => PageReply): Promise<Mo
   const sources: MountedPage['sources'] = [];
   let tick: () => void = () => {};
   const fetchStub = async (url: string, init?: { method?: string; body?: string }) => {
-    const out = reply({ url, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : JSON.parse(init.body) });
+    const out = await reply({ url, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : JSON.parse(init.body) });
     const status = out.status ?? 200;
     return { ok: status < 400, status, json: async () => out.data };
   };
@@ -722,6 +724,19 @@ async function mountPage(reply: (request: PageRequest) => PageReply): Promise<Mo
   };
   await settle();
   return { dom, sources, tick: () => tick(), settle };
+}
+
+/** The listings the page reads on each refresh, answered from the given sessions; undefined for any other request. */
+function listings(request: PageRequest, sessions: unknown[] = []): PageReply | undefined {
+  if (request.url.startsWith('/api/sessions')) return { data: { sessions, errors: [] } };
+  if (request.url.startsWith('/api/questions')) return { data: { questions: [], errors: [] } };
+  if (request.url.startsWith('/api/permissions')) return { data: { requests: [], errors: [] } };
+  return undefined;
+}
+
+function setValue(dom: ReturnType<typeof fakeDocument>, id: string, value: string): void {
+  const field = dom.byId.get(id);
+  if (field) field.value = value;
 }
 
 function findButton(dom: ReturnType<typeof fakeDocument>, label: string): Element | undefined {
@@ -753,5 +768,86 @@ describe('hub page actions', () => {
     findButton(dom, 'Answer')?.click();
     await settle();
     expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q9/answer', { answers: { 'Which?': ['A', 'C'] } }]]);
+  });
+
+  it('keeps a refused message in view through the refresh and clears it only once it is sent', async () => {
+    let refused = true;
+    const { dom, settle, tick } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return refused ? { status: 409, data: { error: { code: 'session_busy' } } } : { data: { accepted: true } };
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    setValue(dom, 'send-prompt', 'hello');
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    tick();
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('session_busy');
+    expect(dom.byId.get('statusline')?.textContent).toMatch(/^Updated /);
+    expect(dom.byId.get('send-prompt')?.value).toBe('hello');
+    refused = false;
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('Message sent.');
+    expect(dom.byId.get('send-prompt')?.value).toBe('');
+  });
+
+  it('sends one start for a double press, with one idempotency key, and clears the form once it succeeds', async () => {
+    const starts: PageRequest[] = [];
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        starts.push(request);
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { key: 'new-1' } });
+        });
+      }
+      return listings(request) ?? { data: {} };
+    });
+    setValue(dom, 'new-cwd', '/work/projekt');
+    setValue(dom, 'new-prompt', 'go');
+    const form = dom.byId.get('new-session');
+    form?.dispatch('submit');
+    form?.dispatch('submit');
+    await settle();
+    expect(starts).toHaveLength(1);
+    expect(starts[0].body).toMatchObject({ cwd: '/work/projekt', prompt: 'go', idempotency_key: expect.any(String) });
+    expect(dom.byId.get('start-button')?.disabled).toBe(true);
+    release();
+    await settle();
+    expect(dom.byId.get('start-button')?.disabled).toBe(false);
+    expect(dom.byId.get('new-prompt')?.value).toBe('');
+    expect(dom.byId.get('new-cwd')?.value).toBe('');
+  });
+
+  it('sends each permission decision and the stop with its own method and path', async () => {
+    const sent: PageRequest[] = [];
+    const { dom, sources, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        sent.push(request);
+        return { data: { ok: true } };
+      }
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: {} }], errors: [] } };
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    await settle();
+    findButton(dom, 'Allow')?.click();
+    await settle();
+    findButton(dom, 'Deny')?.click();
+    await settle();
+    dom.byId.get('stop')?.click();
+    await settle();
+    expect(sent.map((request) => [request.url, request.body])).toEqual([
+      ['/api/permissions/p1/decision', { decision: 'allow' }],
+      ['/api/permissions/p1/decision', { decision: 'deny' }],
+      ['/api/sessions/s1/stop', {}],
+    ]);
+    sources[0].onmessage?.({ data: JSON.stringify({ type: 'turn_completed', last_assistant_message: 'done here' }) });
+    expect(dom.byId.get('tail')?.textContent).toBe('done here');
   });
 });
