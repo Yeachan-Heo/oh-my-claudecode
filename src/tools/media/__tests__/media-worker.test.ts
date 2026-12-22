@@ -1,6 +1,6 @@
 /**
  * The media worker run as a child process against a local fake fal queue and local command providers: the retries of
- * transient provider failures, a start that is never retried, the time limit of a request that never answers, the
+ * transient provider failures, a start that is never retried, the window of a request that never answers, the
  * cancellation of a timed-out fal request, the output limit, the message kept on an attempt, and a command provider
  * killed at its limit. No test reaches an external service.
  */
@@ -51,6 +51,8 @@ interface FalScript {
   startStatus?: number;
   /** A status request that never gets an answer. */
   hangStatus?: boolean;
+  /** Delays the answer to the second status poll, so it arrives after the attempt's deadline. */
+  secondStatusDelayMs?: number;
   /** One entry per download of the output: an HTTP status to answer with before the file is served. */
   downloadStatuses?: number[];
   /** The body of every non-2xx answer. */
@@ -97,10 +99,15 @@ async function falServer(script: FalScript): Promise<{ base: string; hits: FalHi
       }
     } else if (req.url === '/s') {
       if (script.hangStatus) return;
-      const step = statuses[Math.min(hits.statusPolls, statuses.length - 1)];
+      const index = hits.statusPolls;
+      const step = statuses[Math.min(index, statuses.length - 1)];
       hits.statusPolls += 1;
-      if (typeof step === 'number') res.writeHead(step).end(errorBody);
-      else res.end(JSON.stringify({ status: step }));
+      const answer = () => {
+        if (typeof step === 'number') res.writeHead(step).end(errorBody);
+        else res.end(JSON.stringify({ status: step }));
+      };
+      if (index === 1 && script.secondStatusDelayMs) setTimeout(answer, script.secondStatusDelayMs);
+      else answer();
     } else if (req.url === '/r') {
       res.end(JSON.stringify({ video: { url: `${ref.base}/out.mp4` } }));
     } else if (req.url === '/out.mp4') {
@@ -203,16 +210,29 @@ describe('media worker: retries, cancellation and limits', { timeout: 30_000 }, 
     expect(message.length).toBeLessThanOrEqual(300);
   });
 
-  it('a server that does not answer ends the attempt at the time limit, not after 300 s', async () => {
+  it('a request that never gets an answer ends at its own 30 s window, not at the 1 s attempt limit', { timeout: 45_000 }, async () => {
     const fal = await falServer({ hangStatus: true });
     const started = Date.now();
     const job = await runJob(['fal'], {
       media: { falBaseUrl: fal.base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } },
     });
 
-    expect(Date.now() - started).toBeLessThan(10_000);
+    // The window does not follow the attempt's remaining time: the hung poll runs its full window before the attempt ends.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(25_000);
+    expect(Date.now() - started).toBeLessThan(40_000);
     expect(job).toMatchObject({ status: 'failed', error: 'provider_error' });
     expect(job.attempts[0]?.message).toMatch(/^fal request failed/);
+  });
+
+  it('a reply that arrives after the attempt deadline is still used: the poll is not cut at the deadline', { timeout: 20_000 }, async () => {
+    const fal = await falServer({ statuses: ['IN_PROGRESS', 'COMPLETED'], secondStatusDelayMs: 1500 });
+    const job = await runJob(['fal'], {
+      media: { falBaseUrl: fal.base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } },
+    });
+
+    expect(job).toMatchObject({ status: 'succeeded', provider: 'fal' });
+    expect(fal.hits.starts).toBe(1);
+    expect(fal.hits.cancels).toBe(0);
   });
 
   it('a timed-out fal request is cancelled through its cancel_url before the job ends', async () => {

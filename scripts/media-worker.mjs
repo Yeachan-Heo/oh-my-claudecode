@@ -62,9 +62,9 @@ async function runAttempt(job, name, config, attempt) {
   let handle;
   let finished = false; // the provider reported done or failed, so its request is no longer running
   try {
-    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, config, env, deadline });
+    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, config, env });
     for (;;) {
-      const { state, error } = await retryTransient(deadline, () => adapter.poll(handle, { env, deadline }));
+      const { state, error } = await retryTransient(deadline, () => adapter.poll(handle, { env }));
       if (state === 'done') {
         finished = true;
         break;
@@ -79,7 +79,7 @@ async function runAttempt(job, name, config, attempt) {
     // A finished result is already paid for, so it gets its download window even when the attempt's deadline has passed.
     const resultDeadline = Math.max(deadline, Date.now() + RESULT_GRACE_MS);
     const download = await retryTransient(resultDeadline, () =>
-      adapter.download(handle, { env, kind: job.kind, config, deadline: resultDeadline }),
+      adapter.download(handle, { env, kind: job.kind, config }),
     );
     const outputPath = await retryTransient(resultDeadline, () =>
       saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes, resultDeadline),

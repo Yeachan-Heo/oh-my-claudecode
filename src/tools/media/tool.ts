@@ -68,8 +68,15 @@ function view(job: MediaJob) {
     provider: job.provider,
     outputPath: job.outputPath,
     error: job.error,
+    oversized: job.oversized ?? null,
     delivered: job.delivered,
-    attempts: job.attempts.map(({ provider, status, error }) => ({ provider, status, error })),
+    attempts: job.attempts.map(({ provider, status, error, message, cancelError }) => ({
+      provider,
+      status,
+      error,
+      message,
+      cancelError,
+    })),
   };
 }
 

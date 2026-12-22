@@ -7,7 +7,7 @@ import { fork, spawn, spawnSync } from 'node:child_process';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -681,37 +681,110 @@ describe('media delivery at session start (08.6)', () => {
 });
 
 describe('media notice at SessionStart (session-start.mjs)', () => {
-  it('reports a finished job that is not delivered only with the media group on, and marks it delivered only then', () => {
-    const job = createJob(omcRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
-    updateJob(omcRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+  /**
+   * The SessionStart output for `cwd`, with the media group on or off. HOME is its own directory, so the hook reads no state
+   * of the developer's home, and the state variables that would move the state root are unset.
+   */
+  function sessionStart(cwd: string, home: string, media: boolean): string {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, 'claude') };
+    delete env.OMC_STATE_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_ENABLE_TOOLS;
+    delete env.OMC_DISABLE_TOOLS;
+    if (media) env.OMC_ENABLE_TOOLS = 'media';
+    const result = spawnSync(process.execPath, [SESSION_START], {
+      cwd,
+      input: JSON.stringify({
+        hook_event_name: 'SessionStart',
+        session_id: `media-${Math.random().toString(36).slice(2)}`,
+        cwd,
+        source: 'startup',
+      }),
+      encoding: 'utf8',
+      env,
+      timeout: 60_000,
+    });
+    return String(result.stdout);
+  }
 
-    const sessionStart = (media: boolean): string => {
-      const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude') };
-      delete env.OMC_ENABLE_TOOLS;
-      delete env.OMC_DISABLE_TOOLS;
-      if (media) env.OMC_ENABLE_TOOLS = 'media';
-      const result = spawnSync(process.execPath, [SESSION_START], {
-        cwd: root,
-        input: JSON.stringify({
-          hook_event_name: 'SessionStart',
-          session_id: `media-${Math.random().toString(36).slice(2)}`,
-          cwd: root,
-          source: 'startup',
-        }),
-        encoding: 'utf8',
-        env,
-        timeout: 60_000,
-      });
-      return String(result.stdout);
-    };
+  /** The state root that the hook resolves for a checkout under this HOME. */
+  async function stateRootOf(project: string, home: string): Promise<string> {
+    vi.stubEnv('HOME', home);
+    try {
+      return await resolveOmcStateRoot(project);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
 
-    expect(sessionStart(false)).not.toContain(job.id);
-    expect(readJob(omcRoot, job.id)?.delivered).toBe(false);
+  /** A checkout under the working directory, not under tmpdir(): OMC does not anchor state in tmpdir (isSensitiveStateLocation). */
+  function makeCheckout(): string {
+    const project = mkdtempSync(join(process.cwd(), 'omc-media-start-'));
+    expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
+    return project;
+  }
 
-    expect(sessionStart(true)).toContain(job.id);
-    expect(readJob(omcRoot, job.id)?.delivered).toBe(true);
+  it('reports a finished job in a checkout, and marks it delivered only once the notice is in the output', async () => {
+    const project = makeCheckout();
+    const home = join(root, 'home');
+    mkdirSync(home);
+    try {
+      const stateRoot = await stateRootOf(project, home);
+      const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+      updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
 
-    expect(sessionStart(true)).not.toContain(job.id);
+      expect(sessionStart(project, home, false)).not.toContain(job.id);
+      expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+
+      expect(sessionStart(project, home, true)).toContain(job.id);
+      expect(readJob(stateRoot, job.id)?.delivered).toBe(true);
+
+      expect(sessionStart(project, home, true)).not.toContain(job.id);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a finished job when the session starts outside any checkout, from the non-git state root', () => {
+    const outside = join(root, 'outside');
+    const home = join(root, 'home');
+    mkdirSync(outside);
+    mkdirSync(home);
+    const stateRoot = join(home, '.omc');
+    const job = createJob(stateRoot, { kind: 'music', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp3', finishedAt: 1_000 });
+
+    expect(sessionStart(outside, home, false)).not.toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+
+    expect(sessionStart(outside, home, true)).toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(true);
+
+    expect(sessionStart(outside, home, true)).not.toContain(job.id);
+  });
+
+  it('keeps the notice in the output and leaves the job undelivered when the delivery mark cannot be written', async () => {
+    const project = makeCheckout();
+    const home = join(root, 'home');
+    mkdirSync(home);
+    try {
+      const stateRoot = await stateRootOf(project, home);
+      const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+      updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+      const jobsDir = jobsDirOf(stateRoot);
+      chmodSync(jobsDir, 0o500);
+      try {
+        // The mode bits stop the write the mark needs. A root user ignores them, and the test then stops here.
+        expect(() => writeFileSync(join(jobsDir, 'probe.tmp'), '')).toThrow();
+
+        expect(sessionStart(project, home, true)).toContain(job.id);
+        expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+      } finally {
+        chmodSync(jobsDir, 0o700);
+      }
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });
 
@@ -758,6 +831,41 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     expect(status).toMatchObject({ job_id, status: 'succeeded', delivered: true });
     expect(existsSync(status.outputPath)).toBe(true);
     expect(readJob(getOmcRoot(projectRoot), job_id)?.delivered).toBe(true);
+  });
+
+  it('status shows the message and cancelError of each attempt, and the oversized output', async () => {
+    useConfig({});
+    const omc = getOmcRoot(projectRoot);
+    const job = createJob(omc, { kind: 'video', prompt: 'big', candidates: ['fal'] }, 1_000);
+    updateJob(omc, job.id, {
+      status: 'failed',
+      error: 'too_large',
+      finishedAt: 1_000,
+      attempts: [
+        {
+          provider: 'fal',
+          status: 'failed',
+          startedAt: 1_000,
+          error: 'timeout',
+          message: 'The provider did not finish within the timeout.',
+          cancelError: 'fal request failed (500)',
+        },
+      ],
+      oversized: { location: 'https://v3.fal.media/out.mp4', limitBytes: 16 * 1024 * 1024 },
+    });
+
+    const status = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'status', job_id: job.id })));
+
+    expect(status.attempts).toEqual([
+      {
+        provider: 'fal',
+        status: 'failed',
+        error: 'timeout',
+        message: 'The provider did not finish within the timeout.',
+        cancelError: 'fal request failed (500)',
+      },
+    ]);
+    expect(status.oversized).toEqual({ location: 'https://v3.fal.media/out.mp4', limitBytes: 16 * 1024 * 1024 });
   });
 
   it('status marks a queued job that no worker has updated within its budget as failed with worker_lost', async () => {

@@ -1839,6 +1839,20 @@ async function absorbedAdvisoryMessages(location, sessionId) {
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
 
+// Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
+// the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
+// final context. Without the media group nothing is forked and the result is null.
+async function mediaStartBlock(stateRoot) {
+  if (!isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
+  if (!step) return null;
+  return {
+    id: 'media',
+    full: envelopeText ? envelopeText.untrustedEnvelopeAround(step.text, 'file-content') : step.text,
+    commit: () => markMediaJobsDelivered(stateRoot, step.jobIds),
+  };
+}
+
 // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
 // memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
 let envelopeText = null;
@@ -2016,14 +2030,18 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // Finished media jobs live under the same non-git root as the advisories above.
+      const mediaBlock = await mediaStartBlock(unscopedOmcRoot);
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
+        mediaBlock?.full ?? '',
         await whatsNewNoticeMessage(),
         beads,
       ].filter(Boolean));
+      if (mediaBlock) commitDeliveredStartBlocks([mediaBlock], [mediaBlock.full], additionalContext);
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2652,16 +2670,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
     // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
-    const mediaStep = isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
-      ? await settledStep(runAbsorbedStep('media', { stateRoot: omcRoot, directory }))
-      : null;
-    const mediaBlock = mediaStep
-      ? {
-          id: 'media',
-          full: envelopeText ? envelopeText.untrustedEnvelopeAround(mediaStep.text, 'file-content') : mediaStep.text,
-          commit: () => markMediaJobsDelivered(omcRoot, mediaStep.jobIds),
-        }
-      : null;
+    const mediaBlock = await mediaStartBlock(omcRoot);
     const mediaDelivered = mediaBlock ? fitStartBlocks(messages, [mediaBlock], resolveSessionStartContextBudget()) : [];
     if (mediaDelivered.length > 0) {
       messages = [...messages, ...mediaDelivered];
