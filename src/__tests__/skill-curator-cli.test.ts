@@ -545,3 +545,49 @@ describe('omc skill-curator (sub-step c)', () => {
     }
   });
 });
+
+describe('omc skill-curator lookups around staged purges', () => {
+  it('purges a copy whose purge row was recorded while its file is still there', () => {
+    const path = writeSkill('again', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    recordPurge(archive, path);
+
+    expect(run(['purge', path, '--yes'])).toBe(0);
+
+    expect(existsSync(archive)).toBe(false);
+    expect(existsSync(`${archive}.purging`)).toBe(false);
+    expect(ledgerRows('purge').map((row) => row.archive)).toEqual([archive, archive]);
+  });
+
+  it('a staged copy that cannot be settled, a staged directory and a foreign file do not block other skills', () => {
+    const bee = writeSkill('bee', 'extracted', NOW - 60 * DAY);
+    const beeArchive = archiveSkill(bee, NOW);
+    const beeBytes = readFileSync(beeArchive);
+    const cee = writeSkill('cee', 'extracted', NOW - 60 * DAY);
+    const ceeArchive = archiveSkill(cee, NOW);
+    const ceeBytes = readFileSync(ceeArchive);
+    // Same name, other bytes: settling this copy would overwrite the archive, so the error belongs to cee alone.
+    writeFileSync(`${ceeArchive}.purging`, 'other bytes');
+    const dir = writeSkill('dir', 'extracted', NOW - 60 * DAY);
+    mkdirSync(`${archiveSkill(dir, NOW)}.purging`);
+    const eee = writeSkill('eee', 'extracted', NOW - 60 * DAY);
+    archiveSkill(eee, NOW);
+    const foreign = join(skillCuratorPaths().archiveDir, 'notes.md.purging');
+    writeFileSync(foreign, 'foreign');
+
+    out = [];
+    expect(run(['list-archived'])).toBe(0);
+    expect(out).toContain(basename(beeArchive));
+
+    expect(run(['restore', 'bee'])).toBe(0);
+    expect(readFileSync(bee).equals(beeBytes)).toBe(true);
+    expect(run(['purge', 'eee', '--yes'])).toBe(0);
+
+    expect(run(['restore', 'cee'])).toBe(1);
+    expect(existsSync(cee)).toBe(false);
+    expect(readFileSync(ceeArchive).equals(ceeBytes)).toBe(true);
+    expect(readFileSync(`${ceeArchive}.purging`, 'utf8')).toBe('other bytes');
+    expect(readFileSync(foreign, 'utf8')).toBe('foreign');
+    expect(existsSync(join(skillCuratorPaths().archiveDir, 'notes.md'))).toBe(false);
+  });
+});

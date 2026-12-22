@@ -798,6 +798,111 @@ describe('archive rollback, staged purge and flag rollback', () => {
     expect(readSkillUsage()[path]).toBeUndefined();
   });
 
+  it('restores the whole archived record of a rolled back flag change when nothing changed it since', () => {
+    const path = writeUserSkill('archived-untouched', 'extracted', NOW - 60 * DAY);
+    const before = usageRecord({ state: 'archived', adopted: true, injections: 4 });
+    writeUsage({ [path]: before });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+    expect(readSkillUsage()[path]).toEqual(before);
+  });
+
+  it('keeps a record that changed during a rolled back flag change and resets only the flag', async () => {
+    const path = writeUserSkill('archived-moved-on', 'extracted', NOW - 60 * DAY);
+    writeUsage({ [path]: usageRecord({ state: 'archived', adopted: true }) });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+    let movedOn = true;
+    vi.resetModules();
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../lib/atomic-write.js')>();
+      return {
+        ...actual,
+        atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+          actual.atomicWriteJsonSync(...args);
+          if (movedOn) {
+            // A concurrent learner writes the record after the flag change and before its ledger row fails.
+            movedOn = false;
+            writeUsage({ [path]: usageRecord({ injections: 9 }) });
+          }
+        },
+      };
+    });
+    try {
+      const curator = await import('../hooks/learner/curator.js');
+
+      expect(() => curator.setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+      const after = curator.readSkillUsage()[path];
+      expect(after?.injections).toBe(9);
+      expect(after?.state).toBe('active');
+      expect(after?.pinned).toBeFalsy();
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  /**
+   * Archives an older copy of a skill, then archives a newer copy at the same path while its usage write fails. The newer
+   * copy goes back to the path and its archive row is compensated. The archive module is loaded under the failing write.
+   */
+  async function newerArchiveRolledBack(name: string) {
+    const path = writeUserSkill(name, 'extracted', NOW - 60 * DAY);
+    const older = archiveSkill(path, NOW - DAY);
+    const olderContent = readFileSync(older);
+    writeFileSync(path, skillBody(name, 'manual'));
+    let failNextWrite = true;
+    vi.resetModules();
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../lib/atomic-write.js')>();
+      return {
+        ...actual,
+        atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+          if (!failNextWrite) return actual.atomicWriteJsonSync(...args);
+          failNextWrite = false;
+          throw new Error('usage write failed');
+        },
+      };
+    });
+    const curator = await import('../hooks/learner/curator.js');
+    const { skillCuratorCommand } = await import('../cli/commands/skill-curator.js');
+    expect(() => curator.archiveSkill(path, NOW)).toThrow('usage write failed');
+    return { skillCuratorCommand, path, older, olderContent };
+  }
+
+  it('restores an older archived copy through the command after a later archive of the same path was rolled back', async () => {
+    const { skillCuratorCommand, path, older, olderContent } = await newerArchiveRolledBack('restore-older');
+    try {
+      expect(existsSync(path)).toBe(true);
+      // The rolled back copy holds the path; removing it frees the path for the older copy.
+      rmSync(path);
+      const errors: string[] = [];
+      expect(skillCuratorCommand(['restore', path], { now: NOW, cwd: tmp, out: () => {}, err: (line) => errors.push(line) })).toBe(0);
+      expect(readFileSync(path).equals(olderContent)).toBe(true);
+      expect(existsSync(older)).toBe(false);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  it('purges the older archived copy through the command after a later archive of the same path was rolled back', async () => {
+    const { skillCuratorCommand, path, older } = await newerArchiveRolledBack('purge-older');
+    try {
+      const errors: string[] = [];
+      expect(skillCuratorCommand(['purge', path, '--yes'], { now: NOW, cwd: tmp, out: () => {}, err: (line) => errors.push(line) })).toBe(0);
+      expect(existsSync(older)).toBe(false);
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
   it('applyCuration leaves the archived record of a missing file as it is', () => {
     const path = join(userDir, 'missing.md');
     writeUsage({ [path]: usageRecord({ state: 'archived' }) });
