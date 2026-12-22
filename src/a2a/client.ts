@@ -119,7 +119,8 @@ export async function sendKnock(options: {
   if (!response.ok || json.error || typeof json.result?.status !== 'string') {
     if (response.status >= 500) throw new Error(`the peer failed the knock: HTTP ${response.status}`);
     const detail = typeof json.error === 'string' ? json.error : json.error?.message;
-    throw new KnockRefusedError(visibleControls((detail ?? `HTTP ${response.status}`).slice(0, 200), { singleLine: true }));
+    const reason = typeof detail === 'string' ? detail : `HTTP ${response.status}`;
+    throw new KnockRefusedError(visibleControls(reason.slice(0, 200), { singleLine: true }));
   }
   return json.result.status;
 }

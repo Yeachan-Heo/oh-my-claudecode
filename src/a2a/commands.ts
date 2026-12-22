@@ -375,7 +375,7 @@ export async function knockCommand(ctx: A2aCommandContext, address: string): Pro
       isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
     });
   } catch (error) {
-    ctx.err(`knock refused: ${messageOf(error)}`);
+    ctx.err(`knock refused: ${visibleControls(messageOf(error), { singleLine: true })}`);
     return 1;
   }
   if (outcome === 'timeout') {
