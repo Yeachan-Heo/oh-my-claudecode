@@ -121,7 +121,6 @@ describe('omc serve (06.6)', () => {
       ['GET', '/v1/capabilities'],
       ['POST', '/v1/runs'],
       ['GET', '/v1/runs/r1/events'],
-      ['POST', '/v1/runs/r1/approval'],
       ['POST', '/v1/runs/r1/steer'],
       ['POST', '/v1/runs/r1/stop'],
       ['POST', '/v1/chat/completions'],
@@ -166,17 +165,10 @@ describe('omc serve (06.6)', () => {
     expect(await steered.json()).toMatchObject({ error: { code: 'run_not_accepting_steer' } });
   });
 
-  it('a permission request waits for POST /approval and the decision reaches the tool', async () => {
-    const runId = await startRun('ask');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
-    expect(approvalId).toBeTruthy();
-
-    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'allow' });
-    expect(decided.status).toBe(200);
-
-    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
-    expect(events).toContain('"text":"allow"');
+  it('POST /v1/runs/:id/approval is no longer a route', async () => {
+    const runId = await startRun('Hello');
+    const response = await post(`/v1/runs/${runId}/approval`, { approval_id: 'a1', decision: 'allow' });
+    expect(response.status).toBe(404);
   });
 
   it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {
@@ -186,7 +178,7 @@ describe('omc serve (06.6)', () => {
     expect(body.choices[0].message.content).toBe('Hello');
   });
 
-  it('POST /v1/chat/completions denies a Bash tool_use that needs approval', async () => {
+  it('POST /v1/chat/completions denies a Bash tool_use without asking', async () => {
     const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
     expect(response.status).toBe(200);
     const body = (await response.json()) as Message;

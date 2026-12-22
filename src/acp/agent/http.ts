@@ -12,14 +12,14 @@ import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { redactTokens } from '../../notifications/redact.js';
 import { AcpError } from '../jsonrpc.js';
 import { assertAcpAgentEnabled, serveToken } from './config.js';
-import { type AgentEvent, AgentSession, type PermissionRequest, type StopReason } from './engine.js';
+import { type AgentEvent, AgentSession, type StopReason } from './engine.js';
 
 export interface ServeOptions {
   port: number;
   env?: NodeJS.ProcessEnv;
   /** Working directory of the sessions. Default: the process working directory. */
   cwd?: string;
-  /** Timers for keep-alive comments, jobs and approval timeouts. Default: the process timers. */
+  /** Timers for keep-alive comments and jobs. Default: the process timers. */
   scheduler?: Scheduler;
 }
 
@@ -33,26 +33,16 @@ export interface ServeHandle {
 export interface Scheduler {
   setInterval(callback: () => void, ms: number): unknown;
   clearInterval(handle: unknown): void;
-  setTimeout(callback: () => void, ms: number): unknown;
-  clearTimeout(handle: unknown): void;
 }
 
 /** Process timers, unref'd: the listening socket keeps the process alive, the timers must not. */
 const systemScheduler: Scheduler = {
   setInterval: (callback, ms) => setInterval(callback, ms).unref(),
   clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout),
-  setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
-  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };
 
 /** A keep-alive comment every 10 seconds keeps an idle chat stream open through proxies. */
 const KEEP_ALIVE_MS = 10_000;
-
-/** A tool use waits this long for a decision, then it is denied. */
-const APPROVAL_TIMEOUT_MS = 300_000;
-
-/** Longest tool input shown in an approval request. */
-const PREVIEW_CHARS = 500;
 
 type Json = Record<string, unknown>;
 
@@ -104,7 +94,6 @@ interface Run {
   /** Every SSE frame sent so far, replayed to late subscribers. */
   frames: string[];
   listeners: Set<() => void>;
-  approvals: Map<string, (allowed: boolean) => void>;
   session: AgentSession;
   /** A session the run created for itself is closed when the run ends. */
   ownsSession: boolean;
@@ -185,7 +174,6 @@ class ServeApp {
         const run = this.runs.get(parts[2]);
         if (run) {
           if (method === 'GET' && parts[3] === 'events') return this.events(run, req, res);
-          if (method === 'POST' && parts[3] === 'approval') return await this.approval(run, req, res);
           if (method === 'POST' && parts[3] === 'steer') return await this.steer(run, req, res);
           if (method === 'POST' && parts[3] === 'stop') return await this.stop(run, res);
         }
@@ -228,7 +216,7 @@ class ServeApp {
     const sessionName = optionalString(body, 'session');
     const session = sessionName === undefined ? this.open() : this.namedSession(sessionName);
     if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
-    const run = this.startRun(session, prompt, sessionName === undefined, true);
+    const run = this.startRun(session, prompt, sessionName === undefined);
     send(res, 202, { run_id: run.id, ...(sessionName !== undefined ? { session: sessionName } : {}) });
   }
 
@@ -263,24 +251,20 @@ class ServeApp {
     return session !== undefined && !session.finished;
   }
 
-  /**
-   * `askClient` sends each tool that needs a decision to the client (a run). Without it, such a tool is denied
-   * at once (a chat, responses or job turn).
-   */
-  private startRun(session: AgentSession, prompt: string, ownsSession: boolean, askClient: boolean): Run {
+  /** Starts a run with its first prompt. A tool that needs a decision is denied at once. */
+  private startRun(session: AgentSession, prompt: string, ownsSession: boolean): Run {
     const run: Run = {
       id: randomUUID(),
       state: 'running',
       frames: [],
       listeners: new Set(),
-      approvals: new Map(),
       session,
       ownsSession,
       steerBuffer: [],
       stopping: false,
     };
     this.runs.set(run.id, run);
-    this.runTurn(run, neutralizeClientText(prompt), askClient);
+    this.runTurn(run, neutralizeClientText(prompt));
     return run;
   }
 
@@ -289,19 +273,19 @@ class ServeApp {
    * in the buffer until the turn in progress ends, then goes out as the next prompt. The run ends at the result of the last
    * one. A cancelled turn ends the run at once; cancelRun has already cleared the buffer.
    */
-  private runTurn(run: Run, text: string, askClient: boolean): void {
+  private runTurn(run: Run, text: string): void {
     run.session
       .prompt(text, {
         onEvent: (event) => {
           const [name, data] = eventFrame(event);
           emit(run, name, data);
         },
-        onPermission: (request) => (askClient ? askApproval(run, request, this.scheduler) : Promise.resolve(false)),
+        onPermission: () => Promise.resolve(false),
       })
       .then(
         (stopReason) => {
           const next = stopReason === 'cancelled' ? undefined : run.steerBuffer.shift();
-          if (next !== undefined) this.runTurn(run, next, askClient);
+          if (next !== undefined) this.runTurn(run, next);
           else finish(run, stopReason);
         },
         (error: unknown) => finish(run, error instanceof Error ? error : new Error(String(error))),
@@ -321,17 +305,6 @@ class ServeApp {
     run.listeners.add(flush);
     req.on('close', () => run.listeners.delete(flush));
     flush();
-  }
-
-  private async approval(run: Run, req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = await readJson(req);
-    const approvalId = requireString(body, 'approval_id');
-    const decision = requireString(body, 'decision');
-    if (decision !== 'allow' && decision !== 'deny') throw new HttpError(400, 'invalid_decision', 'decision must be allow or deny');
-    const decide = run.approvals.get(approvalId);
-    if (!decide) throw new HttpError(409, 'approval_not_pending', `no pending approval ${approvalId}`);
-    decide(decision === 'allow');
-    send(res, 200, { status: 'recorded' });
   }
 
   private async steer(run: Run, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -407,7 +380,7 @@ class ServeApp {
       return;
     }
     try {
-      const run = this.startRun(this.open(), job.prompt, true, false);
+      const run = this.startRun(this.open(), job.prompt, true);
       job.runIds.push(run.id);
       while (job.runIds.length > JOB_HISTORY) this.runs.delete(job.runIds.shift() as string);
       job.lastError = undefined;
@@ -609,36 +582,6 @@ class ServeApp {
   }
 }
 
-/**
- * A run asks the client to decide one tool use; the decision comes back through POST /approval. Without a
- * decision within APPROVAL_TIMEOUT_MS the tool is denied. The event carries the tool use id and a redacted
- * preview of the input, which says when it was cut.
- */
-function askApproval(run: Run, request: PermissionRequest, scheduler: Scheduler): Promise<boolean> {
-  const approvalId = randomUUID();
-  return new Promise<boolean>((resolve) => {
-    const decide = (allowed: boolean): void => {
-      scheduler.clearTimeout(timer);
-      run.approvals.delete(approvalId);
-      resolve(allowed);
-    };
-    const timer = scheduler.setTimeout(() => decide(false), APPROVAL_TIMEOUT_MS);
-    run.approvals.set(approvalId, decide);
-    emit(run, 'approval.requested', {
-      approval_id: approvalId,
-      tool_use_id: request.toolUseId,
-      tool: request.toolName,
-      ...previewOf(request.input),
-    });
-  });
-}
-
-/** The tool input as a client may read it: tokens redacted, cut to PREVIEW_CHARS characters, with a flag when cut. */
-function previewOf(input: Json): { preview: string; truncated: boolean } {
-  const text = redactTokens(JSON.stringify(input));
-  return { preview: text.slice(0, PREVIEW_CHARS), truncated: text.length > PREVIEW_CHARS };
-}
-
 /** A value with the tokens of every string redacted. The structure stays, so the client reads the same shape. */
 function redactDeep(value: unknown): unknown {
   if (typeof value === 'string') return redactTokens(value);
@@ -656,8 +599,6 @@ function cancelRun(run: Run): Promise<boolean> {
 
 function finish(run: Run, outcome: StopReason | Error): void {
   if (run.state !== 'running') return;
-  for (const decide of run.approvals.values()) decide(false);
-  run.approvals.clear();
   run.steerBuffer.length = 0;
   if (outcome instanceof Error) {
     run.state = 'failed';
@@ -762,7 +703,6 @@ function capabilities(): Json {
       'GET /v1/models',
       'POST /v1/runs',
       'GET /v1/runs/:id/events',
-      'POST /v1/runs/:id/approval',
       'POST /v1/runs/:id/steer',
       'POST /v1/runs/:id/stop',
       'POST /v1/chat/completions',
@@ -771,9 +711,8 @@ function capabilities(): Json {
       'GET /api/jobs',
       'DELETE /api/jobs/:id',
     ],
-    features: { streaming: true, approvals: true, steer: true, chat_completions: true, responses: true, jobs: true },
+    features: { streaming: true, steer: true, chat_completions: true, responses: true, jobs: true },
     settings: {
-      approval_timeout_seconds: APPROVAL_TIMEOUT_MS / 1000,
       keep_alive_seconds: KEEP_ALIVE_MS / 1000,
       read_only_tools: [...READ_ONLY_TOOLS],
       max_interval_seconds: Math.floor(MAX_TIMER_MS / 1000),

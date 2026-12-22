@@ -30,8 +30,9 @@ let release!: () => void;
 let gate!: Promise<void>;
 
 /**
- * "hold" waits until the test releases it, "slow" runs until interrupted, "ask" and "ask-secret" ask
- * for a permission, "read" asks for a read-only tool, "tool" uses a tool, anything else answers "Hello".
+ * "hold" waits until the test releases it, "slow" runs until interrupted, "ask" asks for a permission,
+ * "read" asks for a read-only tool, "tool" and "tool-secret" use a tool (the second with a token in its input),
+ * anything else answers "Hello".
  */
 const respond: Responder = async function* (text: string, control: QueryControl) {
   prompts.push(text);
@@ -59,21 +60,15 @@ const respond: Responder = async function* (text: string, control: QueryControl)
     yield resultMessage('s');
     return;
   }
-  if (text === 'ask-secret') {
+  if (text === 'tool-secret') {
     yield { type: 'assistant', session_id: 's', message: { content: [{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'curl sk-ant-api03-abcdefghijklmnopqrstuvwxyz' } }] } };
-    const verdict = await control.canUseTool('Bash', { command: 'curl sk-ant-api03-abcdefghijklmnopqrstuvwxyz' }, 'tu2');
-    yield assistantText('s', String(verdict.behavior));
+    yield assistantText('s', 'done');
     yield resultMessage('s');
     return;
   }
   if (text === 'web') {
     const verdict = await control.canUseTool('WebFetch', { url: 'https://example.com' }, 'tu3');
     yield assistantText('s', String(verdict.behavior));
-    yield resultMessage('s');
-    return;
-  }
-  if (text === 'ask-long') {
-    await control.canUseTool('Bash', { command: `echo ${'a'.repeat(600)}` }, 'tu5');
     yield resultMessage('s');
     return;
   }
@@ -97,15 +92,7 @@ class FakeScheduler implements Scheduler {
     return this.add(run, ms, ms);
   }
 
-  setTimeout(run: () => void, ms: number): unknown {
-    return this.add(run, ms);
-  }
-
   clearInterval(handle: unknown): void {
-    this.timers.delete(handle as number);
-  }
-
-  clearTimeout(handle: unknown): void {
     this.timers.delete(handle as number);
   }
 
@@ -552,50 +539,13 @@ describe('omc serve: read-only sessions', () => {
   });
 });
 
-describe('omc serve: approvals', () => {
-  it('approval.requested carries a redacted preview, not the token', async () => {
-    const runId = await startRun('ask-secret');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-
-    expect(requested).toContain('"preview"');
-    expect(requested).toContain('"truncated":false');
-    expect(requested).not.toContain('abcdefghijklmnopqrstuvwxyz');
-  });
-
+describe('omc serve: tool events', () => {
   it('tool.start carries the tool input with its tokens redacted', async () => {
-    const runId = await startRun('ask-secret');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-
-    expect(requested).toContain('event: tool.start');
-    expect(requested).not.toContain('abcdefghijklmnopqrstuvwxyz');
-  });
-
-  it('approval.requested names the tool use and says when the input was cut', async () => {
-    const runId = await startRun('ask-long');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-
-    expect(requested).toContain('"tool_use_id":"tu5"');
-    expect(requested).toContain('"truncated":true');
-  });
-
-  it('no decision before the timeout denies the tool', async () => {
-    const runId = await startRun('ask');
-    await readEvents(runId, (text) => text.includes('event: approval.requested'));
-
-    scheduler.advance(300_000);
+    const runId = await startRun('tool-secret');
     const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
-    expect(events).toContain('"text":"deny"');
-  });
 
-  it('a second decision on the same approval answers 409', async () => {
-    const runId = await startRun('ask');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
-
-    const first = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'allow' });
-    expect(first.status).toBe(200);
-    const second = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'allow' });
-    expect(second.status).toBe(409);
+    expect(events).toContain('event: tool.start');
+    expect(events).not.toContain('abcdefghijklmnopqrstuvwxyz');
   });
 });
 
