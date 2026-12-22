@@ -237,8 +237,8 @@ describe('omc memory export, lint and import', () => {
     await fixtureProject(src);
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
-    const skill = join(bundle, 'skills', 'review.md');
-    writeFileSync(skill, readFileSync(skill, 'utf8').replace('  id: "review"', '  id: "../../escaped"'));
+    const skill = join(bundle, 'skills', 'omc--skills--review.md');
+    writeFileSync(skill, readFileSync(skill, 'utf8').replace('  id: "omc--skills--review"', '  id: "../../escaped"'));
 
     expect(await memoryLintCommand(bundle, {})).toBe(2);
     expect(logged.join('\n')).toContain('bad_id');
@@ -278,7 +278,7 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     // The same skill under the wiki folder: its file name matches its id, so only the kind and id pair repeats.
-    writeFileSync(join(bundle, 'wiki', 'review.md'), readFileSync(join(bundle, 'skills', 'review.md'), 'utf8'));
+    writeFileSync(join(bundle, 'wiki', 'omc--skills--review.md'), readFileSync(join(bundle, 'skills', 'omc--skills--review.md'), 'utf8'));
     expect(await memoryLintCommand(bundle, {})).toBe(2);
     expect(logged.join('\n')).toContain('duplicate_id');
   });
@@ -381,6 +381,22 @@ describe('omc memory export, lint and import', () => {
     expect(readFileSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# deploy from omc\n');
   });
 
+  it('gives two skill folders whose names differ only in non-ASCII characters two ids, each with a digest of its location', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', '部署', 'SKILL.md'), '# deploy\n');
+    writeText(join(src, '.omc', 'skills', '测试', 'SKILL.md'), '# test\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skills = [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/omc--skills------SKILL')).sort();
+    expect(skills).toHaveLength(2);
+    for (const path of skills) expect(path).toMatch(/^skills\/omc--skills------SKILL-[0-9a-f]{12}\.md$/);
+
+    const dest = tempDir('omc-bundle-non-ascii-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(readFileSync(join(dest, '.omc', 'skills', '部署', 'SKILL.md'), 'utf8')).toBe('# deploy\n');
+    expect(readFileSync(join(dest, '.omc', 'skills', '测试', 'SKILL.md'), 'utf8')).toBe('# test\n');
+  });
+
   it.skipIf(process.platform === 'win32')('leaves out a skill folder that is a symbolic link, prints it, and imports nothing from outside', async () => {
     await fixtureProject(src);
     const outside = tempDir('omc-bundle-skill-root-link-');
@@ -403,7 +419,7 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     expect(errored.join('\n')).toContain('linked.md: symbolic link');
-    expect([...readBundleDir(bundle).keys()]).not.toContain('skills/linked.md');
+    expect([...readBundleDir(bundle).keys()]).not.toContain('skills/omc--skills--linked.md');
   });
 
   it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {
@@ -412,7 +428,7 @@ describe('omc memory export, lint and import', () => {
       await fixtureProject(src);
       const bundle = join(target, 'B');
       expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
-      expect(readBundleDir(bundle).has('skills/review.md')).toBe(true);
+      expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
     } finally {
       vi.unstubAllEnvs();
     }

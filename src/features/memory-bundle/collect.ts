@@ -24,7 +24,7 @@ import {
 } from '../../../scripts/lib/observation-store.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
-import { type BundleElement, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
+import { type BundleElement, elementsOf, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
 
 // Loaded through provider-lib: a relative require from this file names the wrong folder in bridge/cli.cjs, where import.meta.url points.
 const { maskSpecific } = providerLib('redact.cjs') as {
@@ -157,13 +157,22 @@ const SKILL_ROOTS = [OmcPaths.SKILLS, '.agents/skills'];
 /** How deep the skill folders are searched; the learner's MAX_RECURSION_DEPTH. */
 const SKILL_DEPTH = 10;
 
+/** The skill folders under the project root that are symbolic links themselves: the bundle leaves them out whole. */
+export function leftOutSkillRoots(projectRoot: string): string[] {
+  return SKILL_ROOTS.filter((rel) => lstatOrNull(join(projectRoot, rel))?.isSymbolicLink() === true);
+}
+
 /**
  * The bundle id of a skill file: its location without `.md`, the leading dot of the skill folder dropped and the separators made `--`, so
  * `.omc/skills/review.md` is `omc--skills--review`. Two skill folders with the same file path get two ids. The same file has the same id
- * on every device, and the id is a file name the bundle and the skill folder can hold. Empty when nothing is left.
+ * on every device, and the id is a file name the bundle and the skill folder can hold. Empty when nothing is left. When the characters
+ * replaced for the file name (or a collapsed `..`) changed the name, a digest of the location is appended, so two different locations
+ * never give one id, for example `部署` and `测试`.
  */
 function skillIdOf(location: string): string {
-  return location.slice(0, -'.md'.length).replace(/^\./, '').split('/').join('--').replace(/[^A-Za-z0-9._-]/g, '-').replace(/\.{2,}/g, '.');
+  const plain = location.slice(0, -'.md'.length).replace(/^\./, '').split('/').join('--');
+  const id = plain.replace(/[^A-Za-z0-9._-]/g, '-').replace(/\.{2,}/g, '.');
+  return id === plain ? id : `${id}-${sha256(location).slice(0, 12)}`;
 }
 
 /**
@@ -172,10 +181,11 @@ function skillIdOf(location: string): string {
  */
 function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
   const found: Array<{ id: string; path: string; location: string }> = [];
+  const leftOut = leftOutSkillRoots(projectRoot);
   for (const rel of SKILL_ROOTS) {
     const root = join(projectRoot, rel);
     // A skill folder that is itself a symbolic link is left out whole: its files are not the project's, and the import refuses to write there.
-    if (lstatOrNull(root)?.isSymbolicLink()) {
+    if (leftOut.includes(rel)) {
       skipped.push(`${root}: symbolic link`);
       continue;
     }
@@ -283,13 +293,34 @@ export async function collectElements(projectRoot: string, options: CollectOptio
 }
 
 /**
+ * The skills of an earlier bundle that sat under a skill folder left out now (a symbolic link). They stay in the bundle as they were, so the
+ * write does not delete them from the folder; the import of the bundle still leaves them out with a warning.
+ */
+function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | undefined): BundleElement[] {
+  const left = leftOutSkillRoots(projectRoot);
+  if (previous === undefined || left.length === 0) return [];
+  return elementsOf(previous).filter(
+    (element) => element.kind === 'skill' && left.some((rel) => String(element.meta.location).startsWith(`${rel}/`)),
+  );
+}
+
+/**
  * The bundle files of the memory set of `projectRoot`: one concept file per element, the indexes and the log. Element ids are
  * unique within their folder; a repeated id gets a numeric suffix.
  */
-export async function buildMemoryBundle(options: { projectRoot: string; bundleId: string; now?: Date; skipped?: string[] }): Promise<Map<string, string>> {
+export async function buildMemoryBundle(options: {
+  projectRoot: string;
+  bundleId: string;
+  now?: Date;
+  skipped?: string[];
+  /** The bundle this one replaces in the same folder. Its skills under a skill folder that is now left out are carried over, not dropped. */
+  previous?: Map<string, string>;
+}): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
-  for (const element of await collectElements(options.projectRoot, { skipped: options.skipped })) {
+  const collected = await collectElements(options.projectRoot, { skipped: options.skipped });
+  const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous)];
+  for (const element of elements) {
     const dir = KIND_DIR[element.kind];
     let id = element.id;
     for (let n = 2; files.has(`${dir}/${id}.md`); n++) id = `${element.id}-${n}`;
