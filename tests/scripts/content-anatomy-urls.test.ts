@@ -2,7 +2,7 @@
 // parameter; no test performs a real lookup. The command-line cases read URLs from stdin and use
 // IP literals, the usage check or non-https URLs, so they never reach DNS.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -196,6 +196,19 @@ describe('content-anatomy URL validation command line', () => {
       { url: 'https://93.184.216.34/', ok: true, reason: null, fetch_url: 'https://93.184.216.34/' },
       { url: 'http://example.com/', ok: false, reason: 'https-only', fetch_url: null },
     ]);
+  });
+
+  it('runs when the script is started through a symbolic link', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'anatomy-link-'));
+    try {
+      const link = join(dir, 'validate-urls.mjs');
+      symlinkSync(SCRIPT, link);
+      const r = spawnSync(process.execPath, [link], { encoding: 'utf8', input: 'https://93.184.216.34/\n' });
+      expect(r.status).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual([{ url: 'https://93.184.216.34/', ok: true, reason: null, fetch_url: 'https://93.184.216.34/' }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('runs the documented command on a URL with $(...), quotes, a space and & without executing it', () => {

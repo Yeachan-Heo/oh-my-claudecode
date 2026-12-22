@@ -5,8 +5,8 @@
 // This file reimplements those rules and tightens them: userinfo, non-canonical IPv4 spellings,
 // IPv6 ranges and DNS answers are checked here, not left to the fetch tool.
 import { lookup } from 'node:dns/promises';
+import { realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
@@ -168,7 +168,8 @@ async function main() {
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+// realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().then((code) => {
     process.exitCode = code;
   });
