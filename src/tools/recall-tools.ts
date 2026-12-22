@@ -2,7 +2,7 @@
  * recall_search: one query over the context stores. Each scope is read in parallel (notepad, project memory, wiki, shared
  * memory, the output index and session history), gets 3 s to answer, and keeps the keyword hits that contain at least half of the
  * query words, counted over the whole text; the output index and session history keep what their own search matched.
- * Hits are de-duplicated by their normalized text; project scopes come before session history. A scope that fails
+ * Hits are de-duplicated by their normalized text; project scopes come before session history, and output hits below 0.5 after it. A scope that fails
  * or runs late is named in scope_errors and the other scopes still answer.
  * Registered only when OMC_RECALL_SEARCH=1 is set when the server starts: in the standalone registry (tool-registry.ts), in the
  * in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts).
@@ -46,7 +46,7 @@ const STORE_FETCH_FACTOR = 4;
 const STORE_FETCH_MAX = 40;
 /** The longest reply, in bytes. */
 const REPLY_MAX_BYTES = 3000;
-/** Project scopes come first; session history comes last, whatever the score. */
+/** Project scopes come first; session history comes last (see rankOf for the output hits below half of the query words). */
 const SCOPE_RANK: Record<RecallScope, number> = {
   notepad: 0,
   'project-memory': 0,
@@ -57,8 +57,8 @@ const SCOPE_RANK: Record<RecallScope, number> = {
 };
 /** Top-level project memory fields that hold no recallable facts. */
 const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot']);
-/** A session transcript holds a recall_search call as a tool_use block: its name, then its input. */
-const RECALL_CALL = /^…?(?:\S*__)?recall_search /;
+/** A session transcript holds a recall_search call as a tool_use block (its name, then its input), and its reply as a tool_result that starts with `recall_search:`. */
+const RECALL_CALL = /^…?(?:\S*__)?recall_search[: ]/;
 
 export interface RecallHit {
   scope: RecallScope;
@@ -132,16 +132,26 @@ function normalizedKey(text: string): string {
   return tokensOf(foldText(text)).join(' ');
 }
 
-/** How many of the query words the text contains, each as a part of it: a stem, a longer word or a CJK run counts. */
+/** Scripts written without spaces between words: a query word in them counts wherever it stands in the text. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/**
+ * How many of the query words the text contains: a word of at most 2 characters as a whole word of the text, a longer one as the
+ * start of a word, and a CJK word as a substring.
+ */
 function countWords(text: string, words: string[]): number {
   const folded = foldText(text);
-  return words.filter((word) => folded.includes(word)).length;
+  const tokens = tokensOf(folded);
+  return words.filter((word) => {
+    if (UNSPACED.test(word)) return folded.includes(word);
+    return word.length <= 2 ? tokens.includes(word) : tokens.some((token) => token.startsWith(word));
+  }).length;
 }
 
-/** The plain words of a stored value, one line per leaf: numbers and booleans count as their text. */
+/** The plain words of a stored value, one line per leaf; each object field is a line with its name, then its value. Numbers and booleans count as their text. */
 function plainText(value: unknown): string {
   if (Array.isArray(value)) return value.map(plainText).join('\n');
-  if (value && typeof value === 'object') return Object.values(value).map(plainText).join('\n');
+  if (value && typeof value === 'object') return Object.entries(value).map(([key, item]) => `${key}\n${plainText(item)}`).join('\n');
   return value === null || value === undefined ? '' : String(value);
 }
 
@@ -278,6 +288,11 @@ async function runScope(reader: RecallReader, ctx: RecallContext): Promise<Recal
   }
 }
 
+/** The order of a hit: its scope's rank, except an output hit below half of the query words, which comes after session history. */
+function rankOf(hit: RankedRecallHit): number {
+  return hit.scope === 'outputs' && hit.score < 0.5 ? SCOPE_RANK.sessions + 1 : SCOPE_RANK[hit.scope];
+}
+
 /**
  * Searches the chosen scopes in parallel and merges the answers: a keyword hit needs at least half of the query words, project
  * scopes come first, and a text found twice keeps its first (highest-ranked) hit.
@@ -314,7 +329,7 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
 
   const ranked = outcomes
     .flatMap((outcome) => outcome.kept)
-    .sort((a, b) => SCOPE_RANK[a.scope] - SCOPE_RANK[b.scope] || b.score - a.score);
+    .sort((a, b) => rankOf(a) - rankOf(b) || b.score - a.score);
   const seen = new Set<string>();
   const hits: RankedRecallHit[] = [];
   for (const hit of ranked) {
