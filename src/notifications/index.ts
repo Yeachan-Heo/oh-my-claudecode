@@ -142,7 +142,7 @@ import {
   type PresenceReading,
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
-import { platformAdapter } from "./platforms/registry.js";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
 /**
  * High-level notification function.
@@ -321,6 +321,7 @@ export async function notify(
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
           "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
+          ...platformAdapters().filter((adapter) => isAdapterActivated(adapter.id)).map((adapter) => adapter.id),
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
