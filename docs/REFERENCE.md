@@ -872,11 +872,11 @@ omc memory import --from supermemory --source-account <label> --namespace <name>
 omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
 ```
 
-- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused.
-- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by the platform path separator). Hidden names, links and files over 64 KiB are skipped; sources are never written.
+- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused; with `--all` such a directory is skipped and reported as refused.
+- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by commas). At session start the same import runs only with `OMC_MEMORY_WATCH_IMPORT=1`. Hidden names, links and files over 64 KiB are skipped; sources are never written.
 - `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
-- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done.
-- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new.
+- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done. `--dry-run` writes nothing and calls no model; `--cancel` stops a running job before its next pack.
+- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new. A page written by another source is never replaced: the title gets a number, as `title (2)`. With `OMC_PRIVATE_TAGS=1` private blocks are removed from every import before it is stored or sent to a model.
 
 ### `omc memory backup|restore`
 

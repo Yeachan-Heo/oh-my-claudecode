@@ -1,11 +1,13 @@
 /**
  * Sub-step e: import of a Codex memory folder, preview, sections, condensing through a claude child with a call limit and retry.
  */
-import { readFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, chmodSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../../lib/worktree-paths.js';
 import { tempDir, writeText } from './test-helpers.js';
 
 /** A fake `claude`: records its arguments and its DISABLE_OMC variable, then answers with a JSON result. */
@@ -53,6 +55,7 @@ describeIfPosix('omc memory import --from codex', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -101,5 +104,65 @@ describeIfPosix('omc memory import --from codex', () => {
     expect(await memoryImportFromCommand('codex', { project, dir, retry: true, env: env() })).toBe(0);
     expect(callCount()).toBe(3);
     expect(await readAllPages(project)).toHaveLength(3);
+  });
+
+  it('keeps two sections with the same heading as two pages', async () => {
+    const twins = tempDir('omc-codex-twins-');
+    writeText(join(twins, 'MEMORY.md'), '## Notes\n\nFirst notes body.\n\n## Notes\n\nSecond notes body.\n');
+    expect(await memoryImportFromCommand('codex', { project, dir: twins })).toBe(0);
+    const pages = await readAllPages(project);
+    expect(pages).toHaveLength(2);
+    const contents = pages.map((page) => page.content).join('\n');
+    expect(contents).toContain('First notes body.');
+    expect(contents).toContain('Second notes body.');
+  });
+
+  it('removes private blocks from the sections when OMC_PRIVATE_TAGS=1', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    const secret = tempDir('omc-codex-private-');
+    writeText(join(secret, 'MEMORY.md'), '## Plan\n\nVisible plan <private>codex-token-123</private> end.\n');
+    expect(await memoryImportFromCommand('codex', { project, dir: secret })).toBe(0);
+    const contents = (await readAllPages(project)).map((page) => page.content).join('\n');
+    expect(contents).toContain('Visible plan');
+    expect(contents).not.toContain('codex-token-123');
+  });
+
+  it('dry-run reports the sections it would write and writes nothing', async () => {
+    expect(await memoryImportFromCommand('codex', { project, dir, sections: '1,3', dryRun: true })).toBe(0);
+    expect(logged.join('\n')).toContain('would write 2');
+    expect(await readAllPages(project)).toHaveLength(0);
+  });
+
+  it('dry-run of a condensing job calls no model and writes nothing', async () => {
+    expect(await memoryImportFromCommand('codex', { project, dir, condense: true, dryRun: true, env: env() })).toBe(0);
+    expect(callCount()).toBe(0);
+    expect(logged.join('\n')).toContain('would call 3 packs');
+    expect(await readAllPages(project)).toHaveLength(0);
+  });
+
+  it('refuses a --max-calls that is not a whole number before any call', async () => {
+    expect(await memoryImportFromCommand('codex', { project, dir, condense: true, maxCalls: Number('abc'), env: env() })).toBe(1);
+    expect(callCount()).toBe(0);
+    expect(errored.join('\n')).toContain('--max-calls must be a whole number');
+  });
+
+  it('stops before the next pack when the job is cancelled during a call', async () => {
+    const jobId = createHash('sha256').update(`${resolve(dir)}\n${Array.from({ length: 20 }, (_, index) => index + 1).join(',')}`).digest('hex').slice(0, 12);
+    const memoryState = join(getOmcRoot(resolveToWorktreeRoot(project)), 'state', 'memory-import');
+    mkdirSync(memoryState, { recursive: true });
+    const cancelling = join(fakeDir, 'cancelling-claude.sh');
+    writeText(cancelling, [
+      '#!/bin/sh',
+      'echo "ARGS $*" >> "$FAKE_CLAUDE_LOG"',
+      'cat > /dev/null',
+      'printf \'{"job":"%s","status":"cancelled","at":"now"}\\n\' "$FAKE_JOB" >> "$FAKE_JOURNAL"',
+      'echo \'{"type":"result","subtype":"success","result":"condensed section text"}\'',
+      '',
+    ].join('\n'));
+    chmodSync(cancelling, 0o755);
+    const run = { OMC_CLAUDE_CHILD_BIN: cancelling, FAKE_CLAUDE_LOG: log, FAKE_JOB: jobId, FAKE_JOURNAL: join(memoryState, 'codex-jobs.jsonl') } as NodeJS.ProcessEnv;
+    expect(await memoryImportFromCommand('codex', { project, dir, condense: true, env: run })).toBe(0);
+    expect(logged.join('\n')).toContain(`job ${jobId} cancelled`);
+    expect(callCount()).toBe(1);
   });
 });

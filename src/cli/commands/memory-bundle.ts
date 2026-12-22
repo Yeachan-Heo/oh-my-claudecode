@@ -166,7 +166,8 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
     const dryRun = options.dryRun === true;
     if (from === 'claude-auto') {
       const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
-      const ignored = counts.ignoredIndex ? ', MEMORY.md ignored' : '';
+      const ignored = `${counts.ignoredIndex ? ', MEMORY.md ignored' : ''}${counts.refusedSources.length > 0 ? `, ${counts.refusedSources.length} source(s) refused` : ''}`;
+      for (const dir of counts.refusedSources) console.error(`refused (outside the projects directory): ${dir}`);
       if (dryRun) {
         console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skipped} skipped (empty)${ignored}`);
       } else {
@@ -224,10 +225,17 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         maxCalls: options.maxCalls,
         retry: options.retry === true,
         cancel: options.cancel === true,
+        dryRun,
         env: options.env ?? process.env,
       });
       if (report.mode === 'cancelled') {
         console.log(`job ${report.jobId} cancelled`);
+        return 0;
+      }
+      if (dryRun) {
+        console.log(report.mode === 'verbatim'
+          ? `would write ${report.wouldWrite ?? 0}, unchanged ${report.unchanged}`
+          : `would call ${report.wouldCall ?? 0} packs, unchanged ${report.unchanged}; nothing written`);
         return 0;
       }
       if (report.mode === 'verbatim') {
@@ -367,7 +375,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
         ...raw,
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
-        maxCalls: raw.maxCalls === undefined ? undefined : Number(raw.maxCalls),
+        maxCalls: raw.maxCalls === undefined ? undefined : /^\d+$/.test(String(raw.maxCalls)) ? Number(raw.maxCalls) : Number.NaN,
       } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);

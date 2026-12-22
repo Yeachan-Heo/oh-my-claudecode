@@ -9,6 +9,8 @@ import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js'
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
 import { startWatchRootsInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
+import { watchRootsFromEnv } from '../claude-auto.js';
+import { storeImported } from '../imported.js';
 import { tempDir, writeText } from './test-helpers.js';
 
 const sha = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -92,11 +94,68 @@ describe('omc memory import --from claude-auto and watch roots', () => {
     expect((await readAllPages(project)).filter((page) => page.frontmatter.tags.includes('watch'))).toHaveLength(2);
   });
 
-  it('starts the watch import at session start only when OMC_MEMORY_WATCH_ROOTS is set', () => {
+  it('starts the watch import at session start only with OMC_MEMORY_WATCH_IMPORT=1 and OMC_MEMORY_WATCH_ROOTS set', () => {
     const spawned: unknown[][] = [];
     const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
-    expect(startWatchRootsInBackground({ directory: project, env: {}, spawn })).toBe(false);
-    expect(startWatchRootsInBackground({ directory: project, env: { OMC_MEMORY_WATCH_ROOTS: '/x' }, spawn })).toBe(true);
+    expect(startWatchRootsInBackground({ directory: project, env: { OMC_MEMORY_WATCH_ROOTS: '/x' }, spawn })).toBe(false);
+    expect(startWatchRootsInBackground({ directory: project, env: { OMC_MEMORY_WATCH_IMPORT: '1' }, spawn })).toBe(false);
+    expect(startWatchRootsInBackground({ directory: project, env: { OMC_MEMORY_WATCH_IMPORT: '1', OMC_MEMORY_WATCH_ROOTS: '/x' }, spawn })).toBe(true);
     expect(spawned).toHaveLength(1);
+    const [, argv, options] = spawned[0] as [string, string[], { env: Record<string, string> }];
+    expect(argv.slice(1)).toEqual(['memory', 'import', '--from', 'watch', '--project', project]);
+    expect(options.env.OMC_HOOK_BACKGROUND_CHILD).toBe('1');
+  });
+
+  it('reads two watch roots separated by a comma', async () => {
+    const first = tempDir('omc-watch-first-');
+    const second = tempDir('omc-watch-second-');
+    writeText(join(first, 'one.md'), 'First folder note.\n');
+    writeText(join(second, 'two.md'), 'Second folder note.\n');
+    const roots = `${first},${second}`;
+    expect(watchRootsFromEnv({ OMC_MEMORY_WATCH_ROOTS: roots })).toEqual([first, second]);
+    vi.stubEnv('OMC_MEMORY_WATCH_ROOTS', roots);
+    expect(await memoryImportFromCommand('watch', { project, env: process.env })).toBe(0);
+    expect(logged.join('\n')).toContain('2 files seen, 2 new');
+  });
+
+  it('removes private blocks from an import when OMC_PRIVATE_TAGS=1', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    writeText(join(memoryDir, 'secret.md'), '---\nname: secret note\n---\nVisible text <private>token-xyz</private> end.\n');
+    expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
+    const page = (await readAllPages(project)).find((candidate) => candidate.frontmatter.title === 'secret note');
+    expect(page?.content).toContain('Visible text');
+    expect(page?.content).not.toContain('token-xyz');
+  });
+
+  it('keeps a page of another source with the same title and stores the import under a number', async () => {
+    storeImported(project, 'other', [{ key: 'other-1', title: 'user role', tags: ['imported'], content: 'Kept page text', source: 'import:other:1' }]);
+    expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
+    const pages = await readAllPages(project);
+    expect(pages.find((page) => page.frontmatter.title === 'user role')?.content).toContain('Kept page text');
+    expect(pages.find((page) => page.frontmatter.title === 'user role (2)')?.content).toContain('The user writes Polish');
+  });
+
+  it('stores a file again when it goes back to an earlier version', async () => {
+    const file = join(memoryDir, 'user_role.md');
+    writeText(file, '---\nname: user role\n---\nversion A\n');
+    expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
+    writeText(file, '---\nname: user role\n---\nversion B\n');
+    expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
+    writeText(file, '---\nname: user role\n---\nversion A\n');
+    expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
+    const page = (await readAllPages(project)).find((candidate) => candidate.frontmatter.title === 'user role');
+    expect(page?.content).toContain('version A');
+  });
+
+  it('refuses a linked source under --all and still imports the other projects', async () => {
+    const outside = tempDir('omc-claude-outside-all-');
+    writeText(join(outside, 'x.md'), '---\nname: outside\n---\noutside body\n');
+    mkdirSync(join(claudeDir, 'projects', 'evil'), { recursive: true });
+    symlinkSync(outside, join(claudeDir, 'projects', 'evil', 'memory'));
+    expect(await memoryImportFromCommand('claude-auto', { project, all: true })).toBe(0);
+    expect(errored.join('\n')).toContain('refused (outside the projects directory)');
+    const contents = (await readAllPages(project)).map((page) => page.content).join('\n');
+    expect(contents).toContain('The user writes Polish');
+    expect(contents).not.toContain('outside body');
   });
 });
