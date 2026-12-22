@@ -113,9 +113,19 @@ function qrCodeFile(settings: ZaloPersonalSettings): string {
   return join(settings.authDir, "qr.png");
 }
 
+/** Resolves undefined when the signal aborts, or at once when it has already aborted. */
+function stoppedBy(signal: AbortSignal): Promise<undefined> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve(undefined);
+    else signal.addEventListener("abort", () => resolve(undefined), { once: true });
+  });
+}
+
 /**
  * Pairs by QR code once and stores the credentials that the login event reports. A scan declined in the app stops the
- * pairing, which rejects; an abort of the signal stops it too, and removes the QR file before the abort returns.
+ * pairing, which rejects. An abort stops it at any point: before the first code, while a code waits for the scan and
+ * between an expired code and the next one. The abort removes the QR file; a code that arrives after it is refused and
+ * writes no file.
  */
 async function pair(
   settings: ZaloPersonalSettings,
@@ -123,6 +133,7 @@ async function pair(
   log: (message: string) => void,
   signal: AbortSignal,
 ): Promise<ZcaApi> {
+  if (signal.aborted) throw new Error("pairing aborted");
   const zalo = new zca.Zalo({});
   const qrFile = qrCodeFile(settings);
   let credentials: StoredCredentials | undefined;
@@ -132,31 +143,41 @@ async function pair(
     actions?.abort();
   };
   signal.addEventListener("abort", onAbort, { once: true });
-  const api = await zalo.loginQR({}, (event: LoginEvent) => {
-    actions = event.actions ?? actions;
-    if (event.type === QR_GENERATED && event.data && "image" in event.data) {
-      mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
-      writeFileSync(qrFile, Buffer.from(event.data.image, "base64"), { mode: 0o600 });
-      log(`Zalo personal: scan the QR code in ${qrFile} with the Zalo app to pair this session`);
-    }
-    if (event.type === QR_EXPIRED) {
-      log("Zalo personal: the QR code expired; requesting a new one");
-      event.actions?.retry();
-    }
-    if (event.type === QR_DECLINED) {
-      log("Zalo personal: the scan was declined in the Zalo app; pairing stopped, start the pairing again");
-      event.actions?.abort();
-    }
-    if (event.type === QR_GOT_LOGIN_INFO && event.data && !("image" in event.data)) credentials = event.data;
-  }).finally(() => {
+  try {
+    const login = zalo.loginQR({}, (event: LoginEvent) => {
+      actions = event.actions ?? actions;
+      if (signal.aborted) {
+        event.actions?.abort();
+        return;
+      }
+      if (event.type === QR_GENERATED && event.data && "image" in event.data) {
+        mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
+        writeFileSync(qrFile, Buffer.from(event.data.image, "base64"), { mode: 0o600 });
+        log(`Zalo personal: scan the QR code in ${qrFile} with the Zalo app to pair this session`);
+      }
+      if (event.type === QR_EXPIRED) {
+        log("Zalo personal: the QR code expired; requesting a new one");
+        event.actions?.retry();
+      }
+      if (event.type === QR_DECLINED) {
+        log("Zalo personal: the scan was declined in the Zalo app; pairing stopped, start the pairing again");
+        event.actions?.abort();
+      }
+      if (event.type === QR_GOT_LOGIN_INFO && event.data && !("image" in event.data)) credentials = event.data;
+    });
+    // The wait ends at the abort itself: zca-js sends no code before its first request is answered, and the actions of
+    // an expired code are already settled, so no event is guaranteed to come after an abort.
+    const api = await Promise.race([login, stoppedBy(signal)]);
+    if (!api || signal.aborted) throw new Error("pairing aborted");
+    if (!credentials) throw new Error("Zalo login did not report credentials");
+    const file = credentialsFile(settings);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify(credentials), { mode: 0o600 });
+    return api;
+  } finally {
     signal.removeEventListener("abort", onAbort);
     rmSync(qrFile, { force: true });
-  });
-  if (!credentials) throw new Error("Zalo login did not report credentials");
-  const file = credentialsFile(settings);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify(credentials), { mode: 0o600 });
-  return api;
+  }
 }
 
 /** Logs in from the stored credentials, without a QR scan. */

@@ -73,11 +73,12 @@ interface ConnectionEnd {
 }
 
 /**
- * One-to-one chats: a phone number (s.whatsapp.net) or a privacy identifier (lid). A group (g.us), status (status@broadcast),
- * broadcast list or newsletter names another author in the message, so it would make that author a pairing candidate.
+ * One-to-one chats: a phone number (s.whatsapp.net), a privacy identifier (lid) or a hosted address (hosted, hosted.lid).
+ * A group (g.us), status (status@broadcast), broadcast list or newsletter names another author in the message, so it would
+ * make that author a pairing candidate.
  */
 function isDirectChat(jid: string): boolean {
-  return jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid");
+  return ["@s.whatsapp.net", "@lid", "@hosted", "@hosted.lid"].some((suffix) => jid.endsWith(suffix));
 }
 
 /** The inbound message of one Baileys message, or null for own messages, non-text content and chats other than one-to-one. */

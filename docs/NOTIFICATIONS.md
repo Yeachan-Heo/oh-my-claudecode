@@ -72,8 +72,10 @@ Behaviour:
   the path, never the code. The file is removed when the connection opens. The code is text, not an image: render it
   with a QR tool, for example `qrencode -t ANSIUTF8 < qr.txt`, and scan it in WhatsApp under Linked devices.
   Baileys' terminal QR output is no longer used.
-- Inbound: text messages from any number go to the listener. Its sender gate and pairing decide who gets an answer,
-  as for the other chat adapters.
+- Inbound: text messages from one-to-one chats go to the listener (phone-number, privacy-identifier and hosted addresses).
+  Only one-to-one chats are received: group, status, broadcast and newsletter messages are dropped, so a group set as the
+  home channel gets notifications but its replies are not received. The listener's sender gate and pairing decide who gets
+  an answer, as for the other chat adapters.
 - Reconnects: a connection that closes for any reason other than a logout reconnects after a pause that starts at one
   second and doubles up to one minute. A logout (status 401) is not retried; the log says so. To pair again, delete the
   session files in the auth directory and restart OMC.

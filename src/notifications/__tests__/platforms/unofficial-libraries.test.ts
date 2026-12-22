@@ -50,6 +50,25 @@ describe("whatsapp inbound mapping", () => {
     ).toBe("15550002@s.whatsapp.net");
   });
 
+  it("maps a message from a privacy-identifier chat (lid) and strips the device suffix from its sender", () => {
+    expect(
+      whatsAppInbound({
+        key: { remoteJid: "123:4@lid", fromMe: false, id: "W6" },
+        message: { conversation: "hi" },
+        pushName: "Bo",
+      }),
+    ).toEqual({ platform: "whatsapp", chat: "123:4@lid", senderId: "123@lid", sender: "Bo", messageId: "W6", text: "hi" });
+  });
+
+  it("maps messages from hosted chats (@hosted and @hosted.lid) as one-to-one chats", () => {
+    expect(whatsAppInbound({ key: { remoteJid: "15550003@hosted", fromMe: false, id: "W10" }, message: { conversation: "a" } })?.senderId).toBe(
+      "15550003@hosted",
+    );
+    expect(
+      whatsAppInbound({ key: { remoteJid: "15550004:2@hosted.lid", fromMe: false, id: "W11" }, message: { conversation: "b" } })?.senderId,
+    ).toBe("15550004@hosted.lid");
+  });
+
   it("drops own messages, non-text content and empty text", () => {
     expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: true, id: "W3" }, message: { conversation: "mine" } })).toBeNull();
     expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: false, id: "W4" }, message: { imageMessage: {} } } as never)).toBeNull();
@@ -659,6 +678,128 @@ describe("zalo personal pairing stops", () => {
     controller.abort();
     expect(existsSync(join(authDir, "qr.png"))).toBe(false);
     void run;
+  });
+});
+
+interface ScriptedZca {
+  module: ZcaModule;
+  loginCalls: number;
+  aborts: number;
+  retries: number;
+  /** Sends one login event to the adapter's callback of the pending pairing. */
+  emit(type: number, data?: unknown): void;
+}
+
+/**
+ * A zca-js stand-in whose login events the test sends one by one. As in zca-js, retry starts a new login whose result
+ * is the result of the old promise, so the old actions are settled, and abort rejects the pending login.
+ */
+function scriptedZca(): ScriptedZca {
+  const state: ScriptedZca = {
+    module: undefined as unknown as ZcaModule,
+    loginCalls: 0,
+    aborts: 0,
+    retries: 0,
+    emit: () => {
+      throw new Error("no pending login");
+    },
+  };
+  const startLogin = (callback?: (event: unknown) => unknown): Promise<unknown> => {
+    state.loginCalls++;
+    return new Promise((resolve, reject) => {
+      const actions = {
+        retry: () => {
+          state.retries++;
+          resolve(startLogin(callback));
+        },
+        abort: () => {
+          state.aborts++;
+          reject(new Error("ZaloApiLoginQRAborted"));
+        },
+      };
+      state.emit = (type, data) => callback?.({ type, data: data ?? null, actions });
+    });
+  };
+  state.module = {
+    Zalo: class {
+      loginQR(_options?: Record<string, unknown>, callback?: (event: unknown) => unknown): Promise<unknown> {
+        return startLogin(callback);
+      }
+    } as unknown as ZcaModule["Zalo"],
+    ThreadType: { User: 0, Group: 1 },
+  };
+  return state;
+}
+
+describe("zalo personal pairing stops at any point (scripted zca-js)", () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const finishesWithin = (promise: Promise<unknown>, ms: number) =>
+    Promise.race([promise.then(() => true), wait(ms).then(() => false)]);
+
+  it("stops a pairing that waits for the first code, and a code that arrives later writes no QR file", async () => {
+    const authDir = join(dir, "zalo-abort-before-code");
+    const fake = scriptedZca();
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await wait(20);
+    expect(fake.loginCalls).toBe(1);
+    controller.abort();
+    expect(await finishesWithin(run, 500)).toBe(true);
+    const aborts = fake.aborts;
+    fake.emit(0, { image: QR_IMAGE });
+    expect(fake.aborts).toBe(aborts + 1);
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    await expect(run).resolves.toBeUndefined();
+  });
+
+  it("stops a pairing that waits for a new code after an expiry, and a code that arrives later writes no QR file", async () => {
+    const authDir = join(dir, "zalo-abort-between-codes");
+    const fake = scriptedZca();
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await wait(20);
+    fake.emit(0, { image: QR_IMAGE });
+    expect(existsSync(join(authDir, "qr.png"))).toBe(true);
+    fake.emit(1);
+    expect(fake.retries).toBe(1);
+    controller.abort();
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(await finishesWithin(run, 500)).toBe(true);
+    const aborts = fake.aborts;
+    fake.emit(0, { image: QR_IMAGE });
+    expect(fake.aborts).toBe(aborts + 1);
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+  });
+
+  it("ends the run without error when the abort rejects the pending pairing", async () => {
+    const authDir = join(dir, "zalo-abort-rejects");
+    const fake = scriptedZca();
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await wait(20);
+    fake.emit(0, { image: QR_IMAGE });
+    controller.abort();
+    expect(fake.aborts).toBe(1);
+    await expect(run).resolves.toBeUndefined();
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
   });
 });
 
