@@ -2910,7 +2910,8 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   } catch {
     return null;
   }
-  const downscaled = downscaledReadInput({ toolName, toolInput, cwd, stateDir });
+  // The checked path is the one that is read: a `link/..` segment resolves differently in the kernel than in path.resolve.
+  const downscaled = downscaledReadInput({ toolName, toolInput: { ...toolInput, file_path: original }, cwd, stateDir });
   if (!downscaled) return null;
   const { original: source, from, to } = downscaled;
   return {
