@@ -90,11 +90,11 @@ describe('compressToolOutput: JSON tables', () => {
     expect(readFileSync(match![1], 'utf8')).toBe(text);
   });
 
-  it('builds no table when a number of the text does not read back as written', () => {
+  it('builds no table and no cut when a number of the text does not read back as written', () => {
     const text = JSON.stringify(uniformRows()).replace('"id":0,', '"id":1234567890123456789,');
 
     expect(compressToolOutput({ toolName: 'Bash', text })).toBeNull();
-    expect(compressToolOutput({ toolName: 'Bash', text, store: storeIn(makeTempDir()) })!.text.startsWith('[')).toBe(true);
+    expect(compressToolOutput({ toolName: 'Bash', text, store: storeIn(makeTempDir()) })).toBeNull();
   });
 
   it('builds no table for 1 000 rows with seven key sets', () => {
@@ -104,10 +104,12 @@ describe('compressToolOutput: JSON tables', () => {
     expect(result!.text.startsWith('[')).toBe(true);
   });
 
-  it('builds no table that saves under 30%, and returns null without a store because nothing else saves enough', () => {
+  it('builds no table that saves under 30%, and cuts the items instead', () => {
     const rows = Array.from({ length: 1000 }, (_, i) => ({ v: `${i}${'x'.repeat(60)}` }));
+    const result = compressToolOutput({ toolName: 'Bash', text: JSON.stringify(rows), store: storeIn(makeTempDir()) });
 
-    expect(compressToolOutput({ toolName: 'Bash', text: JSON.stringify(rows) })).toBeNull();
+    expect(result).not.toBeNull();
+    expect(result!.text.startsWith('[')).toBe(true);
   });
 });
 
@@ -123,6 +125,34 @@ describe('compressToolOutput: JSON cuts', () => {
     expect(kept.some((row) => row.ms === 9000)).toBe(true);
     expect(kept.slice(0, 3).map((row) => row.id)).toEqual([0, 1, 2]);
     expect(kept.slice(-3).map((row) => row.id)).toEqual([997, 998, 999]);
+  });
+
+  it.each([
+    ['level', { level: 'error' }],
+    ['severity', { severity: 'ERROR' }],
+    ['state', { state: 'FAILURE' }],
+    ['conclusion', { status: 'completed', conclusion: 'failure' }],
+    ['result', { result: 'failed' }],
+    ['errors', { errors: ['disk full'] }],
+    ['error', { error: 'timeout' }],
+  ])('keeps an item whose %s names an error, from the middle of a list', (_key, fields) => {
+    const rows: Array<Record<string, unknown>> = Array.from({ length: 60 }, (_, i) => ({ id: i, msg: `${'m'.repeat(300)} ${i}`, level: 'info' }));
+    rows[30] = { id: 30, msg: `${'m'.repeat(300)} 30`, ...fields };
+    const result = compressToolOutput({ toolName: 'Bash', text: JSON.stringify(rows), store: storeIn(makeTempDir()) });
+    const kept = JSON.parse(result!.text.split('\n')[0]) as Array<{ id: number }>;
+
+    expect(result!.kind).toBe('json');
+    expect(kept.some((row) => row.id === 30)).toBe(true);
+  });
+
+  it('keeps at most 15 items when more items are numeric outliers', () => {
+    // Every 25th item is far from the rest, more than 2 standard deviations: 40 outliers, and 15 are kept.
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, v: i % 25 === 0 ? 100000 : 1, msg: 'x'.repeat(200) }));
+    const result = compressToolOutput({ toolName: 'Bash', text: JSON.stringify(rows), store: storeIn(makeTempDir()) });
+    const kept = JSON.parse(result!.text.split('\n')[0]) as unknown[];
+
+    expect(result!.kind).toBe('json');
+    expect(kept).toHaveLength(15);
   });
 
   it('keeps every error item even past 15 items', () => {

@@ -6,7 +6,7 @@
  *      Kept only when it saves at least 30%, when every number outside strings reads back as written, and when the original
  *      can be stored. The output is the table, then one marker line that names the stored original and the layout.
  *   2. whitespace outside strings removed, the text otherwise unchanged.
- *   3. a lossy cut of a top-level array to at most 15 items: the first 3 and the last 3, every item with an error status,
+ *   3. a lossy cut, only when every number reads back as written, of a top-level array to at most 15 items: the first 3 and the last 3, every item with an error status,
  *      and numeric outliers (more than 2 standard deviations from the key's mean). Every error item is kept even past 15.
  *      The output is the kept items as a JSON array, then one marker line that names the stored original.
  *
@@ -25,7 +25,8 @@ const MAX_ITEMS = 15;
 const OUTLIER_SIGMA = 2;
 const ERROR_KEY = /error|fail|status/i;
 const ERROR_VALUE = /error|fail|panic/i;
-const ERROR_KEY_ONLY = /^(error|err)$/i;
+const ERROR_NAMED_KEY = /^(level|severity|state|conclusion|result)$/i;
+const ERROR_KEY_ONLY = /^(errors?|err)$/i;
 const JSON_STRING = /"(?:[^"\\]|\\.)*"/g;
 const NUMBER_TOKEN = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 
@@ -105,12 +106,17 @@ function packTable(rows) {
   return { $cols: cols, $rows };
 }
 
+// A value that says something is there: not null, false, an empty string, zero or an empty list.
+const present = (value) => value !== null && value !== false && value !== '' && value !== 0 && !(Array.isArray(value) && value.length === 0);
+
+// An error item: a string that names an error, a value under a key that names one, or a present `error` or `errors` value.
 function isErrorItem(item) {
+  if (typeof item === 'string') return ERROR_VALUE.test(item);
   if (!isPlainObject(item)) return false;
   return Object.entries(item).some(
     ([key, value]) =>
-      (ERROR_KEY.test(key) && typeof value === 'string' && ERROR_VALUE.test(value)) ||
-      (ERROR_KEY_ONLY.test(key) && value !== null && value !== false && value !== '' && value !== 0),
+      ((ERROR_KEY.test(key) || ERROR_NAMED_KEY.test(key)) && typeof value === 'string' && ERROR_VALUE.test(value)) ||
+      (ERROR_KEY_ONLY.test(key) && present(value)),
   );
 }
 
@@ -192,7 +198,8 @@ export function compressJson({ text, value, floor, original = null, deadline = I
   const minified = minifyJson(text);
   if (worthKeeping(inputBytes, bytes(minified), floor.bytes, floor.ratio)) return result(minified);
 
-  if (!Array.isArray(value) || !original) return null;
+  // A cut is written again from the parsed values, so every number must read back as written, or it would change.
+  if (!Array.isArray(value) || !original || !numbersReadBack(text)) return null;
   const kept = pickItems(value);
   if (kept.length >= value.length) return null;
   const body = JSON.stringify(kept.map((i) => value[i]));
