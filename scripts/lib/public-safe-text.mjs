@@ -58,6 +58,8 @@ const ASSIGNED_QUOTED_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${BACKTICK_SE
 // the named group `run` hands it to the rule's `accept` hook.
 const VALUE_RUN = String.raw`[^\s\x60'"<>(){}\[\];,]`;
 const UNQUOTED_RUN = String.raw`(?<run>[^\s\x60'"<>(){}\[\];,=]${VALUE_RUN}*)`;
+// The separator of an unquoted assignment: `:=` (a Makefile line), or `:` or `=`.
+const ASSIGNMENT = String.raw`(?::=|[=:])`;
 const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
 
 // An identifier (`res`, `s3Client`, `$el`) and a chain of at least two members (`res.v2.next`, `req?.body`, `user!.name`,
@@ -65,15 +67,23 @@ const VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const MEMBER_CHAIN = /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|!\.|::|\.)(?:[A-Za-z_$][A-Za-z0-9_$]*|[0-9]+))+$/;
 const MEMBER_SEPARATOR = /\?\.|!\.|::|\./;
+// A member with a digit is a name only with one digit between letters (`s3Client`, `db2Config`, `auth0`, `S3_SECRET`,
+// `AUTH_SECRET_1`). Two digits, or two digit groups (`P4ssw0rd`, `ya29`), make the chain a value.
+const NAME_DIGIT_MEMBER = /^[A-Za-z_$]*[0-9][A-Za-z_$]*$/;
+const MEMBER_MAX_LENGTH = 40;
 const LEADING_OPERATOR = /^(?:!!|[&*!$])/;
+// A `*` that closes the run is markup emphasis (`**Admin123**`, `*Admin*`), not a dereference.
+const CLOSING_STAR = /\*\.?$/;
 
 /**
  * Whether an unquoted run after an assignment label is code rather than a value. `next` is the character after the run.
  *
- * Code, in order: a call (`md5(input)`, `next` is `(`); a short number (at most five digits), `$1` or `%s`; a run that
- * is only operators (`********`) or nothing after the operators and suffixes are stripped; an identifier chain, unless
- * its last identifier ends in two digits (`john.Smith99` is a value, `req.body.password2` and `oauth2?.clientSecret`
- * are code); a single identifier without a digit, or with one after `!!`, `&` or `*` (`!!s3Secret`, `*Admin123`).
+ * Code, in order: a call (`md5(input)`, `next` is `(`); a short number (at most five digits, with `|`, `%` or `*` between
+ * numbers: `0|1`, `100%`, `4096*2`), `$1` or `%s`; a run that is only operators (`********`) or nothing after the operators
+ * and suffixes are stripped; an identifier chain (`res.v2.next`, `req.body.password2`, `process.env.S3_SECRET`), whose members
+ * are at most 40 characters, whose members with a digit are names (`NAME_DIGIT_MEMBER`), and whose last member is a number only
+ * after `&` or `*` (`&self.0`; `Welcome.123` and `P4ssw0rd.Prod` are values); a single identifier without a digit, or with one
+ * after `!!`, `&`, or a `*` that does not close the run (`!!s3Secret`, `*Admin123`). `**Admin123**` is a value.
  * Stripped first: leading `&`, `*`, `!!`, `!`, `$` (and the `.` of `*.key`), trailing `!`, `?`, `*`, `*.`, and `-` before `>`
  * (`*cfg->secret`). Anything else is a value when it has a digit or one of `!@#%^&*+/=` (`Summer2024!`, `!Passw0rd`,
  * `*Qz7#kLm9`, `Summer!2024`), and code otherwise. By design, `Ab1?.xyz9`, `Pa.ss1!`, `!Secret`, `Summer!` and `&Pass1`
@@ -81,7 +91,7 @@ const LEADING_OPERATOR = /^(?:!!|[&*!$])/;
  */
 function isCodeValue(run, next) {
   if (next === '(') return true;
-  if (/^(?:[0-9]{1,5}|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
+  if (/^(?:[0-9]{1,5}(?:[|%*]+[0-9]{0,5})*|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
   let rest = run;
   const prefix = [];
   for (let found = LEADING_OPERATOR.exec(rest); found !== null; found = LEADING_OPERATOR.exec(rest)) {
@@ -95,15 +105,25 @@ function isCodeValue(run, next) {
     else break;
   }
   if (rest === '') return true;
-  if (MEMBER_CHAIN.test(rest)) {
-    const last = rest.split(MEMBER_SEPARATOR).pop();
-    return !/^[A-Za-z_$].*[0-9]{2}$/.test(last);
-  }
+  const reference = prefix.some((operator) => operator === '&' || (operator === '*' && !CLOSING_STAR.test(run)));
+  if (MEMBER_CHAIN.test(rest)) return isCodeChain(rest, reference);
   if (IDENT.test(rest)) {
     if (!/[0-9]/.test(rest)) return true;
-    return prefix.some((operator) => operator === '!!' || operator === '&' || operator === '*');
+    return reference || prefix.includes('!!');
   }
   return !/[0-9!@#%^&*+/=]/.test(rest);
+}
+
+/**
+ * Whether an identifier chain is code (`isCodeValue`, `isBacktickValue`). Every member is at most 40 characters; a member with
+ * a digit must be a name (`NAME_DIGIT_MEMBER`); a last member that is a number is code only as a reference (`reference`: `&` or
+ * `*` before the chain). `Welcome.123` is a value, `&self.0` is code.
+ */
+function isCodeChain(rest, reference) {
+  const members = rest.split(MEMBER_SEPARATOR);
+  if (members.some((member) => member.length > MEMBER_MAX_LENGTH)) return false;
+  if (/^[0-9]+$/.test(members[members.length - 1])) return reference;
+  return members.every((member) => !/[0-9]/.test(member) || NAME_DIGIT_MEMBER.test(member));
 }
 
 // The accept hook of an unquoted assignment rule: the match is a credential value unless its run is code.
@@ -114,10 +134,12 @@ function isUnquotedValue(match) {
 /**
  * The accept hook of a backtick value after `is`, `set to` or `is set to`: a value when it is at least seven characters with
  * a digit, and neither a constant name (`S3_SECRET`) nor an identifier chain (`process.env.S3_TOKEN`). A short number
- * (`3600`) is under the length floor, so it is prose.
+ * (`3600`) is under the length floor, so it is prose. The floor is deliberate: shorter literals (`utf8`, `sha256`, `base64`,
+ * `abc123`) name encodings or identifiers more often than they are values, so a short real password in backticks is a known miss.
  */
 function isBacktickValue(tick) {
-  return tick.length >= 7 && /[0-9]/.test(tick) && !/^[A-Z0-9]*_[A-Z0-9_]*$/.test(tick) && !MEMBER_CHAIN.test(tick);
+  if (tick.length < 7 || !/[0-9]/.test(tick) || /^[A-Z0-9]*_[A-Z0-9_]*$/.test(tick)) return false;
+  return !(MEMBER_CHAIN.test(tick) && isCodeChain(tick, false));
 }
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
@@ -143,7 +165,7 @@ const SECRET_LIKE = new RegExp(
 );
 // The unquoted value of the same key, token and password labels as SECRET_LIKE. `isUnquotedValue` drops the code runs.
 const SECRET_LIKE_UNQUOTED = new RegExp(
-  String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key|\b(?:ak|sk)|(?:password|secret)|(?<![A-Za-z0-9])token)["']?\s*[=:]\s*${UNQUOTED_RUN}`,
+  String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key|\b(?:ak|sk)|(?:password|secret)|(?<![A-Za-z0-9])token)["']?\s*${ASSIGNMENT}\s*${UNQUOTED_RUN}`,
   'gi',
 );
 
@@ -178,7 +200,7 @@ const CATEGORIZED_RULES = [
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
   { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_QUOTED_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
-  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${UNQUOTED_RUN}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape', accept: isUnquotedValue },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*${ASSIGNMENT}\s*${UNQUOTED_RUN}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape', accept: isUnquotedValue },
   { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'bearer auth scheme word' },
   { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'password word' },
   { pattern: /\bsecret\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'secret word' },

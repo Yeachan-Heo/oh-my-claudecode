@@ -4,9 +4,9 @@
   "sample_encoding": "Each sample is a template. Substitute every {NAME} placeholder with the joined parts of tokens[NAME], and {NAME_LOWER} with the lowercased join. Samples are assembled at test time so this fixture carries no literal credential-looking string.",
   "bucket_semantics": "public_safe is accepted by every owner and by the publication policy. private_looking is rejected by every owner and by the publication policy. internal_state_prose is the two-tier set from Refs #5136 direction 2: the four owners validate LoopX's own state and accept it, while the stricter publication policy (ALL_CATEGORIES / find_private_text_match) still rejects it.",
   "contract_signals": {
-    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies. A value with one of !@#%^&* or a digit is a secret value; a value that is a call (md5(input)) or an identifier chain (res.v2.next) is code. A camel-case label (maxToken) carries an unquoted value only as code.",
+    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies. A value with one of !@#%^&* or a digit is a secret value; a value that is a call (md5(input)) or an identifier chain (res.v2.next) is code. A chain is code only when each member is at most 40 characters and each member with a digit is a name (db2Config.oauth2); a last member that is a number is code only after & or * (&self.0), so Welcome.123 is a value. A run ending in * is markup (**Admin123**), a value. The := separator is an assignment too. A camel-case label (maxToken) carries an unquoted value only as code.",
     "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word, nothing, a quoted sentence (a quoted literal with a space), or a number of at most five digits (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
-    "short_number_value": "A label followed by ':' or '=' and a number of at most five digits is code, not a credential value. No credential word arm covers the token label, so such a row is public-safe in both tiers; a credential word beside it is still named by the publication tier.",
+    "short_number_value": "A label followed by ':' or '=' and a number of at most five digits, possibly with | % or * between numbers (0|1, 100%, 4096*2), is code, not a credential value. No credential word arm covers the token label, so such a row is public-safe in both tiers; a credential word beside it is still named by the publication tier.",
     "shaped_value_token": "A connector (whitespace, comma, semicolon, dash, or a copula such as 'is' or 'set to') followed by a token that contains a digit or one of the base64-only characters + / =.",
     "quoted_value": "The same connector followed by a quoted run without a space (a quoted run with a space is a sentence). Quoting is its own signal, so a letter-only passphrase written as a quoted value is still a value.",
     "opaque_value_run": "The same connector followed by an unbroken letter-only run of OPAQUE_VALUE_MIN_LENGTH (16) characters or longer.",
@@ -126,7 +126,14 @@
     "DOTTED_PASSWORD_VALUE": ["john", ".Smith99"],
     "ADMIN_SHARE_PATH": ["\\\\", "fileserver", "\\", "c$", "\\backup"],
     "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"],
-    "SUMMER_TRAILING_VALUE": ["Summer", "2024!"]
+    "SUMMER_TRAILING_VALUE": ["Summer", "2024!"],
+    "WELCOME_DOT_VALUE": ["Wel", "come.123!"],
+    "SUMMER_DOT_VALUE": ["Sum", "mer.2024"],
+    "MAKE_SUMMER_VALUE": ["Sum", "mer2024!"],
+    "DOT_WORD_VALUE": ["P4ss", "w0rd.Prod"],
+    "ADMIN_BOLD_VALUE": ["Ad", "min123"],
+    "DISCORD_TOKEN_VALUE": ["MTk4NjIyNDgz", "NDcxOTI1MjQ4", ".Cl2FMQ", ".ZnCjm1XVW7vRze4b7Cq4se7kKWs"],
+    "LONG_MEMBER_VALUE": ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmno1", ".x"]
   },
   "public_safe": [
     {
@@ -222,6 +229,12 @@
     {"id": "prose_backtick_token_is_short_word", "template": "the token is `utf8`", "shape": "non_credential_prose", "note": "A short word in backticks after a copula is a name, not a value (under seven characters)."},
     {"id": "prose_backtick_token_is_dotted_name", "template": "the token is `process.env.S3_TOKEN`", "shape": "non_credential_prose", "note": "An identifier chain in backticks after a copula is code, not a value."},
     {"id": "prose_backtick_token_set_to_short_number", "template": "token set to `3600`", "shape": "non_credential_prose", "note": "A short number in backticks after a copula is code, not a value."},
+    {"id": "code_short_number_pipe_value", "template": "token: 0|1", "shape": "short_number_value"},
+    {"id": "code_short_number_percent_value", "template": "token: 100%", "shape": "short_number_value"},
+    {"id": "code_short_number_star_product", "template": "token: 4096*2", "shape": "short_number_value"},
+    {"id": "code_chain_name_digit_members", "template": "token: db2Config.oauth2", "shape": "plain_assignment_value"},
+    {"id": "code_chain_reference_number_member", "template": "token: *cfg.1", "shape": "plain_assignment_value"},
+    {"id": "code_markup_bold_token_required", "template": "Token: **required**", "shape": "plain_assignment_value"},
     {"id": "code_sendgrid_short_segments", "template": "carry SG.abcDEF123.xyzABC456 forward", "shape": "non_credential_prose"}
   ],
   "private_looking": [
@@ -570,7 +583,16 @@
     {"id": "backtick_password_is_digit_value", "template": "the password is `Summer2024!`", "shape": "quoted_value"},
     {"id": "backtick_password_is_short_value", "template": "password is `hunter2`", "shape": "quoted_value"},
     {"id": "backtick_secret_set_to_digit_value", "template": "the secret set to `Tr0ub4dor`", "shape": "quoted_value"},
-    {"id": "copula_password_set_to_backtick_digit_value", "template": "the password is set to `Summer2024!`", "shape": "quoted_value"}
+    {"id": "copula_password_set_to_backtick_digit_value", "template": "the password is set to `Summer2024!`", "shape": "quoted_value"},
+    {"id": "password_dotted_number_suffix_value", "template": "password: {WELCOME_DOT_VALUE}", "shape": "assignment_punctuation", "note": "A dotted word ending in a number is a value; the number is a reference only after & or *."},
+    {"id": "db_prefixed_dotted_number_value", "template": "{DB_PREFIX}{PASSWORD}={SUMMER_DOT_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "makefile_assignment_special_value", "template": "{DB_PREFIX}{PASSWORD}:={MAKE_SUMMER_VALUE}", "shape": "assignment_punctuation", "note": "The := separator of a Makefile assignment."},
+    {"id": "dotted_word_two_digit_group_value", "template": "password: {DOT_WORD_VALUE}", "shape": "assignment_punctuation", "note": "A member with two digit groups makes the chain a value."},
+    {"id": "discord_style_dotted_token_value", "template": "DISCORD_TOKEN={DISCORD_TOKEN_VALUE}", "shape": "assignment_punctuation", "note": "A first member with many digits makes the dotted token a value."},
+    {"id": "bold_password_digit_value", "template": "Password: **{ADMIN_BOLD_VALUE}**", "shape": "assignment_punctuation", "note": "A star pair around a value is markup, not a dereference."},
+    {"id": "bold_password_special_value", "template": "Password: **{SUMMER_TRAILING_VALUE}**", "shape": "assignment_punctuation"},
+    {"id": "long_member_chain_value", "template": "token: {LONG_MEMBER_VALUE}", "shape": "assignment_punctuation", "note": "A member over 40 characters makes the chain a value, even with one digit."},
+    {"id": "backtick_password_is_dotted_number_value", "template": "the password is `{SUMMER_DOT_VALUE}`", "shape": "quoted_value", "note": "A dotted chain ending in a number is a value in backticks after a copula."}
   ],
   "internal_state_prose": [
     {
