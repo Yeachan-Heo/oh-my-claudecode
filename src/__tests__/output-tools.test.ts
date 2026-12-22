@@ -253,6 +253,13 @@ describe('output_search: the part of a long hit that holds the word', () => {
     expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
     expect(text).toContain('gammaword end-');
   });
+
+  it('shows the lines after the line with the most query words, up to the end of the hit', async () => {
+    indexEntry({ sourceKey: 'after-best-line', kind: 'tool:Bash', tool: 'Bash', text: 'FAIL src/poolword.test.ts failword\nError: timeout after 5000 ms\n  at pool.ts:40' });
+    const text = replyText(await call('output_search', { query: 'poolword failword' }));
+    expect(text).toContain('Error: timeout after 5000 ms');
+    expect(text).toContain('  at pool.ts:40');
+  });
 });
 
 describe('output tools: a linked worktree has its own index', () => {

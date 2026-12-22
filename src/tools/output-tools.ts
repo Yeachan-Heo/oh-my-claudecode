@@ -91,18 +91,22 @@ function withOutputIndex(workingDirectory: string | undefined, action: (store: F
 /** Characters kept before the first query word of a hit, so the word is not cut off at the start of the shown text. */
 const WINDOW_BEFORE = 40;
 
-// The hit text from the line that holds the most query words, from a few characters before its first one: a match far into a
-// long line or fragment is shown, not only the start of it.
+// The hit text from the line that holds the most query words, from a few characters before its first one, to the end of the hit:
+// a match far into a long line is shown, and so are the lines after it.
 function windowAround(text: string, words: string[]): string {
   let line = '';
+  let lineStart = 0;
   let most = 0;
+  let offset = 0;
   for (const candidate of text.split('\n')) {
     const lower = candidate.toLowerCase();
     const count = words.filter((word) => lower.includes(word)).length;
     if (count > most) {
       line = candidate;
+      lineStart = offset;
       most = count;
     }
+    offset += candidate.length + 1;
   }
   if (most === 0) return text;
   const lower = line.toLowerCase();
@@ -111,10 +115,10 @@ function windowAround(text: string, words: string[]): string {
     const index = lower.indexOf(word);
     if (index >= 0 && index < first) first = index;
   }
-  let start = Math.max(0, first - WINDOW_BEFORE);
+  let start = lineStart + Math.max(0, first - WINDOW_BEFORE);
   // A window does not start on the low half of a surrogate pair.
-  if (start > 0 && /[\udc00-\udfff]/.test(line[start])) start += 1;
-  return line.slice(start);
+  if (start > 0 && /[\udc00-\udfff]/.test(text[start])) start += 1;
+  return text.slice(start);
 }
 
 // One block per hit: its sha and kind, then its text. The text of each hit gets an equal share of the reply.
