@@ -25,7 +25,6 @@ import {
   workerWorktreeChangesOutside,
   workerWorktreeHead,
 } from './git-worktree.js';
-import { HARNESS_MERGE_PATHS } from './merge-coordinator.js';
 import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
@@ -864,7 +863,8 @@ const INDEX_LOCK_FAILURE = /index\.lock/;
 
 /**
  * The reason a completed worker's worktree cannot serve as a base, undefined when it can. A worktree in an unfinished rebase or merge,
- * or paused by the leader, is refused before anything is committed. With auto-merge enabled the pending work is committed first.
+ * or paused by the leader, is retried like a locked index and refused once the retries run out, before anything is committed. With
+ * auto-merge enabled the pending work is committed first.
  */
 async function completionRefusalFor(
   teamName: string,
@@ -875,18 +875,19 @@ async function completionRefusalFor(
 ): Promise<string | undefined> {
   for (let attempt = 1; ; attempt += 1) {
     const blocked = workerWorktreeCommitBlock(wtPath);
-    if (blocked) return `worker ${ownerName} has ${blocked} at completion`;
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
-    const commitError = autoMerge
-      ? autoCommitWorkerWorktree(wtPath, HARNESS_MERGE_PATHS.map((path) => `:(exclude)${path}`), COMPLETION_COMMIT_MESSAGE)
+    const commitError = blocked === undefined && autoMerge
+      ? autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], ['.claude'], COMPLETION_COMMIT_MESSAGE)
       : undefined;
     const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
-    const failure = commitError ?? check.error;
-    if (failure !== undefined && INDEX_LOCK_FAILURE.test(failure) && attempt < COMPLETION_ATTEMPTS) {
+    const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
+    if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
       continue;
     }
-    if (commitError !== undefined) return `worker ${ownerName} could not commit its work at completion: ${commitError}`;
+    if (blocked !== undefined) return `worker ${ownerName} has ${blocked} at completion`;
+    // A commit that fails on a clean worktree lost a race to the poller: the work is already in HEAD, so it is not refused.
+    if (commitError !== undefined && (check.error !== undefined || check.changed)) return `worker ${ownerName} could not commit its work at completion: ${commitError}`;
     if (check.error !== undefined) return `worker ${ownerName} could not read its worktree at completion: ${check.error}`;
     return check.changed ? `worker ${ownerName} had uncommitted changes at completion` : undefined;
   }

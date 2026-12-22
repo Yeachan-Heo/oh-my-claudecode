@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,6 +22,19 @@ import {
 } from '../team-ops.js';
 
 const teamName = 'stack-base-team';
+
+// Set by the race test: the auto-commit runs for real, then reports the failure a poller commit between git's diff and commit causes.
+const commitRace = vi.hoisted(() => ({ active: false }));
+vi.mock('../git-worktree.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../git-worktree.js')>();
+  return {
+    ...actual,
+    autoCommitWorkerWorktree: (...args: Parameters<typeof actual.autoCommitWorkerWorktree>) => {
+      const error = actual.autoCommitWorkerWorktree(...args);
+      return commitRace.active && error === undefined ? 'nothing to commit, working tree clean' : error;
+    },
+  };
+});
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
@@ -441,13 +454,86 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
         writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
         const lock = resolve(worker.path, git(worker.path, ['rev-parse', '--git-path', 'index.lock']));
         writeFileSync(lock, '');
-        setTimeout(() => rmSync(lock, { force: true }), 100);
+        setTimeout(() => rmSync(lock, { force: true }), 500);
         return git(worker.path, ['rev-parse', 'HEAD']);
       }, { autoMerge: true });
       expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
         metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
       });
+    });
+
+    it('retries a completion held back by .hook-paused until the leader releases it, then records the commit', async () => {
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        const paused = join(worker.path, '.hook-paused');
+        writeFileSync(paused, '');
+        setTimeout(() => rmSync(paused, { force: true }), 500);
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('commits pending work at completion when .claude and .omc are git-ignored', async () => {
+      commitFile(repo, '.gitignore', '.claude/\n.omc/\n', 'Ignore harness state');
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{}\n');
+        mkdirSync(join(worker.path, '.omc', 'state', 'sessions'), { recursive: true });
+        writeFileSync(join(worker.path, '.omc', 'state', 'sessions', 'session.json'), '{}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('records the completion of a clean worktree whose .claude and .omc are git-ignored', async () => {
+      commitFile(repo, '.gitignore', '.claude/\n.omc/\n', 'Ignore harness state');
+      const { base } = await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('commits a tracked .claude change under auto-merge, but not the installed overlay AGENTS.md', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      commitFile(repo, '.claude/settings.json', '{}\n', 'Project settings');
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"edited":true}\n');
+        installWorktreeRootAgents(teamName, 'worker-1', repo, worker.path, '# managed overlay\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('records the completion commit when the auto-commit loses a race with the poller and the worktree is clean', async () => {
+      commitRace.active = true;
+      try {
+        const { base } = await completedBaseWithDependent((worker) => {
+          writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+          return git(worker.path, ['rev-parse', 'HEAD']);
+        }, { autoMerge: true });
+        expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+        await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+          metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+        });
+      } finally {
+        commitRace.active = false;
+      }
     });
 
     it('neither commits nor records completion metadata while OMC_TEAM_STACK_BASE is off', async () => {
@@ -595,9 +681,9 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     });
 
     it('claims when the base commit changes AGENTS.md and the dependent worktree holds the overlay', async () => {
-      const { base, dependent } = await completedBaseWithDependent();
+      // The base commit a stacked claim starts from is its completion commit, so the AGENTS.md change is part of the base work.
+      const { dependent, baseCommit } = await completedBaseWithDependent((base) => commitFile(base.path, 'AGENTS.md', '# base agents\n', 'Base AGENTS'));
       installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
-      const baseCommit = commitFile(base.path, 'AGENTS.md', '# base agents\n', 'Base AGENTS');
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
@@ -606,9 +692,9 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
 
     it('keeps the overlay when the base commit changes a root AGENTS.md that the worker tracks', async () => {
       commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
-      const { base, dependent } = await completedBaseWithDependent();
+      // The base commit a stacked claim starts from is its completion commit, so the AGENTS.md change is part of the base work.
+      const { dependent, baseCommit } = await completedBaseWithDependent((base) => commitFile(base.path, 'AGENTS.md', '# base agents\n', 'Base AGENTS'));
       installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
-      const baseCommit = commitFile(base.path, 'AGENTS.md', '# base agents\n', 'Base AGENTS');
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);

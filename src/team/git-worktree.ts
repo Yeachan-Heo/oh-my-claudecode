@@ -448,8 +448,9 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
   }
 }
 
-/** Leaves the .omc/state hook bookkeeping of a worker worktree out of its status and its auto-commits. */
-const OMC_STATE_EXCLUDE = ':(exclude).omc/state';
+/** The .omc/state hook bookkeeping of a worker worktree, which its status and its auto-commits leave out. */
+const OMC_STATE_PATH = '.omc/state';
+const OMC_STATE_EXCLUDE = `:(exclude)${OMC_STATE_PATH}`;
 
 /** Git's stderr for a failed git command, or the error message when git wrote none. */
 function gitFailureText(error: unknown): string {
@@ -484,13 +485,26 @@ export function workerWorktreeChangesOutside(
 }
 
 /**
- * Commits the pending work of a worker worktree, leaving out the git pathspecs in `excludes` and the .omc/state bookkeeping.
- * Returns git's failure message when a step fails, undefined when the work is committed or nothing was pending.
+ * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
+ * unstaged: the `leaveOut` paths whole, and under `untrackedLeaveOut` only their untracked files, so tracked changes there still count
+ * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
+ * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
+ * committed or nothing was pending.
  */
-export function autoCommitWorkerWorktree(wtPath: string, excludes: readonly string[], message: string): string | undefined {
+export function autoCommitWorkerWorktree(
+  wtPath: string,
+  leaveOut: readonly string[],
+  untrackedLeaveOut: readonly string[],
+  message: string,
+): string | undefined {
   const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
   try {
-    execFileSync('git', ['add', '-A', '--', '.', ...excludes, OMC_STATE_EXCLUDE], options);
+    const untracked = untrackedLeaveOut.length === 0
+      ? ''
+      : execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...untrackedLeaveOut], { ...options, encoding: 'utf-8' });
+    execFileSync('git', ['add', '-A', '--', '.'], options);
+    const unstage = [OMC_STATE_PATH, ...leaveOut, ...untracked.split('\0').filter(path => path.length > 0)];
+    execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
   } catch (error) {
     return gitFailureText(error);
   }
