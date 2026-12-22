@@ -534,11 +534,15 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
  * `pollStatus` with the URL of the file, and DELETE videos/v1 answers 204. It records each request as "METHOD path" and
  * the body of each start request.
  */
-async function gatewayServer(options: { startStatus?: number; pollStatus?: string; fileBytes?: Buffer } = {}) {
+async function gatewayServer(
+  options: { startStatus?: number; pollStatus?: string; pollErrors?: number; fileStatus?: number; fileBytes?: Buffer } = {},
+) {
   const ref = { base: '' };
   const requests: string[] = [];
   const bodies: Array<Record<string, unknown>> = [];
   const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 5);
+  // The first `pollErrors` status requests answer 503, the way a gateway can drop one reply.
+  let pollErrors = options.pollErrors ?? 0;
   ref.base = await localServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
     let raw = '';
@@ -553,11 +557,20 @@ async function gatewayServer(options: { startStatus?: number; pollStatus?: strin
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ id: 'v1' }));
       } else if (req.method === 'GET' && req.url === '/videos/v1') {
+        if (pollErrors > 0) {
+          pollErrors -= 1;
+          res.writeHead(503).end('{}');
+          return;
+        }
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ id: 'v1', status: options.pollStatus ?? 'completed', url: `${ref.base}/out.mp4` }));
       } else if (req.method === 'DELETE' && req.url === '/videos/v1') {
         res.writeHead(204).end();
       } else if (req.method === 'GET' && req.url === '/out.mp4') {
+        if (options.fileStatus) {
+          res.writeHead(options.fileStatus).end();
+          return;
+        }
         res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fileBytes.length) });
         res.end(fileBytes);
       } else {
@@ -641,6 +654,28 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     );
     expect(refused.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
     expect(readJob(omcRoot, rejected.id)?.attempts).toHaveLength(2);
+  });
+
+  it('a transient poll error is polled again, and the request is not cancelled', async () => {
+    const gateway = await gatewayServer({ pollErrors: 1 });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'p', candidates: ['gateway'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'gateway' });
+    expect(gateway.requests).not.toContain('DELETE /videos/v1');
+  });
+
+  it('a failed download of a finished request is not cancelled at the provider', async () => {
+    const gateway = await gatewayServer({ fileStatus: 404 });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'd', candidates: ['gateway'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', attempts: [{ provider: 'gateway', status: 'failed' }] });
+    expect(gateway.requests).not.toContain('DELETE /videos/v1');
   });
 
   it('SIGTERM cancels the running request with DELETE, and the job fails with cancelled', async () => {
@@ -731,7 +766,7 @@ describe('media tools: idempotency key', { timeout: 20_000 }, () => {
     expect(second.job_id).toBe(first.job_id);
     await waitForTerminal(first.job_id);
     expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
-    expect(gateway.bodies[0]).toMatchObject({ idempotency_key: 'key-1' });
+    expect(gateway.bodies[0]).toMatchObject({ idempotency_key: first.job_id });
   });
 
   it('the idempotency_key is a non-empty string of at most 200 characters', () => {

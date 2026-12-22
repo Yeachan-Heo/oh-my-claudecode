@@ -76,11 +76,12 @@ async function runAttempt(job, name, config, attempt) {
   let handle;
   try {
     if (interrupted) throw failure('cancelled', 'The job was cancelled.');
-    // The key is the job's own, or the job id: a repeated start of this job then reaches the provider with the same key.
+    // The key is the job id: a repeated start of this job reaches the provider with the same key. The caller's key only reuses
+    // jobs here (media-jobs.mjs); a key sent with another prompt or provider chain must not reach the provider as the same request.
     handle = await adapter.start({
       kind: job.kind,
       prompt: job.prompt,
-      idempotencyKey: job.idempotencyKey ?? job.id,
+      idempotencyKey: job.id,
       config,
       env,
       signal: stop.signal,
@@ -89,17 +90,45 @@ async function runAttempt(job, name, config, attempt) {
     return fail(error, error?.retryable === true);
   }
 
+  // The request is accepted. A transient poll error (retryable) is polled again until the deadline. The request is cancelled at the
+  // provider on an interrupt, a timeout or an error that ends the poll, but not when the provider itself reports the job failed.
   try {
     for (;;) {
       if (interrupted) throw failure('cancelled', 'The job was cancelled.');
-      const { state, error } = await adapter.poll(handle, { env, signal: stop.signal });
-      if (state === 'done') break;
-      if (state === 'failed') throw failure('provider_error', error);
+      let reply;
+      try {
+        reply = await adapter.poll(handle, { env, signal: stop.signal });
+      } catch (error) {
+        if (error?.retryable === true && !interrupted && Date.now() < deadline) {
+          await sleep(POLL_INTERVAL_MS);
+          continue;
+        }
+        throw error;
+      }
+      if (reply.state === 'done') break;
+      if (reply.state === 'failed') throw Object.assign(failure('provider_error', reply.error), { providerFailed: true });
       if (Date.now() >= deadline) throw failure('timeout', 'The provider did not finish within the timeout.');
       await sleep(POLL_INTERVAL_MS);
     }
-    const download = await adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal });
-    // An interrupt during the last poll or the download must not end in a saved file: the job is cancelled.
+  } catch (error) {
+    if (error?.providerFailed !== true) await cancelRemote(adapter, handle);
+    return fail(error, false);
+  }
+
+  // The output is ready at the provider: a failed download or save does not cancel the request, and a transient download error is
+  // retried until the deadline.
+  try {
+    let download;
+    for (;;) {
+      try {
+        download = await adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal });
+        break;
+      } catch (error) {
+        if (error?.retryable !== true || interrupted || Date.now() >= deadline) throw error;
+        await sleep(POLL_INTERVAL_MS);
+      }
+    }
+    // An interrupt during the download must not end in a saved file: the job is cancelled.
     if (interrupted) throw failure('cancelled', 'The job was cancelled.');
     const saved = await saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes, stop.signal);
     attempt.status = 'succeeded';
@@ -109,7 +138,6 @@ async function runAttempt(job, name, config, attempt) {
       artifact: { mimeType: saved.mimeType, sizeBytes: saved.sizeBytes, sha256: saved.sha256 },
     };
   } catch (error) {
-    await cancelRemote(adapter, handle);
     return fail(error, false);
   }
 }
