@@ -220,6 +220,37 @@ async function pickHost(name: string, hosts: SshHost[]): Promise<{ host: SshHost
   return { error: toolError(`remote_pool_full: no host of pool "${name}" has a free run slot.`) };
 }
 
+/** The reply of one run, joined from its completion parts. `completion` is set once the latest reply arrived whole. */
+export interface ReplyParts {
+  parts: string[];
+  /** The number of parts the latest reply announced on its part 0. */
+  total?: number;
+  /** True once any completion part arrived. */
+  started?: boolean;
+  /** True when a part did not follow the one before it; the reply then never completes. */
+  broken?: boolean;
+  completion?: RemoteEvent;
+}
+
+/**
+ * Adds one completion event to the reply. A part 0 starts a new reply and drops an earlier unfinished or superseded one,
+ * so the last reply wins. A part that does not follow the previous one breaks the reply until the next part 0.
+ */
+export function addReplyPart(reply: ReplyParts, event: RemoteEvent): void {
+  reply.started = true;
+  reply.completion = undefined;
+  if (event.part === 0) {
+    reply.parts = [];
+    reply.broken = false;
+    reply.total = typeof event.parts === 'number' ? event.parts : undefined;
+  } else if (reply.broken || event.part !== reply.parts.length) {
+    reply.broken = true;
+    return;
+  }
+  reply.parts.push(typeof event.text === 'string' ? event.text : '');
+  if (event.parts === reply.parts.length) reply.completion = { ...event, text: reply.parts.join('') };
+}
+
 async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   const parsed = remoteTaskInput.safeParse(args);
   if (!parsed.success) {
@@ -247,8 +278,8 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   // The run's events. Only the last terminal event and the result are kept; every event goes to the run log. A log
   // that cannot take the next event, or would pass its size cap, stops the run. The result comes in parts: they are
   // joined when the last part arrives.
-  const seen: { completion?: RemoteEvent; terminal?: RemoteEvent } = {};
-  const parts: string[] = [];
+  const seen: { terminal?: RemoteEvent } = {};
+  const reply: ReplyParts = { parts: [] };
   let logBytes = 0;
   let logError: string | undefined;
   const outcome = await exchange(
@@ -269,10 +300,7 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
         return true;
       }
       logBytes += bytes;
-      if (event.event === 'completion') {
-        parts.push(typeof event.text === 'string' ? event.text : '');
-        if (event.parts === parts.length) seen.completion = { ...event, text: parts.join('') };
-      }
+      if (event.event === 'completion') addReplyPart(reply, event);
       if (event.event === 'error' || event.event === 'settled') {
         seen.terminal = event;
         return true;
@@ -287,7 +315,8 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   if (logError !== undefined) {
     return toolError(`remote_task stopped the run on "${name}": ${logError}. The events so far are in ${logPath}.`);
   }
-  const { terminal, completion } = seen;
+  const { terminal } = seen;
+  const completion = reply.completion;
   if (terminal?.event === 'error') {
     const message = typeof terminal.message === 'string' ? detail(name, terminal.message) : '';
     // The code is remote text too: only a plain identifier is shown, anything else becomes 'error'.
@@ -307,6 +336,12 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
       ],
       isError: completion.is_error === true,
     };
+  }
+  if (terminal?.event === 'settled' && reply.started) {
+    const arrived = reply.broken
+      ? 'its parts came out of order'
+      : `${reply.parts.length} of ${reply.total ?? 'an unknown number of'} parts arrived`;
+    return toolError(`remote_task: the reply on "${name}" is incomplete: ${arrived}. The events so far are in ${logPath}.`);
   }
   if (outcome.timedOut) return toolError(`remote_task timed out after ${timeout} s on "${name}"; the ssh process was stopped.`);
   if (outcome.exitCode === SSH_CONNECT_FAILED) {

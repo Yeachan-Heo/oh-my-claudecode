@@ -11,7 +11,7 @@ import { once } from 'events';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { buildOptInTools } from '../tools/opt-in-tools.js';
-import { remoteTools } from '../tools/remote-tools.js';
+import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
 import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
 
@@ -632,6 +632,51 @@ describe.skipIf(!posix)('run slots', () => {
     const slot = acquireSlot('locked', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws });
     expect(slot).toBeUndefined();
     expect(JSON.parse(readFileSync(dead, 'utf8')).id).toBe('dead');
+  });
+});
+
+describe('remote_task reply parts', () => {
+  const part = (index: number, total: number, text: string) =>
+    ({ event: 'completion', part: index, parts: total, text }) as unknown as Parameters<typeof addReplyPart>[1];
+
+  it('takes the last reply when a second result line arrives', () => {
+    const reply: ReplyParts = { parts: [] };
+    addReplyPart(reply, part(0, 1, 'working on the background task'));
+    addReplyPart(reply, part(0, 1, 'final answer'));
+    expect(reply.completion).toMatchObject({ text: 'final answer' });
+  });
+
+  it('joins the parts of one reply in order and completes on the last one', () => {
+    const reply: ReplyParts = { parts: [] };
+    addReplyPart(reply, part(0, 2, 'ab'));
+    expect(reply.completion).toBeUndefined();
+    addReplyPart(reply, part(1, 2, 'cd'));
+    expect(reply.completion).toMatchObject({ text: 'abcd' });
+  });
+
+  it('drops an earlier reply cut short when a new reply starts with part 0', () => {
+    const reply: ReplyParts = { parts: [] };
+    addReplyPart(reply, part(0, 2, 'lost'));
+    addReplyPart(reply, part(0, 1, 'whole'));
+    expect(reply.completion).toMatchObject({ text: 'whole' });
+  });
+
+  it('leaves a reply with a missing part incomplete, with the part count it announced', () => {
+    const reply: ReplyParts = { parts: [] };
+    addReplyPart(reply, part(0, 2, 'ab'));
+    expect(reply.completion).toBeUndefined();
+    expect(reply.started).toBe(true);
+    expect(reply.total).toBe(2);
+    expect(reply.parts).toHaveLength(1);
+  });
+
+  it('breaks a reply whose part does not follow the previous one, and stays broken until part 0', () => {
+    const reply: ReplyParts = { parts: [] };
+    addReplyPart(reply, part(0, 3, 'a'));
+    addReplyPart(reply, part(2, 3, 'c'));
+    addReplyPart(reply, part(1, 3, 'b'));
+    expect(reply.broken).toBe(true);
+    expect(reply.completion).toBeUndefined();
   });
 });
 
