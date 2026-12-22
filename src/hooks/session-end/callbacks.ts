@@ -8,6 +8,7 @@
 import { writeFileSync, mkdirSync } from 'fs';
 import { dirname, normalize } from 'path';
 import { homedir } from 'os';
+import type { PresenceReading } from '../../lib/presence.js';
 import type { SessionMetrics } from './index.js';
 import {
   getOMCConfig,
@@ -215,7 +216,7 @@ export async function runSessionEndDeferredAction(action: SessionEndDeferredActi
         // acceptance can precede an unavailable response.
         case 'notification': {
           const { notify } = await import('../../notifications/index.js');
-          const result = await notify('session-end', { sessionId: context.sessionId, projectPath: context.directory, durationMs: context.metrics.duration_ms, agentsSpawned: context.metrics.agents_spawned, agentsCompleted: context.metrics.agents_completed, modesUsed: context.metrics.modes_used, reason: context.metrics.reason, timestamp: context.metrics.ended_at, profileName: typeof action.payload.profileName === 'string' ? action.payload.profileName : undefined });
+          const result = await notify('session-end', { sessionId: context.sessionId, projectPath: context.directory, durationMs: context.metrics.duration_ms, agentsSpawned: context.metrics.agents_spawned, agentsCompleted: context.metrics.agents_completed, modesUsed: context.metrics.modes_used, reason: context.metrics.reason, timestamp: context.metrics.ended_at, profileName: typeof action.payload.profileName === 'string' ? action.payload.profileName : undefined, presence: action.payload.presence as PresenceReading | undefined });
           if (!result?.anySuccess) throw new Error('notification-not-accepted');
           return 'completed' as const;
         }

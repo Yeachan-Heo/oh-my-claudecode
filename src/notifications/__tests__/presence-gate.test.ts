@@ -42,6 +42,7 @@ const PRESENCE_KEYS = [
   "OMC_PRESENCE_GATE",
   "OMC_PRESENCE_PROFILE_ACTIVE",
   "OMC_PRESENCE_PROFILE_AWAY",
+  "OMC_PRESENCE_SKIP_EVENTS",
   "OMC_NOTIFY_PROFILE",
   "OMC_NOTIFY",
   "TMUX",
@@ -130,6 +131,33 @@ describe("notify() presence gate and profile choice", () => {
 
     expect(mockGetNotificationConfig).toHaveBeenCalledWith("tel");
     expect(result).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates a session-end notification on the reading the job passed, without reading the source", async () => {
+    vi.stubEnv("OMC_PRESENCE_GATE", "1");
+    vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "session-end");
+    vi.stubEnv("OMC_PRESENCE_CMD", "sleep 30");
+
+    const result = await notify("session-end", {
+      sessionId: "presence-passed-active",
+      presence: { state: "active", source: "cmd", idleSeconds: 3 },
+    });
+
+    expect(result).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a session-end notification with an unknown reading while the source hangs", async () => {
+    vi.stubEnv("OMC_PRESENCE_GATE", "1");
+    vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "session-end");
+    vi.stubEnv("OMC_PRESENCE_CMD", "sleep 30");
+
+    await notify("session-end", {
+      sessionId: "presence-passed-unknown",
+      presence: { state: "unknown", source: "none" },
+    });
+
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

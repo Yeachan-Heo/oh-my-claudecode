@@ -181,6 +181,8 @@ export async function notify(
     profileName?: string;
     /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
     platforms?: NotificationPlatform[];
+    /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
+    presence?: PresenceReading;
   },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
@@ -189,8 +191,8 @@ export async function notify(
   }
 
   try {
-    // Presence is read at most once per call, and only when a switch needs it.
-    let presenceReading: Promise<PresenceReading> | undefined;
+    // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
+    let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
     const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
 
     let profileName = data.profileName;
