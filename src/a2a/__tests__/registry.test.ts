@@ -60,6 +60,17 @@ describe('a2a registry files', () => {
     expect(registry.diagnostics.join('\n')).toContain('Ping Agent');
   });
 
+  it('rejects an entry with auth whose agent_card_url is plain http off loopback, and keeps the loopback one', () => {
+    writeJson(userAgentsFile(userDir), [
+      { name: 'remote', agent_card_url: 'http://example.com/c.json', auth: { type: 'apiKey', key: 'k' } },
+      { name: 'local', agent_card_url: 'http://127.0.0.1:8080/c.json', auth: { type: 'apiKey', key: 'k' } },
+      { name: 'open', agent_card_url: 'http://example.com/c.json' },
+    ]);
+    const registry = load();
+    expect(registry.agents.map((a) => a.name)).toEqual(['local', 'open']);
+    expect(registry.diagnostics.join('\n')).toContain('an entry with auth needs an agent_card_url on https or loopback');
+  });
+
   it('drops both copies of a name defined in both files and says so', () => {
     writeJson(projectAgentsFile(cwd), [{ name: 'ping', agent_card_url: 'https://a.example/c.json' }]);
     writeJson(userAgentsFile(userDir), [{ name: 'ping', agent_card_url: 'https://b.example/c.json' }]);

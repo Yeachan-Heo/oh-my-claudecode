@@ -120,7 +120,7 @@ function writeJson(path: string, value: unknown): void {
 }
 
 function writeTokens(tokens: Record<string, unknown>): void {
-  writeJson(oauthTokenFile('oauth-agent'), tokens);
+  writeJson(oauthTokenFile('oauth-agent'), { client_id: 'omc', agent_card_url: `${base}/card.json`, ...tokens });
 }
 
 beforeEach(async () => {
@@ -253,6 +253,21 @@ describe('oauth access tokens', () => {
     expect(stored.access_token).toBe('AT-2');
     expect(stored.refresh_token).toBe('RT-1');
     expect(stored.expires_at).toBeGreaterThan(Date.now());
+  });
+
+  it('refuses a stored token once the entry names another client, card or token URL, without a request', async () => {
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-1', expires_at: Date.now() - 1000, token_url: `${base}/token` });
+    await expect(buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'other' }), `${base}/task`)).rejects.toThrow(
+      'omc a2a login oauth-agent',
+    );
+    await expect(
+      buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc' }, { agentCardUrl: `${base}/moved.json` }), `${base}/task`),
+    ).rejects.toThrow('another agent card');
+    await expect(
+      buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc', token_url: `${base}/elsewhere` }), `${base}/task`),
+    ).rejects.toThrow('another agent card');
+    expect(tokenForms).toHaveLength(0);
+    expect(resourceAuth).toHaveLength(0);
   });
 
   it('refuses to send a refresh to a token URL that is plain http and not loopback', async () => {

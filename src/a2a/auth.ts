@@ -1,11 +1,13 @@
 /**
  * Request credentials for a remote A2A agent. Secret values are resolved on
  * every call, so a `!command` or a gcloud token is fresh for each attempt.
+ * A credential goes only to https or to loopback, and never into a header
+ * value that contains a line break or NUL.
  */
 
 import { execFile } from 'child_process';
 import { oauthAccessToken } from './oauth.js';
-import { resolveSecret, type A2aAgentEntry } from './registry.js';
+import { isSecureEndpoint, resolveSecret, type A2aAgentEntry } from './registry.js';
 
 const GCLOUD_TIMEOUT_MS = 30_000;
 
@@ -15,6 +17,12 @@ const GCLOUD_TIMEOUT_MS = 30_000;
  */
 export function isGoogleOwnedHost(hostname: string): boolean {
   return hostname.endsWith('.googleapis.com');
+}
+
+/** A resolved credential that becomes a header value. A line break or NUL would split the header, so it is refused and never printed. */
+function headerValue(value: string, label: string): string {
+  if (/[\r\n\0]/.test(value)) throw new Error(`${label} contains a line break or NUL and cannot be sent as a header value`);
+  return value;
 }
 
 function runGcloudAccessToken(env: NodeJS.ProcessEnv): Promise<string> {
@@ -43,7 +51,7 @@ function runGcloudAccessToken(env: NodeJS.ProcessEnv): Promise<string> {
 /**
  * Headers that authenticate one request to `url`. Returns an empty object when
  * the entry has no `auth` block. Throws (without a network request) when the
- * credential cannot be used for this host.
+ * credential cannot be used for this URL.
  */
 export async function buildAuthHeaders(
   agent: A2aAgentEntry,
@@ -53,23 +61,27 @@ export async function buildAuthHeaders(
 ): Promise<Record<string, string>> {
   const auth = agent.auth;
   if (!auth) return {};
+  // Checked before any secret is resolved or gcloud runs: a credential of any type goes only to https or to loopback.
+  if (!isSecureEndpoint(url)) {
+    throw new Error(`credentials are sent only over https or to loopback, not to ${new URL(url).origin}`);
+  }
   const source = agent.source;
 
   switch (auth.type) {
     case 'apiKey': {
       const header = auth.name ?? 'X-API-Key';
-      return { [header]: await resolveSecret(auth.key, source, env) };
+      return { [header]: headerValue(await resolveSecret(auth.key, source, env), 'apiKey value') };
     }
     case 'http': {
       if ('token' in auth) {
-        return { Authorization: `Bearer ${await resolveSecret(auth.token, source, env)}` };
+        return { Authorization: `Bearer ${headerValue(await resolveSecret(auth.token, source, env), 'http token')}` };
       }
       if ('username' in auth) {
         const user = await resolveSecret(auth.username, source, env);
         const password = await resolveSecret(auth.password, source, env);
         return { Authorization: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}` };
       }
-      return { Authorization: `${auth.scheme} ${await resolveSecret(auth.value, source, env)}` };
+      return { Authorization: `${auth.scheme} ${headerValue(await resolveSecret(auth.value, source, env), 'http credential')}` };
     }
     case 'google-credentials': {
       const target = new URL(url);
@@ -79,10 +91,10 @@ export async function buildAuthHeaders(
       if (target.protocol !== 'https:') {
         throw new Error(`google-credentials is only sent over https, not to ${target.origin}`);
       }
-      return { Authorization: `Bearer ${await runGcloudAccessToken(env)}` };
+      return { Authorization: `Bearer ${headerValue(await runGcloudAccessToken(env), 'gcloud access token')}` };
     }
     case 'oauth': {
-      return { Authorization: `Bearer ${await oauthAccessToken(agent.name, auth, source, env, options)}` };
+      return { Authorization: `Bearer ${headerValue(await oauthAccessToken(agent, auth, env, options), 'OAuth access token')}` };
     }
   }
 }

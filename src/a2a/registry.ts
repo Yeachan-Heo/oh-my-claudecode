@@ -15,11 +15,13 @@ import { execFile } from 'child_process';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { z } from 'zod';
+import { getWorktreeRoot } from '../lib/worktree-paths.js';
 import { getOmcConfigDir } from '../utils/config-dir.js';
 
 export type SecretSource = 'project' | 'user';
 
 const AGENT_NAME = /^[a-z0-9_-]+$/;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_TIMEOUT_SECONDS = 30;
 
@@ -99,8 +101,16 @@ export interface A2aRegistry {
   diagnostics: string[];
 }
 
+/** The project file sits at the worktree root, so a run from a subdirectory reads the same file. */
 export function projectAgentsFile(cwd: string): string {
-  return join(resolve(cwd), '.omc', 'a2a-agents.json');
+  const start = resolve(cwd);
+  return join(getWorktreeRoot(start) ?? start, '.omc', 'a2a-agents.json');
+}
+
+/** https, or plain http on loopback: the only transports a credential or an OAuth endpoint may use. */
+export function isSecureEndpoint(url: string): boolean {
+  const parsed = new URL(url);
+  return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname));
 }
 
 export function userAgentsFile(configDir: string = getOmcConfigDir()): string {
@@ -182,6 +192,11 @@ export function loadA2aRegistry(options: { cwd: string; userConfigDir?: string }
         diagnostics.push(`${label} rejected: an auth block is not allowed in the project file; move the entry to the user file`);
         continue;
       }
+    }
+    // An entry with auth sends its credential to the card URL when the card is fetched with credentials, so the card URL must be secure too.
+    if (entry.auth && entry.agent_card_url && !isSecureEndpoint(entry.agent_card_url)) {
+      diagnostics.push(`${label} rejected: an entry with auth needs an agent_card_url on https or loopback`);
+      continue;
     }
     loaded.push({
       name: entry.name,
@@ -265,8 +280,13 @@ export function setAgentEnabled(
   const agent = findAgent(registry, name);
   if (!agent) return { ok: false, reason: `no agent named "${name}"` };
   const raw = JSON.parse(readFileSync(agent.file, 'utf8')) as Array<Record<string, unknown>>;
-  const entry = raw.find((item) => item.name === name);
-  if (!entry) return { ok: false, reason: `"${name}" is not in ${agent.file}` };
+  const matches = raw.filter((item) => item.name === name);
+  if (matches.length === 0) return { ok: false, reason: `"${name}" is not in ${agent.file}` };
+  // The loader drops a name that occurs twice, so which copy would change is ambiguous: refuse instead of picking one.
+  if (matches.length > 1) {
+    return { ok: false, reason: `"${name}" appears ${matches.length} times in ${agent.file}; remove the extra entries` };
+  }
+  const [entry] = matches;
   entry.enabled = enabled;
   writeFileSync(agent.file, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
   return { ok: true, file: agent.file };

@@ -7,7 +7,8 @@
  *
  * Tokens live in `<getOmcConfigDir()>/a2a-tokens/<name>.json` with mode 0600.
  * They are never printed, never put in a command line, and never sent to an
- * endpoint that is not https (plain http is allowed on loopback only).
+ * endpoint that is not https (plain http is allowed on loopback only). A stored
+ * token is used only with the agent card, client and token URL it was issued for.
  */
 
 import { createHash, randomBytes } from 'crypto';
@@ -17,13 +18,18 @@ import { createServer, type ServerResponse } from 'http';
 import { dirname, join } from 'path';
 import { z } from 'zod';
 import { getOmcConfigDir } from '../utils/config-dir.js';
-import { resolveSecret, type OAuthAuth, type SecretSource } from './registry.js';
+import {
+  isSecureEndpoint,
+  resolveSecret,
+  type A2aAgentEntry,
+  type OAuthAuth,
+  type SecretSource,
+} from './registry.js';
 
 const LOGIN_TIMEOUT_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** A token this close to its expiry is refreshed before use. */
 const REFRESH_MARGIN_MS = 60_000;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 const storedTokensSchema = z.object({
   access_token: z.string().min(1),
@@ -32,6 +38,9 @@ const storedTokensSchema = z.object({
   /** Epoch milliseconds. Absent when the server did not state a lifetime. */
   expires_at: z.number().optional(),
   token_url: z.string().url(),
+  /** The binding: a token is used only with this client, card and token URL. Files without these fields are invalid. */
+  client_id: z.string().min(1),
+  agent_card_url: z.string().optional(),
 });
 
 // expires_in is read by lifetimeSeconds: a bad value must not fail the whole response.
@@ -62,10 +71,8 @@ export function codeChallenge(verifier: string): string {
 
 /** Refuse an endpoint that would receive a secret over plain http, unless it is on loopback. */
 export function requireSecureEndpoint(url: string): void {
-  const parsed = new URL(url);
-  if (parsed.protocol === 'https:') return;
-  if (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname)) return;
-  throw new Error(`OAuth endpoint ${parsed.origin} must use https (plain http is allowed only on loopback)`);
+  if (isSecureEndpoint(url)) return;
+  throw new Error(`OAuth endpoint ${new URL(url).origin} must use https (plain http is allowed only on loopback)`);
 }
 
 export function readStoredTokens(name: string): StoredTokens | undefined {
@@ -114,14 +121,17 @@ async function requestTokens(tokenUrl: string, form: Record<string, string>): Pr
   return parsed.data;
 }
 
-function toStored(response: TokenResponse, tokenUrl: string, keptRefreshToken?: string): StoredTokens {
+/** The fields that tie a stored token to one entry. */
+type TokenBinding = Pick<StoredTokens, 'client_id' | 'agent_card_url' | 'token_url'>;
+
+function toStored(response: TokenResponse, binding: TokenBinding, keptRefreshToken?: string): StoredTokens {
   const lifetime = lifetimeSeconds(response.expires_in);
   return {
     access_token: response.access_token,
     token_type: response.token_type,
     refresh_token: response.refresh_token ?? keptRefreshToken,
     expires_at: lifetime === undefined ? undefined : Date.now() + lifetime * 1000,
-    token_url: tokenUrl,
+    ...binding,
   };
 }
 
@@ -222,6 +232,10 @@ export interface AuthorizationCodeInput {
   authorizationUrl: string;
   tokenUrl: string;
   env: NodeJS.ProcessEnv;
+  /** Scopes to request; the caller takes them from the entry, or from the card when the entry has none. */
+  scopes?: string[];
+  /** The card the endpoints came from, if any: stored with the token. */
+  agentCardUrl?: string;
   /** Receives the authorization address, so a person can open it when no browser starts. */
   onAuthorizationUrl: (url: string) => void;
 }
@@ -241,8 +255,8 @@ export async function runAuthorizationCodeFlow(input: AuthorizationCodeInput): P
     authorization.searchParams.set('state', state);
     authorization.searchParams.set('code_challenge', codeChallenge(verifier));
     authorization.searchParams.set('code_challenge_method', 'S256');
-    if (input.auth.scopes && input.auth.scopes.length > 0) {
-      authorization.searchParams.set('scope', input.auth.scopes.join(' '));
+    if (input.scopes && input.scopes.length > 0) {
+      authorization.searchParams.set('scope', input.scopes.join(' '));
     }
     const url = authorization.toString();
     input.onAuthorizationUrl(url);
@@ -256,7 +270,11 @@ export async function runAuthorizationCodeFlow(input: AuthorizationCodeInput): P
       code_verifier: verifier,
       redirect_uri: callback.redirectUri,
     });
-    return toStored(response, input.tokenUrl);
+    return toStored(response, {
+      client_id: input.auth.client_id,
+      agent_card_url: input.agentCardUrl,
+      token_url: input.tokenUrl,
+    });
   } finally {
     callback.close();
   }
@@ -269,14 +287,22 @@ export async function runAuthorizationCodeFlow(input: AuthorizationCodeInput): P
  * is refreshed even when it is not near expiry, because the resource refused it.
  */
 export async function oauthAccessToken(
-  name: string,
+  agent: A2aAgentEntry,
   auth: OAuthAuth,
-  source: SecretSource,
   env: NodeJS.ProcessEnv,
   options: { forceRefresh?: boolean } = {},
 ): Promise<string> {
+  const name = agent.name;
   const stored = readStoredTokens(name);
   if (!stored) throw new Error(`no OAuth token is stored for "${name}"; run omc a2a login ${name}`);
+  // The entry may have been edited since the login: a token for another card, client or token URL is never sent or refreshed.
+  if (
+    stored.client_id !== auth.client_id ||
+    stored.agent_card_url !== agent.agentCardUrl ||
+    (auth.token_url !== undefined && stored.token_url !== auth.token_url)
+  ) {
+    throw new Error(`the stored OAuth token for "${name}" was issued for another agent card, client or token URL; run omc a2a login ${name}`);
+  }
   if (!options.forceRefresh && (stored.expires_at === undefined || stored.expires_at - Date.now() > REFRESH_MARGIN_MS)) {
     return stored.access_token;
   }
@@ -287,11 +313,15 @@ export async function oauthAccessToken(
   }
   requireSecureEndpoint(stored.token_url);
   const response = await requestTokens(stored.token_url, {
-    ...(await clientFields(auth, source, env)),
+    ...(await clientFields(auth, agent.source, env)),
     grant_type: 'refresh_token',
     refresh_token: stored.refresh_token,
   });
-  const next = toStored(response, stored.token_url, stored.refresh_token);
+  const next = toStored(
+    response,
+    { client_id: stored.client_id, agent_card_url: stored.agent_card_url, token_url: stored.token_url },
+    stored.refresh_token,
+  );
   writeStoredTokens(name, next);
   return next.access_token;
 }
