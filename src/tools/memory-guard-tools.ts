@@ -25,6 +25,7 @@ import {
 } from '../lib/memory-guard/items.js';
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -120,7 +121,7 @@ async function matchingItems(root: string, entry: BlacklistEntry): Promise<strin
   const wiki = readAllPages(root)
     .filter(page => blacklistMatches(entry, `${page.frontmatter.title}\n${wikiBody(page.content)}`))
     .map(page => wikiIdOf(page.filename));
-  const memory = await loadProjectMemory(root);
+  const memory = await loadProjectMemory(resolveProjectMemoryRoot(root));
   const items = memory
     ? memoryItemsOf(memory)
       .filter(({ id, item }) => {
@@ -137,11 +138,12 @@ async function removeItems(root: string, ids: string[]): Promise<void> {
   for (const id of ids.filter(isWikiId)) deletePage(root, wikiFilenameOf(id));
   const memoryIds = ids.filter(id => !isWikiId(id));
   if (memoryIds.length === 0) return;
-  await withProjectMemoryLock(root, async () => {
-    const memory = await loadProjectMemory(root);
+  const memoryRoot = resolveProjectMemoryRoot(root);
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
     for (const id of memoryIds) removeMemoryItem(memory, id);
-    await saveProjectMemory(root, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
@@ -213,8 +215,8 @@ export const memoryBlacklistTool: ToolDefinition<{
         // The entry is stored before the sweep: a failed sweep is reported as such, and the entry stays.
         try {
           const ids = await matchingItems(root, entry);
-          text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
           await removeItems(root, ids);
+          text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
         } catch (error) {
           return {
             content: [{

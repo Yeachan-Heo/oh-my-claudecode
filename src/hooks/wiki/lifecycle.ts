@@ -188,6 +188,7 @@ function correct(
   requestId: string,
   effects: WikiLifecycleEffect[],
 ): void {
+  assertNotBlacklisted(root, [request.title, request.content]);
   const original = loadPage(root, request.page);
   requireActive(original);
   requireRevision(original, request.expectedRevision);

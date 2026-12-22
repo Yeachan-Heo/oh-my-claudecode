@@ -28,6 +28,7 @@ import {
 export interface GuardDecision {
   judgement: WriteJudgement;
   policy: ConflictPolicy;
+  kind: WriteInput['kind'];
 }
 
 /**
@@ -51,14 +52,19 @@ export async function judgeMemoryWrite(
     && judgement.with.some(isWikiId) && !historyEnabled()) {
     throw new Error('OMC_MEMORY_CONFLICT_POLICY=newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1');
   }
-  return { judgement, policy };
+  return { judgement, policy, kind: input.kind };
 }
 
 /** The line a tool result ends with for a write that is not clear. Empty for clear or when the guard is off. */
 export function guardLine(decision: GuardDecision | null): string {
   if (!decision || decision.judgement.verdict === 'clear') return '';
   const { verdict, with: ids } = decision.judgement;
-  return `\nMemory guard: ${verdict}${ids.length > 0 ? ` with ${ids.join(', ')}` : ''}`;
+  const withIds = ids.length > 0 ? ` with ${ids.join(', ')}` : '';
+  // Under newest_wins the conflicting older side is removed or superseded; a notepad write settles nothing.
+  const replaced = verdict === 'conflict' && decision.policy === 'newest_wins' && decision.kind !== 'notepad'
+    ? `; newest_wins replaced the older side: ${ids.join(', ')}`
+    : '';
+  return `\nMemory guard: ${verdict}${withIds}${replaced}`;
 }
 
 /** Set the conflict flags of a wiki page. MUST NOT be called while the project memory lock is held by the same caller. */
@@ -170,6 +176,8 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
+  // A blacklisted text may not reach the memory through any field, so the whole memory is checked before anything changes.
+  assertNotBlacklisted(root, [JSON.stringify(next)]);
   // An item is unchanged only when the same id and text were stored before.
   const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${JSON.stringify(item)}`) : []);
   const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${JSON.stringify(item)}`));
@@ -184,10 +192,26 @@ export async function settleChangedMemoryItems(
   for (const { id, item } of changed) {
     judged.push({ id, decision: await judgeMemoryWrite(root, inputOf(item), next, id) });
   }
+  // Under newest_wins two changed items that conflict with each other would remove each other: the write is refused
+  // before anything is settled, so the caller gets the error and nothing is removed.
+  const changedIds = new Set(changed.map(({ id }) => id));
+  const within = judged.find(({ decision }) => decision?.policy === 'newest_wins'
+    && decision.judgement.verdict === 'conflict'
+    && decision.judgement.with.some(other => changedIds.has(other)));
+  if (within) {
+    throw new Error(`${within.id} conflicts with another note or directive of this write; under newest_wins write them one at a time`);
+  }
+  // An older side is removed once, even when several changed items conflict with it.
+  const removed = new Set<string>();
   const decisions: GuardDecision[] = [];
   for (const { id, decision } of judged) {
-    settleMemoryWrite(root, next, id, decision);
-    if (decision) decisions.push(decision);
+    if (!decision) continue;
+    const pending = decision.policy === 'newest_wins'
+      ? { ...decision, judgement: { ...decision.judgement, with: decision.judgement.with.filter(other => !removed.has(other)) } }
+      : decision;
+    settleMemoryWrite(root, next, id, pending);
+    if (decision.policy === 'newest_wins') for (const other of decision.judgement.with) removed.add(other);
+    decisions.push(decision);
   }
   return decisions;
 }

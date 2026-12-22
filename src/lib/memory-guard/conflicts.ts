@@ -12,10 +12,11 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../worktree-paths.js';
+import { assertNotBlacklisted } from './blacklist.js';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
-import { readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { isActivePage, readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
   candidateOf,
@@ -85,16 +86,21 @@ export function openConflicts(root: string): OpenConflict[] {
       pairs.set(JSON.stringify([a, b]), { a, b });
     }
   };
+  // Ids of the sides that exist and are active. A pair with a side that is gone or superseded is not listed.
+  const live = new Set<string>();
   for (const page of readAllPages(root)) {
+    if (!isActivePage(page)) continue;
+    live.add(wikiIdOf(page.filename));
     if (page.frontmatter.conflicted) add(wikiIdOf(page.filename), page.frontmatter.conflict_with);
   }
   const memory = readMemorySync(root);
   if (memory) {
     for (const { id, item } of memoryItemsOf(memory)) {
+      live.add(id);
       if (item.conflicted) add(id, item.conflict_with);
     }
   }
-  return [...pairs.values()];
+  return [...pairs.values()].filter(({ a, b }) => live.has(a) && live.has(b));
 }
 
 // ============================================================================
@@ -147,7 +153,7 @@ function allowPair(root: string, textA: string, textB: string): void {
 function textOf(root: string, id: string): string | null {
   if (isWikiId(id)) {
     const page = readPage(root, wikiFilenameOf(id));
-    return page ? wikiBody(page.content) : null;
+    return page && isActivePage(page) ? wikiBody(page.content) : null;
   }
   const memory = readMemorySync(root);
   const item = memory ? findMemoryItem(memory, id) : null;
@@ -173,11 +179,12 @@ function unflagWikiPage(root: string, filename: string, other: string): void {
 }
 
 async function updateMemory(root: string, change: (memory: ProjectMemory) => void): Promise<void> {
-  await withProjectMemoryLock(root, async () => {
-    const memory = await loadProjectMemory(root);
+  const memoryRoot = resolveProjectMemoryRoot(root);
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
     change(memory);
-    await saveProjectMemory(root, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
@@ -232,6 +239,9 @@ async function replaceSide(root: string, kept: string, replaced: string): Promis
  */
 export async function resolveConflict(root: string, input: ResolveConflictInput): Promise<string> {
   const { id, other, resolution } = input;
+  if (textOf(root, id) === null || textOf(root, other) === null) {
+    throw new Error(`${id} or ${other} is gone or not active; nothing was changed`);
+  }
   if (!openConflicts(root).some(conflict => sameConflict(conflict, id, other))) {
     throw new Error(`no open conflict between ${id} and ${other}`);
   }
@@ -246,8 +256,8 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
       return `Allowed ${id} and ${other} to coexist for these texts.`;
     }
     case 'confirm': {
-      await clearFlags(root, id, other);
       await replaceSide(root, id, other);
+      await clearFlags(root, id, other);
       await clearFlags(root, other, id);
       return `Confirmed ${id}; ${other} is replaced.`;
     }
@@ -260,6 +270,7 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
     }
     case 'revise': {
       if (input.content === undefined) throw new Error('revise needs content');
+      assertNotBlacklisted(root, [input.title ?? '', input.content]);
       if (isWikiId(id)) {
         if (input.title === undefined) throw new Error('revise of a wiki page needs a title for the replacement');
         runWikiLifecycle(root, {
@@ -275,7 +286,7 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
         const content = input.content;
         await updateMemory(root, memory => {
           const entry = memoryItemsOf(memory).find(candidate => candidate.id === id);
-          if (!entry) return;
+          if (!entry) throw new Error(`${id} is gone; nothing was revised`);
           if ('directive' in entry.item) entry.item.directive = content;
           else entry.item.content = content;
         });

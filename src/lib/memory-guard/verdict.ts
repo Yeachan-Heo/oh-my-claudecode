@@ -50,6 +50,8 @@ export function guardTokens(text: string): Set<string> {
   const words = text
     .normalize('NFC')
     .toLowerCase()
+    // A negated contraction (don't, isn't, can't) reads as the word not, a value word.
+    .replace(/n['\u2019]t\b/g, ' not')
     .split(/[^\p{L}\p{N}_./\\-]+/u)
     .map(word => word.replace(/^[._\/\\-]+|[._\/\\-]+$/g, ''))
     .filter(word => word.length > 0);
@@ -99,7 +101,7 @@ function compareTokens(newTokens: Set<string>, oldTokens: Set<string>): WriteVer
  * The candidates that may relate to a write: they share a tag or the category,
  * and at least one word with the write. A write with neither tags nor a category
  * (notepad) has no tag or category to share, so only the shared words count.
- * Best overlap first, at most CANDIDATE_LIMIT.
+ * A directive is always a candidate: it carries no tags or category to share. Best overlap first, at most CANDIDATE_LIMIT.
  */
 export function selectCandidates(input: WriteInput, candidates: WriteCandidate[]): WriteCandidate[] {
   const inputTokens = guardTokens(`${input.title} ${input.text}`);
@@ -107,6 +109,7 @@ export function selectCandidates(input: WriteInput, candidates: WriteCandidate[]
   const untagged = input.tags.length === 0 && input.category == null;
   return candidates
     .filter(candidate => untagged
+      || candidate.kind === 'directive'
       || candidate.tags.some(tag => inputTags.has(tag.toLowerCase()))
       || (input.category != null && candidate.category === input.category))
     .map(candidate => ({
