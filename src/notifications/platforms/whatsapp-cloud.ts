@@ -268,6 +268,8 @@ interface CloudContext {
   settings: WhatsAppCloudSettings;
   /** Sender gate: a sender it refuses gets no message, and no file of its message is named. */
   allowed: (senderId: string) => boolean;
+  /** Receives one line for each message of a sender the gate refuses. */
+  log?: (line: string) => void;
 }
 
 /**
@@ -277,7 +279,10 @@ interface CloudContext {
 function cloudInbound(message: CloudMessage, contacts: CloudContact[], context: CloudContext): InboundMessage | null {
   if (typeof message.from !== "string" || message.from === "") return null;
   if (typeof message.id !== "string" || message.id === "") return null;
-  if (!context.allowed(message.from)) return null;
+  if (!context.allowed(message.from)) {
+    context.log?.("whatsapp-cloud message from a sender outside the allow list ignored");
+    return null;
+  }
   const typed = cloudText(message);
   const media = mediaOf(message);
   const file = media && channelMediaEnabled() ? cloudFile(media) : null;
@@ -388,12 +393,14 @@ export interface WhatsAppCloudRouteOptions {
   settings: WhatsAppCloudSettings;
   /** Sender gate. A sender it refuses gets no message, and no file of its message is named. */
   allowed: (senderId: string) => boolean;
+  /** Receives one line for each message of a sender the gate refuses. */
+  log?: (line: string) => void;
 }
 
 /** The Meta webhook: GET answers the subscription challenge, POST is checked by the app secret, then parsed. */
 export function whatsAppCloudRoute(options: WhatsAppCloudRouteOptions): WebhookRoute {
   const { settings } = options;
-  const context: CloudContext = { settings, allowed: options.allowed };
+  const context: CloudContext = { settings, allowed: options.allowed, log: options.log };
   return {
     path: WHATSAPP_CLOUD_PATH,
     ready: () => settings.appSecret !== undefined,
@@ -432,7 +439,7 @@ export const whatsAppCloudAdapter: PlatformAdapter = {
     const { senderAllowed } = await import("./inbound.js");
     await serveWebhookUntil(
       {
-        route: whatsAppCloudRoute({ settings, allowed: (senderId) => senderAllowed("whatsapp-cloud", senderId) }),
+        route: whatsAppCloudRoute({ settings, allowed: (senderId) => senderAllowed("whatsapp-cloud", senderId), log }),
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("whatsapp-cloud", message.senderId),

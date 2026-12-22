@@ -16,11 +16,13 @@ import {
   type TeamsMediaOptions,
   TEAMS_MAX_TEXT_CHARS,
   TeamsReferenceStore,
+  teamsAdapter,
   teamsBeforePrompt,
   teamsRoute,
   teamsSettings,
 } from "../../platforms/teams.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import { getGlobalOmcStatePath } from "../../../utils/paths.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 
 const APP = "app-1";
@@ -459,6 +461,20 @@ describe("teams attachments", () => {
     expect(external).toEqual([]);
   });
 
+  it("logs a message from a sender outside the gate, so the refusal is visible", async () => {
+    const lines: string[] = [];
+    const route = teamsRoute({
+      appId: APP,
+      tenantId: TENANT,
+      keys: new BotKeys(jwksUrl),
+      store: new TeamsReferenceStore(join(dir, "refused-refs.json")),
+      allowed: () => false,
+      log: (line) => lines.push(line),
+    });
+    expect(await route.parse(JSON.stringify(directActivity()))).toEqual([]);
+    expect(lines).toEqual(["teams message from a sender outside the allow list ignored"]);
+  });
+
   it("accepts an allowed message at once: its files are named as data, and nothing is fetched", async () => {
     let message: InboundMessage | undefined;
     const external = await watchExternalFetches(async () => {
@@ -556,13 +572,85 @@ describe("teams attachments", () => {
     expect(readdirSync(join(inbox, FOLDER))).toEqual([".rendered.json"]);
   });
 
-  it("cuts a download at the limit while reading and keeps no partial file", async () => {
+  /** A body that never ends. `state` counts the chunks pulled and records whether the reader cancelled it. */
+  function endless(state: { pulls: number; canceled: boolean }): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        state.pulls += 1;
+        controller.enqueue(new Uint8Array(4));
+      },
+      cancel() {
+        state.canceled = true;
+      },
+    });
+  }
+
+  /** Answers the bot token request as usual and every download with the response `answer` builds. */
+  function bodyFetch(answer: () => Response): typeof fetch {
+    return (async (url: string | URL | Request) => {
+      if (String(url).includes("login.microsoftonline.com")) {
+        return new Response(JSON.stringify({ access_token: "bot-token", expires_in: 3600 }), { status: 200 });
+      }
+      return answer();
+    }) as typeof fetch;
+  }
+
+  /** Runs the adapter's own beforePrompt hook, which reads the process environment and the global fetch, as the queue does. */
+  async function throughAdapter<T>(home: string, calls: Fetched[], run: () => Promise<T>): Promise<T> {
+    const overrides: Record<string, string> = {
+      ...teamsEnv,
+      OMC_TEAMS_ALLOWED_USERS: `${TENANT}:aad-1`,
+      OMC_CHANNEL_MEDIA: "1",
+      OMC_HOME: home,
+    };
+    const saved = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, overrides);
+    vi.stubGlobal("fetch", downloadFetch(calls));
+    try {
+      return await run();
+    } finally {
+      vi.unstubAllGlobals();
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it("stops reading a download at the limit, cancels its body and keeps no partial file", async () => {
     const inbox = mkdtempSync(join(dir, "limit-"));
     const large = { contentType: "image/png", contentUrl: `${SERVICE}v3/attachments/4/views/original`, name: "big.png" };
     const message = await withChannelMedia("1", () => parseOne(() => true, attached([large])));
-    await renderTeamsMedia(message, renderOptions(inbox, [], { maxBytes: 8 }));
+    const state = { pulls: 0, canceled: false };
+    const fetchImpl = bodyFetch(() => new Response(endless(state), { status: 200 }));
+    await renderTeamsMedia(message, renderOptions(inbox, [], { maxBytes: 8, fetchImpl }));
     expect(message.text).toBe("[user sent 1 attachment(s)] [attachment: skipped: too large (limit 8)]");
+    expect(state.canceled).toBe(true);
+    expect(state.pulls).toBeLessThan(10);
     expect(existsSync(join(inbox, FOLDER, "big.png"))).toBe(false);
+  });
+
+  it("refuses a download whose declared length is over the limit, before reading its body", async () => {
+    const inbox = mkdtempSync(join(dir, "declared-"));
+    const declared = { contentType: "image/png", contentUrl: `${SERVICE}v3/attachments/5/views/original`, name: "declared.png" };
+    const message = await withChannelMedia("1", () => parseOne(() => true, attached([declared])));
+    const fetchImpl = bodyFetch(() => new Response(new Uint8Array(4), { status: 200, headers: { "content-length": "100" } }));
+    await renderTeamsMedia(message, renderOptions(inbox, [], { maxBytes: 8, fetchImpl }));
+    expect(message.text).toBe("[user sent 1 attachment(s)] [attachment: skipped: too large (limit 8)]");
+    expect(existsSync(join(inbox, FOLDER, "declared.png"))).toBe(false);
+  });
+
+  it("fetches the files of a handled message in the adapter's beforePrompt hook and stores them in the inbox", async () => {
+    const home = mkdtempSync(join(dir, "adapter-home-"));
+    const message = await withChannelMedia("1", () => parseOne(() => true, attached([imageOnService])));
+    const calls: Fetched[] = [];
+    await throughAdapter(home, calls, async () => {
+      expect(await teamsAdapter.beforePrompt!(message)).toBe(true);
+      const file = join(getGlobalOmcStatePath("notify", "teams-inbox"), FOLDER, "shot.png");
+      expect(message.text).toBe(`[user sent 1 attachment(s)] [attachment: ${file}]`);
+      expect(readFileSync(file)).toEqual(PNG);
+    });
+    expect(calls.map((call) => call.url)).toContain(imageOnService.contentUrl);
   });
 
   it("keeps the message and marks a failed download as unavailable", async () => {

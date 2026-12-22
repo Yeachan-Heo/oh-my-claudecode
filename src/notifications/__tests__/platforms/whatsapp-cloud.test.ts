@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import {
   whatsAppCloudSettings,
 } from "../../platforms/whatsapp-cloud.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import { getGlobalOmcStatePath } from "../../../utils/paths.js";
 
 const PHONE = "123456";
 const TOKEN = "token-123";
@@ -323,6 +324,13 @@ describe("whatsapp-cloud media (T5)", () => {
     expect(mediaCalls(spy.mock.calls)).toHaveLength(0);
   });
 
+  it("logs a message from a sender outside the gate, so the refusal is visible", async () => {
+    const lines: string[] = [];
+    const route = whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate, log: (line) => lines.push(line) });
+    expect(await route.parse(envelope([imageMessage("15550123", "wamid-out-log")]))).toEqual([]);
+    expect(lines).toEqual(["whatsapp-cloud message from a sender outside the allow list ignored"]);
+  });
+
   it("answers 200 to a media message of a listed sender without fetching its files", async () => {
     const spy = vi.spyOn(globalThis, "fetch");
     const { port, received } = await serve(whatsAppCloudSettings(env));
@@ -350,7 +358,9 @@ describe("whatsapp-cloud media (T5)", () => {
       allowed: gate,
     });
     expect(rendered).toBe(true);
-    expect(message.text).toContain("[attachment: ");
+    const file = join(dir, "media-inbox", "wamid-img", "media-1.jpg");
+    expect(message.text).toBe(`[user sent 1 attachment(s)] [attachment: ${file}]`);
+    expect(readFileSync(file)).toEqual(Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
     const download = fake.calls.find((call) => call.url === "https://lookaside.example/media-1");
     expect((download?.init?.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
 
@@ -463,6 +473,27 @@ describe("whatsapp-cloud adapter startInbound (T5)", () => {
     );
     expect(logs.join("\n")).toContain("OMC_WHATSAPP_CLOUD_APP_SECRET");
     expect(received).toHaveLength(0);
+  });
+
+  it("fetches the files of a handled message in the adapter's beforePrompt hook and stores them in the inbox", async () => {
+    const [message] = whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate }).parse(
+      envelope([imageMessage(OWNER, "wamid-hook")]),
+    ) as InboundMessage[];
+    const fake = fakeFetch((url) => {
+      if (url === `${GRAPH}/media-1`) return json({ url: "https://lookaside.example/media-1", mime_type: "image/jpeg", file_size: 4 });
+      if (url === "https://lookaside.example/media-1") return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0]), { status: 200 });
+      return json({ messages: [{ id: "wamid-status" }] });
+    });
+    vi.stubGlobal("fetch", fake.fetch);
+    try {
+      expect(await whatsAppCloudAdapter.beforePrompt!(message)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const file = join(getGlobalOmcStatePath("notify", "whatsapp-cloud-inbox"), "wamid-hook", "media-1.jpg");
+    expect(message.text).toBe(`[user sent 1 attachment(s)] [attachment: ${file}]`);
+    expect(readFileSync(file)).toEqual(Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    expect(fake.calls.some((call) => call.url === "https://lookaside.example/media-1")).toBe(true);
   });
 
   it("hands a listed sender's text to the handler, and a sender outside the list gets no message and no Graph call", async () => {

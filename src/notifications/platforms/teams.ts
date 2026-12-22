@@ -241,6 +241,8 @@ export interface TeamsRouteOptions {
   requireMention?: boolean;
   /** The sender gate. A sender it refuses gets no message, and no file of its activity is named. */
   allowed: (senderId: string) => boolean;
+  /** Receives one line for each message of a sender the gate refuses. */
+  log?: (line: string) => void;
 }
 
 /**
@@ -250,7 +252,7 @@ export interface TeamsRouteOptions {
  * beforePrompt hook, after the 200 answer.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
-  const { appId, tenantId, keys, store, now, requireMention = true, allowed } = options;
+  const { appId, tenantId, keys, store, now, requireMention = true, allowed, log } = options;
   return {
     path: TEAMS_PATH,
     health: true,
@@ -269,7 +271,11 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
       const activity = JSON.parse(body) as TeamsActivity;
       const files = channelMediaEnabled() ? teamsDeferredFiles(activity) : [];
       const inbound = normalizeTeamsActivity(activity, tenantId, requireMention, { fileCount: files.length, parts: [] });
-      if (inbound === null || !allowed(inbound.message.senderId)) return [];
+      if (inbound === null) return [];
+      if (!allowed(inbound.message.senderId)) {
+        log?.("teams message from a sender outside the allow list ignored");
+        return [];
+      }
       store.remember(inbound.message.chat, inbound.reference);
       if (files.length === 0) return [inbound.message];
       return [deferInboundMedia(inbound.message, { typed: typedText(activity), files })];
@@ -499,6 +505,7 @@ export const teamsAdapter: PlatformAdapter = {
           store: teamsReferenceStore(),
           requireMention: settings.requireMention,
           allowed: (senderId) => senderAllowed("teams", senderId),
+          log,
         }),
         host: settings.host,
         port: settings.port,
