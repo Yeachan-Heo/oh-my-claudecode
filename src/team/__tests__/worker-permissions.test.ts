@@ -311,7 +311,8 @@ describe('probe profile', () => {
   let env: Record<string, string>;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'worker-permissions-probe-'));
+    // The probe state (permission-probe.log) lives under the root, so the root sits under the home directory.
+    root = mkdtempSync(join(homedir(), 'worker-permissions-probe-'));
     cwd = join(root, 'repo');
     stateRoot = join(root, 'state');
     mkdirSync(join(cwd, '.claude'), { recursive: true });
