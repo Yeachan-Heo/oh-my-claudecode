@@ -47,6 +47,8 @@ export interface SearchOptions {
   sort?: 'rank' | 'recent';
   /** Keep only sources with one of these sha prefixes (null keeps all; an empty list keeps none). */
   shas?: string[] | null;
+  /** One hit per source, the source's best chunk; the limit counts sources. Default false. */
+  perSource?: boolean;
 }
 
 export interface SearchHit {
