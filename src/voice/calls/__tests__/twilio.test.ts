@@ -86,7 +86,7 @@ describe('Twilio classic voice', () => {
     const result = await webhook({ CallStatus: 'in-progress' });
     expect(result.status).toBe(200);
     expect(result.contentType).toBe('text/xml');
-    expect(result.body).toContain('<Say>Witam</Say>');
+    expect(result.body).toContain('<Say language="pl-PL">Witam</Say>');
     expect(result.body).toContain('input="speech"');
     expect(result.body).toContain('action="https://voice.example.com/voice/twilio?callId=call-1"');
     expect(manager.get('call-1').state).toBe('answered');
@@ -94,7 +94,7 @@ describe('Twilio classic voice', () => {
 
   it('runs one turn for a gathered speech result and speaks the line it returns', async () => {
     const result = await webhook({ SpeechResult: 'Dzień dobry', CallStatus: 'in-progress' });
-    expect(result.body).toContain('<Say>Witam</Say>');
+    expect(result.body).toContain('<Say language="pl-PL">Witam</Say>');
     expect(manager.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
       'callee:Dzień dobry',
       'agent:Witam',

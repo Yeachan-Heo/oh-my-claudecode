@@ -7,10 +7,12 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
+import { withTurnBudget, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 import { xmlEscape } from './twilio.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** How long the answer XML keeps the call open. The owner's later lines reach the live call over the REST API. */
+const KEEP_ALIVE_SECONDS = 3600;
 
 /** The V3 signature for one request. `params` is the form body of a POST; a GET has none. */
 export function plivoSignature(
@@ -141,14 +143,15 @@ export async function handlePlivoWebhook(
   try {
     if (record.state === 'initiated' || record.state === 'ringing') {
       deps.manager.setState(callId, 'answered', { providerCallId: callUuid });
-      spoken = await deps.manager.hear(callId, null);
+      spoken = await withTurnBudget(deps.manager.hear(callId, null));
     }
   } catch (error) {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
     return xml('<Response><Hangup/></Response>');
   }
   const speak = spoken === '' ? '' : `<Speak language="${xmlEscape(deps.language)}">${xmlEscape(spoken)}</Speak>`;
-  return xml(`<Response>${speak}</Response>`);
+  // Without an element that waits, Plivo ends the call once the answer XML is played.
+  return xml(`<Response>${speak}<Wait length="${KEEP_ALIVE_SECONDS}"/></Response>`);
 }
 
 function xml(body: string): IngressResult {

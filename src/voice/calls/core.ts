@@ -35,6 +35,8 @@ export interface CallRecord {
   /** Owner steering notes, added to the brief of every later turn. */
   notes: string[];
   transcript: Utterance[];
+  /** Gathers in a row that heard nothing on a classic call. */
+  silentRounds?: number;
 }
 
 const TERMINAL: readonly CallState[] = ['completed', 'failed'];
@@ -79,8 +81,10 @@ export interface ConsultInput {
   task: string;
   notes: readonly string[];
   transcript: readonly Utterance[];
-  /** What the callee just said, or null when the call has just been answered. */
+  /** What the callee just said, or null when there is no new line. */
   heard: string | null;
+  /** True for the first line of a call, when it has just been answered. Defaults to heard === null. */
+  opening?: boolean;
   policy: CallPolicy;
 }
 
@@ -165,20 +169,36 @@ export class CallManager {
    * One turn. The callee's words (null when the call has just been answered) go to the agent, which writes the next line
    * when the policy allows it. Returns the line to speak, or an empty string when the agent stays silent.
    */
-  async hear(callId: string, heard: string | null): Promise<string> {
+  async hear(callId: string, heard: string | null, opening: boolean = heard === null): Promise<string> {
     let record = this.get(callId);
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    // The prompt adds the callee's words after the transcript, so the transcript passed on is the one before them.
+    const before = record.transcript;
     if (heard !== null) record = this.append(record, 'callee', heard);
     if (record.policy === 'none') return '';
     const spoken = await this.options.consult({
       task: record.task,
       notes: record.notes,
-      transcript: record.transcript,
+      transcript: before,
       heard,
+      opening,
       policy: record.policy,
     });
     this.append(this.get(callId), 'agent', spoken);
     return spoken;
+  }
+
+  /** The next line of an open call when the callee has said nothing new. */
+  continueCall(callId: string): Promise<string> {
+    return this.hear(callId, null, false);
+  }
+
+  /** Counts the gathers in a row that heard nothing, or clears the count when the callee spoke. Returns the count. */
+  silence(callId: string, spoke: boolean): number {
+    const record = this.get(callId);
+    const silentRounds = spoke ? 0 : (record.silentRounds ?? 0) + 1;
+    this.write({ ...record, silentRounds });
+    return silentRounds;
   }
 
   /**
@@ -194,6 +214,7 @@ export class CallManager {
       notes: record.notes,
       transcript: record.transcript,
       heard: question,
+      opening: false,
       policy: record.policy,
     });
   }
@@ -267,6 +288,22 @@ export function formatCallReport(record: CallRecord): string {
 
 export function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The longest a telephony webhook may wait for a turn. Twilio answers at 15 s; the turn gets less. */
+export const TURN_BUDGET_MS = 10_000;
+
+/** Waits for a turn no longer than the budget. Past it the wait rejects, and the caller ends the call. */
+export async function withTurnBudget<T>(work: Promise<T>, budgetMs: number = TURN_BUDGET_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the reply took longer than ${budgetMs / 1000} s`)), budgetMs);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

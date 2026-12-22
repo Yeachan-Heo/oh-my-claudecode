@@ -7,7 +7,7 @@
  */
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
+import { withTurnBudget, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_SKEW_SECONDS = 300;
@@ -134,9 +134,11 @@ export async function handleTelnyxWebhook(
   if (event.eventType === 'call.answered' && (record.state === 'initiated' || record.state === 'ringing')) {
     deps.manager.setState(callId, 'answered');
     try {
-      const spoken = await deps.manager.hear(callId, null);
+      const spoken = await withTurnBudget(deps.manager.hear(callId, null));
       if (spoken !== '') await deps.manager.sayOnCall(callId, spoken);
     } catch (error) {
+      // The leg is up but cannot carry the call: hang it up so it is not billed in silence, then mark it failed.
+      await deps.provider.hangup({ callId, providerCallId: event.callControlId }).catch(() => undefined);
       deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
     }
   } else if (event.eventType === 'call.hangup') {

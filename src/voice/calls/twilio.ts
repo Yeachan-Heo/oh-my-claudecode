@@ -7,9 +7,11 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
+import { withTurnBudget, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** Gathers in a row with no speech before the call ends. */
+const MAX_SILENT_ROUNDS = 3;
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -40,9 +42,10 @@ export function xmlEscape(text: string): string {
 
 /** Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. */
 export function gatherTwiml(actionUrl: string, language: string, spoken: string): string {
-  const say = spoken === '' ? '' : `<Say>${xmlEscape(spoken)}</Say>`;
+  const say = spoken === '' ? '' : `<Say language="${xmlEscape(language)}">${xmlEscape(spoken)}</Say>`;
+  // actionOnEmptyResult makes Twilio call the action when the callee says nothing; without it the silence ends the call.
   return twiml(
-    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto">${say}</Gather>`,
+    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto" actionOnEmptyResult="true">${say}</Gather>`,
   );
 }
 
@@ -159,6 +162,11 @@ export async function handleTwilioWebhook(
   if (record.provider !== 'twilio') return { status: 404 };
   if (record.state === 'completed' || record.state === 'failed') return xml(hangupTwiml());
   if (record.mode === 'realtime') {
+    // A realtime call with policy none would have the live session speak for the agent: it is refused before the stream opens.
+    if (record.policy === 'none') {
+      deps.manager.setState(callId, 'failed', { failure: 'provider: realtime call with policy none' });
+      return xml(hangupTwiml());
+    }
     deps.manager.setState(callId, 'answered');
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
@@ -167,10 +175,19 @@ export async function handleTwilioWebhook(
   const firstHit = record.state === 'initiated' || record.state === 'ringing';
   // null opens the conversation; a string is the callee's words; undefined is a silent gather after the call began.
   const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
+  if (heard === undefined) {
+    // A gather with no speech keeps the call open until the silent rounds run out.
+    if (deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
+      deps.manager.setState(callId, 'completed');
+      return xml(hangupTwiml());
+    }
+  } else {
+    deps.manager.silence(callId, true);
+  }
   let spoken = '';
   try {
     if (firstHit) deps.manager.setState(callId, 'answered');
-    if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
+    if (heard !== undefined) spoken = await withTurnBudget(deps.manager.hear(callId, heard));
   } catch (error) {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
     return xml(hangupTwiml());

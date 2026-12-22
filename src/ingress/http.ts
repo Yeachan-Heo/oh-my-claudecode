@@ -70,7 +70,12 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
     server.on('upgrade', (request, socket, head) => {
-      upgrade(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
+      // A bad address or a failing upgrade closes that one socket; the server keeps running.
+      try {
+        upgrade(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
+      } catch {
+        socket.destroy();
+      }
     });
   }
   return new Promise((resolve, reject) => {

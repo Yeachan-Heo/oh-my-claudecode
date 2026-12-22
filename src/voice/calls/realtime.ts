@@ -90,7 +90,10 @@ export function mediaUpgradeHandler(deps: RealtimeDeps) {
 }
 
 function findRealtimeCall(manager: CallManager, secret: string): CallRecord | undefined {
-  return manager.list().find((call) => call.streamSecret === secret && call.mode === 'realtime' && isOpen(call));
+  // A call with policy none has no agent to answer, so its live session is never bridged.
+  return manager
+    .list()
+    .find((call) => call.streamSecret === secret && call.mode === 'realtime' && call.policy !== 'none' && isOpen(call));
 }
 
 function isOpen(call: CallRecord): boolean {
