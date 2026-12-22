@@ -10,7 +10,22 @@ import { join } from "node:path";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 import { DISPATCH_TIMEOUT_MS } from "../../dispatcher.js";
-import { RELAY_CAPABILITIES_TIMEOUT_MS, RELAY_PLATFORM_ID, RELAY_SEND_TIMEOUT_MS, runRelayInbound, sendRelay } from "../relay.js";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { relaySecretFile, writeRelaySecret } from "../../../relay/secret-file.js";
+import { drainOutbox, outboxStatus } from "../../outbox.js";
+import { RELAY_PLATFORM_ID, runRelayInbound, sendConfiguredRelay, sendRelay } from "../relay.js";
+
+const notificationConfig = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock("../../config.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, getNotificationConfig: () => notificationConfig.current };
+});
+// queueDelivery starts a detached drain process. The test drains the queue itself, through the connector stub.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, spawn: () => ({ on: () => {}, unref: () => {} }) };
+});
 
 const SECRET = "relay-secret-0123456789";
 const BASE = "https://relay.example.test";
@@ -108,10 +123,91 @@ describe("relay URL and send", () => {
   });
 });
 
-describe("relay request budget", () => {
-  it("keeps a capabilities lookup and a send together inside the dispatcher's overall limit", () => {
-    expect(RELAY_CAPABILITIES_TIMEOUT_MS + RELAY_SEND_TIMEOUT_MS).toBeLessThanOrEqual(DISPATCH_TIMEOUT_MS);
+describe("relay send through the configured adapter", () => {
+  const saved = { home: process.env.OMC_HOME, outbox: process.env.OMC_NOTIFY_OUTBOX };
+
+  beforeEach(() => {
+    process.env.OMC_HOME = dir;
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    notificationConfig.current = { adapters: { relay: { url: BASE, platform: "telegram", target: "42" } } };
+    writeRelaySecret(relaySecretFile(), SECRET);
   });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (saved.home === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = saved.home;
+    if (saved.outbox === undefined) delete process.env.OMC_NOTIFY_OUTBOX;
+    else process.env.OMC_NOTIFY_OUTBOX = saved.outbox;
+    notificationConfig.current = null;
+  });
+
+  it("retries a send whose reply was lost from the outbox with the same key, and the platform gets one message", async () => {
+    const delivered = new Set<string>();
+    const texts: string[] = [];
+    const attempts: Array<{ url: string; key: unknown; requestId: string; authorization: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const headers = init.headers as Record<string, string>;
+        const body = JSON.parse(String(init.body)) as { text: string; idempotency_key?: unknown };
+        attempts.push({ url, key: body.idempotency_key, requestId: headers["X-Request-ID"] ?? "", authorization: headers.Authorization ?? "" });
+        // The connector refuses a send without a key, as the real one does.
+        if (typeof body.idempotency_key !== "string") return jsonResponse(400, { error: "idempotency_key is required" });
+        if (!delivered.has(body.idempotency_key)) {
+          delivered.add(body.idempotency_key);
+          texts.push(body.text);
+          // The platform took the message, but the answer to the first request is lost on the way back.
+          if (attempts.length === 1) throw new TypeError("fetch failed");
+        }
+        return jsonResponse(200, { success: true, message_id: "77" });
+      }),
+    );
+
+    const first = await sendConfiguredRelay(payload());
+    expect(first).toEqual({ platform: RELAY_PLATFORM_ID, success: false, error: expect.stringContaining("queued for retry") });
+    expect(outboxStatus().queued).toBe(1);
+
+    expect(await drainOutbox()).toMatchObject({ sent: 1, pending: 0, corrupt: 0 });
+    expect(outboxStatus().queued).toBe(0);
+
+    expect(attempts.map((attempt) => attempt.url)).toEqual([`${BASE}/relay/send`, `${BASE}/relay/send`]);
+    expect(typeof attempts[0].key).toBe("string");
+    expect(attempts[1].key).toBe(attempts[0].key);
+    // The outbox id is the X-Request-ID of every attempt, and it is the same key.
+    expect(attempts.map((attempt) => attempt.requestId)).toEqual([attempts[0].key, attempts[0].key]);
+    expect(attempts[1].authorization).toBe(`Bearer ${SECRET}`);
+    expect(texts).toEqual(["Session is idle"]);
+  });
+});
+
+describe("relay request budget", () => {
+  it("gives up on a connector that never answers within the dispatcher's overall limit", async () => {
+    const requests: string[] = [];
+    // Accepts connections and never answers.
+    const server = createServer((req) => {
+      requests.push(req.url ?? "");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const started = Date.now();
+      const result = await sendRelay(payload({ event: "approval-request", message: "Approve the deploy?" }), {
+        config: { url: `http://127.0.0.1:${port}`, platform: "telegram" },
+        secret: SECRET,
+        idempotencyKey: "silent-1",
+      });
+      const elapsed = Date.now() - started;
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/timeout/i);
+      expect(requests).toEqual(["/relay/capabilities", "/relay/send"]);
+      // Capabilities 5 s plus send 10 s, which is the dispatcher's 15 s; one second of slack for scheduling.
+      expect(elapsed).toBeLessThan(DISPATCH_TIMEOUT_MS + 1_000);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, DISPATCH_TIMEOUT_MS + 10_000);
 });
 
 describe("relay inbound", () => {
