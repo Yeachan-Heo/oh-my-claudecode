@@ -10,8 +10,8 @@ import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
-import { basename } from "path";
 import { randomBytes } from "crypto";
+import { basename } from "path";
 import type { Socket } from "net";
 import type {
   DiscordNotificationConfig,
@@ -505,7 +505,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(Buffer.byteLength(body), botToken, "sendMessage", "application/json", timeoutMs),
+      telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
       (res) => {
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];
@@ -723,6 +723,7 @@ async function uploadTelegramFile(
       telegramRequestOptions(
         head.length + size + tail.length,
         config.botToken,
+        SEND_TIMEOUT_MS,
         upload.method,
         `multipart/form-data; boundary=${boundary}`,
       ),
