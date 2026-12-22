@@ -275,12 +275,12 @@ describe("scheduled runs of several chats", () => {
     const held = handleChatMessage(message("u-ala", "Ala", "hold"), options);
     const dispatch = runDueChannelJobs(options);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(sent).toEqual([{ chat: "room-2", text: "answer to other chat" }]);
+    expect(sent).toEqual([{ chat: "room-2", text: "answer to [schedule] other chat" }]);
 
     release();
     await Promise.all([held, dispatch]);
     expect(sent.map((entry) => entry.text)).toEqual([
-      "answer to other chat",
+      "answer to [schedule] other chat",
       "answer to [Ala] hold",
       "answer to [schedule] daily summary",
     ]);

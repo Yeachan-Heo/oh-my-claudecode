@@ -384,14 +384,16 @@ describe("group persona: headless turn runner", () => {
     const text = await run({ sessionKey: "dummy:room-1#0", chatDir: chatDirPath, prompt: "[Ala] hi", context: "- [Ala] dzien dobry" });
 
     expect(text).toBe("reply");
-    const args = readFileSync(argsFile, "utf8").split("\n");
+    // The stub prints one argument per line and each line ends with a newline: the last empty line is not an argument,
+    // but an empty argument (the value of --setting-sources) is kept.
+    const args = readFileSync(argsFile, "utf8").split("\n").slice(0, -1);
     expect(args[args.indexOf("--session-id") + 1]).toBe(routeSessionId("dummy:room-1#0"));
     expect(args[args.indexOf("--append-system-prompt") + 1]).toBe("- [Ala] dzien dobry");
     expect(args.at(-2)).toBe("--");
     expect(args.at(-1)).toBe("[Ala] hi");
 
     await run({ sessionKey: "dummy:room-1#0", chatDir: chatDirPath, prompt: "[Ala] again", context: "" });
-    const second = readFileSync(argsFile, "utf8").split("\n");
+    const second = readFileSync(argsFile, "utf8").split("\n").slice(0, -1);
     expect(second).not.toContain("--append-system-prompt");
     expect(second).toContain("--resume");
   });
@@ -442,9 +444,9 @@ describe("group persona: headless turn runner", () => {
       context: "- [Ala] mail ala@example.com",
     });
 
-    const seen = readFileSync(seenFile, "utf8").split("\n");
+    const seen = readFileSync(seenFile, "utf8").split("\n").slice(0, -1);
     expect(seen.slice(0, 2)).toEqual(["1", "1"]);
-    expect(seen.at(-2)).toBe('[@ root] read @ /etc/passwd, @ ~/.ssh/id and @ "plik ze spacją"');
+    expect(seen.at(-1)).toBe('[@ root] read @ /etc/passwd, @ ~/.ssh/id and @ "plik ze spacją"');
     expect(seen[seen.indexOf("--append-system-prompt") + 1]).toBe("- [Ala] mail ala@ example.com");
     expect(seen.join("\n")).not.toMatch(/@\S/);
   });
