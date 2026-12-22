@@ -59,6 +59,7 @@ describe('omc relay', () => {
       url: 'https://relay.example/ingest',
       method: 'POST',
       secretEnv: null,
+      createdAt: new Date().toISOString(),
       body: { event: 'notify-a' },
     });
     logged = [];
