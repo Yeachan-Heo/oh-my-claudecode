@@ -131,8 +131,24 @@ describe('verify-pr evidence', () => {
     expect(withoutTarget).toContain('1 evidence file(s) skipped');
   });
 
-  it('treats a 422 from the contents API as a file that is already uploaded', () => {
-    setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Invalid request. (HTTP 422)\n' }]);
+  it('raises a 404 from the contents API instead of linking a missing file', () => {
+    setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Not Found (HTTP 404)\n' }]);
+    const roundDir = join(root, 'pr7-verify-20261218-000005');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/HTTP 404/);
+  });
+
+  it('raises a 422 that does not say the sha is missing', () => {
+    setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Validation failed (HTTP 422)\n' }]);
+    const roundDir = join(root, 'pr7-verify-20261218-000006');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    expect(() => renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } })).toThrow(/HTTP 422/);
+  });
+
+  it('treats a 422 saying the sha is missing as a file already uploaded', () => {
+    setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Invalid request.\n\n"sha" wasn\'t supplied. (HTTP 422)\n' }]);
     const roundDir = join(root, 'pr7-verify-20261218-000004');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
     writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));

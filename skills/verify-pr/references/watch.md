@@ -25,5 +25,8 @@ Operations (on the same command, without a poll):
 - `--release`: give the in-flight heads back so the next poll resyncs them. With `--reset-cursor` the verified heads are forgotten too.
 - `--restart`: clear the in-flight and deferred heads.
 
+Round order: `prepare --watch` registers the round and marks its head in flight. After the round is posted or finished, run
+`--complete <head>`. If the round is refused or aborted, run `--release`. `--restart` clears a gate that is stuck on an in-flight head.
+
 Ownership: the gate holds `<n>.owner.json` for its lifetime. A second gate for the same PR exits with code 3.
 Use `--once` to poll one time and exit.

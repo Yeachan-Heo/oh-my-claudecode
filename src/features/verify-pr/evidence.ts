@@ -1,7 +1,8 @@
 /**
- * Evidence for a verify-pr comment. Terminal output goes into the comment as plain text in a <details> block
- * (ANSI sequences removed). PNG files from the round's evidence/ directory are uploaded through the Contents API
- * to the assets repository and linked; without a target only their names appear.
+ * Evidence for a verify-pr comment. `publish` calls `renderEvidence`: PNG files from the round's evidence/ directory are
+ * uploaded through the Contents API to the assets repository and linked; without a target only their names appear.
+ * `renderTerminalDetails` formats terminal output as a <details> block (ANSI sequences removed); `publish` does not
+ * call it, so terminal output stays out of the comment.
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -55,8 +56,11 @@ function uploadPng(roundDir: string, pr: number, name: string, target: AssetsTar
   try {
     runGh(['api', '-X', 'PUT', `repos/${target.repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, '--input', '-'], body);
   } catch (error) {
-    // The path carries the round's own timestamp: a 422 from the contents API means this file is already on the branch.
-    if (!(error instanceof Error && /HTTP 422/.test(error.message))) throw error;
+    // The path carries the round's own timestamp, so a re-published round meets its files again. The contents API answers
+    // 422 with "sha" wasn't supplied for a path that already exists (wording as GitHub documents it; not checked against a
+    // live response). Any other failure is raised and publish refuses.
+    const exists = error instanceof Error && /HTTP 422/.test(error.message) && /"sha" wasn't supplied/.test(error.message);
+    if (!exists) throw error;
   }
   return `https://raw.githubusercontent.com/${target.repo}/${target.branch}/${path}`;
 }
