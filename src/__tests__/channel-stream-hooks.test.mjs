@@ -166,21 +166,15 @@ describe('channel stream hook entry', () => {
     env: { ...process.env, ...extraEnv },
   });
 
-  it('records an interrupt row for the Interrupt event and an error row with the code for StopFailure', () => {
+  it('records an error row with the code for StopFailure', () => {
     enable();
-    const interrupt = runHook({ hook_event_name: 'Interrupt', session_id: 's-hook' }, { OMC_CHANNEL_STREAM: 'progress' });
-    expect(interrupt.status).toBe(0);
-    expect(interrupt.stdout).toBe('');
     const failure = runHook({ hook_event_name: 'StopFailure', session_id: 's-hook', error: 'rate_limit' }, { OMC_CHANNEL_STREAM: 'progress' });
     expect(failure.status).toBe(0);
-    expect(rowsOf('s-hook').map((row) => [row.kind, row.error])).toEqual([
-      ['interrupt', undefined],
-      ['error', 'rate_limit'],
-    ]);
+    expect(rowsOf('s-hook').map((row) => [row.kind, row.error])).toEqual([['error', 'rate_limit']]);
   });
 
   it('exits 0 with no output and writes nothing when the switch is off or stdin is empty', () => {
-    const off = runHook({ hook_event_name: 'Interrupt', session_id: 's-off-hook' });
+    const off = runHook({ hook_event_name: 'StopFailure', session_id: 's-off-hook' });
     expect(off.status).toBe(0);
     expect(off.stdout).toBe('');
     const empty = spawnSync(process.execPath, [HOOK], { input: '', encoding: 'utf8', env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' } });
@@ -191,7 +185,7 @@ describe('channel stream hook entry', () => {
   it('starts no child through run.cjs while the switch is off, and one when it is on', () => {
     const timing = join(base, 'jev');
     const viaRunner = (extraEnv) => spawnSync(process.execPath, [join(ROOT, 'scripts', 'run.cjs'), HOOK], {
-      input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: 's-runner', cwd: proj }),
+      input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: 's-runner', cwd: proj }),
       encoding: 'utf8',
       env: { ...process.env, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing, ...extraEnv },
     });
@@ -210,9 +204,10 @@ describe('channel stream hook entry', () => {
 describe('channel stream hook registration', () => {
   const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
 
-  it('registers the channel stream hook under Interrupt and StopFailure', () => {
+  it('registers the channel stream hook under StopFailure only: Claude Code has no Interrupt event', () => {
     const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
-    for (const event of ['Interrupt', 'StopFailure']) {
+    expect(hooks).not.toHaveProperty('Interrupt');
+    for (const event of ['StopFailure']) {
       const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
       expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
     }

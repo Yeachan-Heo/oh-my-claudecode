@@ -1097,9 +1097,11 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
-Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records the interrupt row or the error row of the channel stream, which the reply daemon reads to remove or keep the progress draft. It writes nothing to stdout.
+Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. Claude Code has no `Interrupt` hook event: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
+- `OMC_CHANNEL_TYPING_INTERVAL_S`: seconds between two typing actions, `4` by default; a value that is not a positive number keeps the default. The action stops after 20 seconds without a row of the turn and starts again with the next tool row.
+- Off-record sessions (`OMC_OFF_RECORD=1`, see the off-record section) write no stream rows and send nothing; a draft already sent is deleted.
 - Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
 
 ## Magic Keywords

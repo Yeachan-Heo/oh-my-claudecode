@@ -3,13 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
 import { discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 
 const SAVED: Record<string, string | undefined> = {};
-/** Ten minutes without a progress row ends the typing action. */
+/** Twenty seconds without a row end the typing action and the draft. */
+const DRAFT_SILENCE_MS = 20 * 1000;
+/** A progress file silent this long belongs to a dead session. */
 const TYPING_SILENCE_MS = 10 * 60 * 1000;
-const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
+const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR'];
 
 let base: string;
 let proj: string;
@@ -103,12 +106,12 @@ describe('channel stream progress draft over Telegram', () => {
     expect(existsSync(pointerPath('s2'))).toBe(false);
   });
 
-  it('deletes the draft when the user interrupts the turn', async () => {
+  it('deletes the draft after the silence limit when a turn stops without an end row', async () => {
     const stream = makeStream();
     await feed(stream, 'UserPromptSubmit', 's3', 0);
     await feed(stream, 'PostToolUse', 's3', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
     await feed(stream, 'PostToolUse', 's3', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
-    await feed(stream, 'Interrupt', 's3', 2500);
+    await stream.tick(22500);
     expect(count('deleteMessage')).toBe(1);
   });
 
@@ -313,27 +316,27 @@ describe('channel stream typing indicator over Telegram', () => {
     expect(typingCalls()).toHaveLength(5);
   });
 
-  it('stops the action after ten minutes without a row, and the turn still ends normally', async () => {
+  it('stops the action after the silence limit without a row, and the turn still ends normally', async () => {
     const stream = typingStream();
     const t0 = Date.now();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't5', cwd: proj }, proj);
     await stream.tick(t0);
-    for (let at = t0 + 4000; at < t0 + TYPING_SILENCE_MS; at += 4000) await stream.tick(at);
+    for (let at = t0 + 4000; at < t0 + DRAFT_SILENCE_MS; at += 4000) await stream.tick(at);
     const before = typingCalls().length;
-    expect(before).toBe(150);
-    for (let at = t0 + TYPING_SILENCE_MS + 4000; at <= t0 + TYPING_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
+    expect(before).toBe(5);
+    for (let at = t0 + DRAFT_SILENCE_MS + 4000; at <= t0 + DRAFT_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
     expect(typingCalls()).toHaveLength(before);
   });
 
-  it('brings the action back when a tool row arrives after the ten-minute stop', async () => {
+  it('brings the action back when a tool row arrives after the silence stop', async () => {
     const stream = typingStream();
     const t0 = Date.now();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't7', cwd: proj }, proj);
     await stream.tick(t0);
-    for (let at = t0 + 4000; at <= t0 + TYPING_SILENCE_MS + 4000; at += 4000) await stream.tick(at);
+    for (let at = t0 + 4000; at <= t0 + DRAFT_SILENCE_MS + 4000; at += 4000) await stream.tick(at);
     const stopped = typingCalls().length;
     recordChannelStreamRow('PostToolUse', { session_id: 't7', cwd: proj, tool_name: 'Bash', tool_input: { command: 'make' } }, proj);
-    await stream.tick(t0 + TYPING_SILENCE_MS + 8000);
+    await stream.tick(t0 + DRAFT_SILENCE_MS + 8000);
     expect(typingCalls().length).toBeGreaterThan(stopped);
   });
 
@@ -353,7 +356,7 @@ describe('channel stream typing indicator over Telegram', () => {
     const stream = typingStream();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't3', cwd: proj }, proj);
     await stream.tick(0);
-    recordChannelStreamRow('Interrupt', { session_id: 't3', cwd: proj }, proj);
+    recordChannelStreamRow('StopFailure', { session_id: 't3', cwd: proj }, proj);
     for (let at = 500; at <= 9000; at += 500) await stream.tick(at);
     expect(typingCalls()).toHaveLength(1);
 
@@ -471,7 +474,7 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   };
 
   /** One turn: a start, four tool calls within three seconds, a 300-character block, then the end event at 6 s. */
-  async function playTurn(sid: string, endEvent: 'Stop' | 'Interrupt' | 'StopFailure', endText?: string) {
+  async function playTurn(sid: string, endEvent: 'Stop' | 'StopFailure', endText?: string) {
     const transcript = join(base, `${sid}.jsonl`);
     const stream = new ChannelStream({
       flags: new Set(['progress', 'typing', 'blocks']),
@@ -503,10 +506,73 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(count('deleteMessage')).toBe(1);
   });
 
-  it('deletes the draft on an interrupt and sends the block the transcript holds', async () => {
-    await playTurn('acc2', 'Interrupt');
+  it('masks a token in an assistant text block before the chat gets it', async () => {
+    const transcript = join(base, 'mask1.jsonl');
+    const secret = `sk-ant-api03-${'Z'.repeat(20)}`;
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'mask1', 0, { transcript_path: transcript });
+    writeTranscript(transcript, [{ uuid: 'mask1-a1', text: `key ${secret} here` }]);
+    recordChannelStreamRow('Stop', { session_id: 'mask1', cwd: proj, last_assistant_message: `key ${secret} here` }, proj);
+    await stream.tick(1000);
+    expect(sentMessages().join('\n')).toContain('key sk-ant-api****');
+    expect(sentMessages().join('\n')).not.toContain('Z'.repeat(20));
+  });
+
+  it('sends the last text of a turn whose end row and next start row are read in one pass', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k1', cwd: proj }, proj);
+    await stream.tick(0);
+    recordChannelStreamRow('Stop', { session_id: 'k1', cwd: proj, last_assistant_message: 'final old' }, proj);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k1', cwd: proj }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['final old']);
+  });
+
+  it('writes no row and sends nothing for an off-record session, and deletes a draft already sent', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 'off1', 0);
+    await feed(stream, 'PostToolUse', 'off1', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 'off1', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(count('sendMessage')).toBe(1);
+    expect(setOffRecord({ sessionId: 'off1', offRecord: true }, process.env)).toBe(true);
+    await feed(stream, 'PostToolUse', 'off1', 3000, { tool_name: 'Bash', tool_input: { command: 'pwd' } });
     expect(count('deleteMessage')).toBe(1);
-    expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
+    await feed(stream, 'UserPromptSubmit', 'off2', 4000);
+    setOffRecord({ sessionId: 'off2', offRecord: true }, process.env);
+    await feed(stream, 'PostToolUse', 'off2', 4500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 'off2', 6000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(existsSync(pointerPath('off2'))).toBe(false);
+    expect(count('sendMessage')).toBe(1);
+  });
+
+  it('masks passwords and key headers in a tool command before the row is written', () => {
+    const pw = `hunt${'er'}2x`;
+    const key = `key-${'Q'.repeat(12)}`;
+    const commands = [
+      `curl --user admin:${pw} https://h`,
+      `sshpass -p ${pw} ssh h`,
+      `tool --password "${pw} tail" x`,
+      `curl -H "X-API-Key: ${key}" https://h`,
+    ];
+    for (const command of commands) {
+      recordChannelStreamRow('PostToolUse', { session_id: 'pw1', cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+    }
+    const progressPath = JSON.parse(readFileSync(pointerPath('pw1'), 'utf8')).progressPath as string;
+    const args = readFileSync(progressPath, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line).arg as string);
+    expect(args).toHaveLength(4);
+    for (const arg of args) {
+      expect(arg).not.toContain(pw);
+      expect(arg).not.toContain('Q'.repeat(12));
+    }
+    expect(args[1]).toBe('sshpass -p **** ssh h');
   });
 
   it('keeps the draft on an error and sends the block the transcript holds', async () => {
