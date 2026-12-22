@@ -25,6 +25,10 @@ function lark(overrides: Partial<InboundMessage>): InboundMessage {
 }
 
 describe("Lark chat routes", () => {
+  it("refuses a Lark route that names a thread, because the Lark reply path has no thread id", () => {
+    expect(() => parseReplyRoutes([{ ...FEISHU_ROUTE, thread: "t-1" }])).toThrow(/cannot name a thread/);
+  });
+
   it("needs the app id of a Lark route", () => {
     expect(() => parseReplyRoutes([{ ...FEISHU_ROUTE, appId: undefined }])).toThrow();
   });

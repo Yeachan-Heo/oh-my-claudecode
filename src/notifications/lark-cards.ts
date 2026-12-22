@@ -231,7 +231,31 @@ export async function patchResultCard(options: {
   messageId: string;
   decision: ApprovalDecision;
 }): Promise<boolean> {
-  await patchCard({ domain: options.domain, messageId: options.messageId, card: buildResultCard(options.decision), token: options.token });
+  return replaceCard({ domain: options.domain, token: options.token, messageId: options.messageId, card: buildResultCard(options.decision) });
+}
+
+/** The card that replaces an approval card whose gate already has a decision: no buttons, the fact and the command to list the gates still waiting. */
+export function buildDecidedElsewhereCard(): Record<string, unknown> {
+  return {
+    config: { update_multi: true },
+    header: { template: "grey", title: { tag: "plain_text", content: "Decision already recorded" } },
+    elements: [
+      {
+        tag: "div",
+        text: { tag: "plain_text", content: "The gate already has a decision, so this click changed nothing. Gates still waiting: omc graph approvals list" },
+      },
+    ],
+  };
+}
+
+/** Replaces an approval card whose gate already has a decision. True only when the readback finds the same message id. */
+export async function patchDecidedElsewhereCard(options: { domain: FeishuDomain; token: string; messageId: string }): Promise<boolean> {
+  return replaceCard({ domain: options.domain, token: options.token, messageId: options.messageId, card: buildDecidedElsewhereCard() });
+}
+
+/** Sends a card in place of a message and reads the message back; true only when the readback finds the same message id. */
+async function replaceCard(options: { domain: FeishuDomain; token: string; messageId: string; card: Record<string, unknown> }): Promise<boolean> {
+  await patchCard({ domain: options.domain, messageId: options.messageId, card: options.card, token: options.token });
   const readBack = await readMessage({ domain: options.domain, messageId: options.messageId, token: options.token });
   return readBack?.messageId === options.messageId;
 }

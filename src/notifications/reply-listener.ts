@@ -74,7 +74,7 @@ import {
   startLarkEventConsumer,
   type LarkConsumerHandle,
 } from "./lark-consume.js";
-import { handleCardAction, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
+import { handleCardAction, patchDecidedElsewhereCard, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -520,32 +520,39 @@ export function handleApprovalReply(
 ): "approved" | "denied" | null {
   const decision = parseApprovalReply(text);
   if (decision === null) return null;
-  return recordApprovalDecision(approvalRef, decision, platform) ? decision : null;
+  return recordApprovalDecision(approvalRef, decision, platform) === "recorded" ? decision : null;
 }
 
 /**
  * Records a decision on an approval gate. False when the gate did not take it: a stale or cross-session ref, or a decision
  * that already stands (the first decision stands, approved or denied). Only a recorded decision may be announced.
  */
+/** recorded: the gate took the decision; already-decided: the gate holds one; not-recorded: any other refusal */
+type ApprovalRecordResult = "recorded" | "already-decided" | "not-recorded";
+
 function recordApprovalDecision(
   approvalRef: NonNullable<SessionMapping["approvalRef"]>,
   decision: ApprovalDecision,
   platform: string,
-): boolean {
+): ApprovalRecordResult {
   try {
     writeApprovalDecision(approvalRef.runsRoot, approvalRef.runId, approvalRef.activationId, decision, `reply:${platform}`);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // writeApprovalDecision refuses a second decision with "is already decided": the first decision stands
+    if (message.includes("is already decided")) {
+      log(`Approval ${decision} not recorded: run ${approvalRef.runId} activation ${approvalRef.activationId} already has a decision`);
+      return "already-decided";
+    }
     // A stale or cross-session approvalRef must never throw out of the
     // poll loop: stale entries are pruned by their 24h TTL; log and skip.
-    log(
-      `Approval reply ignored for stale ref ${approvalRef.runId}/${approvalRef.activationId}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return false;
+    log(`Approval reply ignored for stale ref ${approvalRef.runId}/${approvalRef.activationId}: ${message}`);
+    return "not-recorded";
   }
   log(
     `Approval ${decision} recorded for run ${approvalRef.runId} activation ${approvalRef.activationId} via ${platform} reply`,
   );
-  return true;
+  return "recorded";
 }
 
 // ============================================================================
@@ -1837,15 +1844,25 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
     args: ["event", "consume", "card.action.trigger"],
     secret: target.appSecret,
     onEvent: (event) => {
+      // Set when the gate already holds a decision: the card is then replaced by one without buttons
+      let decidedBefore = false;
       const outcome = handleCardAction(event, {
         stateDir: getGlobalOmcStateRoot(),
         appId: target.appId,
         nowMs: Date.now(),
-        decide: (ref, decision) => recordApprovalDecision(ref, decision, "feishu-card"),
+        decide: (ref, decision) => {
+          const result = recordApprovalDecision(ref, decision, "feishu-card");
+          decidedBefore = result === "already-decided";
+          return result === "recorded";
+        },
       });
       if (outcome.status === "decided") {
         log(`Approval ${outcome.decision} from a Lark card`);
         void finishLarkCard(target, outcome.messageId, outcome.decision);
+      } else if (decidedBefore) {
+        log("Lark card click ignored: the gate already has a decision");
+        // handleCardAction checked the card before it asked the gate, so the click's message id is a card of this app
+        void finishLarkCardDecidedElsewhere(target, String((event as { message_id?: unknown }).message_id));
       } else {
         log(`Lark card click ignored: ${outcome.reason}`);
       }
@@ -1870,6 +1887,17 @@ async function finishLarkCard(target: FeishuTarget, messageId: string, decision:
     if (!verified) log("WARN: Lark result card did not read back");
   } catch (error) {
     log(`WARN: Lark result card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
+/** Replaces the card of a gate that already has a decision by a card without buttons; the readback is logged only. */
+async function finishLarkCardDecidedElsewhere(target: FeishuTarget, messageId: string): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const verified = await patchDecidedElsewhereCard({ domain: target.domain, token, messageId });
+    if (!verified) log("WARN: Lark closed card did not read back");
+  } catch (error) {
+    log(`WARN: Lark closed card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
@@ -2054,8 +2082,8 @@ async function handleFeishuMessage(
     return;
   }
 
-  // Only messages that mention the bot are taken (see pollFeishu)
-  if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {
+  // Only messages that mention the bot are taken (see pollFeishu); a mention of another person does not count
+  if (!mentionsOpenId(msg.mentions, await botOpenIdOf(target))) {
     return;
   }
 

@@ -45,8 +45,10 @@ vi.mock("../session-registry.js", async (importOriginal) => ({
 }));
 
 import {
+  deliverRoutedMessages,
   pollFeishu,
   sanitizeReplyInput,
+  servedLarkRoutes,
   startLarkRealtime,
   stopLarkRealtime,
   RateLimiter,
@@ -58,6 +60,8 @@ import { lookupByMessageId } from "../session-registry.js";
 import { sendFeishu } from "../dispatcher.js";
 import { buildConfigFromEnv, getReplyListenerPlatformConfig } from "../config.js";
 import { clearFeishuTokenCache, getTenantToken } from "../feishu.js";
+import { parseReplyRoutes } from "../inbound-router.js";
+import { larkRouteName, readItem } from "../lark-inbox.js";
 import { approvalDigest, readCard } from "../lark-cards.js";
 import { writeApprovalDecision } from "../../graph/runtime/remote-approval.js";
 import type { NotificationPayload } from "../types.js";
@@ -71,6 +75,7 @@ const ENV_KEYS = [
   "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
   "OMC_FEISHU_PROVIDER",
   "OMC_FEISHU_CONSUME",
+  "OMC_REPLY_ROUTES",
 ] as const;
 
 const base = {
@@ -433,7 +438,10 @@ describe("Feishu reply channel", () => {
 
     expect(writeApprovalDecision).toHaveBeenLastCalledWith(runsRoot, "run-1", "act-1", "approved", "reply:feishu-card");
     expect(readCard(stateRoot, "om_sent_1")?.decided).toBeUndefined();
-    expect(api.patches).toHaveLength(0);
+    // The card loses its buttons: it says that the gate already has a decision, and no result card is shown
+    await vi.waitFor(() => expect(api.patches).toHaveLength(1));
+    expect(JSON.stringify(api.patches[0].body)).toContain("Decision already recorded");
+    expect(JSON.stringify(api.patches[0].body)).not.toContain("Approve");
 
     rmSync(elsewhere, { recursive: true, force: true });
   });
@@ -504,6 +512,124 @@ describe("Feishu reply channel", () => {
     expect(state.feishuLastCreateTimeMs).toBe(1_000_000);
     realtime.exit(1);
     await realtime.closed;
+  });
+
+  it("takes a reply to a registered notification only when the bot is mentioned, without routes", async () => {
+    installFeishuFetch([listPage([message({ message_id: "om_plain_other", mentions: [{ key: "@_user_1", id: { open_id: "ou_carol" }, name: "Carol" }] })])]);
+    await pollFeishu(config, freshState(), new RateLimiter(10));
+    expect(sendToPane).not.toHaveBeenCalled();
+
+    installFeishuFetch([listPage([message({ message_id: "om_plain_bot" })])]);
+    await pollFeishu(config, freshState(), new RateLimiter(10));
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a Lark route of another chat or app with a warning, instead of keeping it silently", () => {
+    const route = { platform: "feishu", appId: "cli_test", chat: CHAT, target: { pane: "%7" }, allowFrom: ["ou_alice"] };
+    expect(servedLarkRoutes({ ...config, routes: parseReplyRoutes([{ ...route, chat: "oc_other" }]) })).toEqual([]);
+    expect(servedLarkRoutes({ ...config, routes: parseReplyRoutes([{ ...route, appId: "cli_other" }]) })).toEqual([]);
+    expect(servedLarkRoutes({ ...config, routes: parseReplyRoutes([route]) })).toHaveLength(1);
+  });
+
+  it("restarts the realtime consumer after its exit, after the pause of the first restart", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    installFeishuFetch([listPage([])]);
+    vi.useFakeTimers();
+    try {
+      await startLarkRealtime(config, freshState(), new RateLimiter(10));
+      const first = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
+      if (!first) throw new Error("the realtime consumer did not start");
+      const messageConsumers = () => consumers.filter((consumer) => consumer.args.includes("im.message.receive_v1")).length;
+      first.exit(1);
+      await first.closed;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(messageConsumers()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(messageConsumers()).toBe(2);
+    } finally {
+      stopLarkRealtime();
+      vi.useRealTimers();
+    }
+  });
+
+  describe("Lark chat routes (OMC_REPLY_ROUTES=1)", () => {
+    const ROUTE = { platform: "feishu", appId: "cli_test", chat: CHAT, target: { pane: "%7" }, allowFrom: ["ou_alice"] };
+    const routedConfig: ReplyListenerDaemonConfig = { ...config, routes: parseReplyRoutes([ROUTE]) };
+    const routeName = larkRouteName("cli_test", CHAT);
+
+    beforeEach(() => {
+      process.env.OMC_FEISHU_PROVIDER = "1";
+      process.env.OMC_REPLY_ROUTES = "1";
+      // The batch waits for its debounce on the clock: the test moves the clock past it before delivery
+      vi.useFakeTimers({ toFake: ["Date"] });
+      // Replies to a registered notification go to the notification path, so no parent is registered here
+      vi.mocked(lookupByMessageId).mockReturnValue(undefined);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Polls one page of the chat, then delivers the routed texts whose debounce has passed */
+    async function pollAndDeliver(items: unknown[], parents: Record<string, string> = {}, cfg: ReplyListenerDaemonConfig = routedConfig): Promise<void> {
+      installFeishuFetch([listPage(items)], parents);
+      const limiter = new RateLimiter(10);
+      await pollFeishu(cfg, freshState(), limiter);
+      vi.advanceTimersByTime(2_000);
+      await deliverRoutedMessages(cfg, freshState(), limiter);
+    }
+
+    it("injects nothing for a reply to a person's message or for a mention of another person", async () => {
+      await pollAndDeliver(
+        [
+          message({ message_id: "om_route_human", parent_id: "om_human_1" }),
+          message({ message_id: "om_route_other", parent_id: undefined, mentions: [{ key: "@_user_1", id: { open_id: "ou_carol" }, name: "Carol" }] }),
+        ],
+        { om_human_1: "ou_bob" },
+      );
+      expect(sendToPane).not.toHaveBeenCalled();
+    });
+
+    it("injects a reply to the bot's message, and the inbox item goes captured, then processing", async () => {
+      installFeishuFetch([listPage([message({ message_id: "om_route_bot_reply" })])], { om_bot_1: "cli_test" });
+      const state = freshState();
+      const limiter = new RateLimiter(10);
+      await pollFeishu(routedConfig, state, limiter);
+      expect(readItem(stateRoot, routeName, "om_route_bot_reply")?.state).toBe("captured");
+
+      vi.advanceTimersByTime(2_000);
+      await deliverRoutedMessages(routedConfig, state, limiter);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(sendToPane).mock.calls[0][0]).toBe("%7");
+      expect(readItem(stateRoot, routeName, "om_route_bot_reply")?.state).toBe("processing");
+    });
+
+    it("injects a message that mentions the bot, without a reply", async () => {
+      await pollAndDeliver([message({ message_id: "om_route_mention", parent_id: undefined })]);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads a routed chat without OMC_FEISHU_AUTHORIZED_OPEN_IDS, through the route's own allowFrom", async () => {
+      await pollAndDeliver([message({ message_id: "om_route_own", parent_id: undefined })], {}, { ...routedConfig, authorizedFeishuOpenIds: [] });
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+    });
+
+    it("marks an injected item processing before the Lark token read, which fails here", async () => {
+      installFeishuFetch([listPage([message({ message_id: "om_route_token", parent_id: undefined })])]);
+      const state = freshState();
+      const limiter = new RateLimiter(10);
+      await pollFeishu(routedConfig, state, limiter);
+      clearFeishuTokenCache();
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        throw new Error("network down");
+      }));
+      vi.advanceTimersByTime(2_000);
+      await deliverRoutedMessages(routedConfig, state, limiter);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+      expect(readItem(stateRoot, routeName, "om_route_token")?.state).toBe("processing");
+    });
   });
 
   it("stops both realtime consumers when the daemon shuts down", async () => {
