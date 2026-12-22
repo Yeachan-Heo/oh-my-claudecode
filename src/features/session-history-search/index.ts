@@ -20,7 +20,6 @@ import type {
 
 const DEFAULT_LIMIT = 10;
 const DEFAULT_CONTEXT_CHARS = 120;
-const HEAD_CHARS = 200;
 
 interface SearchableEntry {
   sessionId: string;
@@ -407,11 +406,6 @@ function createExcerpt(text: string, matchIndex: number, contextChars: number): 
   return `${prefix}${compacted.slice(start, end).trim()}${suffix}`;
 }
 
-// The start of the entry's text, whichever part of it matched, so a reader can tell what the entry begins with.
-function headOf(text: string): string {
-  return compactWhitespace(text).slice(0, HEAD_CHARS);
-}
-
 function buildScopeMode(project: string | undefined): 'current' | 'project' | 'all' {
   if (!project || project === 'current') return 'current';
   if (project === 'all') return 'all';
@@ -510,6 +504,7 @@ async function collectMatchesFromFile(
     projectFilter?: string;
     projectRoots?: string[];
     workspace?: WorkspaceScope;
+    rejectText?: (text: string) => boolean;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
@@ -529,6 +524,7 @@ async function collectMatchesFromFile(
       for (const text of entry.texts) {
         const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
         if (matchIndex < 0) continue;
+        if (options.rejectText?.(compactWhitespace(text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           timestamp: entry.timestamp,
@@ -539,7 +535,6 @@ async function collectMatchesFromFile(
           role: entry.role,
           entryType: entry.entryType,
           excerpt: createExcerpt(text, matchIndex, options.contextChars),
-          head: headOf(text),
         });
         break;
       }
@@ -578,6 +573,7 @@ async function collectMatchesFromFile(
       for (const text of entry.texts) {
         const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
         if (matchIndex < 0) continue;
+        if (options.rejectText?.(compactWhitespace(text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           agentId: entry.agentId,
@@ -589,7 +585,6 @@ async function collectMatchesFromFile(
           role: entry.role,
           entryType: entry.entryType,
           excerpt: createExcerpt(text, matchIndex, options.contextChars),
-          head: headOf(text),
         });
         break;
       }
@@ -600,8 +595,13 @@ async function collectMatchesFromFile(
   }
 }
 
+/**
+ * `rejectText` gets each matched text with its whitespace compacted and drops it when it returns true, before the match counts
+ * toward the limit. Only the recall reader passes it, to skip its own recall_search calls and replies.
+ */
 export async function searchSessionHistory(
   rawOptions: SessionHistorySearchOptions,
+  rejectText?: (text: string) => boolean,
 ): Promise<SessionHistorySearchReport> {
   const query = compactWhitespace(rawOptions.query || '');
   if (!query) {
@@ -658,6 +658,7 @@ export async function searchSessionHistory(
       projectFilter,
       projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
       workspace,
+      rejectText,
       onMatch: matchRetainer.add,
     });
   }
