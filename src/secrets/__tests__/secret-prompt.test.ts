@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readHiddenValue } from '../prompt.js';
 
 // readHiddenValue reads one line from a terminal without echo. These tests drive it with a fake terminal: the keys a person
@@ -197,5 +197,56 @@ describe('readHiddenValue with bracketed paste', () => {
     await expect(pending).rejects.toThrow();
     expect(written.join('')).toContain('\x1b[?2004h');
     expect(written.join('')).toContain('\x1b[?2004l');
+  });
+
+  it('reads a refused paste to its end marker, so no part of it is left for the shell', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~line1\rline2\r');
+    expect(await stateOf(pending)).toBe('pending');
+    tty.type('line3\r');
+    expect(await stateOf(pending)).toBe('pending');
+    expect(tty.listenerCount('data')).toBe(1);
+    tty.type('\x1b[201~');
+    await expect(pending).rejects.toThrow('--value-file');
+    expect(tty.listenerCount('data')).toBe(0);
+  });
+
+  it('refuses a paste split over reads whose end marker is split too, and reads the rest after the first part', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~line1\r');
+    tty.type('line2\r\x1b[2');
+    expect(await stateOf(pending)).toBe('pending');
+    tty.type('01~');
+    await expect(pending).rejects.toThrow('--value-file');
+  });
+
+  it('ends at once on Ctrl-C while a refused paste is read', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~line1\rline2');
+    tty.type('\x03');
+    expect(await stateOf(pending)).toBe('rejected');
+    await expect(pending).rejects.toThrow('cancelled');
+    expect(tty.listenerCount('data')).toBe(0);
+  });
+
+  it('refuses a paste whose end marker never comes, once the terminal has been silent for a second', async () => {
+    vi.useFakeTimers();
+    try {
+      const tty = new FakeTty();
+      const pending = readHiddenValue('Value', asStream(tty), output);
+      tty.type('\x1b[200~line1\rline2\r');
+      vi.advanceTimersByTime(900);
+      tty.type('line3\r');
+      vi.advanceTimersByTime(900);
+      expect(tty.listenerCount('data')).toBe(1);
+      vi.advanceTimersByTime(100);
+      expect(tty.listenerCount('data')).toBe(0);
+      await expect(pending).rejects.toThrow('--value-file');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
