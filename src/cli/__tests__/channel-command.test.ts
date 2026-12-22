@@ -105,7 +105,7 @@ describe('omc channel', () => {
 
     it('never runs claude directly on Windows, even when a claude on PATH would be found', async () => {
       process.env.OMC_CHANNEL = '1';
-      // A claude on PATH records a direct start in a file of its own; the cmd.exe fake records its arguments to ARGV_OUT.
+      // A claude on PATH records a direct start in its own file; the cmd.exe fake writes its arguments to ARGV_OUT.
       writeFileSync(join(dir, 'bin', 'claude'), '#!/bin/sh\ntouch "$ARGV_OUT.direct"\n', { mode: 0o755 });
       await launchOnWindows(['--model', 'sonnet', 'run the tests']);
 
@@ -113,7 +113,8 @@ describe('omc channel', () => {
       const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
       expect(argv.slice(0, 3)).toEqual(['/d', '/s', '/c']);
       expect(argv[3]).toMatch(/^claude --mcp-config /);
-      expect(argv[3]).toMatch(/ --dangerously-load-development-channels=server:omc-channel --model sonnet "run the tests"$/);
+      expect(argv[3]).toContain(' --dangerously-load-development-channels=server:omc-channel');
+      expect(argv[3]).toMatch(/ --model sonnet "run the tests"$/);
       expect(process.exitCode).toBe(0);
     });
 

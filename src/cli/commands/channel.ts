@@ -101,7 +101,9 @@ function cmdArgument(arg: string): string {
   }
   const quoted = quoteForCmd(arg);
   if (quoted !== arg && arg.endsWith('\\')) {
-    throw new Error('an argument is quoted for cmd.exe and ends with a backslash, which cmd.exe would join to the next argument');
+    throw new Error(
+      'an argument is quoted for cmd.exe and ends with a backslash, which cmd.exe would join to the next argument',
+    );
   }
   return quoted;
 }
