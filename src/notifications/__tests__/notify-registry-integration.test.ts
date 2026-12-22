@@ -38,7 +38,11 @@ const mockGetTmuxTailLines = vi.fn<(config: unknown) => number>();
 vi.mock("../config.js", () => ({
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
-  getEnabledPlatforms: () => ["discord-bot"],
+  // The OMC_* switches are not set in these tests, so every platform present in the config counts as activated.
+  getEnabledPlatforms: (config: Record<string, unknown>) =>
+    ["discord-bot", "telegram", "discord", "slack", "feishu", "webhook"].filter(
+      (platform) => (config[platform] as { enabled?: boolean } | undefined)?.enabled,
+    ),
   getVerbosity: () => "session",
   getTmuxTailLines: (config: unknown) => mockGetTmuxTailLines(config),
   isEventAllowedByVerbosity: () => true,
@@ -48,6 +52,7 @@ vi.mock("../config.js", () => ({
     users: undefined,
     roles: undefined,
   }),
+  validateMention: (raw: string | undefined) => raw,
 }));
 
 // Mock https for Telegram
