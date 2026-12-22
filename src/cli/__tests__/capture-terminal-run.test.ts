@@ -194,6 +194,29 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(respawn).toMatch(/ capture:0\.0 find \. -exec wc -l \{\} \\\\;$/);
   });
 
+  it('removes the terminal.png and metadata.json of an earlier run before it starts, and nothing else', async () => {
+    const { out } = installTools('idle\n', '');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'terminal.png'), 'earlier screenshot');
+    writeFileSync(join(out, 'metadata.json'), '{}');
+    writeFileSync(join(out, 'keep.txt'), 'kept');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const code = await captureTerminalCommand({
+      run: 'sh',
+      input: ['{WaitFor:READY}'],
+      dwellMs: 0,
+      waitForTimeoutMs: 100,
+      browser: false,
+      out,
+    });
+
+    expect(code).toBe(1);
+    expect(existsSync(join(out, 'terminal.png'))).toBe(false);
+    expect(existsSync(join(out, 'metadata.json'))).toBe(false);
+    expect(readFileSync(join(out, 'keep.txt'), 'utf8')).toBe('kept');
+  });
+
   it('keeps the command out of metadata.json and writes the source label', async () => {
     const { out } = installTools('ready\n', 'hi\n');
 

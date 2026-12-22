@@ -586,6 +586,8 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       if (options.cols !== undefined || options.rows !== undefined) {
         return usageError(`--cols and --rows do not apply to --run; its pane is ${RUN_COLS}x${RUN_ROWS}`);
       }
+      // An earlier --run in this directory must not pass for this run: its screenshot and record go before the run starts.
+      for (const name of ['terminal.png', 'metadata.json']) rmSync(join(out, name), { force: true });
       const result = await runInPrivatePane(
         out,
         {
