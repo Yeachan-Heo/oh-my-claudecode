@@ -1,8 +1,9 @@
 /**
  * `omc review submit`: publishes the saved review of a pull request and dismisses the account's own superseded
- * CHANGES_REQUESTED reviews. The event is the more cautious of the verdict stored in the review artifact and, while the rounds
- * are on, the verdict of the round that recorded the review and the verdict of the findings that round publishes (REQUEST CHANGES,
- * then COMMENT, then APPROVE); never a flag of the caller. A deferred finding is not published, so it does not make the event REQUEST CHANGES.
+ * CHANGES_REQUESTED reviews. The event is the more cautious of the verdict of the round that recorded the review and the verdict of the findings
+ * that round publishes while the rounds are on, and the verdict stored in the review artifact otherwise (REQUEST CHANGES, then
+ * COMMENT, then APPROVE); never a flag of the caller. A deferred finding is not published, so it does not make the event
+ * REQUEST CHANGES once a round is recorded.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). Dismissals run only when the posted event is COMMENT and the plan proves coverage for the
