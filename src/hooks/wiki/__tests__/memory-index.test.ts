@@ -396,6 +396,7 @@ describe('memory index: freshness, origin weight and MMR ranking', () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+    vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -547,6 +548,10 @@ describe('memory index: freshness, origin weight and MMR ranking', () => {
 
     expect(await ids()).toEqual([]);
     expect((await wikiReadIndexTool.handler({ id: 'directive:9', workingDirectory: root })).isError).toBe(true);
+  });
+
+  it('runs the next test on the real clock', () => {
+    expect(vi.isMockFunction(Date.now)).toBe(false);
   });
 });
 
