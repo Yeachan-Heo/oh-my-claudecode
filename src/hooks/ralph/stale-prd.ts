@@ -56,7 +56,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, readFileSync, statSync, mkdirSync, appendFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync, statSync, mkdirSync, appendFileSync } from 'fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'path';
 import { readModeState } from '../../lib/mode-state-io.js';
 import { ensureSessionStateDir, getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
@@ -188,7 +188,22 @@ function resolveCheckPath(directory: string, checkPath: string): string | null {
   // from reading outside the project.
   const root = resolve(directory);
   const candidate = resolve(root, checkPath);
-  return isPathWithinRoot(root, candidate) ? candidate : null;
+  if (!isPathWithinRoot(root, candidate)) {
+    return null;
+  }
+  // Symlinks are followed before confinement: a link inside the root that
+  // points outside it must not pass. Any resolution error fails closed.
+  try {
+    const realRoot = realpathSync(root);
+    if (!existsSync(candidate)) {
+      // Nothing to read; the caller reports the missing file.
+      return candidate;
+    }
+    const realCandidate = realpathSync(candidate);
+    return isPathWithinRoot(realRoot, realCandidate) ? realCandidate : null;
+  } catch {
+    return null;
+  }
 }
 
 function runGit(args: string[], directory: string): { exitCode: number; detail: string } {
@@ -250,7 +265,12 @@ function checkGitGrep(check: ObservableCheck, directory: string): ObservableChec
     return { passed: false, detail: 'gitGrep check requires a pattern' };
   }
   const ref = check.ref ?? 'HEAD';
-  const result = runGit(['grep', '-q', '-e', check.pattern, ref], directory);
+  if (ref.startsWith('-')) {
+    // Refs are revisions, never options: a leading dash would reach git as a flag.
+    return { passed: false, detail: `gitGrep ref must not start with '-': ${ref}` };
+  }
+  // Fixed-string match, same as fileContains: the pattern is a substring, not a regex.
+  const result = runGit(['grep', '-q', '-F', '-e', check.pattern, ref, '--'], directory);
   if (result.exitCode === 0) {
     return { passed: true, detail: `git grep ${check.pattern} at ${ref}: found` };
   }
@@ -310,17 +330,18 @@ function currentBranch(directory: string): string | null {
   }
 }
 
-function branchExists(directory: string, branch: string): boolean {
-  const result = runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], directory);
-  if (result.exitCode === 0) {
-    return true;
+/** Full ref of the branch when it exists locally or as origin's remote-tracking ref, else null. */
+function resolveBranchRef(directory: string, branch: string): string | null {
+  for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
+    if (runGit(['rev-parse', '--verify', '--quiet', ref], directory).exitCode === 0) {
+      return ref;
+    }
   }
-  const remoteResult = runGit(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], directory);
-  return remoteResult.exitCode === 0;
+  return null;
 }
 
-function isBranchMergedIntoHead(directory: string, branch: string): boolean {
-  const result = runGit(['merge-base', '--is-ancestor', branch, 'HEAD'], directory);
+function isBranchMergedIntoHead(directory: string, branchRef: string): boolean {
+  const result = runGit(['merge-base', '--is-ancestor', branchRef, 'HEAD'], directory);
   return result.exitCode === 0;
 }
 
@@ -387,9 +408,10 @@ export function detectStalePrd(
   if (prd.branchName && isGitRepository(directory)) {
     const head = currentBranch(directory);
     if (head !== prd.branchName) {
-      if (!branchExists(directory, prd.branchName)) {
+      const branchRef = resolveBranchRef(directory, prd.branchName);
+      if (!branchRef) {
         stalePointers.push(`branch "${prd.branchName}" no longer exists`);
-      } else if (isBranchMergedIntoHead(directory, prd.branchName)) {
+      } else if (isBranchMergedIntoHead(directory, branchRef)) {
         stalePointers.push(`branch "${prd.branchName}" is already merged into ${head ?? 'HEAD'}`);
       }
     }

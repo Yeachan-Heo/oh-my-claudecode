@@ -448,6 +448,16 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
+#### Stop-gate matching switches
+
+Three switches change what the Stop gate of `persistent-mode` and the stop-reason checks of `todo-continuation` accept, and the same checks in the plugin Stop hook (`scripts/persistent-mode.mjs`, with its standalone copy `templates/hooks/persistent-mode.mjs`). With all three unset, these checks match as on dev.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STOP_GATE_STRICT_CRITIC_MATCH` | (unset) | `1` counts a Codex critic run only when it is one simple `omc ask codex --agent-prompt critic` command (optionally behind env assignments, `timeout`, `npx`, redirections or a trailing comment). Compound commands (`&&`, `;`, `\|`, `&`, newlines) and here-documents do not count, so text that follows the critic run in the same tool result is not attributed to it. Any other value keeps the default matcher, which counts the text anywhere in the command. |
+| `OMC_STOP_GATE_INACTIVE_FALLTHROUGH` | (unset) | `1` lets the lower-priority modes still block a Stop when team, ralplan or autoresearch is inactive or terminal; in the plugin Stop hook these are the team and OMC Teams checks, since the plugin has no ralplan check. It also makes the autoresearch phases `complete` and `canceled` terminal; unset, only `completed`, `cancelled`, `failed` and `stopped` are, and a mission in `complete` or `canceled` keeps blocking. Any other value ends the check at the first inactive or terminal result. |
+| `OMC_TODO_STOP_REASON_FIELDS` | (unset) | `1` reads the generic `reason` field in the user-abort and explicit-cancel checks, normalises hyphens and spaces in the rate-limit, auth and cancel checks, lets an empty `stop_reason` fall through to `stopReason`, and counts a numeric stop reason as text. Any other value matches the stop-reason fields as in the previous release. In the plugin Stop hook it covers the user-abort and auth checks (`scripts/lib/stop-reasons.mjs`, and the same functions in the template) and the rate-limit and cancel reasons of the autoresearch check, which are the only rate-limit and explicit-cancel checks that hook has. |
+
 #### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
 
 The Stop guard of an ultragoal counts a test run as progress when its output has a summary such as `5 tests passed` or `1 failing`. The singular form `1 test passed` counts only with the switch below.
