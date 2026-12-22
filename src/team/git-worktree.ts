@@ -693,16 +693,15 @@ function isAncestorCommit(cwd: string, ancestor: string, descendant: string): bo
 }
 
 /**
- * The ref that holds a base worker's commits: the branch recorded when its worktree was created (a resumed branch
- * keeps its own name), else the commit at the head of its live worktree, else the generated worker branch.
- * Returns undefined when none of them exists.
+ * The ref that holds a base worker's commits. A live worktree decides: its HEAD commit, wherever the worker has moved it
+ * (a branch created after the start, or a detached HEAD). Without a worktree, the branch recorded when it was created
+ * (a resumed branch keeps its own name), else the generated worker branch. Returns undefined when none of them exists.
  */
 function resolveWorkerBaseRef(repoRoot: string, teamName: string, workerName: string): string | undefined {
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (existsSync(wtPath)) return workerWorktreeHead(wtPath);
   const recorded = readMetadata(repoRoot, teamName).find(entry => entry.workerName === workerName);
   if (recorded && recorded.branch && localBranchExists(repoRoot, recorded.branch)) return recorded.branch;
-  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-  const head = existsSync(wtPath) ? workerWorktreeHead(wtPath) : undefined;
-  if (head) return head;
   const generated = getBranchName(teamName, workerName);
   return localBranchExists(repoRoot, generated) ? generated : undefined;
 }
@@ -732,9 +731,22 @@ export function advanceWorkerWorktreeToBase(
   if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
   if (backup) {
     const agentsPath = join(wtPath, 'AGENTS.md');
-    const current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+    let current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+    // A missing overlay of a worktree that had no AGENTS.md of its own is what a stopped install leaves behind: it is
+    // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
+    if (current === undefined && !backup.hadOriginal) {
+      try {
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
+          + `Its saved content is in ${getRootAgentsBackupPath(repoRoot, teamName, workerName)} (field installedContent): `
+          + `write it to ${agentsPath}, then claim the task again.`);
+      }
+      current = backup.installedContent;
+    }
     const partialInstall = backup.hadOriginal && current === (backup.originalContent ?? '');
-    // A deleted overlay is a change too: git does not report an ignored AGENTS.md, so it must be checked here.
+    // A deleted tracked overlay is a change: git does not report an ignored AGENTS.md, so it must be checked here.
     if (current === undefined) fail(`agents_dirty: ${workerName} deleted the managed root AGENTS.md`);
     if (current !== backup.installedContent && !partialInstall) {
       fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
@@ -790,8 +802,10 @@ export function checkWorkerWorktreeRemovalSafety(
     validateResolvedPath(agentsPath, wtPath);
     const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
-    // A deleted overlay (currentContent undefined) is a change to a tracked or managed file and blocks removal too.
-    if (currentContent !== backup.installedContent && !isPartialInstallOriginal) {
+    // A deleted overlay is a change only when the worktree had an AGENTS.md of its own (hadOriginal): an install that
+    // stopped before the overlay was written leaves nothing to keep.
+    const deletedWithoutOriginal = currentContent === undefined && !backup.hadOriginal;
+    if (currentContent !== backup.installedContent && !isPartialInstallOriginal && !deletedWithoutOriginal) {
       const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
       (error as Error & { code?: string }).code = 'agents_dirty';
       throw error;

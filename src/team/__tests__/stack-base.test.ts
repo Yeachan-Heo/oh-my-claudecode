@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   cleanupTeamWorktrees,
   ensureWorkerWorktree,
+  checkWorkerWorktreeRemovalSafety,
   installWorktreeRootAgents,
 } from '../git-worktree.js';
 import type { EnsureWorkerWorktreeResult } from '../git-worktree.js';
@@ -223,6 +224,26 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     return { base, dependent, baseCommit };
   }
 
+  describe('claim starts from the base worker live HEAD', () => {
+    it('starts a stacked task from the base commit on a branch the base worker created after the start', async () => {
+      const { base, dependent } = await completedBaseWithDependent();
+      git(base.path, ['checkout', '-q', '-b', 'feat/moved-on']);
+      const laterCommit = commitFile(base.path, 'later.txt', 'later\n', 'Base work on a new branch');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(laterCommit);
+    });
+
+    it('starts a stacked task from the base commit when the base worker HEAD is detached', async () => {
+      const { base, dependent } = await completedBaseWithDependent();
+      git(base.path, ['checkout', '-q', '--detach']);
+      const detachedCommit = commitFile(base.path, 'later.txt', 'later\n', 'Base work detached');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(detachedCommit);
+    });
+  });
+
   describe('claim with edge cases of the base worker', () => {
     it('withdraws the claim while the base task has no owner', async () => {
       writeTeamConfig(repo, 'named');
@@ -282,18 +303,30 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
   });
 
   describe('managed root AGENTS.md on a stacked claim', () => {
-    it('withdraws the claim when the worker deleted the managed root AGENTS.md', async () => {
+    it('installs the managed root AGENTS.md again when the worker deleted it, then claims', async () => {
+      // The overlay of a worktree without an AGENTS.md of its own is restored from the saved copy, as an interrupted install leaves it.
+      const { dependent, baseCommit } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      rmSync(join(dependent.path, 'AGENTS.md'));
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe('# managed overlay\n');
+    });
+
+    it('removes a worktree whose overlay an interrupted install never wrote', async () => {
       const { dependent } = await completedBaseWithDependent();
       installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
       rmSync(join(dependent.path, 'AGENTS.md'));
-      const headBefore = git(dependent.path, ['rev-parse', 'HEAD']);
-      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
-      expect(claimed).toMatchObject({
-        ok: false,
-        error: 'stack_base_unavailable',
-        reason: expect.stringMatching(/agents_dirty/),
-      });
-      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
+      expect(() => checkWorkerWorktreeRemovalSafety(teamName, 'worker-2', repo)).not.toThrow();
+    });
+
+    it('keeps the worktree when the worker deleted a tracked root AGENTS.md', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      const { dependent } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      rmSync(join(dependent.path, 'AGENTS.md'));
+      expect(() => checkWorkerWorktreeRemovalSafety(teamName, 'worker-2', repo)).toThrow(/agents_dirty/);
     });
 
     it('withdraws the claim when the worker deleted a tracked root AGENTS.md', async () => {
