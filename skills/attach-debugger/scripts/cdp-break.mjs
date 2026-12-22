@@ -18,7 +18,7 @@ hardenWindowsExeSearch();
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_VALUE_CHARS = 2048;
 // Local variables whose names look like credentials are printed as <redacted> unless --show-secrets.
-const SECRET_NAME = /token|secret|passw|cookie|auth|key|credential|pwd|jwt|dsn|connectionstring|databaseurl/i;
+const SECRET_NAME = /token|secret|passw|cookie|auth|key|credential|pwd|jwt|dsn|connection_?string|database_?url/i;
 const USAGE = `usage: node cdp-break.mjs --port PORT [--host 127.0.0.1] [--timeout SEC] [--show-secrets] [--allow-side-effects]
   (--break URL_REGEX:LINE [--eval EXPR ...] | --heap-snapshot FILE | --cpu-profile MS FILE)`;
 

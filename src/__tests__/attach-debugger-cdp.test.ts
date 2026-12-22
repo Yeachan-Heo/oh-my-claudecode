@@ -35,7 +35,7 @@ const BLOCK_FIXTURE = [
 
 const SECRET_FIXTURE = [
   'function handle() {',
-  '  const token = "abc123", credentials = "c1", pwd = "p1", jwt = "j1", dsn = "d1", connectionString = "s1", databaseUrl = "u1";',
+  '  const token = "abc123", credentials = "c1", pwd = "p1", jwt = "j1", dsn = "d1", connectionString = "s1", databaseUrl = "u1", DATABASE_URL = "u2", database_url = "u3", CONNECTION_STRING = "s2", connection_string = "s3";',
   `  const body = "${'x'.repeat(3000)}";`,
   '  const count = 2;',
   '  return count + body.length + token.length;',
@@ -237,7 +237,7 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     expect(run.status, run.stderr).toBe(0);
     const locals = JSON.parse(run.stdout).locals as Record<string, unknown>;
     expect(locals.token).toBe('<redacted>');
-    for (const name of ['credentials', 'pwd', 'jwt', 'dsn', 'connectionString', 'databaseUrl']) {
+    for (const name of ['credentials', 'pwd', 'jwt', 'dsn', 'connectionString', 'databaseUrl', 'DATABASE_URL', 'database_url', 'CONNECTION_STRING', 'connection_string']) {
       expect(locals[name], name).toBe('<redacted>');
     }
     expect(locals.count).toBe(2);
