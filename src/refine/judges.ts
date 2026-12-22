@@ -17,10 +17,12 @@ export const MAX_PROMPT_BYTES = process.platform === 'win32' ? 24_000 : 100_000;
 export const JUDGE_TIMEOUT_MS = 300_000;
 
 // Token-shaped values that must never leave the machine in a prompt. The scan runs over the whole prompt.
+// The sk- key has no letter or digit before it: a key after '=', ':', a quote or '_' is still caught, but a word such as 'task-size' is not.
 const SECRET_PATTERNS: RegExp[] = [
-  /ghp_[A-Za-z0-9]{36}/,
+  /gh[pousr]_[A-Za-z0-9]{36}/,
   /github_pat_[A-Za-z0-9_]{20,}/,
-  /sk-[A-Za-z0-9_-]{20,}/,
+  /glpat-[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/,
   /AKIA[0-9A-Z]{16}/,
   /xox[abprs]-[A-Za-z0-9-]{10,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,

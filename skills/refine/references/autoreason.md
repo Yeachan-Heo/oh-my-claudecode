@@ -34,13 +34,13 @@ The controller gives each judge's ranking 3, 2 and 1 points for its first, secon
 The label with the highest sum wins. A tie that includes A goes to A, so the incumbent is replaced only when it is
 actually beaten. A tie between AB and B goes to AB (this controller's choice; the source does not name it).
 
-The panel's presentation order comes from a seed written to `borda.jsonl`, so a round can be replayed exactly.
+The presentation order is drawn from a seed and written to `borda.jsonl` before the panel judges (`borda-open`), so the order the panel saw is on record and a round can be replayed exactly.
 
 ## Convergence and limits
 
 - The run converges when A wins two rounds in a row (k = 2). The source reports that k = 1 is premature (94% of the
   results were displaced later), and that k = 3 costs more with no quality gain.
-- A panel is three judges inside the loop. The final comparison uses seven judges, for more statistical power.
+- A panel is three judges inside the loop. The final comparison uses seven judges, for more statistical power. The controller refuses any other panel size with `invalid-ranking`.
 - The run stops at 25 rounds. Past that, the controller refuses the round with `borda-ceiling`.
 
 ## Choice tree

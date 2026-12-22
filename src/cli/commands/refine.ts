@@ -8,7 +8,8 @@
  * status   reads the run's limits and state; no model call
  * stop     stops the run at once
  * report   writes report.md and trajectory.json
- * borda    records one Borda round between A, AB and B
+ * borda-open  draws and writes the presentation order of the next Borda round, before the panel judges
+ * borda     records the panel's rankings for an open Borda round, by its number
  *
  * Exit codes: 0 ok, 1 refused or failed, 4 a rubric change without a correction.
  */
@@ -19,7 +20,7 @@ import process from 'node:process';
 import type { Command } from 'commander';
 import { loadRubrics, profileRubric } from '../../../scripts/rubric-score.mjs';
 import { recordAssessment } from '../../refine/accept.js';
-import { bordaRound } from '../../refine/borda.js';
+import { bordaRound, openBordaRound } from '../../refine/borda.js';
 import { askWithOmc, runJudgePair } from '../../refine/judges.js';
 import { correctRubric, initRun, loadRun, RefineError, runStatus, stopRun, type RunStatus } from '../../refine/ledger.js';
 import { writeReport } from '../../refine/report.js';
@@ -220,17 +221,26 @@ export function refineCommand(program: Command): Command {
     );
 
   cmd
-    .command('borda <run-id> <ranks-file>')
-    .description('Record one Borda round; ranks-file is a JSON array of rankings, best label first')
-    .option('--seed <n>', 'seed for the presentation order (random when omitted)')
-    .action((runId: string, ranksFile: string, options: { seed?: string }) =>
+    .command('borda-open <run-id>')
+    .description('Draw the presentation order of the next Borda round and write it before the panel judges; repeating it shows the open round')
+    .option('--seed <n>', 'seed for the presentation order (random when omitted; ignored when a round is already open)')
+    .action((runId: string, options: { seed?: string }) =>
       guarded(() => {
-        const ranks = JSON.parse(readFileSync(ranksFile, 'utf8')) as string[][];
-        const row = bordaRound({
+        const row = openBordaRound({
           runDir: resolveRun(runId),
-          ranks,
           seed: options.seed === undefined ? undefined : positiveInteger(options.seed, '--seed'),
         });
+        console.log(JSON.stringify(row, null, 2));
+      }),
+    );
+
+  cmd
+    .command('borda <run-id> <round> <ranks-file>')
+    .description('Record the panel rankings for an open Borda round; ranks-file is a JSON array of 3 or 7 rankings, best label first')
+    .action((runId: string, round: string, ranksFile: string) =>
+      guarded(() => {
+        const ranks = JSON.parse(readFileSync(ranksFile, 'utf8')) as string[][];
+        const row = bordaRound({ runDir: resolveRun(runId), round: positiveInteger(round, '<round>'), ranks });
         console.log(JSON.stringify(row, null, 2));
       }),
     );
