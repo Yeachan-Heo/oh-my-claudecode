@@ -23,4 +23,22 @@ describe('debate skill', () => {
     expect(skill).not.toContain('--read-only "<prompt>"');
     expect(skill).toContain('"$(cat ');
   });
+
+  it('takes a verdict only from the stdout of the sidecar and leaves it empty after a non-zero exit', () => {
+    expect(skill).toContain('OMC_ASK_ARTIFACT_JSON=1 omc ask');
+    expect(skill).toContain('Take the verdict only from `stdout`');
+    expect(skill).toContain('When `exitCode` is not 0, the verdict is empty');
+    expect(skill).not.toContain("Read the last `VERDICT:` line of each seat's final answer");
+  });
+
+  it('takes artifact paths from the path omc ask prints, with the debate directory beside the ask directory', () => {
+    expect(skill).toContain('`omc ask` prints the path of each artifact');
+    expect(skill).toContain('the `ask` directory is its parent');
+    expect(skill).not.toContain('.omc/artifacts/debate/<slug>-<timestamp>/seats.json');
+  });
+
+  it('tells map that debate runs only when the user starts it', () => {
+    const map = readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8');
+    expect(map).toContain('`debate` — run `/oh-my-claudecode:debate` manually');
+  });
 });

@@ -47,7 +47,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The question is why the code is this way | `why` |
 | A subsystem needs explaining | `how`; as a lesson: `teach` |
 | A risky change needs its blast radius mapped | `blast-radius` |
-| A two-sided decision needs models from different labs to argue both sides | `debate` |
+| A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
 | The same agent mistake keeps recurring | `correct` |
 | Long autonomous work needs an audit trail | `show-me-your-work` |
 | No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
