@@ -308,6 +308,28 @@ describe('judge and wiki hits', () => {
     }
   });
 
+  it('injects an approved page once when the judge would also pick it as a wiki hit', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, deployPage());
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(result.context?.match(/wiki:deploy/g)).toHaveLength(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
   it('does not start the judge when less than the reserve is left before the deadline', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     process.env.OMC_MEMORY_INDEX = '1';
