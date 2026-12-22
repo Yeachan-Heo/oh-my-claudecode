@@ -67,6 +67,43 @@ describe("rollback packet create and check", () => {
     expect(checkRollbackPacket(repo, file)).toEqual([]);
   });
 
+  it("does not read a credential label word in a goal id as a credential", () => {
+    for (const goalId of ["G001-rotate-token-for-api-v2", "G002-password-reset", "G003-secret-rotation", "G004-token-budget"]) {
+      const { file } = createRollbackPacket(repo, {
+        goalId,
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      });
+      expect(readJson(file).goal_id).toBe(goalId);
+      expect(checkRollbackPacket(repo, file)).toEqual([]);
+    }
+  });
+
+  it("still refuses a provider token shape in a goal id", () => {
+    expect(() =>
+      createRollbackPacket(repo, {
+        goalId: "G001-ghp_0123456789abcdef0123-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      }),
+    ).toThrow(/credential_value/);
+  });
+
+  it("reports credential_value for a credential in a field inside boundary", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      commit: short,
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    mutate(file, (packet) => {
+      packet.boundary.note = "api_key=abcd1234efgh5678";
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toContain("credential_value");
+  });
+
   it("reports history_rewrite_requires_gate for a history rewrite step without requires_gate", () => {
     const checkpoint = createCheckpoint(repo, "before rewrite");
     const { file } = createRollbackPacket(repo, {

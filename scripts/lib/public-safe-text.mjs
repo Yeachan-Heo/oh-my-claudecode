@@ -13,6 +13,9 @@
 
 export const CATEGORY_CREDENTIAL = 'credential';
 export const CATEGORY_CREDENTIAL_WORD = 'credential_word';
+// A credential label followed by a value. The program drops this category for the identifiers it builds from a goal title
+// (packet_id, goal_id): a title word such as `token` is not a value there.
+export const CATEGORY_CREDENTIAL_LABEL = 'credential_label';
 export const CATEGORY_LOCAL_PATH = 'local_path';
 export const CATEGORY_REMOTE_LOCATION = 'remote_location';
 export const CATEGORY_ORG_MARKER = 'org_marker';
@@ -20,6 +23,7 @@ export const CATEGORY_ORG_MARKER = 'org_marker';
 export const ALL_CATEGORIES = new Set([
   CATEGORY_CREDENTIAL,
   CATEGORY_CREDENTIAL_WORD,
+  CATEGORY_CREDENTIAL_LABEL,
   CATEGORY_LOCAL_PATH,
   CATEGORY_REMOTE_LOCATION,
   CATEGORY_ORG_MARKER,
@@ -29,6 +33,7 @@ export const ALL_CATEGORIES = new Set([
 // it does not carry one; an https link is a public reference). Both stay recognized under ALL_CATEGORIES.
 export const PUBLIC_BOUNDARY_CATEGORIES = new Set([
   CATEGORY_CREDENTIAL,
+  CATEGORY_CREDENTIAL_LABEL,
   CATEGORY_LOCAL_PATH,
   CATEGORY_ORG_MARKER,
 ]);
@@ -80,8 +85,8 @@ const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
 // The ordered rules. Each reads the masked text (local paths) or the raw text. A rule without a `subject` reads the raw text.
 const CATEGORIZED_RULES = [
   { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'absolute home-directory path', subject: 'masked' },
-  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a shaped value' },
-  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}["'][^"'\n]+["']`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
+  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a shaped value' },
+  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}["'][^"'\n]+["']`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value' },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
   { pattern: /\b(?:Bearer|token|password|secret)["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
