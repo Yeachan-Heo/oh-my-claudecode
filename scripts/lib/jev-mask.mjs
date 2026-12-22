@@ -25,11 +25,13 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
   // one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with keys that start with each kind of token). What each
   // rule masks is joined with the rest, and a part masked twice is masked once. Then the long-string rule reads the result, and the
   // whole is read once more, which only adds masking.
-  return maskRules(maskPrivateKeys(text), [
+  return maskRules(maskPrivateKeys(maskSplitValues(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials, headers, flags and the word rules that need a marker:
     [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept, so a raw value followed by words is masked whole.
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
     [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g],
@@ -39,12 +41,13 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
     [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:(\s-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
     [/(\bsshpass\s+-p\s*["']?)[^\s"']+/g],
     // Token prefixes:
-    [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
-    [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
-    [/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
+    // A prefix behind an underscore (`env_<key>`) is read too: a word boundary sees no start there, so the prefixes read what no letter or digit precedes.
+    [/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
+    [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
+    [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
     // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
-    [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
-    [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4], // ASIA: temporary AWS keys
+    [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
+    [/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, 4], // ASIA: temporary AWS keys
     // A JWT, or else the rest of the run kept unchanged; the run class has no dot, so a match with a dot is the JWT.
     [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
@@ -123,6 +126,48 @@ const QUOTED_VALUE = String.raw`(?:[^\s"'\\]|\\+(?![\\"']))+`;
 const FIELD_VALUE = String.raw`(?:${AFTER_QUOTE}${QUOTED_VALUE}|${VALUE})`;
 const NEXT_FIELD = String.raw`(?:(?:\\*["'])?${WS}*[:=]|(?<=[^=][:=]))${WS}*(?:\\*["'])?(?!(?=(?<word>${VALUE}))\k<word>(?:(?<=[:=])|(?:\\*["']|${WS})*[:=]))${VALUE}`;
 const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret|${localNames(true)})(?:\\*["'])?${WS}*[:=]${WS}*(?:\\*["'])?(?:(?:bearer|basic)[ \t]+)?)${FIELD_VALUE}(?:${NEXT_FIELD})?`, 'gi');
+
+// A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
+// line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
+// (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
+// A line that is no value is skipped: a markdown heading, a `---` delimiter (a PEM header), or a `Name: value` field of its own (a header
+// or a key). A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
+// value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
+const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
+const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
+const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
+const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
+const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
+const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
+function splitValueLineMasked(line) {
+  const runs = [...line.matchAll(SPLIT_VALUE_RUN)];
+  const words = runs.filter((run) => SPLIT_VALUE_WORD.test(run[0]));
+  if (!words.length) return line;
+  const kept = new Set([words[0], words[words.length - 1]]);
+  let out = '';
+  let at = 0;
+  for (const run of runs) {
+    if (!kept.has(run) && !(run[0].length >= 4 && /[0-9]/.test(run[0]) && /[A-Za-z]/.test(run[0]))) continue;
+    out += `${line.slice(at, run.index)}***`;
+    at = run.index + run[0].length;
+  }
+  return out + line.slice(at);
+}
+// `name` is the test of a name line: SPLIT_NAME (any keyword) unless the caller passes its own (the task list passes a whole segment).
+function maskSplitValues(text, name = SPLIT_NAME) {
+  if (!/[=:]/.test(String(text ?? ''))) return text;
+  const lines = String(text).split(SPLIT_BREAK); // a line, its break, the next line, ...
+  let changed = false;
+  for (let i = 0; i + 2 < lines.length; i += 2) {
+    if (!name.test(lines[i])) continue;
+    let at = i + 2;
+    while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
+    if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const masked = splitValueLineMasked(lines[at]);
+    if (masked !== lines[at]) { lines[at] = masked; changed = true; }
+  }
+  return changed ? lines.join('') : text;
+}
 
 // A field key that holds JSON `\uXXXX` escapes in any of its letters (`h\u0061s\u0142o`, `p\u0061ssword`), which the name list above does not
 // read: the key is decoded and classified as the key of a pair is, and the value is masked when it names a secret. The key is a run of
@@ -347,6 +392,7 @@ function pairParts(source) {
   }
   return parts;
 }
+export { maskSplitValues };
 
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
@@ -354,6 +400,7 @@ function pairParts(source) {
 const HIGH_CONFIDENCE_RULES = [
   [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
   [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],

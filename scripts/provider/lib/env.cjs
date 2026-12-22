@@ -88,6 +88,7 @@ const HOOK_ENV = Object.freeze([
   'OMC_PROVIDER_STATE_DIR',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_PROVIDER_GUARD',
+  'OMC_PROVIDER_FILE_ROOT_REAL',
   'OMC_PROVIDER_TASK_ID',
   'OMC_PROVIDER_MAX_TOOL_CALLS',
   'OMC_PROVIDER_RESCUE',
@@ -191,16 +192,39 @@ function configDirOf(env, home) {
   return env.CLAUDE_CONFIG_DIR || join(home, '.claude');
 }
 
+// The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
+// OMC_ALLOW_LOOPBACK_PROXY_PORT, and ANTHROPIC_BASE_URL is http://127.0.0.1:<that port>. The same rule is in src/config/models.ts and the hook scripts.
+function isAccountPoolGateway(env) {
+  if (env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(env.ANTHROPIC_BASE_URL);
+    // URL.port is empty for the HTTP default port, so port 80 reads as '80' here.
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
+  } catch {
+    return false;
+  }
+}
+
+// True when a URL names an Anthropic host (api.anthropic.com or a subdomain of anthropic.com). An unparsable URL is no Anthropic host.
+function isAnthropicUrl(value) {
+  try {
+    const host = new URL(value).hostname;
+    return host === 'api.anthropic.com' || host.endsWith('.anthropic.com');
+  } catch {
+    return false;
+  }
+}
+
 // True when ANTHROPIC_BASE_URL points outside Anthropic. An unparsable URL counts as foreign.
 function isForeignProvider(env) {
   const base = env.ANTHROPIC_BASE_URL;
   if (!base) return false;
-  try {
-    const host = new URL(base).hostname;
-    return !(host === 'api.anthropic.com' || host.endsWith('.anthropic.com'));
-  } catch {
-    return true;
-  }
+  if (isAccountPoolGateway(env)) return false;
+  return !isAnthropicUrl(base);
 }
 
 module.exports = {
@@ -217,5 +241,7 @@ module.exports = {
   stripOverrides,
   executorEnv,
   configDirOf,
+  isAccountPoolGateway,
+  isAnthropicUrl,
   isForeignProvider,
 };

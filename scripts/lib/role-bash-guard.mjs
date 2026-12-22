@@ -286,14 +286,28 @@ export function roleBashGuardRoles(env = process.env) {
   return parseRoleBashRoles(text === '' ? DEFAULT_ROLE_BASH_GUARD_ROLES : text);
 }
 
+// The binary tools that change the Ghidra project or run code: the read-only profile refuses them, whatever their arguments.
+const BINARY_WRITE_TOOL = /(^|__)binary_(edit|script)$/;
+// The LSP tools that write source files: lsp_replace_symbol always, lsp_rename only with apply true.
+const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
+const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
+// The oc_path tool writes the file on set unless dryRun is true (a missing dryRun writes).
+const OC_PATH_TOOL = /(^|__)oc_path$/;
+
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
-  return profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName));
+  return profile === 'readonly' && (
+    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName)
+  );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
-// in both profiles, because its text is not read. The read-only profile refuses the file writers, and ast_grep_replace unless dryRun is true.
+// in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
+// the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
+// and oc_path set unless dryRun is true.
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
@@ -302,6 +316,14 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
     return refuse('ast_grep_replace with dryRun false writes files');
+  }
+  if (profile === 'readonly' && BINARY_WRITE_TOOL.test(toolName)) return refuse(`${toolName} changes the binary project or runs code`);
+  if (profile === 'readonly' && LSP_REPLACE_TOOL.test(toolName)) return refuse(`${toolName} writes source files`);
+  if (profile === 'readonly' && LSP_RENAME_TOOL.test(toolName) && toolInput?.apply === true) {
+    return refuse(`${toolName} with apply true writes source files`);
+  }
+  if (profile === 'readonly' && OC_PATH_TOOL.test(toolName) && toolInput?.action === 'set' && toolInput?.dryRun !== true) {
+    return refuse(`${toolName} set writes the file unless dryRun is true`);
   }
   return ALLOW;
 }
