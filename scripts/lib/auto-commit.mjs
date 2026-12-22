@@ -4,7 +4,7 @@
 // nothing retries it. During a merge, rebase, cherry-pick or revert, or with unmerged paths, nothing is committed.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
 
@@ -16,9 +16,9 @@ const GIT = { maxBuffer: 64 * 1024 * 1024, timeout: 30_000, windowsHide: true, e
 export const COMMIT_TIMEOUT_MS = 8_000;
 const RESTORE_TIMEOUT_MS = 2_000;
 const OMC_STATE_EXCLUDE = ':(exclude,glob)**/.omc/**';
-const MID_OPERATION = ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
+const MID_OPERATION = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
 // Untracked files that look like credentials are never committed by the turn; they stay dirty for the user.
-const CREDENTIAL_NAME = /^(\.env(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*\.(pem|key|p12|pfx))$/i;
+const CREDENTIAL_NAME = /^(\.env(\..*)?|\.envrc|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*\.(pem|key|p12|pfx))$/i;
 const SUBJECT_CHARS = 60;
 export const SAVE_SUBJECT = 'chore(omc): save uncommitted changes';
 
@@ -32,7 +32,7 @@ function timeFor(budget) {
 }
 
 /** Toplevel of the repository of a directory, or null outside git. */
-function repoRoot(cwd, budget) {
+export function repoRoot(cwd, budget) {
   try {
     return git(cwd, ['rev-parse', '--show-toplevel'], undefined, timeFor(budget)).trim() || null;
   } catch {
@@ -43,7 +43,12 @@ function repoRoot(cwd, budget) {
 /** Dirty entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. */
 function dirtyEntries(root, budget) {
   const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
-  return raw.split('\0').filter(Boolean).map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }));
+  // A directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit.
+  return raw
+    .split('\0')
+    .filter(Boolean)
+    .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }))
+    .filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
 }
 
 /** True during a merge, rebase, cherry-pick or revert, or when a path is unmerged: the index is the user's then. */
@@ -53,9 +58,12 @@ function indexIsBusy(root, entries, budget) {
   return entries.some((entry) => entry.code.includes('U') || entry.code === 'AA' || entry.code === 'DD');
 }
 
-/** Blob hash of the worktree file, or 'deleted' when it is gone. */
+/** Blob hash of the worktree file, the target of a symlink, 'dir' for a directory, or 'deleted' when it is gone. */
 function worktreeState(root, path, budget) {
-  if (!existsSync(join(root, path))) return 'deleted';
+  const stats = lstatSync(join(root, path), { throwIfNoEntry: false });
+  if (!stats) return 'deleted';
+  if (stats.isDirectory()) return 'dir';
+  if (stats.isSymbolicLink()) return `link:${readlinkSync(join(root, path))}`;
   return git(root, ['hash-object', '--', path], undefined, timeFor(budget)).trim();
 }
 
@@ -63,6 +71,15 @@ function worktreeState(root, path, budget) {
 function headBlob(root, path, budget) {
   try {
     return git(root, ['rev-parse', '--verify', '--quiet', `HEAD:${path}`], undefined, timeFor(budget)).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The commit HEAD points to, or null when there is none. */
+function headOf(root, budget) {
+  try {
+    return git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], undefined, timeFor(budget)).trim() || null;
   } catch {
     return null;
   }
@@ -91,7 +108,11 @@ function literal(paths) {
 /** Stage exactly these paths and commit only them; returns false when the staged change is empty. */
 function commitPaths(root, paths, message, budget) {
   const specs = literal(paths);
-  git(root, ['add', '-A', '--', ...specs], undefined, timeFor(budget));
+  // A path gone from the worktree can only be staged as a removal: `git add` refuses a pathspec that matches nothing.
+  const present = paths.filter((path) => lstatSync(join(root, path), { throwIfNoEntry: false }) !== undefined);
+  const gone = paths.filter((path) => !present.includes(path));
+  if (present.length > 0) git(root, ['add', '-A', '--', ...literal(present)], undefined, timeFor(budget));
+  if (gone.length > 0) git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...literal(gone)], undefined, timeFor(budget));
   if (git(root, ['diff', '--cached', '--name-only', '--', ...specs], undefined, timeFor(budget)).trim() === '') return false;
   git(root, ['commit', '-q', '-o', '-F', '-', '--', ...specs], message, timeFor(budget));
   return true;
@@ -139,29 +160,38 @@ export function saveDirtyTracked(cwd) {
  */
 export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, budgetMs = COMMIT_TIMEOUT_MS }) {
   const budget = { deadline: Date.now() + budgetMs };
-  const root = repoRoot(cwd, budget);
-  if (!root) return { committed: false, failed: false };
-  const entries = dirtyEntries(root, budget);
-  if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
   const changed = [];
-  for (const entry of entries) {
+  let root;
+  try {
+    root = repoRoot(cwd, budget);
+    if (!root) return { committed: false, failed: false };
+    const entries = dirtyEntries(root, budget);
+    if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
+    for (const entry of entries) {
     if (entry.code === '??') {
       if (!Object.hasOwn(startDirty, entry.path) && !CREDENTIAL_NAME.test(basename(entry.path))) changed.push(entry.path);
       continue;
     }
     const baseline = Object.hasOwn(startDirty, entry.path) ? startDirty[entry.path] : headBlob(root, entry.path, budget);
     if (worktreeState(root, entry.path, budget) !== baseline) changed.push(entry.path);
+    }
+  } catch {
+    // A git failure before staging (the budget spent on the status, an unreadable file) fails the turn commit; nothing is staged.
+    return { committed: false, failed: true };
   }
   if (changed.length === 0) return { committed: false, failed: false };
 
   const summary = (prompt ?? '').slice(0, SUBJECT_CHARS).trim() || `turn ${turn}`;
   const message = commitMessage(`chore(omc): ${summary}`, changed, [`OMC-Session: ${sessionId}`, `OMC-Turn: ${turn}`]);
   let index = null;
+  const headBefore = headOf(root, budget);
   try {
     index = saveIndex(root, budget);
     return { committed: commitPaths(root, changed, message, budget), failed: false };
   } catch {
-    if (index) restoreIndex(root, index);
-    return { committed: false, failed: true };
+    // A commit that landed before the failure (a hook killed after it) stays; restoring the index then would undo the turn.
+    const landed = headOf(root) !== headBefore;
+    if (index && !landed) restoreIndex(root, index);
+    return { committed: landed, failed: !landed };
   }
 }

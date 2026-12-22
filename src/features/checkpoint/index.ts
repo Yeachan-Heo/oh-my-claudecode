@@ -21,12 +21,11 @@
  *   by a rollback: OMC writes its own state there while the run is active.
  */
 
+import { createHash } from "crypto";
 import { execFileSync } from "child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { dirname, join, resolve, sep } from "path";
-import { z } from "zod";
-import { getProjectIdentifier } from "../../lib/worktree-paths.js";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -54,8 +53,6 @@ export class CheckpointError extends Error {
 export interface CheckpointOptions {
   /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
   readonly shadowFallback?: boolean;
-  /** Return the latest checkpoint and write no ref when the tree equals its tree. */
-  readonly skipIfUnchanged?: boolean;
   /** Soft limit for the whole snapshot, in milliseconds. */
   readonly timeoutMs?: number;
   /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
@@ -68,12 +65,24 @@ export interface CheckpointOptions {
   readonly refPrefix?: string;
 }
 
-/** The inputs of a checkpoint, validated at runtime as the exported API requires. */
-const checkpointRequestSchema = z.object({
-  label: z.string().refine((value) => value.trim().length > 0, "checkpoint label must not be empty"),
-  exclude: z.array(z.string()).optional(),
-  refPrefix: z.string().regex(/^refs\/[^\s]+$/, "checkpoint ref prefix must be a ref under refs/").optional(),
-});
+/**
+ * The inputs of a checkpoint, validated at runtime as the exported API requires. Written without a schema library: the
+ * hooks load this module from a plugin install that has no node_modules.
+ */
+function checkpointRequest(
+  label: string,
+  exclude: readonly string[] | undefined,
+  refPrefix: string | undefined,
+): { exclude: readonly string[] | undefined; refPrefix: string | undefined } {
+  if (typeof label !== "string" || label.trim().length === 0) throw new CheckpointError("checkpoint label must not be empty");
+  if (exclude !== undefined && (!Array.isArray(exclude) || !exclude.every((path) => typeof path === "string"))) {
+    throw new CheckpointError("checkpoint exclude must be a list of paths");
+  }
+  if (refPrefix !== undefined && !/^refs\/[^\s]+$/.test(refPrefix)) {
+    throw new CheckpointError("checkpoint ref prefix must be a ref under refs/");
+  }
+  return { exclude, refPrefix };
+}
 
 /** A git invocation context: the directory and environment every git call of one operation uses. */
 interface Repo {
@@ -201,7 +210,8 @@ function isIgnored(repo: Repo, path: string): boolean {
 
 /** Resolve the enclosing repository toplevel; throws outside git. */
 function repoToplevel(cwd: string): string {
-  const toplevel = git(plainRepo(cwd), ["rev-parse", "--show-toplevel"]);
+  // LC_ALL=C: the not-a-repository check of resolveRepo matches git's English message.
+  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" } }, ["rev-parse", "--show-toplevel"]);
   if (!toplevel) {
     throw new CheckpointError("not inside a git repository");
   }
@@ -218,7 +228,8 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
   if (worktree === resolve(homedir()) || dirname(worktree) === worktree) {
     throw new CheckpointError("no shadow checkpoint for the home directory or the filesystem root; start the session in a project");
   }
-  const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${getProjectIdentifier(worktree)}.git`);
+  // One shadow repository per directory: the project identifier can be shared by every directory of a workspace marker.
+  const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${createHash("sha256").update(worktree).digest("hex").slice(0, 32)}.git`);
   if (!existsSync(join(gitDir, "HEAD"))) {
     mkdirSync(dirname(gitDir), { recursive: true });
     git(plainRepo(worktree), ["init", "--bare", "-q", gitDir]);
@@ -312,34 +323,21 @@ function listRefs(repo: Repo): RefEntry[] {
   });
 }
 
-/** The newest checkpoint commit whose label starts with the family (when given), or undefined when none exists. */
-function latestCheckpointSha(repo: Repo, family?: string, refPrefix: string = REF_PREFIX): string | undefined {
-  const raw = git(repo, ["for-each-ref", "--format=%(objectname)%09%(subject)", "--sort=-creatordate", refPrefix]);
-  for (const line of raw.split("\n")) {
-    const [sha, subject = ""] = line.split("\t");
-    if (sha && (family === undefined || subject.replace(/^omc checkpoint: /, "").startsWith(family))) return sha;
-  }
-  return undefined;
+/** The newest checkpoint commit of the repository, or undefined when none exists. */
+function latestCheckpointSha(repo: Repo): string | undefined {
+  const [sha] = git(repo, ["for-each-ref", "--format=%(objectname)", "--sort=-creatordate", REF_PREFIX]).split("\n");
+  return sha || undefined;
 }
 
-/**
- * Write a shadow commit of the worktree under its checkpoint ref. Returns the full sha. With skipIfUnchanged, an
- * unchanged tree returns the latest checkpoint instead, and no ref is written.
- */
+/** Write a shadow commit of the worktree under its checkpoint ref. Returns the full sha. */
 function snapshotCommit(
   repo: Repo,
   label: string,
-  options: { skipIfUnchanged?: boolean; exclude?: readonly string[]; refPrefix?: string } = {},
+  options: { exclude?: readonly string[]; refPrefix?: string } = {},
 ): string {
-  const { skipIfUnchanged = false, exclude, refPrefix = REF_PREFIX } = options;
+  const { exclude, refPrefix = REF_PREFIX } = options;
   const subject = label.replace(/\s+/g, " ").trim();
   const tree = snapshotTree(repo, exclude);
-
-  if (skipIfUnchanged) {
-    // Only the newest automatic checkpoint counts for an automatic one: a manual point never stands in for a turn.
-    const latest = latestCheckpointSha(repo, subject.startsWith("auto ") ? "auto " : undefined, refPrefix);
-    if (latest && git(repo, ["rev-parse", `${latest}^{tree}`]) === tree) return latest;
-  }
 
   // Parent onto HEAD when the repository has commits; orphan trees are
   // valid snapshots for freshly-initialized repositories and shadow repositories.
@@ -362,14 +360,10 @@ function snapshotCommit(
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  const request = checkpointRequestSchema.safeParse({ label, exclude: options.exclude, refPrefix: options.refPrefix });
-  if (!request.success) {
-    throw new CheckpointError(request.error.issues[0]?.message ?? "invalid checkpoint request");
-  }
+  const { exclude, refPrefix } = checkpointRequest(label, options.exclude, options.refPrefix);
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-  const { exclude, refPrefix } = request.data;
-  return snapshotCommit(repo, label, { skipIfUnchanged: options.skipIfUnchanged === true, exclude, refPrefix }).slice(0, 12);
+  return snapshotCommit(repo, label, { exclude, refPrefix }).slice(0, 12);
 }
 
 export interface CheckpointEntry {
@@ -387,11 +381,38 @@ export function listCheckpoints(cwd: string, options: { shadowFallback?: boolean
   }));
 }
 
-/** Id of the first automatic checkpoint of a turn (label `auto t<turn> ...`). */
-export function checkpointIdForTurn(cwd: string, turn: number, options: { shadowFallback?: boolean } = {}): string {
-  const entry = listCheckpoints(cwd, options).find((item) => item.label.startsWith(`auto t${turn} `));
-  if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn}`);
-  return entry.id;
+/** Label of an automatic checkpoint: `auto t<turn> <session>/<agent>: <prompt>`. */
+const AUTO_TURN_LABEL = /^auto t(\d+) ([A-Za-z0-9_-]{1,128})\//;
+
+/**
+ * Id of the first automatic checkpoint of a turn. Turn numbers count within one session, so the turn is looked up in one
+ * session: the given one, or the only session that has that turn. When several sessions have it, the call refuses and
+ * lists them.
+ */
+export function checkpointIdForTurn(
+  cwd: string,
+  turn: number,
+  options: { shadowFallback?: boolean; session?: string } = {},
+): string {
+  const firstOfSession = new Map<string, CheckpointEntry>();
+  for (const entry of listCheckpoints(cwd, options)) {
+    const match = AUTO_TURN_LABEL.exec(entry.label);
+    if (!match || Number(match[1]) !== turn || firstOfSession.has(match[2])) continue;
+    firstOfSession.set(match[2], entry);
+  }
+  if (options.session !== undefined) {
+    const entry = firstOfSession.get(options.session);
+    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session}`);
+    return entry.id;
+  }
+  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn}`);
+  if (firstOfSession.size > 1) {
+    const list = [...firstOfSession].map(([session, entry]) => `  ${session}  ${entry.id}  ${entry.createdAt}`).join("\n");
+    throw new CheckpointError(
+      `turn ${turn} exists in ${firstOfSession.size} sessions; choose one with --session <id>:\n${list}`,
+    );
+  }
+  return [...firstOfSession.values()][0].id;
 }
 
 /** Whether the repo context has changes that a rollback would discard. */
@@ -464,6 +485,28 @@ export function diffCheckpoint(cwd: string, checkpointId: string, options: { sha
   return changes;
 }
 
+/**
+ * Restore the listed paths from a checkpoint. A path is read relative to `cwd`, as the user typed it, and taken from the
+ * repository toplevel. A path the checkpoint does not hold is removed from the worktree and the index, since the checkpoint
+ * has no version of it to restore.
+ */
+function restorePaths(repo: Repo, cwd: string, full: string, paths: readonly string[]): void {
+  const specs = paths.map((path) => {
+    const spec = relative(repo.cwd, resolve(cwd, path)).split(sep).join("/");
+    if (spec === "" || spec === ".." || spec.startsWith("../") || isAbsolute(spec) || spec.split("/").includes(".omc")) {
+      throw new CheckpointError(`path "${path}" is outside the repository or in .omc/ and cannot be restored`);
+    }
+    return spec;
+  });
+  const inCheckpoint = git(repo, ["ls-tree", "-r", "-z", "--name-only", full, "--", ...specs]).split("\0").filter(Boolean);
+  const present = specs.filter((spec) => inCheckpoint.some((file) => file === spec || file.startsWith(`${spec}/`)));
+  if (present.length > 0) git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...present]);
+  for (const spec of specs.filter((item) => !present.includes(item))) {
+    git(repo, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", spec]);
+    rmSync(join(repo.cwd, spec), { recursive: true, force: true });
+  }
+}
+
 export interface RollbackOptions {
   /** Restore only these paths from the checkpoint; the rest of the worktree stays as it is. */
   readonly paths?: readonly string[];
@@ -497,10 +540,12 @@ export function rollbackToCheckpoint(
   snapshotCommit(repo, `pre-rollback ${checkpointId}`);
 
   if (paths.length > 0) {
-    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...paths]);
+    restorePaths(repo, cwd, full, paths);
     return;
   }
-  git(repo, ["restore", "--source", full, "--staged", "--worktree", ":/"]);
+  // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
+  // keeps every .omc path, tracked or not, out of the restore.
+  git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE]);
   git(repo, ["clean", "-fd", "-e", ".omc"]);
 }
 
@@ -522,7 +567,8 @@ export function pruneCheckpoints(cwd: string, options: PruneOptions): number {
   const beyondKeep = Math.max(0, matching.length - Math.max(0, options.keep));
   let removed = 0;
   matching.forEach((entry, index) => {
-    if (index >= beyondKeep && Date.parse(entry.createdAt) > cutoff) return;
+    // The newest point is kept by age too: a turn that changed nothing must not leave the run without a point to return to.
+    if (index >= beyondKeep && (index === matching.length - 1 || Date.parse(entry.createdAt) > cutoff)) return;
     git(repo, ["update-ref", "-d", entry.ref]);
     removed += 1;
   });

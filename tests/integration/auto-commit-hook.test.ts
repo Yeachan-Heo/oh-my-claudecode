@@ -139,13 +139,17 @@ describe('auto commits of a turn', () => {
     expect(git(dir, ['log', '--format=%s']).split('\n')).not.toContain('chore(omc): save uncommitted changes');
   });
 
-  it('creates nothing while OMC_AUTO_COMMIT is off', async () => {
+  it('creates nothing while OMC_AUTO_COMMIT is off, even with a turn state from OMC_AUTO_CHECKPOINT', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
-    writeFileSync(join(dir, 'a.txt'), 'user edit\n');
-    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home));
+    const env = { OMC_AUTO_CHECKPOINT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
 
     expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
   });
 
   it('keeps the files dirty when a git hook refuses the commit, and says so once per session', async () => {

@@ -47,6 +47,20 @@ function headSubject(): string {
 }
 
 describe('omc undo', () => {
+  it('refuses when an ignored untracked file would be overwritten by the reset', () => {
+    // The turn stops tracking b.ts and ignores it; the user then writes their own b.ts. HEAD~1 has the tracked version.
+    git(['rm', '--cached', '-q', 'b.ts']);
+    writeFileSync(join(repo, '.gitignore'), 'b.ts\n');
+    commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
+    writeFileSync(join(repo, 'b.ts'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/b\.ts/);
+    expect(readFileSync(join(repo, 'b.ts'), 'utf8')).toBe('mine\n');
+  });
+
   it('refuses when an unrelated tracked file has uncommitted changes, because the reset would discard them', () => {
     writeFileSync(join(repo, 'b.ts'), 'b-edited\n');
 

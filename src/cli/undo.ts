@@ -57,14 +57,20 @@ export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): Undo
   }
 
   // The reset writes the files of HEAD~1 over the working tree: an untracked file at one of those paths would be lost.
-  const untracked = new Set(git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean));
+  // Ignored files count too: the reset writes over them as well.
+  const untracked = new Set(git(root, ['ls-files', '--others', '-z']).split('\0').filter(Boolean));
+  // Directories above untracked files: a file of HEAD~1 at such a path would replace the directory.
+  const untrackedDirs = new Set<string>();
+  for (const path of untracked) {
+    for (let slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) untrackedDirs.add(path.slice(0, slash));
+  }
   let previous: string[];
   try {
     previous = git(root, ['ls-tree', '-r', '-z', '--name-only', 'HEAD~1']).split('\0').filter(Boolean);
   } catch {
     return refuse('HEAD has no parent commit to return to; undo refused');
   }
-  const overwritten = previous.filter((path) => untracked.has(path));
+  const overwritten = previous.filter((path) => untracked.has(path) || untrackedDirs.has(path));
   if (overwritten.length > 0) {
     return refuse(`untracked file(s) would be overwritten by undo: ${overwritten.join(', ')}`);
   }

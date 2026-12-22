@@ -393,23 +393,14 @@ describe("snapshots seeded from the real index", () => {
   });
 });
 
-describe("skipIfUnchanged", () => {
-  it("returns the latest checkpoint id and writes no new ref when the tree is unchanged", () => {
+describe("first point of a turn", () => {
+  it("writes a ref for a turn whose tree is unchanged, so --turn finds the turn", () => {
     const dir = makeRepo();
-    const first = createCheckpoint(dir, "turn 1");
-    const second = createCheckpoint(dir, "turn 2", { skipIfUnchanged: true });
+    createCheckpoint(dir, "auto t1 s1/main: task");
+    createCheckpoint(dir, "auto t2 s1/main: task");
 
-    expect(second).toBe(first);
-    expect(listCheckpoints(dir)).toHaveLength(1);
-  });
-
-  it("writes a new ref when the tree changed", () => {
-    const dir = makeRepo();
-    createCheckpoint(dir, "turn 1");
-    writeFileSync(join(dir, "base.txt"), "v2\n");
-    createCheckpoint(dir, "turn 2", { skipIfUnchanged: true });
-
-    expect(listCheckpoints(dir)).toHaveLength(2);
+    expect(listCheckpoints(dir).map((entry) => entry.label).sort()).toEqual(["auto t1 s1/main: task", "auto t2 s1/main: task"]);
+    expect(checkpointIdForTurn(dir, 2)).toBe(listCheckpoints(dir).find((entry) => entry.label.startsWith("auto t2 "))?.id);
   });
 });
 
@@ -492,23 +483,70 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     writeFileSync(join(dir, "base.txt"), "v3\n");
     createCheckpoint(dir, "manual");
 
-    createCheckpoint(dir, "auto t2 main: task", { skipIfUnchanged: true });
+    createCheckpoint(dir, "auto t2 main: task");
 
     expect(listCheckpoints(dir).map((entry) => entry.label)).toContain("auto t2 main: task");
   });
 
-  it("removes auto checkpoints older than maxAgeMs", () => {
+  it("removes auto checkpoints older than maxAgeMs, but keeps the newest", async () => {
     const dir = makeRepo();
     createCheckpoint(dir, "auto t1 main: task");
+    // Second-resolution dates: wait so the two points are told apart by age order.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const newest = createCheckpoint(dir, "auto t2 main: task");
     const removed = pruneCheckpoints(dir, { prefix: "auto ", keep: 50, maxAgeMs: 0 });
     expect(removed).toBe(1);
-    expect(listCheckpoints(dir)).toHaveLength(0);
+    expect(listCheckpoints(dir).map((entry) => entry.id)).toEqual([newest]);
   });
 
   it("finds a checkpoint of a turn by its label, and fails when the turn has none", () => {
     const dir = makeRepo();
-    const id = createCheckpoint(dir, "auto t2 main: task");
+    const id = createCheckpoint(dir, "auto t2 s1/main: task");
     expect(checkpointIdForTurn(dir, 2)).toBe(id);
     expect(() => checkpointIdForTurn(dir, 9)).toThrow(CheckpointError);
+  });
+
+  it("refuses a turn that two sessions have, lists them, and picks one with the session option", () => {
+    const dir = makeRepo();
+    const older = createCheckpoint(dir, "auto t1 s-old/main: task");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const newer = createCheckpoint(dir, "auto t1 s-new/main: task");
+
+    expect(() => checkpointIdForTurn(dir, 1)).toThrow(/--session[\s\S]*s-old[\s\S]*s-new/);
+    expect(checkpointIdForTurn(dir, 1, { session: "s-new" })).toBe(newer);
+    expect(checkpointIdForTurn(dir, 1, { session: "s-old" })).toBe(older);
+  });
+});
+
+describe("rollback of .omc files and of paths", () => {
+  it("keeps tracked .omc files through a full rollback", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc"));
+    writeFileSync(join(dir, ".omc", "notes.md"), "kept\n");
+    git(dir, ["add", "-f", ".omc/notes.md"]);
+    commit(dir, "track .omc notes");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, ".omc", "notes.md"), "edited\n");
+
+    rollbackToCheckpoint(dir, id, true);
+
+    expect(readFileSync(join(dir, ".omc", "notes.md"), "utf8")).toBe("edited\n");
+    expect(git(dir, ["ls-files", ".omc"])).toBe(".omc/notes.md");
+  });
+
+  it("restores a path given relative to the current directory and removes a path the checkpoint does not hold", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "pkg"));
+    writeFileSync(join(dir, "pkg", "a.txt"), "v1\n");
+    git(dir, ["add", "."]);
+    commit(dir, "add pkg");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "pkg", "a.txt"), "v2\n");
+    writeFileSync(join(dir, "pkg", "new.txt"), "new\n");
+
+    rollbackToCheckpoint(join(dir, "pkg"), id, false, { paths: ["a.txt", "new.txt"] });
+
+    expect(readFileSync(join(dir, "pkg", "a.txt"), "utf8")).toBe("v1\n");
+    expect(existsSync(join(dir, "pkg", "new.txt"))).toBe(false);
   });
 });
