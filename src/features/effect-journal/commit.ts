@@ -12,7 +12,13 @@
 
 import { z } from 'zod';
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
-import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
+import {
+  callProvider,
+  KILL_GRACE_MS,
+  PROVIDER_TIMEOUT_MS,
+  readProviderDecision,
+  readProviderDescription,
+} from './provider.js';
 import { EffectKeySchema, EffectScopeSchema, isBoundedJsonValue } from './schemas.js';
 import {
   beginEffect,
@@ -139,12 +145,12 @@ async function commitFenced(locator: Locator, guarantee: string | undefined): Pr
 
 /**
  * The accept fence: a lock file beside the record, held by one caller for all provider work on that record. Its holder is
- * never reclaimed while alive. A fence left by a process that is gone is reclaimed after two provider timeouts, since the
- * describe and the accept or query run under it are each bounded by the timeout.
+ * never reclaimed while alive. A fence left by a process that is gone is reclaimed once two provider rounds have ended: the
+ * describe and the accept or query run under it, and each round lasts at most the timeout plus the kill grace.
  */
 function acquireAcceptFence(locator: Locator): FileLockHandle | null {
   const fencePath = `${effectRecordPath(locator.stateDir, locator.scope, locator.key)}.accept.lock`;
-  return acquireFileLockSync(fencePath, { timeoutMs: 0, staleLockMs: 2 * locator.timeoutMs });
+  return acquireFileLockSync(fencePath, { timeoutMs: 0, staleLockMs: 2 * (locator.timeoutMs + KILL_GRACE_MS) });
 }
 
 /** Another caller holds the fence: report the stored outcome, or outcome_unknown while its provider call is running. */

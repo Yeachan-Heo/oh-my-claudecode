@@ -16,7 +16,7 @@ const MAX_OUTPUT_CHARS = 64 * 1024;
 /** A receipt projection deeper than this cannot be serialized safely when the receipt is stored. */
 const MAX_PROJECTION_DEPTH = 64;
 /** Time a provider tree gets between SIGTERM and SIGKILL after a timeout. */
-const KILL_GRACE_MS = 2_000;
+export const KILL_GRACE_MS = 2_000;
 
 export type ProviderFailure = 'spawn_failed' | 'timeout' | 'exit_code' | 'invalid_output';
 export type ProviderCall = { ok: true; value: unknown } | { ok: false; failure: ProviderFailure };
