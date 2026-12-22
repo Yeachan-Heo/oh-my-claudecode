@@ -160,14 +160,47 @@ describe("synology chat webhook", () => {
   });
 });
 
+describe("webhook media", () => {
+  it("fetches media only for a message that passed the sender gate and the deduplication", async () => {
+    const fetched: string[] = [];
+    const route = {
+      path: "/media-webhook",
+      verify: () => true,
+      parse: (body: string) =>
+        body.split(",").map((id) => ({
+          message: { platform: "media", chat: "c", senderId: id, sender: id, messageId: id, text: "" },
+          materialize: async () => {
+            if (id === "boom") throw new Error("download failed");
+            fetched.push(id);
+            return { platform: "media", chat: "c", senderId: id, sender: id, messageId: id, text: `media:${id}` };
+          },
+        })),
+    };
+    const harness = await serve(route, (message) => message.senderId !== "blocked");
+    const post = (body: string) => fetch(`http://127.0.0.1:${harness.port}/media-webhook`, { method: "POST", body });
+    expect((await post("ok,blocked,ok")).status).toBe(200);
+    expect(fetched).toEqual(["ok"]);
+    expect(harness.received).toEqual([
+      { platform: "media", chat: "c", senderId: "ok", sender: "ok", messageId: "ok", text: "media:ok" },
+    ]);
+    expect((await post("boom")).status).toBe(500);
+    expect(harness.received).toHaveLength(1);
+  });
+});
+
 describe("zalo bot webhook", () => {
   const secret = "zalo-secret-0123456789abcdef";
   const route = zaloBotRoute(secret);
+  // The body as the Zalo Bot webhook documentation sends it: event_name and message on the top level.
   const body = JSON.stringify({
-    ok: true,
-    result: {
-      event_name: "message.text.received",
-      message: { message_id: "m-9", from: { id: "u-5", display_name: "Eve" }, chat: { id: "c-5" }, text: "ping" },
+    event_name: "message.text.received",
+    message: {
+      message_id: "2d758cb5e222177a4e35",
+      date: 1750316131602,
+      message_type: "CHAT_TEXT",
+      from: { id: "6ede9afa66b88fe6d6a9", display_name: "Ted", is_bot: false },
+      chat: { id: "c-5", chat_type: "PRIVATE" },
+      text: "ping",
     },
   });
 
@@ -193,7 +226,7 @@ describe("zalo bot webhook", () => {
     expect((await send()).status).toBe(200);
     expect((await send()).status).toBe(200);
     expect(harness.received).toEqual([
-      { platform: "zalo-bot", chat: "c-5", senderId: "u-5", sender: "Eve", messageId: "m-9", text: "ping" },
+      { platform: "zalo-bot", chat: "c-5", senderId: "6ede9afa66b88fe6d6a9", sender: "Ted", messageId: "2d758cb5e222177a4e35", text: "ping" },
     ]);
   });
 

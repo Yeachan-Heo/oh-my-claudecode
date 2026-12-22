@@ -70,7 +70,7 @@ export function nextcloudTalkRoute(secret: string): WebhookRoute {
         messageId,
         text,
       };
-      return [message];
+      return [{ message }];
     },
   };
 }

@@ -36,15 +36,14 @@ export function zaloBotSettings(env: NodeJS.ProcessEnv = process.env): ZaloBotSe
   };
 }
 
+/** The webhook body of Zalo Bot: the event name and the message sit on the top level, as the platform documents them. */
 interface ZaloUpdate {
-  result?: {
-    event_name?: unknown;
-    message?: {
-      message_id?: unknown;
-      from?: { id?: unknown; display_name?: unknown };
-      chat?: { id?: unknown };
-      text?: unknown;
-    };
+  event_name?: unknown;
+  message?: {
+    message_id?: unknown;
+    from?: { id?: unknown; display_name?: unknown };
+    chat?: { id?: unknown };
+    text?: unknown;
   };
 }
 
@@ -58,9 +57,8 @@ export function zaloBotRoute(secret: string): WebhookRoute {
     },
     parse(body) {
       const update = JSON.parse(body) as ZaloUpdate;
-      const event = update.result;
-      const message = event?.message;
-      if (!event || !message || (event.event_name !== undefined && event.event_name !== TEXT_EVENT)) return [];
+      const message = update.message;
+      if (update.event_name !== TEXT_EVENT || !message) return [];
       const text = typeof message.text === "string" ? message.text.trim() : "";
       const senderId = message.from?.id === undefined ? "" : String(message.from.id);
       const chat = message.chat?.id === undefined ? "" : String(message.chat.id);
@@ -74,7 +72,7 @@ export function zaloBotRoute(secret: string): WebhookRoute {
         messageId,
         text,
       };
-      return [delivered];
+      return [{ message: delivered }];
     },
   };
 }
