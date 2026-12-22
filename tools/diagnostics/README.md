@@ -533,8 +533,7 @@ holds the transcript path of each candidate.
 - `python3` (standard library only). Run it in isolated mode with `python3 -I`.
 - Inputs are only read: transcripts under `--projects` (default `$CLAUDE_CONFIG_DIR/projects`, else
   `~/.claude/projects`; subagent transcripts are counted, not read) and, optionally, the compaction journal of older versions
-  `--compact-log` (rows with `event` `compact`, result `jev` or `fallback` and no `agent_id`; the journal is
-  described under the harm monitor above). Only the file given as `--compact-log` is read: when
+  `--compact-log` (rows with `event` `compact`, result `jev` or `fallback` and no `agent_id`). Only the file given as `--compact-log` is read: when
   `OMC_JEV_LOG_MAX_MB` has rotated the journal, the older rows are in the rotated files next to it, which are
   not read, so the Jev boundaries of that period are undercounted. The files written are `--out` and
   `--locators`, both new files with mode `0600`; they must be two different paths, and when the second write
@@ -731,7 +730,7 @@ text `ts`, is counted as unparsable; a row whose time is missing, not a number, 
 | `hook-timing.jsonl` | Jev log directory (and `~/.omc/state/jev` when no directory was given) | every row `{ts, hook, ms}` written by `scripts/run.cjs` when `OMC_HOOK_TIMING=1` (see [Hooks](../../docs/HOOKS.md)); grouped by `hook` | `ms` | `whole` |
 | `checks.jsonl` | shell-checks directory | rows with `point` `shell-check`, one per Bash or PowerShell command the `pre-tool-enforcer` checked | `durationMs` | `partial` |
 
-`hook-timing.jsonl` exists only after `OMC_HOOK_TIMING=1` has been set; without it the other two logs give only the two rows below.
+`hook-timing.jsonl` exists only after `OMC_HOOK_TIMING=1` has been set; without it only `checks.jsonl` is read.
 `shadow.jsonl` is not read: its `durationMs` is the wait for a model answer.
 
 ## Kinds and flags

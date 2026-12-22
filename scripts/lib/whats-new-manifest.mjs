@@ -16,13 +16,4 @@ export const WHATS_NEW_MANIFEST = Object.freeze([
     decision: 'required',
     requires: 'telegram-token',
   }),
-  Object.freeze({
-    id: 'OMC_JEV',
-    env: 'OMC_JEV',
-    value: 'compaction',
-    since: '5.13.0',
-    summary:
-      'Jev judgment point for context compaction. Sends the compaction context to the Jev endpoint; needs TYPESAFE_API_KEY or a loopback OMC_JEV_ENDPOINT.',
-    decision: 'required',
-  }),
 ]);

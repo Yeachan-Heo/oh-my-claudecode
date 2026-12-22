@@ -538,6 +538,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
+    },
+    {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
       "class": "internal"
     },
@@ -1283,14 +1287,6 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_REWRITE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {

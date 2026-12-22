@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { startLspDaemonServer, LSP_DAEMON_IDLE_MS, LSP_DAEMON_STOP_RETRY_MS } from '../server.js';
-import { createDaemonTestHarness } from './daemon-test-helpers.js';
+import { CALLER, createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const cryptoControl = vi.hoisted(() => ({ bytes: [] as number[] }));
 const fsControl = vi.hoisted(() => ({
@@ -194,7 +194,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -233,7 +233,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
       cryptoControl.bytes = [0];
       await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
       const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
     },
@@ -276,7 +276,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
       ['.0', path.basename(paths.pidPath), 'ss'].sort(),
     );
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -374,7 +374,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(fs.existsSync(paths.pidPath)).toBe(true);
     expect(fs.existsSync(paths.socketPath)).toBe(true);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     await second.close();
@@ -395,7 +395,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(record.staging?.path).toBe(path.join(paths.dir, '.0'));
 
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -478,7 +478,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
         socketPath: 'ss',
         pidPath: path.join(longDir, 'd.pid'),
       });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
 
@@ -594,7 +594,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
       const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as { staging?: { path?: string } };
       expect(record.staging?.path).toBe(path.join(paths.dir, name));
       const connection = await connect({ dir: paths.dir, socketPath: 'ss', pidPath: paths.pidPath });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
       await server.close();
@@ -644,7 +644,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
         socketPath: relativeSocketPath,
         pidPath: paths.pidPath,
       });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
 

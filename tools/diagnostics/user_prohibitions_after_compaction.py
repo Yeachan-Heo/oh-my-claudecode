@@ -21,8 +21,7 @@ a. Inputs. --projects DIR holds session transcripts as DIR/<project>/<session>.j
 b. Compaction boundary. A transcript row with type "system" and subtype "compact_boundary" is one boundary;
    its time is its timestamp. A journal row (event "compact", result "jev" or "fallback", no agent_id or
    agent_id null, a readable ts) and a transcript boundary of the same session are two observations of one
-   compaction when their times differ by at most 600 s. Pairing is the rule of the ask probe and the harm
-   monitor: pairs (transcript boundary, journal row) sort by distance, then by file and line of the boundary,
+   compaction when their times differ by at most 600 s. Pairing: pairs (transcript boundary, journal row) sort by distance, then by file and line of the boundary,
    then by journal line; a pair is taken when neither side is used yet. A transcript boundary paired with a
    "jev" row is a Jev boundary; any other transcript boundary (unpaired, or paired with a "fallback" row) is a
    host boundary. A "jev" journal row inside the period that pairs with no transcript boundary is a Jev
@@ -187,8 +186,7 @@ DAY_SECONDS = 86400.0
 # A journal row and a transcript boundary this close in time are one compaction (rule b).
 PAIR_WINDOW_S = 600.0
 MIN_TARGET_LENGTH = 3
-# Text prefixes that mark a block as not spoken by the user. The work-state marker is data, as in the
-# human-message predicate of the ask probe.
+# Text prefixes that mark a block as not spoken by the user. The work-state marker is data.
 EXCLUDED_TEXT_PREFIXES = (
     "<system-reminder>", "<command-", "<local-command", "<task-notification",
     "<cross-session", "[Request interrupted", "Caveat:", "[OMC: work state from before the compaction",

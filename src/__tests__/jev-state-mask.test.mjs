@@ -345,7 +345,7 @@ describe('maskJevState: what the cut removes', () => {
     expect(maskJevState({ t: 'see https://host:8080/x' }, { maxChars: MAX }).t).toBe('see https://host:8080/x');
     const long = 'see https://host:8080/x ' + 'w '.repeat(500);
     expect(maskJevState({ t: long }, { maxChars: MAX }).t).toBe(long.slice(0, MAX + WINDOW_MARGIN));
-    // without maxChars nothing is cut, so a URL without "@" is no credentials, as in compaction
+    // without maxChars nothing is cut, so a URL without "@" is no credentials
     expect(maskJevState({ t: 'https://user:abc' }).t).toBe('https://user:abc');
   });
 });
@@ -1473,7 +1473,7 @@ describe('maskJevState: the cost is the window, not the input', () => {
 });
 
 describe('SECRET_PATH', () => {
-  it('catches the secret paths of the compaction tests', () => {
+  it('catches the secret paths', () => {
     const secret = [
       '/home/u/.ssh/deploy_key',
       '/home/u/.ssh.bak/id_rsa',

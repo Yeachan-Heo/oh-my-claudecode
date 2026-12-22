@@ -7950,6 +7950,70 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('marks the recovery gate as requiring attestation when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-on');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({ attestationRequired: true });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('leaves the recovery gate without an attestation requirement when the switch is off', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-off');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('attestationRequired');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('hands the attestation to the recovery gate spawn, and the bootstrap spec built from it requires it', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('gate-spawn-attestation');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const [, ownership, config] = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1) as [
+          string,
+          { paneId: string },
+          Parameters<typeof import('../tmux-session.js').spawnOwnedWorkerInPane>[2],
+        ];
+        const { attestBinary } = await import('../binary-attestation.js');
+        const attestation = attestBinary(binaryPath);
+        expect(config.binaryAttestation).toEqual(attestation);
+        const launchActual = await vi.importActual<typeof import('../worker-launch-ack.js')>('../worker-launch-ack.js');
+        const attempt = await launchActual.prepareWorkerLaunchAttempt({
+          cwd: config.launchStateCwd!,
+          teamName: config.teamName,
+          workerName: config.workerName,
+          instanceId: config.instanceId!,
+          paneId: ownership.paneId,
+          provider: config.provider!,
+          runtimeCliPath: config.launchBootstrapPath!,
+          context: config.launchContext,
+        });
+        const spec = launchActual.buildWorkerLaunchBootstrapSpec(
+          attempt,
+          [process.execPath, '-e', 'process.exit(0)'],
+          config.cwd,
+          { binaryAttestation: config.binaryAttestation },
+        );
+        expect(spec.binary_attestation).toEqual(attestation);
+        expect(spec.binary_attestation_required).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('recovers a replaced binary as before when the switch is off', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
       try {
