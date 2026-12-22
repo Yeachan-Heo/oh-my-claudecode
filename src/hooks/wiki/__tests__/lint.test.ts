@@ -287,6 +287,28 @@ describe('Wiki Lint', () => {
       );
       expect(tagContra).toBeDefined();
     });
+
+    it('groups a 2-word page with its 3-word sibling by slug prefix', () => {
+      // "auth-flow.md" and "auth-flow-oauth.md" both have the prefix "auth-flow"
+      writePage(tempDir, makePage('auth-flow.md', {
+        title: 'Auth Flow',
+        tags: ['auth'],
+        category: 'architecture',
+        confidence: 'high',
+      }));
+      writePage(tempDir, makePage('auth-flow-oauth.md', {
+        title: 'Auth Flow OAuth',
+        tags: ['auth'],
+        category: 'debugging',
+        confidence: 'low',
+      }));
+
+      const report = lintWiki(tempDir);
+      const confidenceContra = report.issues.find(i =>
+        i.type === 'structural-contradiction' && i.message.includes('Conflicting confidence levels')
+      );
+      expect(confidenceContra).toBeDefined();
+    });
   });
 
   describe('stats summary', () => {
