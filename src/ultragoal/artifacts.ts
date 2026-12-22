@@ -953,7 +953,12 @@ function assertFinalizeReceipts(cwd: string): void {
     throw new UltragoalError(`Final completion needs a readable finalize config: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!Array.isArray(commands) || commands.length === 0) return;
-  const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, checkpointLanes(cwd)) as Array<{ reason: string }>;
+  const lanes: string[] | undefined = checkpointLanes(cwd);
+  // Lanes that select no command would pass with no receipt at all, so the completion is refused instead.
+  if (lanes !== undefined && !commands.some((command: { lane?: string | null }) => command.lane == null || lanes.includes(command.lane))) {
+    throw new UltragoalError(`Final completion needs a finalize command for the lanes ${lanes.join(', ')}: no command in the finalize section covers them.`);
+  }
+  const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, lanes) as Array<{ reason: string }>;
   if (missing.length === 0) return;
   throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
 }
@@ -1045,8 +1050,8 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     }
     if (finalGateCheckpoint) goal.evidence = options.evidence;
   }
-  // With the finalize switch on, the final story completes only when its finalize commands have valid receipts for HEAD.
-  if (options.status === 'complete' && finalRunCheckpoint && process.env.OMC_FINALIZE === '1') assertFinalizeReceipts(cwd);
+  // With the finalize switch on, a final story or an aggregate completion needs its finalize commands to have valid receipts for HEAD.
+  if (options.status === 'complete' && (finalRunCheckpoint || aggregateCompletion !== undefined) && process.env.OMC_FINALIZE === '1') assertFinalizeReceipts(cwd);
   const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
     ? validateQualityGate(options.qualityGate)
     : undefined;

@@ -141,6 +141,15 @@ describe('the checkpoint requires the laned commands of the lanes the committed 
   });
 });
 
+describe('the checkpoint refuses lanes that select no finalize command', () => {
+  it('a docs-only story has the qa lane, which no command of the section covers, and is refused', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal();
+    commitOnStoryBranch(cwd, 'docs/NOTES.md');
+    process.env.OMC_FINALIZE = '1';
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/no command in the finalize section covers them/);
+  });
+});
+
 describe('an unreadable project config', () => {
   it('refuses the final completion with the parse error instead of passing with no section', async () => {
     const { cwd, goalId, objective } = await startedFinalGoal();
