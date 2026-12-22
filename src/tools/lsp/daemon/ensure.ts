@@ -13,6 +13,7 @@ import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
+import { readPidRecord } from './server.js';
 
 /** How long a client waits for another client's start to finish. */
 const LOCK_TIMEOUT_MS = 10_000;
@@ -32,13 +33,6 @@ export interface LspDaemonStatus {
   reachable: boolean;
   pid: number | null;
   pidAlive: boolean;
-}
-
-interface PidRecord {
-  pid: number;
-  startTime?: number;
-  /** The endpoint the daemon listens on, as the daemon recorded it when it started. */
-  socketPath?: string;
 }
 
 export interface EnsureOptions {
@@ -130,23 +124,6 @@ function ensurePrivateDir(dir: string): void {
   fs.chmodSync(dir, 0o700);
 }
 
-function readPidRecord(pidPath: string): PidRecord | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(fs.readFileSync(pidPath, 'utf8'));
-  } catch {
-    return null;
-  }
-  if (typeof value !== 'object' || value === null) return null;
-  const { pid, startTime, socketPath } = value as { pid?: unknown; startTime?: unknown; socketPath?: unknown };
-  if (typeof pid !== 'number') return null;
-  return {
-    pid,
-    startTime: typeof startTime === 'number' ? startTime : undefined,
-    socketPath: typeof socketPath === 'string' ? socketPath : undefined,
-  };
-}
-
 /** Attaches to the daemon at endpoint. Returns null when nothing answers there. A socket path is checked for its owner first. */
 async function tryAttach(
   endpoint: string,
@@ -165,11 +142,12 @@ async function tryAttach(
 /**
  * Refuses the start while the recorded pid is alive: a second daemon next to it would split the language servers again.
  * The files of a daemon that is gone stay in place. The new daemon takes them over, and the pid file is the only record of
- * a staging socket that a crashed daemon left behind.
+ * a staging socket that a crashed daemon left behind. A record marked failed is taken over even while its process lives: the
+ * daemon keeps that mark when its start failed, so the next start can reclaim the staging entry.
  */
 async function refuseLiveDaemon(paths: LspDaemonPaths): Promise<void> {
   const record = readPidRecord(paths.pidPath);
-  if (record && (await isProcessAlive(record.pid, record.startTime))) {
+  if (record && !record.failed && (await isProcessAlive(record.pid, record.startTime))) {
     throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
   }
 }

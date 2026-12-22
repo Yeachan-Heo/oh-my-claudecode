@@ -224,7 +224,7 @@ function readStagingRecord(value: unknown): StagingRecord | undefined {
   return { path: record.path };
 }
 
-function readPidRecord(pidPath: string): PidRecord | null {
+export function readPidRecord(pidPath: string): PidRecord | null {
   try {
     const value = JSON.parse(fs.readFileSync(pidPath, 'utf8')) as {
       pid?: unknown;

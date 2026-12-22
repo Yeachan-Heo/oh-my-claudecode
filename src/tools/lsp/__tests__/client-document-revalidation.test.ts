@@ -166,4 +166,80 @@ describe('LspClient semantic request revalidation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('revalidates a reused document before a semantic request while another document is still opening', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const other = join(workspace, 'b.ts');
+    const dependency = join(workspace, 'c.ts');
+    const importerText = "import { value } from './c';\nexport const probe: string = value;\n";
+    writeFileSync(importer, importerText);
+    writeFileSync(other, 'export const other = 1;\n');
+    writeFileSync(dependency, 'export const value = 1;\n');
+    const importerUri = pathToFileURL(importer).href;
+    const otherUri = pathToFileURL(other).href;
+    const writes: Array<Record<string, unknown>> = [];
+    // The didOpen of the other document reports backpressure, so that open stays in flight until the test emits drain.
+    let holdNextWrite = false;
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        const accepted = !holdNextWrite;
+        holdNextWrite = false;
+        return accepted;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+
+    try {
+      const opening = client.openDocument(importer);
+      await vi.advanceTimersByTimeAsync(100);
+      await opening;
+
+      writeFileSync(dependency, "export const value = 'changed';\n");
+      holdNextWrite = true;
+      const openingOther = client.openDocument(other);
+      for (let turn = 0; turn < 10 && stdin.listenerCount('drain') === 0; turn++) {
+        await Promise.resolve();
+      }
+      expect(stdin.listenerCount('drain')).toBe(1);
+      expect(client.getOpenDocumentText(other)).toBeUndefined();
+
+      let requestMethod: unknown;
+      let writesAtRequest: Array<Record<string, unknown>> = [];
+      vi.spyOn(
+        client as unknown as { request: (...args: unknown[]) => Promise<unknown> },
+        'request'
+      ).mockImplementation(async (method: unknown) => {
+        requestMethod = method;
+        writesAtRequest = writes.slice();
+        return null;
+      });
+
+      await expect(client.hover(importer, 1, 20)).resolves.toBeNull();
+
+      expect(writesAtRequest.map((message) => message.method)).toEqual([
+        'textDocument/didOpen',
+        'textDocument/didOpen',
+        'textDocument/didChange',
+      ]);
+      expect(writesAtRequest[1]).toMatchObject({ params: { textDocument: { uri: otherUri } } });
+      expect(writesAtRequest[2]).toMatchObject({
+        params: {
+          textDocument: { uri: importerUri, version: 2 },
+          contentChanges: [{ text: importerText }],
+        },
+      });
+      expect(requestMethod).toBe('textDocument/hover');
+
+      stdin.emit('drain');
+      await vi.advanceTimersByTimeAsync(100);
+      await openingOther;
+      expect(client.getOpenDocumentText(other)).toBe('export const other = 1;\n');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

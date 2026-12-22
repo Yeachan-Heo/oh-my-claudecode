@@ -950,7 +950,9 @@ export class LspClient {
       this.persistentDocuments.add(key);
     });
     const dependenciesChanged = await this.refreshOpenDocuments(filePath);
-    if ((!documentFresh || dependenciesChanged) && this.documentOpenPromises.size === 0) {
+    // Another document opening does not change this document's snapshot. revalidateOpenDocument() queues on this document's
+    // key, so it waits only for operations on this document.
+    if (!documentFresh || dependenciesChanged) {
       const preserveDiagnostics = this.diagnostics.has(diagnosticKey)
         && !this.invalidatedDiagnostics.has(diagnosticKey)
         && (this.diagnosticPublications.get(diagnosticKey) ?? 0) > publicationsBefore;

@@ -72,6 +72,44 @@ describe('LSP daemon ensure', () => {
     expect(connection.pid).toBe(process.pid);
   });
 
+  it('a pid record marked failed does not block a start while its process is alive', async () => {
+    const paths = pathsIn('failed-live');
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: process.pid, failed: true }));
+    let spawns = 0;
+    const entryPath = fileURLToPath(import.meta.url);
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath,
+      spawnDaemon: () => {
+        spawns += 1;
+        void serve(paths, [hoverTool()]);
+      },
+    });
+    connections.push(connection);
+
+    expect(spawns).toBe(1);
+    expect(connection.pid).toBe(process.pid);
+  });
+
+  it('a live pid without the failed mark blocks a start, spawns nothing, and keeps its pid file', async () => {
+    const paths = pathsIn('live-unmarked');
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: process.pid }));
+    let spawns = 0;
+
+    await expect(
+      ensureLspDaemonConnection({
+        paths,
+        entryPath: fileURLToPath(import.meta.url),
+        spawnDaemon: () => {
+          spawns += 1;
+        },
+      }),
+    ).rejects.toThrow('alive but its socket does not answer');
+    expect(spawns).toBe(0);
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+  });
+
   it('a pipe name is random on each call and has the Windows pipe form', () => {
     const first = newPipeName();
 
