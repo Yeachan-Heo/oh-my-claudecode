@@ -240,7 +240,7 @@ describe('omc serve: chat completions', () => {
     expect(response.status).toBe(400);
   });
 
-  it('allows only Read, Grep and Glob without asking, and refuses every other tool', async () => {
+  it('offers only Read, Grep and Glob, and refuses every other tool', async () => {
     await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
     expect(queryControls[0].options.allowedTools).toEqual([]);
 
