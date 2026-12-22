@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runEventWatch } from '../../../cli/commands/event-watch.js';
 import { githubWebhookEvent, createGithubState, observeGithub } from '../github.js';
 import { FatalWatchError, type WatchEvent } from '../types.js';
@@ -14,13 +14,14 @@ fi
 case "$*" in
   *--json*)
     case "$*" in
-      *"--json number,state,title,updatedAt,closedAt"*|*"--json databaseId,status,conclusion,startedAt"*) ;;
+      *"--json number,state,title,createdAt,updatedAt,closedAt"*|*"--json databaseId,status,conclusion,startedAt"*) ;;
       *) echo "Unknown JSON field" >&2; exit 1 ;;
     esac ;;
 esac
 case "$1" in
   pr) cat "$FAKE_GH_DIR/pr.json" ;;
   run) cat "$FAKE_GH_DIR/run.json" ;;
+  auth) exit 0 ;;
   *) exit 2 ;;
 esac
 `;
@@ -117,9 +118,10 @@ describe('event-watch GitHub polling', () => {
     expect(ids).toEqual(['gh:x/y:pr:7:MERGED', 'gh:x/y:pr:7:MERGED']);
   });
 
-  it('makes omc event-watch --gh exit with code 1 when gh is not logged in', async () => {
+  it('makes omc event-watch --gh exit with code 1 and say so when gh is not logged in', async () => {
     process.env.OMC_EVENT_WATCH = '1';
     writeFileSync(join(fakeDir, 'fail'), '');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const code = await runEventWatch(undefined, {
       git: [],
       interval: '15',
@@ -128,7 +130,28 @@ describe('event-watch GitHub polling', () => {
       ghStatus: false,
       foreground: true,
     });
+    const printed = errors.mock.calls.map((args) => args.join(' ')).join('\n');
+    errors.mockRestore();
     expect(code).toBe(1);
+    expect(printed).toContain('gh is not logged in');
+  });
+
+  it('passes the gh check when gh is logged in, and stops at the next missing requirement', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const code = await runEventWatch(undefined, {
+      git: [],
+      interval: '15',
+      staleMin: '10',
+      gh: 'x/y',
+      ghStatus: false,
+      foreground: true,
+    });
+    const printed = errors.mock.calls.map((args) => args.join(' ')).join('\n');
+    errors.mockRestore();
+    expect(code).toBe(1);
+    expect(printed).not.toContain('gh is not');
+    expect(printed).toContain('no notification platform is enabled');
   });
 });
 

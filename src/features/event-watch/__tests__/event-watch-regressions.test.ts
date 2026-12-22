@@ -100,11 +100,104 @@ describe('emitWatchEvent delivery', () => {
   it('waits up to 5 s for the claim lock instead of failing at once', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-claim-'));
     try {
-      expect(claimEventId('test:claim-lock', dir)).toBe(true);
+      expect(claimEventId('test:claim-lock', dir)).toBe('claimed');
       expect(withFileLockSync).toHaveBeenCalledWith(join(dir, 'claimed-events.lock'), expect.any(Function), { timeoutMs: 5000 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('event registry states, emit outcomes and observer freshness', () => {
+  it('holds a claim for a send in progress as busy until it expires', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-busy-'));
+    try {
+      const start = 1_000_000;
+      expect(claimEventId('test:busy', dir, start)).toBe('claimed');
+      expect(claimEventId('test:busy', dir, start + 60_000)).toBe('busy');
+      expect(claimEventId('test:busy', dir, start + 2 * 60_000)).toBe('claimed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an event that another process is sending as undelivered, without sending it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-inflight-'));
+    try {
+      expect(claimEventId('test:in-flight', dir)).toBe('claimed');
+      let calls = 0;
+      const notifyFn = async (): Promise<unknown> => {
+        calls += 1;
+        return { anySuccess: true };
+      };
+      expect(await emitWatchEvent(watchEvent('test:in-flight'), notifyFn as never, dir)).toBe('undelivered');
+      expect(calls).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts an event switched off in the configuration as handled, so it is not sent later', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-off-'));
+    try {
+      let calls = 0;
+      const notifyFn = async (): Promise<unknown> => {
+        calls += 1;
+        return null;
+      };
+      const switchedOff = (): boolean => true;
+      expect(await emitWatchEvent(watchEvent('test:switched-off'), notifyFn as never, dir, switchedOff)).toBe('disabled');
+      expect(await emitWatchEvent(watchEvent('test:switched-off'), notifyFn as never, dir, switchedOff)).toBe('duplicate');
+      expect(calls).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not report an old pull request that comes back into the window unchanged', async () => {
+    const old = new Date(Date.now() - 2 * 24 * 3_600_000).toISOString();
+    const answers: GhAnswers = {
+      prs: [{ number: 1, state: 'OPEN', title: 'a', createdAt: old, updatedAt: old, closedAt: null }],
+    };
+    const state = createGithubState();
+    const { ids, emit } = collectIds();
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.prs = [
+      { number: 1, state: 'OPEN', title: 'a', createdAt: old, updatedAt: old, closedAt: null },
+      { number: 3, state: 'MERGED', title: 'old merged', createdAt: old, updatedAt: old, closedAt: old },
+    ];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    expect(ids).toEqual([]);
+
+    const closedAt = new Date().toISOString();
+    answers.prs = [
+      ...(answers.prs ?? []),
+      { number: 9, state: 'CLOSED', title: 'new', createdAt: old, updatedAt: closedAt, closedAt },
+    ];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    expect(ids).toEqual([`gh:o/r:pr:9:CLOSED:${closedAt}`]);
+  });
+
+  it('keeps a finished run open until its end is delivered, and reads it by id once it has left the list', async () => {
+    const started = '2026-12-22T10:00:00Z';
+    const answers: GhAnswers = {
+      runs: [{ databaseId: 9, status: 'in_progress', conclusion: '', startedAt: started }],
+    };
+    const state = createGithubState();
+    const sent: string[] = [];
+    const outcomes: Array<'sent' | 'undelivered'> = ['undelivered', 'sent'];
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      sent.push(event.eventId);
+      return outcomes.shift() ?? 'sent';
+    };
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.runs = [];
+    answers.view = { databaseId: 9, status: 'completed', conclusion: 'success', startedAt: started };
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    const id = `gh:o/r:run:9:started:${started}:success`;
+    expect(sent).toEqual([id, id]);
   });
 });
 

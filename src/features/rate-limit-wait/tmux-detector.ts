@@ -515,7 +515,7 @@ export function isPaneAlive(paneId: string): boolean {
  * @param paneId - The tmux pane ID (e.g., "%0")
  * @param lines - Number of lines to capture (default: 15)
  */
-function capturePaneContentStrict(paneId: string, lines: number, socket?: string, server?: string): string | null {
+export function capturePaneContentStrict(paneId: string, lines: number, socket?: string, server?: string): string | null {
   if (!isTmuxAvailable()) {
     return null;
   }

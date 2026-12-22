@@ -12,7 +12,7 @@ const GH_NOT_LOGGED_IN_EXIT = 4;
 /** Webhook actions that change a pull request's state. Other actions (labeled, synchronize, edited) do not. */
 const PR_STATE_ACTIONS: ReadonlySet<string> = new Set(['opened', 'reopened', 'closed']);
 /** The only fields the observer asks gh for; each one is printed by the gh release the watcher is tested with. */
-const PR_FIELDS = 'number,state,title,updatedAt,closedAt';
+const PR_FIELDS = 'number,state,title,createdAt,updatedAt,closedAt';
 const RUN_FIELDS = 'databaseId,status,conclusion,startedAt';
 
 /** Polling interval of the GitHub observer. */
@@ -24,6 +24,7 @@ interface GhPr {
   number: number;
   state: string;
   title: string;
+  createdAt?: string | null;
   updatedAt?: string | null;
   closedAt?: string | null;
 }
@@ -38,7 +39,7 @@ interface GhRun {
 /**
  * What the observer saw last. `started` is false until the first poll succeeds.
  * `runs` holds `startedAt:state` per run, so a re-run of a finished run is a change.
- * `open` holds the runs that were not completed at the last poll; one that leaves
+ * `open` holds the runs that were not completed, or whose end nothing delivered, at the last poll; one that leaves
  * the list is read again by id, because the list only holds the newest runs.
  */
 export interface GithubState {
@@ -46,10 +47,12 @@ export interface GithubState {
   prs: Map<number, string>;
   runs: Map<number, string>;
   open: Set<number>;
+  /** When the last successful poll started. A pull request the previous window did not hold is reported only for a later transition. */
+  readAtMs: number;
 }
 
 export function createGithubState(): GithubState {
-  return { started: false, prs: new Map(), runs: new Map(), open: new Set() };
+  return { started: false, prs: new Map(), runs: new Map(), open: new Set(), readAtMs: 0 };
 }
 
 /** Runs the gh CLI with fixed arguments; no shell, no token in the arguments. */
@@ -123,6 +126,13 @@ function isFatalGhError(error: unknown): boolean {
   return code === 'ENOENT' || code === GH_NOT_LOGGED_IN_EXIT;
 }
 
+/** Whether a GitHub timestamp is at or after `sinceMs`; an absent or unreadable time is not. */
+function happenedSince(time: string | null | undefined, sinceMs: number): boolean {
+  if (!time) return false;
+  const ms = Date.parse(time);
+  return !Number.isNaN(ms) && ms >= sinceMs;
+}
+
 /** Records one run as seen now and reports it when its state or attempt start changed. */
 async function noteRun(
   repo: string,
@@ -137,14 +147,19 @@ async function noteRun(
   const startedAt = run.startedAt ?? '';
   const current = runState(run.status, run.conclusion);
   const key = `${startedAt}:${current}`;
-  if (run.status !== 'completed') openNow.add(id);
   let stored = key;
+  let undelivered = false;
   if (!baseline && state.runs.get(id) !== key) {
     const outcome = await emit(runEvent(repo, id, startedAt, current));
     // A run that nothing delivered keeps its stored state, so the next poll reports it again.
-    if (outcome === 'undelivered') stored = state.runs.get(id) ?? '';
+    if (outcome === 'undelivered') {
+      stored = state.runs.get(id) ?? '';
+      undelivered = true;
+    }
   }
   runsNow.set(id, stored);
+  // A run still in progress, or one whose end nothing delivered, stays open: it is read by id once it leaves the list.
+  if (run.status !== 'completed' || undelivered) openNow.add(id);
 }
 
 /**
@@ -153,6 +168,7 @@ async function noteRun(
  * the webhook listener derives the same way.
  */
 export async function observeGithub(repo: string, state: GithubState, emit: WatchEmit, ghExec: GhExec = runGh): Promise<void> {
+  const pollStartMs = Date.now();
   let prs: GhPr[];
   let runs: GhRun[];
   try {
@@ -168,13 +184,18 @@ export async function observeGithub(repo: string, state: GithubState, emit: Watc
   }
 
   const baseline = !state.started;
+  const sinceMs = Math.floor(state.readAtMs / 1000) * 1000;
   const prsNow = new Map<number, string>();
   for (const pr of prs) {
     const previous = state.prs.get(pr.number);
     // '' stands for a pull request first seen and not delivered; it is never a real state.
     const reopenedAt = previous !== undefined && previous !== '' && previous !== 'OPEN' && pr.state === 'OPEN' ? (pr.updatedAt ?? null) : null;
+    // The search lists by update time, so an old pull request can come back into the window unchanged: one the
+    // previous window did not hold is reported only for a transition after the previous poll.
+    const transitionAt = pr.state === 'OPEN' ? pr.createdAt : pr.closedAt;
+    const fresh = previous !== undefined || happenedSince(transitionAt, sinceMs);
     let stored = pr.state;
-    if (!baseline && previous !== pr.state) {
+    if (!baseline && previous !== pr.state && fresh) {
       const outcome = await emit(prEvent(repo, { ...pr, reopenedAt }));
       // A transition that nothing delivered keeps the stored state, so the next poll reports it again.
       if (outcome === 'undelivered') stored = previous ?? '';
@@ -204,6 +225,7 @@ export async function observeGithub(repo: string, state: GithubState, emit: Watc
   state.prs = prsNow;
   state.runs = runsNow;
   state.open = openNow;
+  state.readAtMs = pollStartMs;
   state.started = true;
 }
 

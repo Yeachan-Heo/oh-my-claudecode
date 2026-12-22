@@ -94,6 +94,63 @@ describe('event-watch tmux observer', () => {
     expect(events[1].detail).toContain('deploy failed');
   });
 
+  it('sends a stale report again on a later sample when nothing delivered it', async () => {
+    const state = createTmuxState();
+    const events: WatchEvent[] = [];
+    let outcome: 'sent' | 'undelivered' = 'undelivered';
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      events.push(event);
+      return outcome;
+    };
+    const panes = [{ id: '%7', content: 'idle prompt' }];
+    await observeTmuxPanes(state, panes, 0, options, emit);
+    await observeTmuxPanes(state, panes, 11 * MINUTE, options, emit);
+    outcome = 'sent';
+    await observeTmuxPanes(state, panes, 12 * MINUTE, options, emit);
+    await observeTmuxPanes(state, panes, 13 * MINUTE, options, emit);
+    expect(events.map((event) => event.eventId)).toEqual(['tmux:%7:stale:0', 'tmux:%7:stale:0']);
+  });
+
+  it('counts a stale report that is switched off in the configuration as handled', async () => {
+    const state = createTmuxState();
+    const events: WatchEvent[] = [];
+    const emit = async (event: WatchEvent): Promise<'disabled'> => {
+      events.push(event);
+      return 'disabled';
+    };
+    const panes = [{ id: '%10', content: 'idle prompt' }];
+    await observeTmuxPanes(state, panes, 0, options, emit);
+    await observeTmuxPanes(state, panes, 11 * MINUTE, options, emit);
+    await observeTmuxPanes(state, panes, 12 * MINUTE, options, emit);
+    expect(events.filter((event) => event.event === 'tmux-stale')).toHaveLength(1);
+  });
+
+  it('does not restart the stale clock when a keyword line is retried on an unchanged pane', async () => {
+    const state = createTmuxState();
+    const events: WatchEvent[] = [];
+    let outcome: 'sent' | 'undelivered' = 'undelivered';
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      events.push(event);
+      return outcome;
+    };
+    await observeTmuxPanes(state, [{ id: '%8', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(state, [{ id: '%8', content: 'ready\ndeploy failed' }], 1_000, options, emit);
+    outcome = 'sent';
+    await observeTmuxPanes(state, [{ id: '%8', content: 'ready\ndeploy failed' }], 2_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%8', content: 'ready\ndeploy failed' }], 10 * MINUTE + 1_000, options, emit);
+    expect(events.filter((event) => event.event === 'tmux-stale').map((event) => event.eventId)).toEqual(['tmux:%8:stale:1000']);
+  });
+
+  it('keeps a pane whose read failed as it was, so a keyword line is not sent again', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    await observeTmuxPanes(state, [{ id: '%9', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(state, [{ id: '%9', content: 'ready\ndeploy failed' }], 15_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%9', content: null }], 30_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%9', content: 'ready\ndeploy failed' }], 45_000, options, emit);
+    expect(events.map((event) => event.event)).toEqual(['tmux-keyword']);
+  });
+
   it('reports nothing for a keyword that is already in the first tail seen', async () => {
     const state = createTmuxState();
     const { events, emit } = collector();
