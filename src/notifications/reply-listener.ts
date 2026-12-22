@@ -55,7 +55,6 @@ import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js"
 import {
   lookupByMessageId,
   lookupBySessionId,
-  loadAllMappings,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
@@ -614,16 +613,11 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
 }
 
 /**
- * The session a routed message goes to: the session of a session route, or for a pane route the session of the pane's
- * latest registry entry. Undefined when the registry names none.
+ * The disposition of a message accepted into a route. Only a session route names its session: the latest registry entry
+ * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
  */
-function routeSession(match: RouteMatch): string | undefined {
-  return match.route.target.session ?? loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === match.paneId)?.sessionId;
-}
-
-/** The disposition of a message accepted into a route: the session it goes to when known, and the pane it injects into. */
 export function routeDisposition(match: RouteMatch): InboundDisposition {
-  return { accepted: true, sessionId: routeSession(match), paneId: match.paneId };
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
 }
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */

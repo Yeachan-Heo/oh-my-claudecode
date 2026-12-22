@@ -61,7 +61,7 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   tmuxExec: vi.fn(() => ""),
 }));
 
-describe("routeDisposition: a message accepted into a route names its pane and the session the registry knows for it", () => {
+describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
   const previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
   beforeEach(() => {
     mkdirSync(sandbox.root, { recursive: true });
@@ -96,7 +96,7 @@ describe("routeDisposition: a message accepted into a route names its pane and t
     expect(routeDisposition(match({ pane: "%32" }, "%32"))).toEqual({ accepted: true, sessionId: undefined, paneId: "%32" });
   });
 
-  it("names the session the registry holds for a pane route", () => {
+  it("names no session for a pane route even when the registry holds an entry for its pane", () => {
     registerMessage({
       platform: "telegram",
       messageId: "m-route-33",
@@ -106,7 +106,9 @@ describe("routeDisposition: a message accepted into a route names its pane and t
       event: "session-idle",
       createdAt: new Date().toISOString(),
     });
-    expect(routeDisposition(match({ pane: "%33" }, "%33"))).toEqual({ accepted: true, sessionId: "s-route-33", paneId: "%33" });
+    const disposition = routeDisposition(match({ pane: "%33" }, "%33"));
+    expect(disposition).toEqual({ accepted: true, sessionId: undefined, paneId: "%33" });
+    expect(disposition.sessionId).toBeUndefined();
   });
 });
 
