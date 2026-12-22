@@ -596,7 +596,7 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 
 ## Mixture of agents
 
-A mixture-of-agents preset answers one request with several models. The proxy asks the reference models for advice, then lets the aggregator model answer with that advice. The feature is off by default. It is on only when the proxy process runs with `OMC_MOA=1`; without it a `claude-moa-*` request gets a 400 that names the switch and nothing reaches the provider.
+A mixture-of-agents preset answers one request with several models. The proxy asks the reference models for advice, then lets the aggregator model answer with that advice. The feature is off by default. It is on only when the proxy process runs with `OMC_MOA=1`; without it a `claude-moa-*` request gets a 400 that names the switch and nothing reaches the provider. With the switch on, an enabled preset is refused when its profile loads if the main profile or a reference profile translates its models (`wireApi` other than `anthropic`), because MoA calls are not translated.
 
 The switch is read when the proxy starts, and `start` leaves a running proxy alone. After setting `OMC_MOA=1` for the proxy, run `provider-proxy.mjs stop` and then `start`. `omc moa list` reads the same switch from its own environment, so set it there too when you want the listing to show `enabled`.
 
