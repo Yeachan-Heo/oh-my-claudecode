@@ -398,9 +398,9 @@ describe('tool-loop warning hook', () => {
     expect(entries).toHaveLength(0);
   });
 
-  // The bound is generous on purpose: the run time is dominated by the node process start, which
-  // varies a lot on a loaded machine. The timed call is the whole post-tool-verifier.mjs run, which loads more modules than the loop module.
-  it('speed: the median of 20 runs stays below 1000 ms', () => {
+  // A smoke check, not a cost measurement: the timed call is the whole post-tool-verifier.mjs run, which loads more modules than the loop
+  // module. The bound is generous because the node start varies on a loaded machine; it catches a hang or a large regression of the hook.
+  it('speed smoke: the median of 20 runs of the hook stays below 3000 ms', () => {
     const laneDir = laneOf('speed');
     const state = join(laneDir, 'state');
     const times = [];

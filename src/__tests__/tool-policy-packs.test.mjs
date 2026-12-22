@@ -6,7 +6,7 @@
 
 import { createHash } from 'crypto';
 import { gzipSync } from 'zlib';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -336,26 +336,105 @@ function paxRecord(key, value) {
   return `${length}${rest}`;
 }
 
+// Raw tar bytes, for members a tar writer would not make: a size that the body does not match, a header type, a sparse map.
+const TAR_BLOCK = 512;
+const octal = (value, width) => `${value.toString(8).padStart(width - 1, '0')}\0`;
+
+// One ustar header block. The size is written as given, so a header may declare more than its body holds. With a realsize the header
+// is a GNU sparse member whose one stored extent is its body, and the file it makes is realsize bytes long.
+function tarHeader({ name, type = '0', size = 0, realsize }) {
+  const header = Buffer.alloc(TAR_BLOCK);
+  header.write(name, 0, 100, 'latin1');
+  header.write(octal(0o644, 8), 100, 'latin1');
+  header.write(octal(size, 12), 124, 'latin1');
+  header.write(type, 156, 'latin1');
+  header.write('ustar  \0', 257, 'latin1');
+  if (realsize !== undefined) {
+    header.write(octal(0, 12), 386, 'latin1');
+    header.write(octal(size, 12), 398, 'latin1');
+    header.write(octal(realsize, 12), 483, 'latin1');
+  }
+  header.fill(' ', 148, 156);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+  return header;
+}
+
+// A header block followed by its body, padded to whole blocks.
+function tarMember(header, body = Buffer.alloc(0)) {
+  const padded = Buffer.alloc(Math.ceil(body.length / TAR_BLOCK) * TAR_BLOCK);
+  body.copy(padded);
+  return Buffer.concat([tarHeader(header), padded]);
+}
+
+// A .tar.gz of the given members, closed by the two zero blocks that end a tar stream.
+function writeRawArchive(name, members) {
+  const archive = join(tmp, name);
+  writeFileSync(archive, gzipSync(Buffer.concat([...members, Buffer.alloc(2 * TAR_BLOCK)])));
+  return archive;
+}
+
+// Over the 100 MiB cap. A sparse file of this length takes no disk space beyond the extent it stores.
+const SPARSE_BYTES = 200 * 1024 * 1024;
+const CAP_ERROR = /unpacks to more than 104857600 bytes/;
+const manifestMember = () => {
+  const body = Buffer.from(JSON.stringify(PACK));
+  return tarMember({ name: 'manifest.json', size: body.length }, body);
+};
+// A GNU sparse member: one stored byte, and a file of SPARSE_BYTES.
+const sparseMember = (name) => tarMember({ name, type: 'S', size: 1, realsize: SPARSE_BYTES }, Buffer.from('x'));
+
+// The archive is refused by its unpacked size, installs nothing, and the unpack directory is removed (TMPDIR is pointed at a scratch
+// directory that must be empty afterwards).
+async function expectSizeRefusal(archive) {
+  const scratch = join(tmp, 'scratch');
+  mkdirSync(scratch);
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = scratch;
+  try {
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(CAP_ERROR);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  }
+  expect(readdirSync(scratch)).toEqual([]);
+  expect(existsSync(installedDir())).toBe(false);
+}
+
 describe('tool policy packs: sparse members', () => {
-  it('refuses a GNU sparse member before extraction, and installs nothing', async () => {
-    const archive = join(tmp, 'sparse.tar.gz');
-    writeFileSync(archive, rawTarGz([
-      { name: 'manifest.json', body: JSON.stringify(PACK) },
-      { name: 'big.bin', type: 'S', body: 'x' },
-    ]));
-    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/sparse file/);
-    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
+  it('refuses a GNU sparse member over the cap, and installs nothing', async () => {
+    await expectSizeRefusal(writeRawArchive('sparse.tar.gz', [manifestMember(), sparseMember('big.bin')]));
   });
 
-  it('refuses a PAX header with a sparse key before extraction, and installs nothing', async () => {
+  it('refuses a PAX sparse file over the cap, as tar writes it with --sparse', async () => {
+    const dir = join(tmp, 'pax-sparse');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(PACK));
+    truncateSync(join(dir, 'big.bin'), SPARSE_BYTES);
     const archive = join(tmp, 'sparse-pax.tar.gz');
-    writeFileSync(archive, rawTarGz([
-      { name: 'manifest.json', body: JSON.stringify(PACK) },
-      { name: 'PaxHeader/big.bin', type: 'x', body: paxRecord('GNU.sparse.realsize', '1099511627776') },
-      { name: 'big.bin', body: 'x' },
-    ]));
-    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/sparse file/);
-    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
+    const made = spawnSync('tar', ['--format=pax', '--sparse', '-czf', archive, '-C', dir, '.']);
+    expect(made.status, String(made.stderr)).toBe(0);
+    await expectSizeRefusal(archive);
+  });
+
+  it('refuses a sparse member hidden in the data of a directory entry whose size field covers it', async () => {
+    const hidden = sparseMember('hidden.bin');
+    const dirEntry = tarMember({ name: 'dir/', type: '5', size: hidden.length }, hidden);
+    await expectSizeRefusal(writeRawArchive('dir-size.tar.gz', [manifestMember(), dirEntry]));
+  });
+
+  it('refuses a sparse member behind a PAX X header that carries its realsize', async () => {
+    const pax = Buffer.from(paxRecord('GNU.sparse.realsize', String(SPARSE_BYTES)));
+    const xHeader = tarMember({ name: 'PaxHeader/big.bin', type: 'X', size: pax.length }, pax);
+    await expectSizeRefusal(writeRawArchive('x-type.tar.gz', [manifestMember(), xHeader, sparseMember('big.bin')]));
+  });
+
+  it('refuses a sparse member behind a regular member whose header declares 8 GiB but whose PAX size is 0', async () => {
+    const zero = Buffer.from(paxRecord('size', '0'));
+    const zeroSize = tarMember({ name: 'PaxHeader/big.bin', type: 'x', size: zero.length }, zero);
+    const declared = tarMember({ name: 'big.bin', size: 8 * 1024 ** 3 - 1 });
+    await expectSizeRefusal(writeRawArchive('pax-size.tar.gz', [manifestMember(), zeroSize, declared, sparseMember('hidden.bin')]));
   });
 });
 

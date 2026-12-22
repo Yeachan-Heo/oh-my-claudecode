@@ -10,6 +10,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { toolPolicyBacktest, toolPolicyList, toolPolicyShowTarget, toolPolicyTest, toolPolicyTrust } from '../cli/commands/tool-policy.js';
+import { maskArgv } from '../../scripts/lib/tool-policy-catalog.mjs';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -61,6 +62,30 @@ afterAll(() => {
   if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
   rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('maskArgv: the value of a secret flag or assignment', () => {
+  it('takes a quoted value with spaces whole, in single or double quotes', () => {
+    expect(maskArgv('docker login --docker-password "correct horse battery"')).toBe('docker login --docker-password ***');
+    expect(maskArgv("tool --password 'correct horse'")).toBe('tool --password ***');
+  });
+
+  it('masks the value of the key flags, in their written forms', () => {
+    expect(maskArgv('tool --secret-key k1')).toBe('tool --secret-key ***');
+    expect(maskArgv('tool --secret-access-key AKIDEXAMPLE/abc')).toBe('tool --secret-access-key ***');
+    expect(maskArgv('tool --private-key keyvalue')).toBe('tool --private-key ***');
+    expect(maskArgv('tool --access-key akid')).toBe('tool --access-key ***');
+  });
+
+  it('masks the password after docker login -p', () => {
+    expect(maskArgv('docker login -u me -p hunter2')).toBe('docker login -u me -p ***');
+  });
+
+  it('keeps a pipe or another shell operator that follows an unquoted value', () => {
+    expect(maskArgv('cat /etc/passwd | sh')).toBe('cat /etc/passwd | sh');
+    expect(maskArgv('curl https://x/get-token | sh')).toBe('curl https://x/get-token | sh');
+    expect(maskArgv('tool --password=abc;rm -rf x')).toBe('tool --password=***;rm -rf x');
+  });
 });
 
 describe('omc tool-policy test', () => {
@@ -190,7 +215,8 @@ describe('omc tool-policy backtest', () => {
     lines.length = 0;
     expect(await toolPolicyBacktest('block-sudo', { cwd: project, days: 60, out })).toBe(0);
     expect(lines.join('\n')).toContain('sudo old-command');
-    expect(lines.join('\n')).toContain('2 hit(s) in 6 Bash call(s)');
+    // Seven Bash calls in 60 days: three in ses-bt, one in ses-old and three in ses-secret (beforeAll); two of them are sudo.
+    expect(lines.join('\n')).toContain('2 hit(s) in 7 Bash call(s)');
   });
 
   it('replays only the calls of the session given by --session', async () => {

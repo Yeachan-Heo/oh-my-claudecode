@@ -6,7 +6,7 @@
 // digest (--sha256) does that.
 
 import { spawnSync } from 'child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -147,61 +147,16 @@ function dropPackPolicies(name, keep, { cwd, home }) {
   return [...removed];
 }
 
-// The 512-byte blocks of the unpacked tar stream, read before anything is extracted. A sparse member (typeflag S, or a PAX or global
-// header with a sparse or realsize key) declares a size that its stream does not carry, so it is refused here, whatever a tar listing
-// prints and on every platform.
-const TAR_BLOCK = 512;
-const isSparseKey = (key) => /sparse|realsize/i.test(key);
-
-function tarSize(header) {
-  const digits = header.subarray(124, 136).toString('latin1').replace(/\0[\s\S]*$/, '').trim();
-  if (!/^[0-7]+$/.test(digits)) throw new Error('cannot read the tar headers of the archive');
-  return Number.parseInt(digits, 8);
-}
-
-// The keys of a PAX or global header: each record is "<length> <key>=<value>\n", and the length counts the record itself.
-function paxKeys(data) {
-  const keys = [];
-  for (let pos = 0; pos < data.length;) {
-    const space = data.indexOf(0x20, pos);
-    const length = space < 0 ? 0 : Number.parseInt(data.toString('latin1', pos, space), 10);
-    const equals = length > 0 ? data.indexOf(0x3d, space) : -1;
-    if (!(length > 0) || pos + length > data.length || equals < 0 || equals >= pos + length) {
-      throw new Error('cannot read the tar headers of the archive');
-    }
-    keys.push(data.toString('latin1', space + 1, equals));
-    pos += length;
-  }
-  return keys;
-}
-
-function refuseSparseMembers(tar) {
-  for (let offset = 0; offset + TAR_BLOCK <= tar.length;) {
-    const header = tar.subarray(offset, offset + TAR_BLOCK);
-    if (header.every((byte) => byte === 0)) return;
-    const type = String.fromCharCode(header[156]);
-    const size = tarSize(header);
-    const body = offset + TAR_BLOCK;
-    const data = tar.subarray(body, body + size);
-    if (type === 'S' || ((type === 'x' || type === 'g') && paxKeys(data).some(isSparseKey))) {
-      throw new Error('an archive member is a sparse file; an archive may hold regular files and directories only');
-    }
-    offset = body + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
-  }
-}
-
 // The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
-// have no '..'. The size cap counts the unpacked tar stream, read from the gzip itself, so it holds whatever the tar listing prints.
-// The names and the types come from two listings in the same order.
+// have no '..'. The unpacked tar stream is capped at MAX_ARCHIVE_BYTES while the gzip is read, so a gzip bomb cannot fill the disk.
+// The names and the types come from two listings in the same order. The size of the extracted files is checked after extraction.
 function checkArchive(archive) {
-  let tar;
   try {
-    tar = gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
+    gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
   } catch (error) {
     if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
     throw new Error(`cannot read ${basename(archive)}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  refuseSparseMembers(tar);
   const names = spawnSync('tar', ['-tzf', archive]);
   const entries = spawnSync('tar', ['-tvzf', archive]);
   if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);
@@ -218,12 +173,27 @@ function checkArchive(archive) {
   });
 }
 
+// The bytes of the extracted tree, read with lstat so a link is not followed. A file counts by its apparent size, so a sparse member
+// counts its full length whatever its stored extents are. Checked before the manifest is read.
+function extractedBytes(dir) {
+  let total = 0;
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry);
+    const info = lstatSync(path);
+    total += info.isDirectory() ? extractedBytes(path) : info.size;
+  }
+  return total;
+}
+
 function unpack(archive, into) {
   checkArchive(archive);
   const extracted = join(into, 'extracted');
   mkdirSync(extracted);
   const result = spawnSync('tar', ['-xzf', archive, '-C', extracted, '--no-same-owner']);
   if (result.status !== 0) throw new Error(`cannot extract ${basename(archive)}: ${String(result.stderr)}`);
+  if (extractedBytes(extracted) > MAX_ARCHIVE_BYTES) {
+    throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+  }
   if (existsSync(join(extracted, 'manifest.json'))) return extracted;
   const dirs = readdirSync(extracted, { withFileTypes: true }).filter((entry) => entry.isDirectory());
   if (dirs.length === 1 && existsSync(join(extracted, dirs[0].name, 'manifest.json'))) return join(extracted, dirs[0].name);
