@@ -4,7 +4,7 @@
 // (its types are in shell-parse.d.mts). It only splits text into tokens and segments and decides nothing; the checks that
 // read the tokens are in shell-checks.mjs.
 //
-// Exports: tokenizeBash, wordText, wordValue, ansiValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers).
+// Exports: tokenizeBash, wordText, wordValue, ansiValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers), RESERVED_BEFORE_COMMAND (the reserved words that may stand before a command).
 // The shapes of the Bash tokens are documented in the comment that starts the Bash tokenizer below.
 
 export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
@@ -64,7 +64,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
 const BASH_OPS = ['&&', '||', ';;&', ';;', ';&', '|&', '|', '&', ';', '(', ')'];
 const BASH_REDIRS = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>|', '>&', '<&', '<>', '<', '>'];
-const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!', 'time', 'if', 'while', 'until']);
+// Shell reserved words that may stand before a command without being it (`then gh ...`, `do git ...`, `{ git ...`).
+export const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!', 'time', 'if', 'while', 'until']);
 
 // The index after the backslash-newlines (\<nl>) that start at j. bash removes them before it reads an opener, so the lexer checks for
 // $[, $((, ((, $' and $" through them (dollar and list) and refuses the text there; $( and ${ are read where they are joined.
