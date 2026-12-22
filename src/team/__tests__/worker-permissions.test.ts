@@ -535,6 +535,28 @@ describe('real loadConfig on the worker permission path', () => {
       warn.mockRestore();
     }
   });
+
+  it('drops the roleRouting of the active project model profile under guarded and probe, and keeps it otherwise', () => {
+    writeProjectConfig({
+      activeModelProfile: 'eco',
+      modelProfiles: { eco: { team: { roleRouting: { executor: { provider: 'gemini' } } } } },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const value of ['guarded', 'probe']) {
+        withEnv({ OMC_TEAM_WORKER_PERMISSIONS: value }, () => {
+          // The profile overlay is applied after the project copy is dropped, so no provider comes from the project.
+          expect(loadConfig(project).team?.roleRouting, value).toEqual({});
+        });
+      }
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('project modelProfiles team.roleRouting ignored'));
+      withEnv({ OMC_TEAM_WORKER_PERMISSIONS: undefined }, () => {
+        expect(loadConfig(project).team?.roleRouting).toEqual({ executor: { provider: 'gemini' } });
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe('appended prompt after a claude profile', () => {
