@@ -2077,16 +2077,11 @@ interface TelegramFileRef {
 }
 
 /**
- * A reply that enters a turn already running (an answer to AskUserQuestion, or /stop with OMC_REPLY_STOP=1) has no start
- * row of its own: its progress rows are the turn's rows after the injection.
- */
-function entersRunningTurn(text: string, mapping: SessionMapping): boolean {
-  return mapping.event === "ask-user-question" || (replyStopEnabled() && isStopCommand(text));
-}
-
-/**
  * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
  * `injectedAt` (ms, taken before the injection) keeps only the progress rows of this turn. The follow ends with the turn.
+ * An answer to AskUserQuestion enters a running turn with no start row of its own, so its follow takes the turn's rows as
+ * they come. /stop (with OMC_REPLY_STOP=1) shows Stopped at once and starts no follow: on an idle session no interrupt row
+ * comes, and a follow would take the next turn's rows for this message.
  * The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM=progress). A failed reaction is logged;
  * the reply is not affected.
  */
@@ -2123,13 +2118,17 @@ export function followPhaseReactions(
     },
     (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
   );
+  if (replyStopEnabled() && isStopCommand(text)) {
+    reactor.setPhase("stopped");
+    return;
+  }
   // The hook writes the pointer when the injected prompt starts its turn, so the pointer is waited for after the injection.
   void waitForPointerProgressPath(mapping.sessionId, POINTER_WAIT_MS).then((progressPath) => {
     if (progressPath !== null) {
       followTurnPhases({
         progressPath,
         since: injectedAt,
-        awaitStart: !entersRunningTurn(text, mapping),
+        awaitStart: mapping.event !== "ask-user-question",
         setPhase: (phase) => reactor.setPhase(phase),
       });
     }

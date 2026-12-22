@@ -57,8 +57,6 @@ vi.mock("https", async () => {
           const file = Object.values(telegram.files).find((entry) => entry.filePath === filePath);
           if (!file) return answer(callback, 404, Buffer.alloc(0));
           answer(callback, 200, file.body);
-        } else if (path.includes("/reactions.")) {
-          answer(callback, 200, json({ ok: true }));
         } else if (path.includes("/setMessageReaction")) {
           answer(callback, 200, json({ ok: true, result: true }));
         } else if (path.includes("/sendMessage")) {
@@ -357,11 +355,9 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     expect(await answerOnDiscord("d-89", "ask-user-question", "2", 5)).toEqual(["PUT 📥", "DELETE 📥", "PUT 👀", "DELETE 👀", "PUT ✅"]);
   });
 
-  it("shows /stop as Stopped in place of the injection confirmation", async () => {
+  it("shows /stop as Stopped in place of the injection confirmation on an idle session, with no interrupt row", async () => {
     process.env.OMC_REPLY_STOP = "1";
     try {
-      rowsOnKeys(join(home, "progress-stop.jsonl"), [{ kind: "interrupt" }]);
-
       expect(await answerOnDiscord("d-90", "session-idle", "/stop", 3)).toEqual([
         "PUT 📥",
         "DELETE 📥",
@@ -414,6 +410,15 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       projectPath: project,
     } satisfies SessionMapping;
 
+    // Slack calls go through fetch: the stub records them, so no request leaves the test.
+    const slackCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: { body?: string }) => {
+        slackCalls.push({ url, body: String(init?.body ?? "") });
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) } as unknown as Response;
+      }),
+    );
     reply.followPhaseReactions(
       { ...daemonConfig(), slackBotToken: "xoxb-test", slackChannelId: "C2" },
       "slack-bot",
@@ -423,10 +428,11 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       "go on",
     );
     const slackReactions = () =>
-      telegram.requests
-        .filter((request) => request.path.includes("/reactions."))
-        .map((request) => `${request.path.split("/").pop()} ${request.body.match(/inbox_tray|eyes|white_check_mark/)?.[0]}`);
+      slackCalls
+        .filter((call) => call.url.includes("/reactions."))
+        .map((call) => `${call.url.split("/").pop()} ${call.body.match(/inbox_tray|eyes|white_check_mark/)?.[0]}`);
     await waitUntil(() => slackReactions().length >= 4);
+    vi.unstubAllGlobals();
 
     expect(slackReactions()).toEqual([
       "reactions.remove inbox_tray",

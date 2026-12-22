@@ -193,6 +193,32 @@ describe("followTurnPhases", () => {
     expect(phases).toEqual(["reading", "done"]);
   });
 
+  it("takes a start row that comes before any row of the turn as the turn's own start, with no start row before it", async () => {
+    const phases: Phase[] = [];
+    const stop = followTurnPhases({
+      progressPath: progress,
+      since: Date.now(),
+      awaitStart: false,
+      setPhase: (phase) => phases.push(phase),
+      intervalMs: 5,
+      idleTimeoutMs: 10_000,
+    });
+
+    const at = () => new Date().toISOString();
+    appendFileSync(
+      progress,
+      `${JSON.stringify({ ts: at(), kind: "start" })}\n${JSON.stringify({ ts: at(), kind: "tool", tool: "Read" })}\n${JSON.stringify({ ts: at(), kind: "end" })}\n`,
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (!phases.includes("done") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    stop();
+
+    expect(phases).toEqual(["reading", "done"]);
+  });
+
   it("ends the follow at the start row of the next turn, which left the turn without an end row", async () => {
     const phases: Phase[] = [];
     const stop = followTurnPhases({

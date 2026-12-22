@@ -189,7 +189,9 @@ describe("notify() -> session-registry integration", () => {
       };
       return req;
     };
-    vi.mocked(https.request).mockImplementationOnce(refuse as never);
+    // The first part goes out through the default answer, the second is refused.
+    const answer = vi.mocked(https.request).getMockImplementation();
+    vi.mocked(https.request).mockImplementationOnce(answer!).mockImplementationOnce(refuse as never);
     mockGetNotificationConfig.mockReturnValue({
       enabled: true,
       telegram: { enabled: true, botToken: "123:abc", chatId: "-100" },
