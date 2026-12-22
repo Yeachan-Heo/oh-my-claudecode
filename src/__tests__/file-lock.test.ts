@@ -11,6 +11,7 @@ import {
   withFileLock,
   lockPathFor,
 } from '../lib/file-lock.js';
+import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 
 describe('file-lock', () => {
   let testDir: string;
@@ -99,6 +100,47 @@ describe('file-lock', () => {
 
       // Cleanup
       rmSync(lockPath, { force: true });
+    });
+
+    it.skipIf(getProcessStartIdentitySync(process.pid) === null)('should reap an old lock whose PID another process has taken', () => {
+      const lockPath = join(testDir, 'test.lock');
+
+      // This process is alive, but the recorded start identity is not its own: the holder is gone.
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: 0, processStart: 'another-process' }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+      expect(handle).not.toBeNull();
+
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(getProcessStartIdentitySync(process.pid) === null)('should not reap an old lock whose recorded start identity matches its live PID', () => {
+      const lockPath = join(testDir, 'test.lock');
+
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, timestamp: 0, processStart: getProcessStartIdentitySync(process.pid) }),
+      );
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+
+      rmSync(lockPath, { force: true });
+    });
+
+    it('should record the holder start identity only when asked', () => {
+      const plainPath = join(testDir, 'plain.lock');
+      const plainHandle = acquireFileLockSync(plainPath);
+      expect(JSON.parse(readFileSync(plainPath, 'utf-8'))).not.toHaveProperty('processStart');
+      releaseFileLockSync(plainHandle!);
+
+      const ownedPath = join(testDir, 'owned.lock');
+      const ownedHandle = acquireFileLockSync(ownedPath, { recordOwnerStart: true });
+      expect(JSON.parse(readFileSync(ownedPath, 'utf-8')).processStart ?? null).toBe(getProcessStartIdentitySync(process.pid));
+      releaseFileLockSync(ownedHandle!);
     });
 
     it('should retry with timeout and acquire stale lock', () => {

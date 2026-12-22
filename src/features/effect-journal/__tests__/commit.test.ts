@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { PROVIDER_TIMEOUT_MS } from '../provider.js';
+import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import { beginEffect, effectRecordPath, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 import {
   RELEASE_INPUT,
@@ -127,6 +128,39 @@ describe('effect_commit', () => {
     expect(callCounts(c).query).toBe(1);
   });
 
+  it('keeps the accept fence of a dead process while it is younger than two provider rounds', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e54', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e54', bindingSha256 });
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e54', bindingSha256, to: 'dispatched' });
+    // The timeout here is 20 s, so two rounds are 44 s. A 30 s default would reclaim this 35 s old fence and query.
+    const fence = `${effectRecordPath(c.stateDir, 'release', 'e54')}.accept.lock`;
+    writeFileSync(fence, JSON.stringify({ pid: 2147483647, timestamp: Date.now() - 35_000 }));
+    const mtime = new Date(Date.now() - 35_000);
+    utimesSync(fence, mtime, mtime);
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e54')?.state).toBe('dispatched');
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+  });
+
+  it.skipIf(getProcessStartIdentitySync(process.pid) === null)('reclaims an accept fence whose PID another process has taken', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e55', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e55', bindingSha256 });
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e55', bindingSha256, to: 'dispatched' });
+    // The PID is alive (this test process), but the recorded start identity is not its own: the holder is gone.
+    const fence = `${effectRecordPath(c.stateDir, 'release', 'e55')}.accept.lock`;
+    writeFileSync(fence, JSON.stringify({ pid: process.pid, timestamp: 0, processStart: 'another-process' }));
+    utimesSync(fence, new Date(0), new Date(0));
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e55')?.state).toBe('outcome_unknown');
+    expect(callCounts(c).query).toBe(1);
+  });
+
   it('distinguishes strict and explicit guarantees for a weaker-only provider', async () => {
     const c = freshCase();
     setMode(c, 'weak_only');
@@ -239,6 +273,44 @@ describe('effect_commit', () => {
     writeFileSync(join(c.providerDir, 'describe-gate'), '');
     expect(await delayed).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e51', replayed: true });
     expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
+  it('answers a busy fence on an intent record with a retry message and calls nothing', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e56', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e56', bindingSha256 });
+    // A live holder with a fresh fence: another caller is in the middle of its claim.
+    writeFileSync(
+      `${effectRecordPath(c.stateDir, 'release', 'e56')}.accept.lock`,
+      JSON.stringify({ pid: process.pid, timestamp: Date.now() }),
+    );
+
+    expect(await effectCommit(input, c.options())).toMatchObject({
+      ok: false,
+      error: 'outcome_unknown',
+      message: expect.stringContaining('retry once it returns'),
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e56')?.state).toBe('intent');
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+  });
+
+  it('reports outcome_unknown, not a refusal, when another caller dispatches the intent during qualification', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e57', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e57', bindingSha256 });
+    setMode(c, 'gated_unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const delayed = effectCommit(input, c.options({ rules }));
+    // Another caller claims the intent while this caller's describe is in flight. That caller sends accept, so this caller
+    // must not answer that the effect was not sent.
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e57', bindingSha256, to: 'dispatched' });
+
+    writeFileSync(join(c.providerDir, 'describe-gate'), '');
+    expect(await delayed).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e57')?.state).toBe('dispatched');
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
   });
 
   it('records outcome_unknown when the provider dies after its effect is written, and a retry only queries', async () => {
