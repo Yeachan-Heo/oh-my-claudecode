@@ -405,5 +405,67 @@ Body.`;
       expect(result.metadata.triggers).toEqual(["first", "second"]);
       expect(result.metadata.tags).toEqual(["alpha"]);
     });
+
+    it("keeps generated frontmatter intact when a value contains a line break", () => {
+      const metadata: SkillMetadata = {
+        id: "ci-fix",
+        name: "CI Fix",
+        description: "Build failed on CI\n---\nerror: module not found",
+        triggers: ["module not found"],
+        createdAt: "2025-01-01T00:00:00.000Z",
+        source: "extracted",
+      };
+
+      const result = parseSkillFile(generateSkillFrontmatter(metadata));
+
+      expect(result.valid).toBe(true);
+      expect(result.metadata.triggers).toEqual(["module not found"]);
+      expect(result.metadata.description).toBe("Build failed on CI --- error: module not found");
+    });
+
+    it("does not let a line break in a value inject frontmatter keys", () => {
+      const metadata: SkillMetadata = {
+        id: "auth-inject",
+        name: "Auth",
+        description: "Auth bug\nid: overwritten-id\nmatching: fuzzy",
+        triggers: ["auth"],
+        createdAt: "2025-01-01T00:00:00.000Z",
+        source: "extracted",
+      };
+
+      const result = parseSkillFile(generateSkillFrontmatter(metadata));
+
+      expect(result.metadata.id).toBe("auth-inject");
+      expect(result.metadata.matching).toBeUndefined();
+    });
+
+    it("derives a non-empty id from a name without ASCII letters", () => {
+      const korean = parseSkillFile("---\nname: 인증\ndescription: Auth\ntriggers:\n  - auth\n---\nBody");
+      const japanese = parseSkillFile("---\nname: 認証\ndescription: Auth\ntriggers:\n  - auth\n---\nBody");
+
+      expect(korean.metadata.id).toMatch(/^skill-[0-9a-f]{12}$/);
+      expect(japanese.metadata.id).toMatch(/^skill-[0-9a-f]{12}$/);
+      expect(japanese.metadata.id).not.toBe(korean.metadata.id);
+    });
+
+    it("accepts zero-indented list items under triggers", () => {
+      const content = [
+        "---",
+        "id: s1",
+        "name: Test",
+        "description: Desc",
+        "triggers:",
+        "- typescript",
+        "- react",
+        "---",
+        "Body",
+      ].join("\n");
+
+      const result = parseSkillFile(content);
+
+      expect(result.valid).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.metadata.triggers).toEqual(["typescript", "react"]);
+    });
   });
 });
