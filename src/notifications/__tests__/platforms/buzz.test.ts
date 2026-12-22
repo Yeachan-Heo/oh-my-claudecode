@@ -1,8 +1,9 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { getEventListeners } from "node:events";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { buzzSettings, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buzzSettings, delay, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
@@ -13,6 +14,17 @@ const ALICE = "2".repeat(64);
 const HOME_CHANNEL = "chan-home";
 const OTHER_CHANNEL = "chan-other";
 const DM = "dm-1";
+
+let omcHome = "";
+beforeEach(() => {
+  // The shared state file lives under OMC_HOME; each test gets its own directory.
+  omcHome = mkdtempSync(join(homedir(), "omc-buzz-test-"));
+  vi.stubEnv("OMC_HOME", omcHome);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(omcHome, { recursive: true, force: true });
+});
 
 interface FakeBuzz {
   dir: string;
@@ -25,12 +37,15 @@ interface FakeBuzz {
  * A `buzz` executable in a temporary directory. It answers the subcommands the adapter uses from JSON files, records its
  * argv (and whether the key reached its environment) in a log, and stores stdin of `messages send` in a file.
  */
-function fakeBuzz(options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean } = {}): FakeBuzz {
+function fakeBuzz(
+  options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean; usersFailures?: number } = {},
+): FakeBuzz {
   const dir = mkdtempSync(join(tmpdir(), "omc-buzz-"));
   const log = join(dir, "argv.log");
   const sent = join(dir, "sent.txt");
   const users = join(dir, "users.json");
   const dms = join(dir, "dms.json");
+  const usersCount = join(dir, "users-count.txt");
   writeFileSync(users, JSON.stringify(options.users ?? [{ pubkey: SELF, display_name: "omc" }]));
   writeFileSync(dms, JSON.stringify(options.dms ?? []));
   for (const [channel, events] of Object.entries(options.messages ?? {})) {
@@ -40,7 +55,10 @@ function fakeBuzz(options: { users?: unknown; dms?: unknown; messages?: Record<s
 echo "$*" >> '${log}'
 if [ -n "$BUZZ_PRIVATE_KEY" ]; then echo key-in-environment >> '${log}'; fi
 case "$1 $2" in
-  "users get") cat '${users}' ;;
+  "users get")
+    n=$(cat '${usersCount}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${usersCount}'
+    if [ $n -le ${options.usersFailures ?? 0} ]; then exit 1; fi
+    cat '${users}' ;;
   "dms list") cat '${dms}' ;;
   "messages get")
     ${options.failGet ? "exit 1" : `f='${dir}'/get-"$4".json; if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi`} ;;
@@ -79,12 +97,18 @@ const payload: NotificationPayload = {
 };
 
 /** Run the inbound loop for a number of sweeps over every watched channel, then stop. */
-async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: (message: InboundMessage) => void, log = (_: string) => {}) {
+async function runSweeps(
+  fakeEnv: NodeJS.ProcessEnv,
+  sweeps: number,
+  onMessage: (message: InboundMessage) => void,
+  log = (_: string) => {},
+  run: typeof runBuzzInbound = runBuzzInbound,
+) {
   const settings = buzzSettings(fakeEnv);
   if (!settings) throw new Error("test settings missing");
   const controller = new AbortController();
   let slept = 0;
-  await runBuzzInbound({
+  await run({
     settings,
     onMessage,
     signal: controller.signal,
@@ -95,6 +119,12 @@ async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: 
       if (slept >= sweeps) controller.abort();
     },
   });
+}
+
+/** The adapter module as a separate process sees it: a fresh instance with none of this process's memory. */
+async function freshBuzz() {
+  vi.resetModules();
+  return import("../../platforms/buzz.js");
 }
 
 function collect(): { messages: InboundMessage[]; onMessage: (message: InboundMessage) => void } {
@@ -143,14 +173,24 @@ describe("buzz send", () => {
     expect(log).toContain("key-in-environment");
   });
 
-  it("replies to the thread root when the anchor is a message inside a thread", async () => {
+  it("replies under the thread root of an event that the listener delivered in another process", async () => {
     const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-thread", ALICE, [...addressedToSelf, ["e", "root-9", "", "root"], ["e", "parent-9", "", "reply"]])] } });
     const fakeEnv = env(fake);
     const { messages, onMessage } = collect();
     await runSweeps(fakeEnv, 1, onMessage);
     expect(messages).toHaveLength(1);
-    await sendBuzz({ ...payload, replyThread: "ev-thread" }, fakeEnv);
+    const hook = await freshBuzz();
+    await hook.sendBuzz({ ...payload, replyThread: "ev-thread" }, fakeEnv);
     expect(readFileSync(fake.log, "utf-8")).toContain("messages send --channel chan-home --content - --reply-to root-9");
+  });
+
+  it("leaves the reply anchor out when it is not an event id of this adapter", async () => {
+    const fake = fakeBuzz();
+    const result = await sendBuzz({ ...payload, replyThread: "1234567890" }, env(fake));
+    expect(result.success).toBe(true);
+    const log = readFileSync(fake.log, "utf-8");
+    expect(log).toContain("messages send --channel chan-home --content -");
+    expect(log).not.toContain("--reply-to");
   });
 
   it("reports an error without a home channel, and when the CLI cannot start", async () => {
@@ -230,6 +270,16 @@ describe("buzz inbound", () => {
     expect(messages).toEqual([expect.objectContaining({ messageId: "ev-answer", replyTo: "sent-1", text: "yes" })]);
   });
 
+  it("delivers a reply to a notification that another process sent", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-answer-2", ALICE, [["e", "sent-1", "", "reply"]], "yes")] } });
+    const fakeEnv = env(fake);
+    await sendBuzz(payload, fakeEnv);
+    const listener = await freshBuzz();
+    const { messages, onMessage } = collect();
+    await runSweeps(fakeEnv, 1, onMessage, undefined, listener.runBuzzInbound);
+    expect(messages).toEqual([expect.objectContaining({ messageId: "ev-answer-2", replyTo: "sent-1", text: "yes" })]);
+  });
+
   it("logs a failed poll and keeps running without delivering anything", async () => {
     const fake = fakeBuzz({ failGet: true });
     const logs: string[] = [];
@@ -237,6 +287,43 @@ describe("buzz inbound", () => {
     await runSweeps(env(fake), 1, onMessage, (line) => logs.push(line));
     expect(messages).toHaveLength(0);
     expect(logs.some((line) => line.startsWith("WARN: buzz messages get failed"))).toBe(true);
+  });
+});
+
+describe("buzz listener resilience", () => {
+  it("keeps trying the identity lookup until the relay answers", async () => {
+    const fake = fakeBuzz({
+      usersFailures: 2,
+      messages: { [HOME_CHANNEL]: [chatEvent("ev-late", ALICE, addressedToSelf, "after the outage")] },
+    });
+    const logs: string[] = [];
+    const { messages, onMessage } = collect();
+    // Three pauses: one after each failed lookup, then one after the first sweep, which ends the run.
+    await runSweeps(env(fake), 3, onMessage, (line) => logs.push(line));
+    expect(logs.filter((line) => line.startsWith("WARN: buzz identity lookup failed"))).toHaveLength(2);
+    expect(messages).toEqual([expect.objectContaining({ messageId: "ev-late" })]);
+  });
+
+  it("does not let a sender's future timestamp move the cursor past later messages", async () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    const fake = fakeBuzz({
+      messages: { [HOME_CHANNEL]: [{ ...chatEvent("ev-future", ALICE, addressedToSelf), created_at: future }] },
+    });
+    await runSweeps(env(fake), 2, () => {});
+    const sinces = readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--since (\d+)/.exec(line)?.[1]));
+    expect(sinces).toHaveLength(2);
+    const now = Math.floor(Date.now() / 1000);
+    expect(sinces[1]).toBeLessThanOrEqual(now);
+    expect(sinces[1]).toBeGreaterThanOrEqual(now - 300);
+  });
+
+  it("removes the abort listener once a wait is over", async () => {
+    const controller = new AbortController();
+    for (let i = 0; i < 5; i += 1) await delay(1, controller.signal);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 });
 
