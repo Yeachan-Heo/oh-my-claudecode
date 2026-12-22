@@ -703,6 +703,9 @@ describe('git-guardrails hook', () => {
     ['sh <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
     ['cat <<EOF | bash\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
     ['cat <<EOF | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    // A shell heredoc inside a $(...) or a backtick text is a script as well.
+    ['echo $(bash <<EOF\ngit commit --no-verify -m x\nEOF\n)', 'git commit --no-verify'],
+    ['echo `bash <<EOF\ngit commit -n -m x\nEOF\n`', 'git commit --no-verify'],
     ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
     ['echo $(( $(git push origin main) ))', 'git push'],
     ['(( $(git push origin main) ))', 'git push'],
@@ -1499,6 +1502,14 @@ describe('git-guardrails hook', () => {
     const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); echo done`, enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+  });
+
+  // A shell heredoc at depth 60, under the tokenizer limit: its body is read at that depth and refused with the commit label. The walk
+  // enters each nested list once, so the depth costs no more than the text does and the test finishes within its timeout.
+  it('refuses a shell heredoc nested 60 substitutions deep with the commit label', async () => {
+    const result = await runHook(`echo ${'$('.repeat(60)}bash <<EOF\ngit commit --no-verify -m x\nEOF\n${')'.repeat(60)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {

@@ -41,7 +41,7 @@ import {
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, tokenizeBash, wordValue } from './lib/shell-parse.mjs';
 import {
   commandName,
   envSplitText,
@@ -1186,6 +1186,9 @@ function decodedWordValue(word, source) {
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
 // so it is listed. The here-document bodies come last: an unquoted body is expanded like a double-quoted string, so its
 // substitutions run, and the body itself is not a command. A quoted body has no parts and is skipped.
+// A nested token list (a $(...) or a backtick text) is parsed once: the pipelines that hold a here-document read it again through their
+// subcommands, and it is the same tokens each time.
+const nestedSubcommands = new WeakMap();
 function parsedSubcommands(source, tokens, heredocs = []) {
   const subs = [];
   let current = [];
@@ -1194,10 +1197,15 @@ function parsedSubcommands(source, tokens, heredocs = []) {
   const nested = (parts) => {
     for (const part of parts) {
       if (part.tokens) {
-        // A backtick text is a command text of its own, with the here-documents read inside it.
-        const backtick = part.kind === 'backtick';
-        const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        appendAll(pending, parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
+        let nestedSubs = nestedSubcommands.get(part.tokens);
+        if (nestedSubs === undefined) {
+          // A backtick text is a command text of its own, with the here-documents read inside it.
+          const backtick = part.kind === 'backtick';
+          const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+          nestedSubs = parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []);
+          nestedSubcommands.set(part.tokens, nestedSubs);
+        }
+        appendAll(pending, nestedSubs);
       }
       if (part.parts) nested(part.parts);
     }
@@ -1275,14 +1283,41 @@ const XARGS_LABELS = new Map([
 // another here-document included) and, recursively, among those of every backtick text in the text, in the tokens and in the bodies.
 function hasUnterminatedHeredoc(tokens, heredocs) {
   if (heredocs.some((h) => !h.terminated)) return true;
-  let found = false;
-  const visit = (part) => {
-    if (!found && part.kind === 'backtick' && hasUnterminatedHeredoc(part.tokens, part.heredocs)) found = true;
-  };
-  walkBashParts(tokens, visit);
-  for (const h of heredocs) if (h.parts) walkParts(h.parts, visit);
+  const inBodies = heredocs.flatMap((h) => (h.parts ? heldLists(h.parts) : []));
+  return unterminatedBacktick(tokenLists(tokens)) || unterminatedBacktick(inBodies);
+}
+
+// True when one of the lists holds, at any depth, a backtick text with a here-document that has no closing line. A $(...) is entered, and
+// the backtick texts in it are checked with their own here-documents (the walk enters each list once).
+function unterminatedBacktick(lists) {
+  return lists.some((part) =>
+    part.kind === 'backtick' ? hasUnterminatedHeredoc(part.tokens, part.heredocs) : unterminatedBacktick(tokenLists(part.tokens)),
+  );
+}
+
+// The parts a part list holds that are token lists ($(...) and backtick texts), at any depth, without entering one: the caller reads
+// each list with its own text. Walking through the lists would read a list once per enclosing list.
+function heldLists(parts, found = []) {
+  for (const part of parts) {
+    if (part.tokens) found.push(part);
+    if (part.parts) heldLists(part.parts, found);
+  }
   return found;
 }
+
+// The token lists held by the words and the redirection targets of a token list (see heldLists).
+function tokenLists(tokens) {
+  const found = [];
+  for (const token of tokens) {
+    if (token.type === 'word') heldLists(token.parts, found);
+    else if (token.type === 'redir' && token.target) heldLists(token.target.parts, found);
+  }
+  return found;
+}
+
+// The here-documents of a text by the position of their << token: redirStart is the start of that token, so a token finds its here-document
+// by one lookup.
+const heredocsByStart = (heredocs) => new Map(heredocs.map((h) => [h.redirStart, h]));
 
 // The operators that join the commands of one pipeline: a here-document fed through them reaches the next command.
 const PIPELINE_JOINS = new Set(['|', '|&']);
@@ -1290,29 +1325,29 @@ const isListOp = (token) => token.type === 'op' && !PIPELINE_JOINS.has(token.val
 
 // The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
 // cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
-// The substitutions of the text are read the same way, each with the here-documents of its own text (a backtick text has its own).
-function scriptBodies(source, tokens, heredocs) {
+// The substitutions of the text are read the same way, each with the here-documents of its own text (a backtick text has its own; a $(...)
+// shares the here-documents of the text that holds it). docAt maps the start of a here-document's << token to the here-document.
+function scriptBodies(source, tokens, docAt) {
   const bodies = [];
-  tokens.forEach((token, index) => {
-    if (token.type !== 'redir' || (token.value !== '<<' && token.value !== '<<-')) return;
-    const doc = heredocs.find((h) => h.redirStart >= token.start && h.redirStart < token.end);
-    if (doc && pipelineHoldsShell(source, tokens, index)) bodies.push(doc);
-  });
-  walkBashParts(tokens, (part) => {
-    if (!part.tokens) return;
+  let start = 0;
+  for (let end = 0; end <= tokens.length; end += 1) {
+    if (end < tokens.length && !isListOp(tokens[end])) continue;
+    const pipeline = tokens.slice(start, end);
+    start = end + 1;
+    const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
+    if (docs.length > 0 && pipelineHoldsShell(source, pipeline)) appendAll(bodies, docs);
+  }
+  for (const part of tokenLists(tokens)) {
     const backtick = part.kind === 'backtick';
-    appendAll(bodies, scriptBodies(backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source, part.tokens, backtick ? part.heredocs : heredocs));
-  });
+    const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+    appendAll(bodies, scriptBodies(text, part.tokens, backtick ? heredocsByStart(part.heredocs) : docAt));
+  }
   return bodies;
 }
 
-// The simple commands of the pipeline around the token at index: a shell among them runs the text that reaches it.
-function pipelineHoldsShell(source, tokens, index) {
-  let start = index;
-  while (start > 0 && !isListOp(tokens[start - 1])) start -= 1;
-  let end = index + 1;
-  while (end < tokens.length && !isListOp(tokens[end])) end += 1;
-  return parsedSubcommands(source, tokens.slice(start, end)).some((words) => {
+// The simple commands of a pipeline, the ones in its substitutions included: a shell among them runs the text that reaches it.
+function pipelineHoldsShell(source, pipeline) {
+  return parsedSubcommands(source, pipeline).some((words) => {
     const command = commandStart(words);
     return Boolean(command) && SHELL_NAMES.has(command.executable);
   });
@@ -1337,7 +1372,12 @@ function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
     }
   }
   // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
-  for (const doc of scriptBodies(command, parsed.tokens, parsed.heredocs)) {
+  // Each body is read again as text, so its length is charged to the text budget, as a shell text is: nested here-documents read at most
+  // the budget allows.
+  const budget = activeBudget ?? freshBudget();
+  for (const doc of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
+    budget.remaining -= doc.body.length;
+    if (budget.remaining < 0) return OVERSIZED_LABEL;
     const label = parsedDestructiveLabel(doc.body, seen);
     if (label) return label;
   }
