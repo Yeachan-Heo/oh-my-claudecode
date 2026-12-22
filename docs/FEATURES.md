@@ -430,12 +430,11 @@ Read assistant replies aloud, speak requests into a tmux pane, and start a turn 
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The speech engine gets the saved voice as `{voice}`.
 - `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
 - `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
 - `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
 - Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
 
 ### Variables
 
@@ -469,7 +468,7 @@ Off by default. A meeting keeps a transcript of spoken lines and running notes, 
 ### Switches
 
 - `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
-- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset. The channel runs only inside the reply listener daemon, so it needs replies enabled (`OMC_REPLY_ENABLED=true`, or `enabled` in the notification config file) and tmux or Herdr; without them nothing starts. A daemon that is already running does not read new switches, so restart it after you change them. Speech recognition needs `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` (see Voice): without one, each utterance is lost. Errors of the channel go to the daemon log (`reply-listener.log`). Each voice connection gets its own meeting id, built by `meetingIdFor` in `src/meetings/discord-voice.ts`; `omc meet transcript status <id>` shows its lines.
 - `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
 - `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
 - `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
