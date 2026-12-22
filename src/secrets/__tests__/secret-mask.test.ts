@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -81,6 +81,11 @@ async function writeYieldRecord(sessionId: string, agentId: string, data: unknow
   writeFileSync(file, JSON.stringify({ schema: YIELD_RECORD_SCHEMA, session_id: sessionId, agent_id: agentId, declaration: null, terminal: { data }, sections: {}, items: {}, schema_failures: 0, schema_overridden: false }));
 }
 
+// Every file under a directory, at any depth.
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]));
+}
+
 describe('PostToolUse with secrets stored', () => {
   function postHook(toolResponse: unknown, enable: boolean, payload: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}): Record<string, unknown> {
     const raw = execFileSync('node', [POST], {
@@ -154,10 +159,22 @@ describe('PostToolUse with secrets stored', () => {
   });
 
   it('masks a stored value in the text of a task, and keeps the status of the task', () => {
-    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PROGRESS_KEY', kind: 'env', value: 'progress', allowedHosts: [] });
-    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: 'deploy progress', status: 'in_progress', taskId: 'T-7' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'IN_PROGRESS_KEY', kind: 'env', value: 'in_progress', allowedHosts: [] });
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: 'deploy in_progress', status: 'in_progress', taskId: 'T-7' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
     expect(JSON.stringify(out)).toContain('In progress: 1. deploy [REDACTED]');
-    expect(JSON.stringify(out)).not.toContain('deploy progress');
+    expect(JSON.stringify(out)).not.toContain('deploy in_progress');
+  });
+
+  it('masks a stored value in the items sent as a JSON string, and the list and event files keep no value of it', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'LIST_JSON_KEY', kind: 'env', value: 'json-list-secret', allowedHosts: [] });
+    const logDir = join(home, 'task-list');
+    const items = JSON.stringify([{ content: 'deploy json-list-secret', status: 'pending' }]);
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+    expect(JSON.stringify(out)).toContain('deploy [REDACTED]');
+    expect(JSON.stringify(out)).not.toContain('json-list-secret');
+    const stored = filesUnder(logDir).map((file) => readFileSync(file, 'utf8')).join('\n');
+    expect(stored).toContain('deploy [REDACTED]');
+    expect(stored).not.toContain('json-list-secret');
   });
 
   it('masks a stored value in the reply of the task list tool, which the model reads in place of its output', () => {

@@ -1369,6 +1369,9 @@ function maskStoredSecretsIn(value, literals) {
   return value;
 }
 
+// The keys whose value may be the task list as a JSON string (a model sends an array argument of an MCP tool as a string).
+const LIST_JSON_FIELDS = new Set(['items', 'todos']);
+
 // Masks the text fields of a task list call. Its keys, status and taskId are the list's own vocabulary, so a stored value that is part of
 // one of them (such as "progress" in "in_progress") is left alone.
 function maskListText(value, literals) {
@@ -1376,9 +1379,22 @@ function maskListText(value, literals) {
   if (Array.isArray(value)) return value.map(item => maskListText(item, literals));
   if (value !== null && typeof value === 'object') {
     const textFields = new Set(['content', 'subject', 'description', 'note', 'phase', 'append', 'done', 'drop', 'start']);
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : maskListText(item, literals)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : LIST_JSON_FIELDS.has(key) && typeof item === 'string' ? maskListJsonText(item, literals) : maskListText(item, literals)]));
   }
   return value;
+}
+
+// The items or todos of a call sent as a JSON string: the string is parsed, its text fields are masked and it is written back as JSON.
+// A string that does not parse to an object or an array is masked whole.
+function maskListJsonText(text, literals) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return maskStoredSecretsIn(text, literals);
+  }
+  if (parsed === null || typeof parsed !== 'object') return maskStoredSecretsIn(text, literals);
+  return JSON.stringify(maskListText(parsed, literals));
 }
 
 async function agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals) {
