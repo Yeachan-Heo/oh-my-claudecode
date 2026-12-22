@@ -4,7 +4,7 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
-import { parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
+import { codexRestrictEnv, parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
 import { codexMcpServers, restrictedSurfaceEnabled } from '../../../scripts/lib/restricted-surface.mjs';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
@@ -46,7 +46,7 @@ export function permissionPostureLines(
 export function readRoleLines(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
   if (!restrictedSurfaceEnabled(env, true)) return [];
   try {
-    const { names, skipped } = codexMcpServers({ env, cwd });
+    const { names, skipped } = codexMcpServers({ env: codexRestrictEnv(env, undefined), cwd });
     return [`read roles: mcp off (${names.length} codex servers)`, ...skipped.map((note) => `read roles: ${note}`)];
   } catch (err) {
     return [`read roles: ${err instanceof Error ? err.message : String(err)}`];

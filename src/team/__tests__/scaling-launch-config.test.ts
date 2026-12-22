@@ -444,6 +444,9 @@ describe('scaleUp launch config', () => {
         envVars: expect.objectContaining({ CODEX_HOME: '/home/tester/.codex-2' }),
       }),
     );
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith('codex', expect.objectContaining({
+      cliHome: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' },
+    }));
     const reservation = monitorMocks.saveTeamConfigAtRevision.mock.calls
       .map(([candidate]) => candidate as TeamConfig)
       .find(candidate => candidate.workers.some(worker => worker.name === 'worker-1' && worker.operational_state === 'starting'));

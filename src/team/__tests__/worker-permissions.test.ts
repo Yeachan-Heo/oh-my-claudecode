@@ -66,6 +66,11 @@ const GUARDED_ENV: Record<string, string | undefined> = {
   ANTHROPIC_API_KEY: undefined,
 };
 
+/** The account home of a team role that names a CLI account: the worker starts Codex with this CODEX_HOME. */
+function accountCliHome(dir: string) {
+  return { account: 'codex-2', variable: 'CODEX_HOME' as const, dir };
+}
+
 function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
   const saved: Record<string, string | undefined> = {};
   for (const key of Object.keys(vars)) {
@@ -298,9 +303,9 @@ describe('read profile for roles without Write and Edit', () => {
   it('codex read role keeps workspace-write with approval never asked and the restricted surface', () => {
     const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-empty-codex-'));
     try {
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+      withEnv(GUARDED_ENV, () => {
         expect(
-          buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'architect', stateRoot: '/s' }),
+          buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'architect', stateRoot: '/s' }),
         ).toEqual([
           '-s', 'workspace-write', '-a', 'never', '--add-dir', '/s',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
@@ -315,8 +320,8 @@ describe('read profile for roles without Write and Edit', () => {
     const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-codex-home-'));
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n');
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toEqual([
+      withEnv(GUARDED_ENV, () => {
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic' })).toEqual([
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'mcp_servers.github.enabled=false',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
@@ -331,8 +336,8 @@ describe('read profile for roles without Write and Edit', () => {
     const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-unreadable-'));
     try {
       mkdirSync(join(codexHome, 'config.toml'));
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toEqual([
+      withEnv(GUARDED_ENV, () => {
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic' })).toEqual([
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
         ]);
@@ -354,13 +359,30 @@ describe('read profile for roles without Write and Edit', () => {
         expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: accountHome, role: 'critic', cliHome })).toEqual([
           '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.account.enabled=false', ...restrict,
         ]);
-        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic' })).toEqual([
-          '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.leader.enabled=false', ...restrict,
-        ]);
       });
     } finally {
       rmSync(leaderHome, { recursive: true, force: true });
       rmSync(accountHome, { recursive: true, force: true });
+    }
+  });
+
+  it('codex read role without an account reads the default Codex home, not the leader CODEX_HOME', () => {
+    const home = mkdtempSync(join(tmpdir(), 'worker-permissions-default-home-'));
+    const leaderHome = mkdtempSync(join(tmpdir(), 'worker-permissions-leader-only-home-'));
+    try {
+      mkdirSync(join(home, '.codex'));
+      writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.default]\ncommand = "d"\n');
+      writeFileSync(join(leaderHome, 'config.toml'), '[mcp_servers.leader]\ncommand = "x"\n');
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: leaderHome, HOME: home, USERPROFILE: home }, () => {
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic' })).toEqual([
+          '-s', 'workspace-write', '-a', 'never',
+          '-c', 'mcp_servers.default.enabled=false',
+          '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+        ]);
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(leaderHome, { recursive: true, force: true });
     }
   });
 
@@ -369,8 +391,8 @@ describe('read profile for roles without Write and Edit', () => {
     const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-skipped-state-'));
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers.omc]\ncommand = "omc"\n');
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic', stateRoot });
+      withEnv(GUARDED_ENV, () => {
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic', stateRoot });
       });
       expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
         'server "a.b" is not switched off (name outside letters, digits, _ and -)',
@@ -386,8 +408,8 @@ describe('read profile for roles without Write and Edit', () => {
     const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-unreadable-log-state-'));
     try {
       mkdirSync(join(codexHome, 'config.toml'));
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic', stateRoot });
+      withEnv(GUARDED_ENV, () => {
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic', stateRoot });
       });
       expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex home config unreadable (EISDIR)');
     } finally {
@@ -429,8 +451,8 @@ describe('read profile for roles without Write and Edit', () => {
     const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-explicit-'));
     try {
       mkdirSync(join(codexHome, 'config.toml'));
-      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' }, () => {
-        expect(() => buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toThrow(
+      withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '1' }, () => {
+        expect(() => buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic' })).toThrow(
           /^codex home config unreadable \(EISDIR\): OMC_RESTRICTED_SURFACE=1 needs it readable$/,
         );
       });

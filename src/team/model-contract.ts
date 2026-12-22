@@ -526,6 +526,7 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
     cwd: config.cwd,
     stateRoot: config.stateRoot,
     outputFile: config.output_file,
+    cliHome: config.cliHome,
     env: { ...process.env, ...cliHomeEnv(config.cliHome) },
   });
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);

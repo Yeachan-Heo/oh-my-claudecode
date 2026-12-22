@@ -40,6 +40,28 @@ function output(spy: { mock: { calls: unknown[][] } }): string {
   return spy.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
 }
 
+const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+let tempHome: string | undefined;
+
+/** Points HOME at a fresh temporary home and returns its `.codex` directory: the default Codex home of a worker without an account. */
+function useDefaultCodexHome(): string {
+  tempHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-home-'));
+  process.env.HOME = tempHome;
+  process.env.USERPROFILE = tempHome;
+  const codexHome = join(tempHome, '.codex');
+  mkdirSync(codexHome);
+  return codexHome;
+}
+
+afterEach(() => {
+  for (const key of ['HOME', 'USERPROFILE'] as const) {
+    if (savedHome[key] === undefined) delete process.env[key];
+    else process.env[key] = savedHome[key];
+  }
+  if (tempHome !== undefined) rmSync(tempHome, { recursive: true, force: true });
+  tempHome = undefined;
+});
+
 describe('doctorTeamRoutingCommand', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -253,23 +275,23 @@ describe('team worker permission posture', () => {
   });
 
   it('counts the Codex MCP servers that the read roles switch off', () => {
-    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-codex-'));
+    const codexHome = useDefaultCodexHome();
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n[mcp_servers.omc]\ncommand = "omc"\n');
-      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+      expect(readRoleLines({}, '/nonexistent-repo')).toEqual([
         'read roles: mcp off (2 codex servers)',
       ]);
-      expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '0' }, '/nonexistent-repo')).toEqual([]);
+      expect(readRoleLines({ OMC_RESTRICTED_SURFACE: '0' }, '/nonexistent-repo')).toEqual([]);
     } finally {
       rmSync(codexHome, { recursive: true, force: true });
     }
   });
 
   it('reports the Codex server names the read roles cannot switch off, and an unreadable Codex config', () => {
-    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-skipped-'));
+    const codexHome = useDefaultCodexHome();
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers.omc]\ncommand = "omc"\n');
-      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+      expect(readRoleLines({}, '/nonexistent-repo')).toEqual([
         'read roles: mcp off (1 codex servers)',
         'read roles: codex home config: server "a.b" is not switched off (name outside letters, digits, _ and -)',
       ]);
@@ -279,14 +301,14 @@ describe('team worker permission posture', () => {
   });
 
   it('reports an unreadable Codex config in the doctor line, and fails only when the switch is set to 1', () => {
-    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-unreadable-'));
+    const codexHome = useDefaultCodexHome();
     try {
       mkdirSync(join(codexHome, 'config.toml'));
-      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+      expect(readRoleLines({}, '/nonexistent-repo')).toEqual([
         'read roles: mcp off (0 codex servers)',
         'read roles: codex home config unreadable (EISDIR)',
       ]);
-      expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' }, '/nonexistent-repo')).toEqual([
+      expect(readRoleLines({ OMC_RESTRICTED_SURFACE: '1' }, '/nonexistent-repo')).toEqual([
         expect.stringContaining('read roles: codex home config unreadable (EISDIR): OMC_RESTRICTED_SURFACE=1 needs it readable'),
       ]);
     } finally {
@@ -295,12 +317,10 @@ describe('team worker permission posture', () => {
   });
 
   it.each(['bypass', 'probe', 'guarded'] as const)('prints the read role lines in text and JSON only under guarded (%s)', async (mode) => {
-    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-mode-'));
-    const savedCodexHome = process.env.CODEX_HOME;
+    const codexHome = useDefaultCodexHome();
     const savedRestricted = process.env.OMC_RESTRICTED_SURFACE;
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n');
-      process.env.CODEX_HOME = codexHome;
       delete process.env.OMC_RESTRICTED_SURFACE;
       process.env.OMC_TEAM_WORKER_PERMISSIONS = mode;
       mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
@@ -317,8 +337,6 @@ describe('team worker permission posture', () => {
       if (mode === 'guarded') expect(json.permissions.lines).toContain('read roles: mcp off (1 codex servers)');
       else expect(json.permissions.lines.some((line) => line.startsWith('read roles'))).toBe(false);
     } finally {
-      if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
-      else process.env.CODEX_HOME = savedCodexHome;
       if (savedRestricted === undefined) delete process.env.OMC_RESTRICTED_SURFACE;
       else process.env.OMC_RESTRICTED_SURFACE = savedRestricted;
       rmSync(codexHome, { recursive: true, force: true });

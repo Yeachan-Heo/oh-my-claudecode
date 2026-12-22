@@ -21,6 +21,8 @@ import {
   restrictedSurfaceEnabled,
 } from '../../scripts/lib/restricted-surface.mjs';
 import { CONTRACT_ROLES } from './cli-worker-contract.js';
+import { cliHomeEnv } from './stage-router.js';
+import type { CliHome } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
 
 export type WorkerPermissionSwitch = 'bypass' | 'guarded' | 'probe';
@@ -31,6 +33,8 @@ export interface WorkerPermissionRequest {
   cwd?: string;
   stateRoot?: string;
   outputFile?: string;
+  /** The account home the worker starts Codex with; without it the worker reads the Codex default home. */
+  cliHome?: CliHome;
   env?: NodeJS.ProcessEnv;
   omcAvailable?: boolean;
   /** Where the probe reads the Claude Code settings from; the defaults are the platform and config directory locations. */
@@ -115,12 +119,20 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
   return guardedProfile(request, env);
 }
 
+/**
+ * The env that picks the Codex home a read role's restriction reads. A worker is launched with its account home only
+ * (cliHomeEnv), so the leader's CODEX_HOME never reaches it: without an account the Codex default home applies.
+ */
+export function codexRestrictEnv(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): NodeJS.ProcessEnv {
+  return { ...env, CODEX_HOME: undefined, ...cliHomeEnv(cliHome) };
+}
+
 function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
   const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
   const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
     // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
-    const restricted = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env, cwd: request.cwd }) : undefined;
+    const restricted = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env: codexRestrictEnv(env, request.cliHome), cwd: request.cwd }) : undefined;
     for (const note of restricted?.skipped ?? []) logPermissionNote(request, note);
     return {
       mode: 'profile',
