@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { isReceiptValid, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
@@ -176,6 +176,14 @@ describe('git calls and the commands they run ignore repository variables of the
       if (saved === undefined) delete process.env.GIT_DIR;
       else process.env.GIT_DIR = saved;
     }
+  });
+});
+
+describe('the state directory is excluded from the clean check by a git pathspec on every platform', () => {
+  it('turns a relative path with Windows separators into a pathspec with forward slashes, whatever the host system', () => {
+    expect(pathspecOf('.omc\\state')).toBe('.omc/state');
+    expect(pathspecOf('..\\repo\\.omc')).toBe('../repo/.omc');
+    expect(pathspecOf('.omc/state')).toBe('.omc/state');
   });
 });
 

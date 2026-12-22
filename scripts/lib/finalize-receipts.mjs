@@ -56,9 +56,17 @@ export function gitBranch(cwd) {
   return git(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() || null;
 }
 
+/**
+ * A path relative to the repository top-level, as a git pathspec. git reads forward slashes on every platform, while
+ * path.relative returns backslashes on Windows; a backslash is never a separator in a pathspec.
+ */
+export function pathspecOf(relativePath) {
+  return relativePath.replace(/\\/g, '/');
+}
+
 function treeClean(top, omcRoot) {
   const rel = relative(top, omcRoot);
-  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${rel}`] : [];
+  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${pathspecOf(rel)}`] : [];
   const status = git(top, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...exclude]);
   return status !== null && status.trim() === '';
 }
