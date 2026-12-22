@@ -82,6 +82,7 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  'memory-directives': 700,
   patch: 1700,
   encoding: 2000,
   acp: 900,
@@ -90,18 +91,33 @@ const BUDGET_BYTES: Record<string, number> = {
 };
 
 let savedHome: string | undefined;
+let savedOmcHome: string | undefined;
+let savedXdgConfigHome: string | undefined;
+let savedCwd: string;
 let emptyHome: string;
 
 beforeAll(() => {
-  // The ssh budget is measured with an empty host registry: keep the user's state out of the measurement.
+  // The ssh budget is measured with an empty host registry. The user registry is read from OMC_HOME (or the XDG config
+  // dir, or HOME) and the project registry from the working directory, so all three are pointed at an empty place.
   savedHome = process.env.HOME;
+  savedOmcHome = process.env.OMC_HOME;
+  savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  savedCwd = process.cwd();
   emptyHome = mkdtempSync(join(tmpdir(), 'omc-enable-tools-'));
   process.env.HOME = emptyHome;
+  process.env.OMC_HOME = join(emptyHome, 'omc-home');
+  delete process.env.XDG_CONFIG_HOME;
+  process.chdir(emptyHome);
 });
 
 afterAll(() => {
+  process.chdir(savedCwd);
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -119,6 +135,18 @@ describe('default registry', () => {
 
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions({})).toBeUndefined();
+  });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
   });
 });
 
@@ -166,7 +194,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
-      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 

@@ -33,6 +33,8 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  MEMORY_DIRECTIVES: 'memory-directives',
+  REPORT_METRIC: 'report-metric',
   PATCH: 'patch',
   ENCODING: 'encoding',
   DESKTOP: 'desktop',

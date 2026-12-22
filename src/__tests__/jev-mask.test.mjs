@@ -282,9 +282,15 @@ describe.each([
   it('keeps what the Authorization, mysql, JWT and KEY= rules mask', () => {
     const cases = [
       ['Authorization: Bearer abcdefghijklmnop1234', 'Authorization: Bearer ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKl', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
+      ['Authorization: Token tokenValueZ9xQ7wE5rT3', 'Authorization: Token ***'],
+      ['Authorization header is required', 'Authorization header is required'],
       ['Proxy-Authorization:   token   xyz', 'Proxy-Authorization:   token   ***'],
       ['authorization:\tbearerXYZ', 'authorization:\tbearer***'],
       ['authorization: basic', 'authorization: ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrStUvWx', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
       ['Authorization: "quoted"', 'Authorization: "quoted"'],
       ['mysql -uroot -pS3cret db', 'mysql -uroot -p*** db'],
       ['mysql -p"quoted" -pSecond', 'mysql -p"quoted" -p***'],
@@ -844,6 +850,15 @@ describe.each([
       ['eyJabcdefgh.abcdefgh.abcdefgh', 'eyJ***'],
       // A long string that no rule knows is still masked whole.
       ['id ' + 'a1'.repeat(20), 'id ***'],
+    ];
+    for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
+  });
+
+  it('masks a Google API key and the ABIA and ACCA AWS key ids, also when they hold only letters', () => {
+    const cases = [
+      ['key AIza' + 'abcdefghijklmnopqrstuvwxyzABCDEFGHI', 'key AIza***'],
+      ['ABIAIOSFODNN7EXAMPLE', 'ABIA***'],
+      ['ACCAIOSFODNN7EXAMPLE', 'ACCA***'],
     ];
     for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
   });

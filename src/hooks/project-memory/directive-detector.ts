@@ -4,6 +4,7 @@
  */
 
 import { UserDirective } from './types.js';
+import { activeDirectives, directiveId } from './directive-lifecycle.js';
 
 /**
  * Patterns that indicate user directives
@@ -46,21 +47,33 @@ export function detectDirectivesFromMessage(message: string): UserDirective[] {
   const lines = message.split('\n');
 
   for (const line of lines) {
-    for (const pattern of DIRECTIVE_PATTERNS) {
+    // Keep the whole matched clause ("Never modify X"), not only its capture group.
+    // The length check stays on the capture group, so the set of stored directives does not grow.
+    const clauses = DIRECTIVE_PATTERNS.flatMap(pattern => {
       const match = line.match(pattern);
-      if (match) {
-        const directive = match[1]?.trim() || match[0].trim();
+      if (!match) return [];
+      const captured = match[1]?.trim() || match[0].trim();
+      return captured.length > 5 ? [match[0].trim()] : [];
+    });
 
-        if (directive && directive.length > 5) {
-          directives.push({
-            timestamp: Date.now(),
-            directive: directive,
-            context: line.trim(),
-            source: 'explicit',
-            priority: isPriorityDirective(line) ? 'high' : 'normal',
-          });
-        }
-      }
+    // Overlapping patterns match the same clause ("scope: X" inside "Out of scope: X"):
+    // keep the longest clause, and the first one of equal text
+    const kept = clauses.filter((clause, i) =>
+      !clauses.some((other, j) =>
+        j !== i &&
+        other.toLowerCase().includes(clause.toLowerCase()) &&
+        (other.length > clause.length || (other.length === clause.length && j < i))
+      )
+    );
+
+    for (const directive of kept) {
+      directives.push({
+        timestamp: Date.now(),
+        directive: directive,
+        context: line.trim(),
+        source: 'explicit',
+        priority: isPriorityDirective(line) ? 'high' : 'normal',
+      });
     }
   }
 
@@ -126,12 +139,15 @@ function normalizeCommand(cmd: string): string {
 
 /**
  * Add directive if not duplicate
+ *
+ * Expired directives are dropped first, so they neither block a duplicate nor count toward the limit.
  */
 export function addDirective(
   directives: UserDirective[] | null | undefined,
-  newDirective: UserDirective
+  newDirective: UserDirective,
+  now: number = Date.now()
 ): UserDirective[] {
-  const directiveList = Array.isArray(directives) ? directives : [];
+  const directiveList = activeDirectives(Array.isArray(directives) ? directives : [], now);
 
   // Check for duplicates
   const isDuplicate = directiveList.some(d =>
@@ -139,7 +155,7 @@ export function addDirective(
   );
 
   if (!isDuplicate) {
-    directiveList.push(newDirective);
+    directiveList.push({ ...newDirective, id: directiveId(newDirective) });
 
     // Keep only most recent 20 directives
     if (directiveList.length > 20) {
@@ -160,14 +176,15 @@ export function addDirective(
 /**
  * Format directives for context injection
  */
-export function formatDirectivesForContext(directives: UserDirective[]): string {
-  if (directives.length === 0) return '';
+export function formatDirectivesForContext(directives: UserDirective[], now: number = Date.now()): string {
+  const active = activeDirectives(directives, now);
+  if (active.length === 0) return '';
 
   const lines = ['**User Directives (Must Follow):**'];
 
   // Group by priority
-  const highPriority = directives.filter(d => d.priority === 'high');
-  const normalPriority = directives.filter(d => d.priority === 'normal');
+  const highPriority = active.filter(d => d.priority === 'high');
+  const normalPriority = active.filter(d => d.priority === 'normal');
 
   if (highPriority.length > 0) {
     lines.push('');
