@@ -254,16 +254,15 @@ describe('jev-breaker library', () => {
     expect(thresholdFor(10, 'some-new-point')).toBe(9);
   });
 
-  it('drops low-priority requests first and never lets a refused request take a slot', () => {
+  it('drops medium-priority requests first and never lets a refused request take a slot', () => {
     const settings = breakerSettings({ OMC_JEV_MAX_RPM: '10', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     const now = Date.parse('2026-11-09T12:00:10Z');
-    const low = Array.from({ length: 8 }, () => reserveRequest(settings, 'model-routing', now).ok);
-    expect(low.filter(Boolean).length).toBe(6);
-    const medium = Array.from({ length: 4 }, () => reserveRequest(settings, 'model-routing', now).ok);
-    expect(medium).toEqual([true, true, true, false]);
-    const high = Array.from({ length: 3 }, () => reserveRequest(settings, 'model-routing', now).ok);
-    expect(high).toEqual([true, false, false]);
-    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: false, priority: 'low', count: 10, threshold: 6, limit: 10 });
+    // model-routing is high (limit 10); delegation has no entry, so it is medium (85 %, threshold 9).
+    const medium = Array.from({ length: 10 }, () => reserveRequest(settings, 'delegation', now).ok);
+    expect(medium.filter(Boolean).length).toBe(9);
+    expect(reserveRequest(settings, 'delegation', now)).toEqual({ ok: false, priority: 'medium', count: 9, threshold: 9, limit: 10 });
+    expect(reserveRequest(settings, 'model-routing', now).ok).toBe(true);
+    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: false, priority: 'high', count: 10, threshold: 10, limit: 10 });
     // A new minute starts from zero.
     expect(reserveRequest(settings, 'model-routing', now + 60_000).ok).toBe(true);
   });
@@ -906,22 +905,22 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(failure).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 1, limit: 5 } });
   });
 
-  it('OMC_JEV_MAX_RPM holds back low-priority points first and logs them as cap', async () => {
-    const { env, low, high, calls } = await inOneMinute(async (dir) => {
-      const env = jevEnv({ OMC_JEV_MAX_RPM: '10', OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), OMC_JEV_LOG_DIR: join(dir, 'log') });
+  it('OMC_JEV_MAX_RPM holds back medium-priority points first and logs them as cap', async () => {
+    const { env, medium, high, calls } = await inOneMinute(async (dir) => {
+      const env = jevEnv({ OMC_JEV: 'model-routing,delegation', OMC_JEV_MAX_RPM: '10', OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), OMC_JEV_LOG_DIR: join(dir, 'log') });
       const { fetchFn, calls } = countingFetch(() => okResponse());
-      const low = [];
-      for (let i = 0; i < 8; i += 1) low.push((await resolveRequest(request('model-routing'), env, fetchFn)).mode);
+      const medium = [];
+      for (let i = 0; i < 10; i += 1) medium.push((await resolveRequest(request('delegation'), env, fetchFn)).mode);
       const high = [];
-      for (let i = 0; i < 5; i += 1) high.push((await resolveRequest(request('model-routing'), env, fetchFn)).mode);
-      return { env, low, high, calls };
+      for (let i = 0; i < 2; i += 1) high.push((await resolveRequest(request('model-routing'), env, fetchFn)).mode);
+      return { env, medium, high, calls };
     });
-    expect(low.filter((mode) => mode === 'shadow')).toHaveLength(6);
-    expect(low.filter((mode) => mode === 'cap')).toHaveLength(2);
-    expect(high).toEqual(['shadow', 'shadow', 'shadow', 'shadow', 'cap']);
+    expect(medium.filter((mode) => mode === 'shadow')).toHaveLength(9);
+    expect(medium.filter((mode) => mode === 'cap')).toHaveLength(1);
+    expect(high).toEqual(['shadow', 'cap']);
     expect(calls).toHaveLength(10);
     const capRow = logRows(env).find((row) => row.mode === 'cap');
-    expect(capRow).toMatchObject({ point: 'model-routing', reason: 'rpm', priority: 'low', rpm: { count: 6, threshold: 6, limit: 10 }, jev: null });
+    expect(capRow).toMatchObject({ point: 'delegation', reason: 'rpm', priority: 'medium', rpm: { count: 9, threshold: 9, limit: 10 }, jev: null });
     // The limit alone never opens the breaker on a failure.
     const failing = countingFetch(() => errorResponse(429));
     await resolveRequest(request('model-routing'), { ...env, OMC_JEV_MAX_RPM: '1000' }, failing.fetchFn);
@@ -1262,6 +1261,71 @@ describe('outage notice in a hook script', () => {
 
 
 
+  it('shows one systemMessage per session and outage; the rest of the output is unchanged', async () => {
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1' });
+    const state = openBreakerFile(env);
+    const first = await runEnforcer('session-a', env);
+    expect(first.systemMessage).toBe(outageMessage(state));
+    // The hook's pretty-printed output stays pretty-printed, and stderr carries the notice once.
+    expect(lastHookStdout.startsWith('{\n  "')).toBe(true);
+    expect(lastHookStderr.split(outageMessage(state)).length - 1).toBe(1);
+    const again = await runEnforcer('session-a', env);
+    expect(again.systemMessage).toBeUndefined();
+    const withoutNotice = { ...first };
+    delete withoutNotice.systemMessage;
+    expect(again).toEqual(withoutNotice);
+    expect((await runEnforcer('session-b', env)).systemMessage).toBe(outageMessage(state));
+    // The resolver held the requests back and logged them.
+    const rows = await waitForRows(env, 3);
+    expect(rows.map((row) => row.mode)).toEqual(['circuit-open', 'circuit-open', 'circuit-open']);
+  }, 60_000);
+
+  it('a hook inside a subagent neither shows nor uses up the notice of its session', async () => {
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1' });
+    const state = openBreakerFile(env);
+    // Subagents share the session id; their output does not reach the user.
+    const inAgent = await runEnforcer('session-a', env, 'agent-1');
+    expect(inAgent.systemMessage).toBeUndefined();
+    expect(lastHookStderr).not.toContain('Jev requests paused');
+    // The main thread of the same session still gets it, once.
+    expect((await runEnforcer('session-a', env)).systemMessage).toBe(outageMessage(state));
+    expect((await runEnforcer('session-a', env)).systemMessage).toBeUndefined();
+    expect((await runEnforcer('session-a', env, 'agent-2')).systemMessage).toBeUndefined();
+  }, 60_000);
+
+  it('without OMC_JEV_BREAKER an open breaker file changes nothing', async () => {
+    const env = jevEnv({ OMC_JEV: 'model-routing:active' });
+    openBreakerFile(env);
+    const output = await runEnforcer('session-a', env);
+    expect(output.systemMessage).toBeUndefined();
+    const rows = await waitForRows(env, 1);
+    expect(rows.map((row) => row.mode)).toEqual(['degraded']); // the request went out (unreachable stub endpoint)
+  }, 60_000);
+
+  it('active mode: the request that opens the breaker shows the notice in the same hook output', async () => {
+    const stub = await startStub(() => ({ status: 503, headers: { 'Retry-After': '30' } }));
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
+    const first = await runEnforcer('session-a', env);
+    expect(first.systemMessage).toMatch(/^\[OMC\] Jev requests paused until \d\d:\d\d \(HTTP 503\); hooks decide without Jev until then\.$/);
+    expect((await runEnforcer('session-a', env)).systemMessage).toBeUndefined();
+    expect(stub.count()).toBe(1);
+  }, 60_000);
+
+  it('active mode with an open breaker: no request, no wait for the resolver, no missing-response count', async () => {
+    const stub = await startStub(() => ({ status: 200, delayMs: 8000 }));
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '100' });
+    const state = openBreakerFile(env);
+    for (const session of ['session-a', 'session-b', 'session-c', 'session-d']) {
+      expect(await runEnforcer(session, env)).toBeDefined();
+    }
+    const rows = await waitForRows(env, 4);
+    expect(rows.map((row) => row.mode)).toEqual(['circuit-open', 'circuit-open', 'circuit-open', 'circuit-open']);
+    expect(stub.count()).toBe(0);
+    const settings = settingsFor(env);
+    expect(readdirSync(settings.dir).filter((name) => name.startsWith('noresp-'))).toEqual([]);
+    expect(readBreaker(settings)).toEqual(state);
+  }, 90_000);
+
   it('works when the hook runs in a worker thread (as run.cjs runs UserPromptSubmit hooks)', async () => {
     const env = jevEnv({ OMC_JEV: 'model-routing', OMC_JEV_BREAKER: '1' });
     const state = openBreakerFile(env);
@@ -1343,6 +1407,85 @@ describe('active hook and its resolver process', () => {
 
 
 
+
+  it('a resolver killed after the hook limit leaves a degraded row with how it ended, and no missing-response count', async () => {
+    const env = preloadEnv('hang');
+    await runEnforcer('session-a', env);
+    const rows = await waitForRows(env, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', reason: 'resolver-timeout' });
+    expect(rows[0].spawn_error).toBeUndefined();
+    expect(rows[0].exit_status).toBeUndefined();
+    expect(rows[0].exit_signal).toBe('SIGTERM');
+    expect(typeof rows[0].durationMs).toBe('number');
+    expect(rows[0]).not.toHaveProperty('state'); // no request content
+    const stateDir = settingsFor(env).dir;
+    expect(existsSync(stateDir) ? readdirSync(stateDir).filter((name) => name.startsWith('noresp-')) : []).toEqual([]);
+  }, 60_000);
+
+  it('a resolver that exits with a code leaves a degraded row with exit_status', async () => {
+    const env = preloadEnv('exit3');
+    await runEnforcer('session-a', env);
+    const rows = await waitForRows(env, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', reason: 'resolver-exit', exit_status: 3 });
+    expect(rows[0].exit_signal).toBeUndefined();
+    expect(rows[0].spawn_error).toBeUndefined();
+  }, 60_000);
+
+  it('a resolver started while the breaker was open stays in shadow mode when the breaker has closed before it asks for admission', async () => {
+    const stub = await startStub(() => ({ status: 200 }));
+    // The breaker is open for 4 s; the resolver starts 5.5 s after the hook has seen it open.
+    const env = preloadEnv('delay', { OMC_JEV_ENDPOINT: stub.endpoint, TEST_RESOLVER_DELAY_MS: '5500' });
+    openBreakerFile(env, 4);
+    await runEnforcer('session-a', env);
+    const rows = await waitForRows(env, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'shadow' });
+    expect(rows[0].jev).not.toBeNull(); // the request went out, and its answer is not used as an active decision
+    expect(stub.count()).toBe(1);
+  }, 60_000);
+
+  it('a failed response whose body never ends does not keep the resolver alive: the hook gets its result at once, with one row', async () => {
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(503, { 'Retry-After': '120', 'Content-Type': 'application/json' });
+        res.write('{"error":'); // the body never ends
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => {
+      server.closeAllConnections();
+      server.close(resolve);
+    }));
+    const env = jevEnv({
+      OMC_JEV: 'model-routing:active',
+      OMC_JEV_BREAKER: '1',
+      OMC_JEV_TIMEOUT_MS: '5000',
+      OMC_JEV_ENDPOINT: 'http://127.0.0.1:' + server.address().port + '/v1/systemone',
+    });
+    const before = Date.now();
+    const output = await runEnforcer('session-a', env);
+    expect(Date.now() - before).toBeLessThan(5000); // the hook does not wait for its kill at 5.5 s
+    const rows = logRows(env);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded' });
+    expect(rows[0]).not.toHaveProperty('reason');
+    expect(output.systemMessage).toContain('HTTP 503'); // the breaker it opened is announced in the same output
+  }, 60_000);
+
+  it('a resolver that printed its result but does not end leaves one row, and its result is used', async () => {
+    const stub = await startStub(() => ({ status: 503, headers: { 'Retry-After': '120' } }));
+    const env = preloadEnv('linger', { OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '1500' });
+    const output = await runEnforcer('session-a', env);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const rows = logRows(env);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded' });
+    expect(rows[0]).not.toHaveProperty('reason'); // the resolver's own row, not a resolver-timeout row of the hook
+    expect(output.systemMessage).toContain('HTTP 503');
+  }, 60_000);
 
   it('without OMC_JEV_BREAKER the hook writes no row for a killed or failed resolver', async () => {
     const env = preloadEnv('exit3', { OMC_JEV_BREAKER: '' });
