@@ -104,10 +104,11 @@ Chat and responses requests:
 - A request without `X-OMC-Session-Id` gets a fresh session and folds all its messages into one prompt. The
   last message must come from the user.
 - `X-OMC-Session-Id` names a session on `/v1/chat/completions` (responses uses `conversation`). A live session takes only the last user message; a new one gets the folded prompt, system message included.
-- `/v1/responses` keeps an unnamed session only for its turn, and resumes the Claude session of the response that `previous_response_id` names. Only the latest response of a conversation can be continued; an older one answers 409.
+- `/v1/responses` keeps an unnamed session only for its turn, and resumes the Claude session of the response that `previous_response_id` names. Only the latest response of a conversation can be continued; an older one answers 409, and so does a second response on a chain that is still running. A turn the client cut short ends with status `cancelled` and does not move the chain: its response id is never registered, so the last answer the client holds still continues.
 - `Idempotency-Key` on a request that is not streamed returns the stored answer of the first request with that
   key, and starts no new run. The same key on a request with another body or session answers 422. Up to 1000 keys are kept.
 - Without the key, a client that disconnects stops its turn. With the key, the turn runs on, so a retry reads its answer.
+- Every HTTP session offers only `Read`, `Grep` and `Glob`, and no MCP server. A PreToolUse hook refuses any other tool, and any path that leaves the session directory: an absolute path, one with `..` or `~`, or a symlink that points out. A glob with an absolute path, `~` or `..` is refused too. A refused use is final and the client is not asked, so no tool of these sessions reaches an approval.
 - `Read`, `Grep` and `Glob` run without asking; every other tool is denied without asking the client. A run (`/v1/runs`) asks the client for every other tool through the approval flow. In a stream each tool use is sent as
   `omc.tool.progress` with its name, unless `tool_progress_events` is `false`. A keep-alive comment goes out every
   10 seconds.
