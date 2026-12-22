@@ -459,6 +459,13 @@ describe('omc ralph loop', () => {
     expect(gate.commands).toEqual([]);
   });
 
+  it('refuses to start when OMC_RALPH_VERIFY_TIMEOUT_SECONDS is not a positive number of seconds', () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 0']));
+    vi.stubEnv('OMC_RALPH_VERIFY_TIMEOUT_SECONDS', '0');
+
+    expect(loopGateCommands(project).error).toContain('OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
+  });
+
   it('runs claude on Windows through cmd.exe with the prompt on stdin', () => {
     expect(claudeCmdInvocation(['-p', 'do the work', '--session-id', 'abc'])).toEqual({
       file: 'cmd.exe',
