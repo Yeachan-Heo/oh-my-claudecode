@@ -678,20 +678,6 @@ function isPlatformActivated(platform: NotificationPlatform): boolean {
 }
 
 /**
- * True when at least one notification platform switch is set. The event watcher
- * refuses to start without one, because nothing would be sent.
- */
-export function anyPlatformActivated(): boolean {
-  return (
-    process.env.OMC_TELEGRAM === "1" ||
-    process.env.OMC_DISCORD === "1" ||
-    process.env.OMC_SLACK === "1" ||
-    process.env.OMC_FEISHU === "1" ||
-    process.env.OMC_WEBHOOK === "1"
-  );
-}
-
-/**
  * Check if a specific event has any enabled platform.
  */
 export function isEventEnabled(
