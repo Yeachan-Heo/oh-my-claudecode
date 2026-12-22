@@ -69,7 +69,14 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 function queuedInput(url: string): OutboxInput {
-  return { kind: "notify", url, method: "POST", secretEnv: null, body: { event: "session-idle" } };
+  return {
+    kind: "notify",
+    url,
+    method: "POST",
+    secretEnv: null,
+    createdAt: new Date().toISOString(),
+    body: { event: "session-idle" },
+  };
 }
 
 interface Receiver {
