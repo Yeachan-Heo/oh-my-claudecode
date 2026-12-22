@@ -915,6 +915,7 @@ describe('git-guardrails hook', () => {
     // unknown alias. A config read, or a location set for another command, does not (see the allowed list).
     // The alias of a '!' text is read with the assignments of the command that runs the text: the assigned alias r reaches the git r in the text.
     // The export of the text repeats GIT_CONFIG_KEY_0, so r has more than one value and is refused as unknown.
+    ['HOME=/tmp/h find . -exec git -c alias.b=\'!git nuke\' b \\;', 'git alias to inspect'],
     ['GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' find . -exec git -c alias.b=\'!git r\' b \\;', 'git alias to inspect'],
     // A config write in a shell text marks the git commands after it: the alias it writes is not read, so they are refused as unknown.
     ['sh -c "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
@@ -989,6 +990,7 @@ describe('git-guardrails hook', () => {
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
     'sh -c \'git l\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\' sh -c \'git l\'"',
+    'sh -c \'export HOME=/tmp/h; npm ci\'; git lfs pull',
     'timeout 5 git status',
     'nice git log',
     'stdbuf -o0 git status',

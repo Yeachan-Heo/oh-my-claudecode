@@ -775,13 +775,27 @@ function assignedValues(commands, inherited = new Map()) {
 
 // Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, env -S). The git commands after
 // it may run an alias the guard does not read, so they are refused as unknown (expandGitAliases). A text the guard cannot read is taken as writing one.
-function writesConfigSource(commands, depth = 0) {
+// A text a child process runs (sh -c, bash -c, env -S) changes only that process's variables and config, so there only a git config write counts. eval runs
+// in this shell, so its assignments count. The texts are read under a budget of this check: the scan reads the same texts under its own budget and refuses
+// one that is too large, so a text this check cannot read (OVERSIZED) is not taken as writing a source.
+function writesConfigSource(commands) {
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    return writesConfigSourceAt(commands, 0, false);
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+function writesConfigSourceAt(commands, depth, child) {
   return commands.some((words) => {
-    if (configWrite(words) || setsShellSource(words) || depth >= GIT_ALIAS_DEPTH) return true;
+    if (configWrite(words) || (!child && setsShellSource(words)) || depth >= GIT_ALIAS_DEPTH) return true;
     const text = shellCommand(words);
-    if (text === null) return false;
-    if (text.includes(OVERSIZED) || text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
-    return writesConfigSource(shellCommands(text), depth + 1);
+    if (text === null || text.includes(OVERSIZED)) return false;
+    if (text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
+    const inShell = words[skipPrefix(words, 0)] === 'eval';
+    return writesConfigSourceAt(shellCommands(text), depth + 1, child || !inShell);
   });
 }
 

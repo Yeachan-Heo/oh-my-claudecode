@@ -89,10 +89,10 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push --force origin HEAD', PR_FLOW_WORKER)).toBe(2);
   });
 
-  it('blocks a push of the worker branch that an alias from the environment expands to', () => {
+  // Under the PR flow an alias from the environment is refused only with OMC_GIT_GUARDRAILS=1 or an active unattended mode (docs/HOOKS.md).
+  it('blocks a push of the worker branch that an alias from the environment expands to, with OMC_GIT_GUARDRAILS=1', () => {
     setBranch(WORKER_BRANCH);
     const command = `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin ${WORKER_BRANCH}' git p`;
-    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
     expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(2);
   });
 
