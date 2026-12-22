@@ -28,8 +28,8 @@ const TASKS: Record<string, Task> = {
       throw error;
     }
   },
-  // Spins for payload.ms milliseconds: lets the time limit be checked. With payload.pidFile it first writes its process id
-  // there, so a test can see whether the process still exists.
+  // Spins for payload.ms milliseconds: lets the time limit of runInWorker and runInChildProcess be checked. With
+  // payload.pidFile it first writes its process id there, so a test can see whether the process still exists.
   busy: (payload) => {
     const { ms, pidFile } = payload as { ms: unknown; pidFile?: string };
     if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
