@@ -41,6 +41,7 @@ import {
   capturePaneContent,
   sendToPane,
   isTmuxAvailable,
+  listTmuxPanesStrict,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
   captureHerdrWorkerPane,
@@ -119,11 +120,14 @@ import {
   findChatTaskRecord,
   readChatTasks,
   selectedChatTask,
+  type ChatTask,
   type ChatTaskKey,
+  type TaskPaneState,
 } from "./chat-tasks.js";
 import {
   launchChatTask,
   parseSessionCommand,
+  refuseDeadTask,
   runSessionCommand,
   type SessionCommand,
   type SessionCommandDeps,
@@ -619,7 +623,11 @@ let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = nu
 function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
   if (!routing) {
     routing = {
-      batcher: new InboundBatcher({ debounceMs: debounceMsFromEnv(), now: () => Date.now() }),
+      batcher: new InboundBatcher({
+        debounceMs: debounceMsFromEnv(),
+        now: () => Date.now(),
+        slashKeepsOrder: () => chatSessionsEnabled(),
+      }),
       activation: new ChatActivation(),
     };
   }
@@ -666,15 +674,22 @@ export async function deliverRoutedMessages(
         state.errors++;
         continue;
       }
-      await runChatCommand(config, first, command);
+      await runChatCommand(config, first, command, batch.match.paneId);
       continue;
     }
 
-    // With named tasks, a message without a reply goes to the selected task. Without a selection it goes to the
-    // pane the route names. An unreadable task file stops the delivery rather than sending to the wrong pane.
+    // With named tasks, a message without a reply goes to the selected task while that task's pane is still there.
+    // Without a selection it goes to the pane the route names. An unreadable task file stops the delivery rather than
+    // sending to the wrong pane.
     let paneId: string;
     try {
-      paneId = selectedTaskPane(first) ?? batch.match.paneId;
+      const task = selectedTaskOf(first);
+      const refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
+      if (refusal !== null) {
+        await sendChatCommandReply(config, first, refusal);
+        continue;
+      }
+      paneId = task?.paneId ?? batch.match.paneId;
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
@@ -710,19 +725,37 @@ function taskKey(message: InboundMessage): ChatTaskKey {
   return { channel: message.platform, chatId: message.chat, senderId: message.senderId };
 }
 
-/** The pane of the sender's selected task in this chat, when named chat tasks are on and one is selected. */
-function selectedTaskPane(message: InboundMessage): string | undefined {
+/** The selected task of the sender in this chat, when named chat tasks are on. */
+function selectedTaskOf(message: InboundMessage): ChatTask | undefined {
   if (!chatSessionsEnabled()) return undefined;
-  return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)))?.paneId;
+  return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)));
+}
+
+/** The directory of a tmux pane: where a task started from that pane begins. */
+function projectDirOfPane(paneId: string): string {
+  const dir = tmuxExec(
+    ["display-message", "-p", "-t", paneId, "#{pane_current_path}"],
+    { stripTmux: true, timeout: 5000 },
+  ).trim();
+  if (dir === "") throw new Error(`pane ${paneId} has no directory`);
+  return dir;
+}
+
+/** Whether a task's pane is still listed under the tmux server it was started on: a pane id repeats after a restart. */
+function taskPaneState(task: ChatTask): TaskPaneState {
+  const panes = listTmuxPanesStrict(true);
+  if (panes === null) return "unknown";
+  return panes.some((pane) => pane.id === task.paneId && pane.server === task.server) ? "live" : "gone";
 }
 
 /** The deps that run a chat command against the registry, the tmux panes and the approval gates. */
 function sessionCommandDeps(): SessionCommandDeps {
   return {
     storePath: chatTasksPath(),
+    projectDir: projectDirOfPane,
     launch: launchChatTask,
+    taskPane: taskPaneState,
     interrupt: sendInterruptToPane,
-    sessionIdOfPane: (paneId) => loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId)?.sessionId,
     pendingApproval: (paneId) =>
       loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId && mapping.approvalRef !== undefined)
         ?.approvalRef ?? null,
@@ -742,8 +775,9 @@ async function runChatCommand(
   config: ReplyListenerDaemonConfig,
   message: InboundMessage,
   command: SessionCommand,
+  routePaneId: string,
 ): Promise<void> {
-  const reply = await runSessionCommand(command, taskKey(message), sessionCommandDeps());
+  const reply = await runSessionCommand(command, taskKey(message), routePaneId, sessionCommandDeps());
   log(`Chat command ${command.kind} handled for ${message.platform} sender ${message.senderId}`);
   await sendChatCommandReply(config, message, reply);
 }

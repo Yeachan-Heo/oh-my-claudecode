@@ -1,7 +1,8 @@
 /**
  * Chat commands for named tasks: /sessions, /session new|use|close|current|cancel, and /approve, /deny for the
  * selected task or an explicit task name. The reply listener runs them for a message that a chat route covers. Pane
- * work (launching, interrupting, reading approvals) is injected, so the command logic is tested without tmux.
+ * work (launching, interrupting, reading approvals, checking that a task's pane is still there) is injected, so the
+ * command logic is tested without tmux.
  */
 
 import { tmuxExec } from "../cli/tmux-utils.js";
@@ -16,8 +17,10 @@ import {
   selectChatTask,
   selectedChatTask,
   updateChatTasks,
+  type ChatTask,
   type ChatTaskKey,
   type ChatTaskRecord,
+  type TaskPaneState,
 } from "./chat-tasks.js";
 import type { SessionMapping } from "./session-registry.js";
 
@@ -79,15 +82,24 @@ export function parseSessionCommand(text: string): SessionCommand | null {
   }
 }
 
+/** A session started in a new pane: its id, the tmux server it runs on, and the worktree when one was made. */
+export interface StartedPane {
+  paneId: string;
+  server: string;
+  worktree?: string;
+}
+
 /** What the command needs from the outside: the store path, the pane work and the approval gate. */
 export interface SessionCommandDeps {
   storePath: string;
-  /** Starts a session in a new pane. Resolves with the pane id, and the worktree path when one was made. */
-  launch(request: { name: string; worktree: boolean }): Promise<{ paneId: string; worktree?: string }>;
+  /** The directory a pane runs in. A task started from that pane begins there. */
+  projectDir(paneId: string): string;
+  /** Starts a session in a new pane in `cwd`. With `worktree` the task first gets its own git worktree. */
+  launch(request: { name: string; worktree: boolean; cwd: string }): Promise<StartedPane>;
+  /** Whether the pane of a task is still the one the task was started in. */
+  taskPane(task: ChatTask): TaskPaneState;
   /** Sends the interrupt (Escape) to a pane. */
   interrupt(paneId: string): Promise<boolean>;
-  /** The session the registry knows for a pane, if any. */
-  sessionIdOfPane(paneId: string): string | undefined;
   /** The approval gate waiting on a pane, if any. */
   pendingApproval(paneId: string): ApprovalRef | null;
   /** Records the decision on the gate. Returns the decision recorded, or null when the gate is stale. */
@@ -97,30 +109,29 @@ export interface SessionCommandDeps {
 }
 
 /**
- * Starts a session for a task in a new tmux window running `omc launch`. With `worktree` the task first gets its own
- * git worktree through `teleport`, and the window opens in it. Herdr panes are not started by this path.
+ * Starts a session for a task in a new tmux window running `omc launch`, in `request.cwd`. With `worktree` the task
+ * first gets its own git worktree through `teleport`, read from `request.cwd`, and the window opens in it. The window
+ * is identified by its pane id and the tmux server's pid and start time, which tell it apart after a server restart.
  */
-export async function launchChatTask(request: {
-  name: string;
-  worktree: boolean;
-}): Promise<{ paneId: string; worktree?: string }> {
-  let cwd = process.cwd();
+export async function launchChatTask(request: { name: string; worktree: boolean; cwd: string }): Promise<StartedPane> {
+  let cwd = request.cwd;
   let worktree: string | undefined;
   if (request.worktree) {
     const { teleportCommand } = await import("../cli/commands/teleport.js");
-    const result = await teleportCommand(request.name, { worktree: true, json: true });
+    const result = await teleportCommand(request.name, { worktree: true, json: true, cwd: request.cwd });
     if (!result.success || !result.worktreePath) {
       throw new Error(result.error ?? "the worktree was not created");
     }
     cwd = result.worktreePath;
     worktree = result.worktreePath;
   }
-  const paneId = tmuxExec(
-    ["new-window", "-d", "-P", "-F", "#{pane_id}", "-n", request.name, "-c", cwd, "omc launch"],
+  const listed = tmuxExec(
+    ["new-window", "-d", "-P", "-F", "#{pid}:#{start_time} #{pane_id}", "-n", request.name, "-c", cwd, "omc launch"],
     { stripTmux: true, timeout: 5000 },
   ).trim();
-  if (!/^%\d+$/.test(paneId)) throw new Error("tmux did not return a pane id");
-  return { paneId, worktree };
+  const match = listed.match(/^(\d+:\d+) (%\d+)$/);
+  if (!match) throw new Error("tmux did not return a pane id and server identity");
+  return { paneId: match[2], server: match[1], worktree };
 }
 
 function errorText(error: unknown): string {
@@ -134,10 +145,35 @@ function emptyRecord(key: ChatTaskKey): ChatTaskRecord {
   return { channel: key.channel, chatId: key.chatId, senderId: key.senderId, tasks: [] };
 }
 
-/** Runs one command for one sender and returns the text to send back to the chat. */
+/**
+ * Refuses a command or a message for a task whose pane is not there any more. A gone task is closed here, so nothing
+ * is sent to a pane that is not the task's. Returns the reply for the sender, or null when the task's pane is live.
+ */
+export function refuseDeadTask(
+  task: ChatTask,
+  sender: ChatTaskKey,
+  deps: Pick<SessionCommandDeps, "storePath" | "taskPane">,
+): string | null {
+  const state = deps.taskPane(task);
+  if (state === "live") return null;
+  if (state === "unknown") {
+    return `Could not check task ${task.name}: tmux cannot be read. Nothing was sent; try again.`;
+  }
+  updateChatTasks(
+    sender,
+    (record) => {
+      if (activeTasks(record).some((candidate) => candidate.name === task.name)) closeChatTask(record, task.name);
+    },
+    deps.storePath,
+  );
+  return `Task ${task.name} has ended: its tmux pane is gone. Nothing was sent. Start it again with /session new ${task.name}.`;
+}
+
+/** Runs one command for one sender and returns the text to send back to the chat. `routePaneId` is the route's pane. */
 export async function runSessionCommand(
   command: SessionCommand,
   sender: ChatTaskKey,
+  routePaneId: string,
   deps: SessionCommandDeps,
 ): Promise<string> {
   const path = deps.storePath;
@@ -158,8 +194,13 @@ export async function runSessionCommand(
       }
 
       case "new": {
+        // teleport reads a bare number as a PR or issue reference, so such a name cannot name a worktree branch.
+        if (command.worktree && /^\d+$/.test(command.name)) {
+          return `Task name ${command.name} is only digits, which teleport reads as a PR or issue number. Use a name with a letter.`;
+        }
         assertCanAddChatTask(recordNow(), command.name);
-        const started = await deps.launch({ name: command.name, worktree: command.worktree });
+        const cwd = deps.projectDir(routePaneId);
+        const started = await deps.launch({ name: command.name, worktree: command.worktree, cwd });
         try {
           updateChatTasks(
             sender,
@@ -167,6 +208,7 @@ export async function runSessionCommand(
               addChatTask(record, {
                 name: command.name,
                 paneId: started.paneId,
+                server: started.server,
                 worktree: started.worktree,
                 state: "active",
               });
@@ -179,7 +221,7 @@ export async function runSessionCommand(
           deps.discardPane(started.paneId);
           throw error;
         }
-        return `Started task ${command.name} in ${started.paneId}. It is now the selected task.`;
+        return `Started task ${command.name} in ${started.paneId}, in ${started.worktree ?? cwd}. It is now the selected task.`;
       }
 
       case "use":
@@ -189,24 +231,8 @@ export async function runSessionCommand(
       case "close": {
         const name = command.name ?? selectedChatTask(recordNow())?.name;
         if (name === undefined) return NO_TASK_SELECTED;
-        let resumable = false;
-        updateChatTasks(
-          sender,
-          (record) => {
-            const task = activeTasks(record).find((candidate) => candidate.name === name);
-            const closed = closeChatTask(
-              record,
-              name,
-              task && task.sessionId === undefined ? deps.sessionIdOfPane(task.paneId) : undefined,
-            );
-            resumable = closed.sessionId !== undefined;
-          },
-          path,
-        );
-        // The pane is left running either way: only a recorded session can be resumed.
-        return resumable
-          ? `Closed task ${name}. Its session can be resumed.`
-          : `Closed task ${name}. Its pane is left running; no session was recorded, so it cannot be resumed.`;
+        updateChatTasks(sender, (record) => closeChatTask(record, name), path);
+        return `Closed task ${name}. Its pane keeps running; chat messages no longer go to it.`;
       }
 
       case "current": {
@@ -217,6 +243,8 @@ export async function runSessionCommand(
       case "cancel": {
         const selected = selectedChatTask(recordNow());
         if (!selected) return NO_TASK_SELECTED;
+        const refusal = refuseDeadTask(selected, sender, deps);
+        if (refusal !== null) return refusal;
         const sent = await deps.interrupt(selected.paneId);
         return sent ? `Interrupt sent to task ${selected.name}.` : `Could not interrupt task ${selected.name}.`;
       }
@@ -231,6 +259,8 @@ export async function runSessionCommand(
             ? NO_TASK_SELECTED
             : `No such task (no-such-task): ${command.name}.`;
         }
+        const refusal = refuseDeadTask(task, sender, deps);
+        if (refusal !== null) return refusal;
         const ref = deps.pendingApproval(task.paneId);
         if (!ref) return `Task ${task.name} has no pending approval.`;
         const recorded = deps.decide(ref, command.decision, sender.channel);
