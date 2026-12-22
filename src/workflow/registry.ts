@@ -187,6 +187,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'remember', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'accounts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Provider account pool: list, pin, reset and next; add and remove are terminal-only.' }),
   entry({ name: 'configure-notifications', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Opt-in integration handling secrets; hard boundary retained.' }),
+  entry({ name: 'import-session', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'User-invoked import of a Codex or Claude transcript; secrets are masked before the document is written, and the document is read in ranges.' }),
   entry({ name: 'bot-webhook-ui', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Manual page sending one confirmed action to a server-held webhook; the sender key never leaves server secrets.' }),
   entry({ name: 'import-session', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'User-invoked import of a Codex or Claude transcript; secrets are masked before the document is written, and the document is read in ranges.' }),
   entry({ name: 'project-session-manager', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Utility only; workflow-gate behavior removed per plan.' }),

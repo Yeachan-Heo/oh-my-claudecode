@@ -36,6 +36,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';

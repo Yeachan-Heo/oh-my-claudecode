@@ -457,7 +457,7 @@ Speech stops when a spoken request arrives, or on the stop phrase.
 
 ### Implementation
 
-- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
+- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `reply.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
 - Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`; the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. Neither adds a hook entry; both run only while `OMC_VOICE=1`, and the Stop path loads the compiled `dist/voice` modules.
 - Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
 - The model variant (`OMC_VOICE_REWRITE=model`) runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
