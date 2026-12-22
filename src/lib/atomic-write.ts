@@ -558,6 +558,23 @@ export function atomicWriteFileSync(
   }
 }
 
+/**
+ * The path a write to a user file lands in. A symlink is followed to its target so the link survives;
+ * a dangling link resolves to the path it names, so the target is created; any other path is returned as is.
+ */
+export function userFileWriteTarget(filePath: string): string {
+  try {
+    if (!fsSync.lstatSync(filePath).isSymbolicLink()) return filePath;
+  } catch {
+    return filePath;
+  }
+  try {
+    return fsSync.realpathSync(filePath);
+  } catch {
+    return path.resolve(path.dirname(filePath), fsSync.readlinkSync(filePath));
+  }
+}
+
 /** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
 export interface UserFileSnapshot {
   readonly dev: bigint;
@@ -639,9 +656,7 @@ export function atomicReplaceUserFileSync(
   expected: UserFileSnapshot,
   testHooks?: UserFileReplaceTestHooks,
 ): { fallback: boolean } {
-  const target = fsSync.lstatSync(filePath).isSymbolicLink()
-    ? fsSync.realpathSync(filePath)
-    : filePath;
+  const target = userFileWriteTarget(filePath);
   const stats = fsSync.lstatSync(target, { bigint: true });
   if (!stats.isFile()) {
     throw new Error(`target is not a regular file: ${target}`);

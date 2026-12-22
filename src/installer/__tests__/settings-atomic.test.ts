@@ -165,6 +165,19 @@ describe('install() settings.json atomic write with backup', () => {
     expect(written).toHaveProperty('hooks');
   });
 
+  it.skipIf(process.platform === 'win32')('creates the file behind a dangling symlinked settings.json and keeps the link', async () => {
+    const target = join(homeDir, 'dotfiles', 'settings.json');
+    mkdirSync(join(homeDir, 'dotfiles'));
+    symlinkSync(target, settingsPath);
+
+    const installer = await loadInstaller();
+    const result = installer.install({ skipClaudeCheck: true, skipHud: true });
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(settingsPath).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf-8'))).toHaveProperty('hooks');
+  });
+
   it('updates the file behind a symlinked settings.json and keeps the link', async () => {
     const target = join(homeDir, 'dotfiles-settings.json');
     writeFileSync(target, JSON.stringify({ theme: 'dark' }, null, 2));

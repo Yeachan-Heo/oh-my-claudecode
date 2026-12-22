@@ -31,7 +31,7 @@ import { buildHudWrapper } from '../lib/hud-wrapper-template.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
-import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, atomicWriteFileSync, userFileWriteTarget, type UserFileSnapshot } from '../lib/atomic-write.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
 import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
@@ -2527,7 +2527,7 @@ function readUserFileSync(filePath: string): UserFileRead | null {
 /** Replace a user file read by readUserFileSync, or create it when it did not exist. */
 function replaceUserFileSync(filePath: string, text: string, base: UserFileRead | null): void {
   if (base === null) {
-    atomicWriteFileSync(filePath, text);
+    atomicWriteFileSync(userFileWriteTarget(filePath), text);
   } else {
     atomicReplaceUserFileSync(filePath, text, base.snapshot);
   }
