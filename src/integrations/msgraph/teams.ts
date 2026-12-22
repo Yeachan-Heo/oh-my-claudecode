@@ -15,9 +15,9 @@ export interface TeamsDeliveryDeps {
 
 /** Sends one text message to Teams and returns a short result. A failure never prints the webhook URL. */
 export async function sendTeamsMessage(text: string, deps: TeamsDeliveryDeps): Promise<string> {
-  const env = deps.env ?? process.env;
+  const { http, env = process.env } = deps;
   const mode = env.OMC_TEAMS_DELIVERY_MODE;
-  if (mode === 'incoming_webhook') return postWebhook(text, env, deps.http);
+  if (mode === 'incoming_webhook') return postWebhook(text, env, http);
   if (!mode) throw new Error('Teams delivery is off: set OMC_TEAMS_DELIVERY_MODE to incoming_webhook');
   throw new Error('OMC_TEAMS_DELIVERY_MODE must be incoming_webhook');
 }
