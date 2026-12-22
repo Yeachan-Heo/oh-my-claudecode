@@ -54,6 +54,24 @@ function connectVia(port: number, authority: string): Promise<{ status: number; 
   });
 }
 
+/** A raw CONNECT whose client keeps its side open after the proxy ends it, which the client must do to send after the FIN. */
+function connectHalfOpen(port: number, authority: string): Promise<{ status: number; socket: Socket; head: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp({ host: '127.0.0.1', port, allowHalfOpen: true });
+    let buffered = Buffer.alloc(0);
+    socket.on('error', reject);
+    socket.on('data', function onHeaders(chunk: Buffer) {
+      buffered = Buffer.concat([buffered, chunk]);
+      const end = buffered.indexOf('\r\n\r\n');
+      if (end === -1) return;
+      socket.off('data', onHeaders);
+      socket.pause();
+      resolve({ status: Number(buffered.toString('latin1', 9, 12)), socket, head: buffered.subarray(end + 4) });
+    });
+    socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+  });
+}
+
 function plainGet(port: number, url: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, method: 'GET', path: url });
@@ -250,4 +268,41 @@ describe('egress proxy', () => {
 
     expect(received).toBe(total);
   }, 30_000);
+
+  it('reads and drops what a client sends after the upstream closed, and closes once the client closes', async () => {
+    const sockets = new Set<Socket>();
+    const upstream = createServer((socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.end('reply');
+    });
+    localServers.push({ server: upstream, sockets });
+    await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', () => done()));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+      isAllowedAddress: () => true,
+      dial: () => dialLoopback(upstreamPort),
+    });
+
+    const { status, socket, head } = await connectHalfOpen(proxy.port, 'example.test:443');
+    expect(status).toBe(200);
+
+    // The upstream closed first, so the proxy ends this side after the queued reply and this side stays open.
+    const replied = await new Promise<number>((done) => {
+      let bytes = head.length;
+      socket.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+      });
+      socket.once('end', () => done(bytes));
+      socket.resume();
+    });
+    expect(replied).toBe('reply'.length);
+
+    // The client sends after the proxy's FIN, as TLS close_notify does, then closes. The proxy must read it and close.
+    const closed = new Promise<void>((done) => socket.once('close', () => done()));
+    socket.end(Buffer.alloc(1024, 'z'));
+    await closed;
+  });
 });

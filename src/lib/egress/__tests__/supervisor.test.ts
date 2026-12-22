@@ -240,6 +240,33 @@ exit 1`);
     expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=69:port_check_unavailable:'))).toBe(true);
   });
 
+  it('does not count a listener bound to another address as the busy port', async () => {
+    installFake('ss', "echo 'LISTEN 0 128 [::1]:18080 [::]:*'");
+    installFake('ssh', remoteShim());
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(0);
+    expect(logs).toContain('stale_listener_cleanup:none');
+    expect(existsSync(kills)).toBe(false);
+  });
+
+  it('checks the port with nc when ss is missing, and ends the holder once nc reports it free', async () => {
+    installFake('nc', `[ -s "${kills}" ] && exit 1\nexit 0`);
+    installFake('lsof', 'echo 4242');
+    installFake('id', 'echo 4242');
+    installFake('ps', 'case "$*" in *comm=*) echo sshd-session ;; *) echo 4242 ;; esac');
+    installFake('tr', 'exec /usr/bin/tr "$@"');
+    installFake('head', 'exec /usr/bin/head "$@"');
+    installFake('ssh', remoteShim({ onlyBin: true }));
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(0);
+    expect(logs).toContain('stale_listener_cleanup:terminated:4242');
+    expect(lines(kills)).toEqual(['kill -TERM 4242']);
+  });
+
   it('refuses a holder that belongs to another uid with code 64, and ends nothing', async () => {
     installFake('ss', ssBody());
     installFake('lsof', 'echo 4242');

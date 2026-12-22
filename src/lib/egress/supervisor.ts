@@ -187,11 +187,16 @@ function buildRemoteCommandArgs(config: EgressTunnelConfig, command: string): st
 function staleListenerScript(remotePort: number): string {
   return `
 port=${remotePort}
-# Port state from ss or nc, not from lsof: 0 busy, 1 free, 2 cannot tell.
+# Port state from ss or nc, not from lsof: 0 busy, 1 free, 2 cannot tell. ss counts only listeners on 127.0.0.1, 0.0.0.0,
+# * or [::], since those block the loopback bind. A service bound to another address does not block the reverse forward.
 port_state() {
     if command -v ss >/dev/null 2>&1; then
         out=$(ss -Htln "sport = :$port" 2>/dev/null) || return 2
-        if [ -n "$out" ]; then return 0; fi
+        for addr in $out; do
+            case $addr in
+                "127.0.0.1:$port"|"0.0.0.0:$port"|"*:$port"|"[::]:$port") return 0 ;;
+            esac
+        done
         return 1
     fi
     if command -v nc >/dev/null 2>&1; then
