@@ -212,7 +212,7 @@ describe('classifyPrivateText', () => {
   });
 
   it('reports no boundary category for plain code that names a credential key', () => {
-    for (const code of ['  token: string;', 'const token = getToken();', 'password: process.env.DB_PASSWORD,']) {
+    for (const code of ['  token: string;', 'const token = getToken();', 'password: process.env.DB_PASSWORD,', 'password: "Password is required",', 'let token = 0;', 'token = 12345;']) {
       expect(classifyPrivateText(code, PUBLIC_BOUNDARY_CATEGORIES), code).toEqual([]);
     }
   });

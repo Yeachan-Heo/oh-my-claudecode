@@ -4,10 +4,11 @@
   "sample_encoding": "Each sample is a template. Substitute every {NAME} placeholder with the joined parts of tokens[NAME], and {NAME_LOWER} with the lowercased join. Samples are assembled at test time so this fixture carries no literal credential-looking string.",
   "bucket_semantics": "public_safe is accepted by every owner and by the publication policy. private_looking is rejected by every owner and by the publication policy. internal_state_prose is the two-tier set from Refs #5136 direction 2: the four owners validate LoopX's own state and accept it, while the stricter publication policy (ALL_CATEGORIES / find_private_text_match) still rejects it.",
   "contract_signals": {
-    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is quoted or has a secret shape (a digit or a base64-only character). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies.",
-    "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word or nothing (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
+    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies.",
+    "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word, nothing, a quoted sentence (a quoted literal with a space), or a number of at most five digits (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
+    "short_number_value": "A label followed by ':' or '=' and a number of at most five digits is code, not a credential value. No credential word arm covers the token label, so such a row is public-safe in both tiers; a credential word beside it is still named by the publication tier.",
     "shaped_value_token": "A connector (whitespace, comma, semicolon, dash, or a copula such as 'is' or 'set to') followed by a token that contains a digit or one of the base64-only characters + / =.",
-    "quoted_value": "The same connector followed by a quoted run. Quoting is its own signal, so a letter-only passphrase written as a quoted value is still a value.",
+    "quoted_value": "The same connector followed by a quoted run without a space (a quoted run with a space is a sentence). Quoting is its own signal, so a letter-only passphrase written as a quoted value is still a value.",
     "opaque_value_run": "The same connector followed by an unbroken letter-only run of OPAQUE_VALUE_MIN_LENGTH (16) characters or longer.",
     "credential_word_only": "The label stands beside ordinary words: no assignment punctuation, and the next token is a letter-only run below the ceiling. This is prose to the internal-state tier and is still a credential word to the publication tier.",
     "unlabeled_secret_shape": "A credential value that arrives with no label at all -- a raw token, a private key block -- caught by the ported shape detector.",
@@ -167,6 +168,17 @@
       "template": "docs live at https://docs.example.test./Users/alice",
       "shape": "remote_location_undecided",
       "note": "A home-directory name inside an http(s) URL path is URL syntax; only a file:// or path: reference is a local path."
+    },
+    {
+      "id": "token_short_number_assignment",
+      "template": "{TOKEN_LOWER}=401",
+      "shape": "short_number_value",
+      "note": "A number of at most five digits after = is code, not a credential value (the HTTP status 401 here). The token label has no credential word arm, so the row is public-safe in both tiers."
+    },
+    {
+      "id": "token_short_number_spaced",
+      "template": "{TOKEN_LOWER} = {ONE_DIGIT}",
+      "shape": "short_number_value"
     }
   ],
   "private_looking": [
@@ -206,10 +218,16 @@
       "shape": "assignment_punctuation"
     },
     {
-      "id": "quoted_password_key_single_digit_value",
-      "template": "{\"{PASSWORD_LOWER}\": {ONE_DIGIT}}",
+      "id": "password_quoted_value_without_space",
+      "template": "{PASSWORD_LOWER}: \"{PREFIXED_VALUE}\"",
       "shape": "assignment_punctuation",
-      "note": "A quoted credential key still states an assignment; the short value does not create a length exemption."
+      "note": "A quoted literal without a space is a credential value, whatever the label."
+    },
+    {
+      "id": "token_assignment_six_digit_number",
+      "template": "{TOKEN_LOWER}=123456",
+      "shape": "assignment_punctuation",
+      "note": "Six digits is not a short number: the value rule still names it."
     },
     {
       "id": "quoted_secret_key_single_letter_string",
@@ -261,12 +279,6 @@
       "template": "X-Jwt-{TOKEN} 401abc",
       "shape": "shaped_value_token",
       "note": "Only an isolated 3-digit HTTP status code is excluded; appending token characters still looks like a credential value."
-    },
-    {
-      "id": "token_http_status_code_assignment",
-      "template": "{TOKEN_LOWER}=401",
-      "shape": "assignment_punctuation",
-      "note": "Explicit assignment punctuation still rejects even a 3-digit HTTP status code number."
     },
     {
       "id": "token_http_status_code_copula",
@@ -490,6 +502,18 @@
     }
   ],
   "internal_state_prose": [
+    {
+      "id": "quoted_password_key_single_digit_value",
+      "template": "{\"{PASSWORD_LOWER}\": {ONE_DIGIT}}",
+      "shape": "plain_assignment_value",
+      "note": "A short number after a credential key is code, not a credential value; the publication tier still names the word."
+    },
+    {
+      "id": "password_colon_quoted_sentence",
+      "template": "{PASSWORD_LOWER}: \"Password is required\"",
+      "shape": "plain_assignment_value",
+      "note": "A quoted literal with a space is a sentence that names a credential, not a credential value: the boundary owners pass it, the publication tier names the word."
+    },
     {
       "id": "secret_assignment_colon",
       "template": "{SECRET_LOWER}: env",

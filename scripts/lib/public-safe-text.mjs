@@ -44,9 +44,14 @@ const CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|o
 // A value never starts with '=' (`token = getToken();` is code: the '=' would otherwise be the whole shaped value).
 const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/-][A-Za-z0-9._~+/=-]*`;
 const OPAQUE_VALUE_RUN = '[A-Za-z]{16,}';
-// The value an assignment label carries: a quoted literal or a value with a digit or base64-only character. A bare word
-// after the label (`token: string;`, `const token = getToken();`) is code, not a credential, so it is not matched here.
-const ASSIGNED_SECRET_VALUE = String.raw`(?:["'][^"'\n]+["']|${SHAPE_VALUE_TOKEN})`;
+// A quoted literal without a space: a space makes it a sentence that names a credential (`password: "Password is required"`).
+const QUOTED_SECRET_VALUE = String.raw`["'][^"'\s]+["']`;
+// A number of at most five digits is a count or a code, not a credential value (`token = 0`).
+const SHORT_NUMBER_VALUE = String.raw`(?![0-9]{1,5}(?![A-Za-z0-9._~+/=-]))`;
+// The value an assignment label carries: a quoted literal without a space, or a value with a digit or base64-only
+// character that is not a short number. A bare word after the label (`token: string;`, `const token = getToken();`) is
+// code, not a credential, so it is not matched here.
+const ASSIGNED_SECRET_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE}|${SHORT_NUMBER_VALUE}${SHAPE_VALUE_TOKEN})`;
 
 // URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
 const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
@@ -86,7 +91,7 @@ const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
 const CATEGORIZED_RULES = [
   { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'absolute home-directory path', subject: 'masked' },
   { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a shaped value' },
-  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}["'][^"'\n]+["']`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
+  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}${QUOTED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
   { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_SECRET_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
