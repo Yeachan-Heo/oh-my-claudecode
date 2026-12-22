@@ -2,7 +2,7 @@
 //
 // Usage: node verify-wiki.mjs <wiki-dir> [--root REPO]
 //
-// Checks every Markdown page at the top level and in modules/ and diagrams/: every fenced block is closed, and each Mermaid block has a
+// Checks every Markdown page at the top level and in modules/ and diagrams/: every fenced block (backticks or tildes) is closed, and each Mermaid block has a
 // known diagram type; flowchart, graph and stateDiagram blocks have balanced brackets; flowchart and graph blocks
 // have at most 50 distinct node identifiers. Pages in modules/ must cite only existing repository files and lines, and
 // backticked repository paths must exist. Fenced code is not checked, and `host:port` text is not a citation. README.md
@@ -21,20 +21,22 @@ import {
   createCitationContext,
   isDirectory,
   isFile,
+  REPO_PATH,
   resolveRepoFile,
 } from '../../../scripts/lib/citations.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 const STATE_FILE = '.codewiki-state.json';
 const MAX_NODES = 50;
-// A fence line: three or more backticks, then the info string (`mermaid` for a Mermaid block).
-const FENCE = /^\s*(`{3,})(.*)$/;
+// A fence line: three or more backticks or tildes, then the info string (`mermaid` for a Mermaid block).
+const FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
 const DIAGRAM_TYPE = /^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(-v2)?|erDiagram|gantt|pie|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4Context)\b/;
 // Statements that declare or decorate a diagram but are not nodes.
 const NON_NODE_LINE = /^(subgraph|end|classDef|class|style|linkStyle|click|direction|participant|actor|note|title|loop|alt|else|opt|par|and|rect|activate|deactivate|autonumber)\b/;
 const BACKTICK = /`([^`\n]+)`/g;
-// A repository-relative path with at least one directory part and a file extension. `path:line` is left to citations().
-const PATH_TOKEN = /^[\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z0-9]+$/;
+// A backticked repository path: the citation segments (REPO_PATH) with a directory part. An absolute path is not one.
+// `path:line` is left to citations().
+const isPathToken = (token) => token.includes('/') && !token.startsWith('/') && REPO_PATH.test(token);
 // Extensions that make `name.ext:digits` a file citation. Without one, `127.0.0.1:8080` is a host address.
 const SOURCE_EXT = /\.(c|cc|cfg|cjs|conf|cpp|cs|css|go|h|hpp|html|ini|java|js|json|jsx|kt|lock|md|mjs|mts|php|py|rb|rs|scss|sh|sql|swift|toml|ts|tsx|txt|xml|ya?ml)$/i;
 const MODULE_LINK = /\]\((?:\.\/)?(modules\/[^)\s#]+\.md)(?:#[^)\s]*)?\)/g;
@@ -145,7 +147,7 @@ function checkMermaidBlock(file, block, problems) {
 }
 
 // Fenced blocks in source order, and the 1-based lines of every closed block, fences included. A block opens with three or
-// more backticks and closes with a run at least as long and nothing else on its line, so a shorter fence does not close a
+// more backticks or tildes and closes with a run of the same character at least as long and nothing else on its line, so a shorter fence does not close a
 // longer one. A block still open at the end of the file has `closed: false` and its lines are left out of `fenced`, so the
 // rest of the page is still checked.
 function scanFences(lines) {
@@ -155,11 +157,15 @@ function scanFences(lines) {
   lines.forEach((text, index) => {
     const line = index + 1;
     const match = FENCE.exec(text);
+    const info = match?.[2].trim() ?? '';
     if (open === null) {
-      if (match !== null) open = { line, ticks: match[1].length, mermaid: match[2].trim() === 'mermaid', body: [] };
+      // A backtick fence has no backtick in its info string, so ```x``` in prose is code in a line, not a fence.
+      if (match !== null && !(match[1][0] === '`' && info.includes('`'))) {
+        open = { line, mark: match[1][0], ticks: match[1].length, mermaid: info === 'mermaid', body: [] };
+      }
       return;
     }
-    if (match !== null && match[1].length >= open.ticks && match[2].trim() === '') {
+    if (match !== null && match[1][0] === open.mark && match[1].length >= open.ticks && info === '') {
       for (let n = open.line; n <= line; n += 1) fenced.add(n);
       blocks.push({ ...open, closed: true });
       open = null;
@@ -205,7 +211,7 @@ function checkModulePage(ctx, file, lines, fenced, problems) {
     }
     for (const match of text.matchAll(BACKTICK)) {
       const token = match[1];
-      if (!PATH_TOKEN.test(token) || resolveRepoFile(ctx.root, token) !== null) continue;
+      if (!isPathToken(token) || resolveRepoFile(ctx.root, token) !== null) continue;
       const keyFile = inKeyFiles && KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token);
       if (keyFile || isDirectory(join(ctx.root, token.split('/')[0]))) {
         problems.push({ file, line, kind: 'path_missing' });
@@ -248,7 +254,7 @@ function checkState(wikiDir, root, problems) {
 function checkWiki(wikiDir, root, problems) {
   const ctx = createCitationContext(root);
   for (const file of markdownPages(wikiDir)) {
-    const lines = readFileSync(join(wikiDir, file), 'utf8').split('\n');
+    const lines = readFileSync(join(wikiDir, file), 'utf8').split(/\r?\n/);
     const { blocks, fenced } = scanFences(lines);
     checkMermaidFences(file, blocks, problems);
     if (file.startsWith('modules/')) checkModulePage(ctx, file, lines, fenced, problems);

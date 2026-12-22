@@ -47,6 +47,8 @@ const TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const TITLE_SCAN_CHARS = 65536;
 const ROUTE_TIMEOUT_MS = 25_000;
 const BUDGET_MS = 90_000;
+// The pivot gets PIVOT_BUDGET_MS of its own, so the archive routes and the pivot together stay under 120 s.
+const PIVOT_BUDGET_MS = 25_000;
 const PIVOT_QUERY_LIMIT = 6;
 const BROWSER_TIER = 'browser-tier';
 const FEED_CANDIDATES = ['/feed', '/rss', '/sitemap.xml'];
@@ -227,16 +229,21 @@ async function tryJina(url, ctx) {
 /**
  * API-first pivot: query the same-host candidates in order. GraphQL is reported
  * but never queried, and at most PIVOT_QUERY_LIMIT requests are sent. Only a JSON
- * object is a hit; feeds and sitemaps stay in next.pivot as leads.
+ * object is a hit. The leads are the candidates no JSON answer settled: those not
+ * queried, and feeds or sitemaps that answered in another format. A candidate that
+ * answered with nothing usable (404, rate limit, stub, error) is not a lead.
  */
 async function tryPivot(candidates, ctx) {
   const queries = candidates.filter((candidate) => new URL(candidate).pathname !== '/graphql').slice(0, PIVOT_QUERY_LIMIT);
+  const settled = new Set();
   for (const candidate of queries) {
-    if (outOfBudget(ctx)) return null;
+    if (outOfBudget(ctx)) break;
     const copy = await get(ctx, candidate, {}, 'manual');
-    if (record(ctx, 'api-pivot', 'api_pivot', copy, candidate) === 'ok') return hitOf('api-pivot', 'live', null, copy);
+    const outcome = record(ctx, 'api-pivot', 'api_pivot', copy, candidate);
+    if (outcome === 'ok') return { hit: hitOf('api-pivot', 'live', null, copy), leads: [] };
+    if (outcome !== 'not_json') settled.add(candidate);
   }
-  return null;
+  return { hit: null, leads: candidates.filter((candidate) => !settled.has(candidate)) };
 }
 
 const ROUTES = [tryWayback, tryArchiveToday, tryJina];
@@ -257,12 +264,11 @@ export async function recoverPage(url, { fetch = globalThis.fetch, env = process
     if (hit) break;
   }
   const candidates = pivotCandidates(url, ctx.lastBody ? decoder.decode(ctx.lastBody) : '');
-  let pivotRan = false;
+  let leads = candidates;
   if (!hit && pivot && env.OMC_PAGE_RECOVERY === '1') {
-    // The pivot gets a time budget of its own: the archive routes may have spent the first one.
-    ctx.deadline = now() + BUDGET_MS;
-    pivotRan = true;
-    hit = await tryPivot(candidates, ctx);
+    // The pivot gets a budget of its own: the archive routes may have spent the first one.
+    ctx.deadline = now() + PIVOT_BUDGET_MS;
+    ({ hit, leads } = await tryPivot(candidates, ctx));
   }
   if (hit) return { ok: true, code: 0, ...hit, url, tried, next: [] };
   return {
@@ -275,7 +281,7 @@ export async function recoverPage(url, { fetch = globalThis.fetch, env = process
     text: '',
     url,
     tried,
-    next: { pivot: pivotRan ? [] : candidates, browser: BROWSER_TIER },
+    next: { pivot: leads, browser: BROWSER_TIER },
   };
 }
 
@@ -373,8 +379,10 @@ export async function main(argv, { env = process.env, fetch = globalThis.fetch }
     process.stderr.write(provenanceNote(result));
   } else {
     const trail = result.tried.map((step) => `${step.route}:${step.outcome}`).join(', ') || 'no route tried';
+    const leads = result.next.pivot.length;
+    const pivotRan = pivot && env.OMC_PAGE_RECOVERY === '1';
     const pivotHint =
-      result.next.pivot.length > 0 ? `${result.next.pivot.length} pivot candidates (--pivot with OMC_PAGE_RECOVERY=1), then ` : '';
+      leads === 0 ? '' : pivotRan ? `${leads} leads in next.pivot, then ` : `${leads} pivot candidates (--pivot with OMC_PAGE_RECOVERY=1), then `;
     process.stderr.write(`No archive copy found (${trail}). Next: ${pivotHint}${result.next.browser}.\n`);
   }
   return result.code;

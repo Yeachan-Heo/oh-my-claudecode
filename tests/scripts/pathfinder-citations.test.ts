@@ -676,7 +676,7 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx'])(
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx', 'app/[[...slug]]/page.tsx', 'app/[[lang]]/page.tsx'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
       const fullPath = join(repo, routePath);

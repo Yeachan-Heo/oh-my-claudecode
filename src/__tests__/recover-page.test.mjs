@@ -257,14 +257,36 @@ describe('recoverPage API-first pivot', () => {
     expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
   });
 
-  it('lists no pivot candidate as next after a pivot run that found nothing', async () => {
+  it('lists as next only the addresses no JSON answer settled, after a pivot run that found nothing', async () => {
     const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
 
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
 
     expect(result).toMatchObject({ ok: false, code: 3 });
     expect(result.tried.some((entry) => entry.route === 'api-pivot')).toBe(true);
-    expect(result.next.pivot).toEqual([]);
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql']);
+  });
+
+  it('keeps a sitemap that answers in another format as a lead after a pivot run', async () => {
+    const web = fakeWeb((url) => (url === 'https://ex.com/sitemap.xml' ? { body: `<urlset>${'x'.repeat(6144)}</urlset>` } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql', 'https://ex.com/sitemap.xml']);
+  });
+
+  it('caps the pivot at 25 s after the archive routes, so one run stays under 120 s', async () => {
+    let clock = 0;
+    const fetch = async (url) => {
+      clock += String(url).startsWith('https://ex.com/') ? 10_000 : 91_000;
+      return { status: 404, url: String(url), arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+
+    expect(result.tried.filter((entry) => entry.route === 'api-pivot')).toHaveLength(3);
+    expect(result.tried.at(-1)).toEqual({ route: 'budget', outcome: 'exhausted' });
   });
 
   it('tries at most six candidates, never GraphQL, and reports a stub for each', async () => {

@@ -229,6 +229,52 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'line_out_of_range' }]);
   });
 
+  it('reads a CRLF page line by line: an unterminated Mermaid fence is reported at its own line', () => {
+    writeWiki({ auth: '# Module: auth\r\n\r\n```mermaid\r\nflowchart TD\r\n    A --> B\r\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'mermaid_unterminated' }]);
+  });
+
+  it('reads a CRLF page line by line: an unbalanced Mermaid bracket is reported', () => {
+    writeWiki({ auth: '# Module: auth\r\n\r\n```mermaid\r\nflowchart TD\r\n    A[x --> B\r\n```\r\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 5, kind: 'mermaid_unbalanced' }]);
+  });
+
+  it('does not check a CRLF code block as prose', () => {
+    writeWiki({ auth: '# Module: auth\r\n\r\n```ts\r\nSee `src/auth/brak.ts:999`\r\n```\r\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('closes a tilde block only with a tilde line, so a backtick line inside it is code', () => {
+    writeWiki({ auth: '# Module: auth\n\n~~~ts\n```\nSee `src/auth/brak.ts:999`\n~~~\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('reads a line that opens with an inline ``` code span as prose, not as a fence', () => {
+    writeWiki({ auth: '# Module: auth\n\n```x``` is code, see `src/auth/brak.ts:999`.\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'path_missing' }]);
+  });
+
+  it('reports a backticked route path that does not exist, with [id] and [[...slug]] segments', () => {
+    writeFile(join(repo, 'app', '[id]', 'page.tsx'), 'export {};\n');
+    writeWiki({ auth: '# Module: auth\n\nGone: `app/[id]/brak.tsx` and `app/[[...slug]]/brak.tsx`.\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([
+      { file: 'modules/auth.md', line: 3, kind: 'path_missing' },
+      { file: 'modules/auth.md', line: 3, kind: 'path_missing' },
+    ]);
+  });
+
   it('reports a Mermaid fence that is never closed', () => {
     writeWiki({ auth: '# Module: auth\n\n```mermaid\nflowchart TD\n    A --> B\n' });
     const { status, report } = run();
