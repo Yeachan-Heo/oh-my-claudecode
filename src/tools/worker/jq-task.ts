@@ -28,32 +28,28 @@ export interface JqTaskResult {
 }
 
 /**
- * jq-wasm trims both ends of stdout. For `-r` that drops the spaces and blank lines at the ends of a string, and an empty
- * string prints nothing. Raw output is therefore framed by two marker characters that trim does not remove: the filter is
- * wrapped in a comma of three outputs, and the markers are cut off again here. JSON output has no whitespace at its ends,
- * so it only gets its final newline back.
+ * Turns the JSON output of a run into the output of `-r`. jq prints a top-level string in `-r` as its text, and in JSON
+ * as one quoted line. Only a top-level string starts a line with a quote in column zero: nested values are indented and
+ * containers close with a bracket. Such a line is replaced by the text that JSON.parse gives it, and every other line
+ * is kept as jq printed it. Lines are split on newline only, because a newline inside a string is always escaped.
  */
-const RAW_FRAME = '\u0001';
-
-function unframeRaw(stdout: string): string {
-  const body = stdout.startsWith(`${RAW_FRAME}\n`) ? stdout.slice(RAW_FRAME.length + 1) : stdout;
-  if (body.endsWith(RAW_FRAME)) return body.slice(0, -RAW_FRAME.length);
-  // No closing marker: the run stopped early (a runtime error or halt), and its trimmed end gets one newline back.
-  return body === '' ? '' : `${body}\n`;
+function rawText(json: string): string {
+  return json
+    .split('\n')
+    .map((line) => (line.startsWith('"') ? (JSON.parse(line) as string) : line))
+    .join('\n');
 }
 
 export async function runJqTask(payload: JqTaskPayload): Promise<JqTaskResult> {
   const flags: string[] = [];
-  if (payload.raw) flags.push('-r');
   if (payload.compact) flags.push('-c');
   if (payload.slurp) flags.push('-s');
   if (payload.nullInput) flags.push('-n');
   for (const [name, value] of Object.entries(payload.args)) flags.push('--arg', name, value);
   for (const [name, json] of Object.entries(payload.argjson)) flags.push('--argjson', name, json);
-  if (!payload.raw) {
-    const { stdout, stderr, exitCode } = await raw(payload.input, payload.filter, flags);
-    return { stdout: stdout === '' ? '' : `${stdout}\n`, stderr, exitCode };
-  }
-  const framed = await raw(payload.input, `("\\u0001"), (${payload.filter}\n), ("\\u0001")`, flags);
-  return { stdout: unframeRaw(framed.stdout), stderr: framed.stderr, exitCode: framed.exitCode };
+  // The filter runs unchanged, without -r: jq-wasm trims both ends of stdout, and a JSON run keeps the quotes of a
+  // string at its ends, so the spaces and blank lines of the text survive. The final newline is added back here.
+  const { stdout, stderr, exitCode } = await raw(payload.input, payload.filter, flags);
+  const json = stdout === '' ? '' : `${stdout}\n`;
+  return { stdout: payload.raw ? rawText(json) : json, stderr, exitCode };
 }

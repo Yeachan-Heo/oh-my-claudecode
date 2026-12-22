@@ -125,6 +125,33 @@ describe('omc jq', () => {
     });
   }, 30_000);
 
+  it('prints -r output of several input documents, one line per result', async () => {
+    const result = await jqCommand(['-r', '.a'], { readStdin: stdin('{"a":"x"}\n{"a":"y"}') });
+    expect(result).toEqual({ code: 0, stdout: 'x\ny\n', stderr: '' });
+  }, 30_000);
+
+  it('prints -r strings with newlines and quotes as their text', async () => {
+    const result = await jqCommand(['-r', '.s'], { readStdin: stdin('{"s":"line 1\\nline \\"2\\""}') });
+    expect(result).toEqual({ code: 0, stdout: 'line 1\nline "2"\n', stderr: '' });
+  }, 30_000);
+
+  it('prints -r of a string, a large number and an object as jq does', async () => {
+    const result = await jqCommand(['-r', '.[]'], { readStdin: stdin('["napis", 1234567890123456, {"a":"b"}]') });
+    expect(result).toEqual({
+      code: 0,
+      stdout: 'napis\n1234567890123456\n{\n  "a": "b"\n}\n',
+      stderr: '',
+    });
+  }, 30_000);
+
+  it('exits with 3 and jq\'s message about the user filter for an unbalanced filter with -r', async () => {
+    const result = await jqCommand(['-r', '.a), (.b'], { readStdin: stdin('{"a":1,"b":2}') });
+    expect(result.code).toBe(3);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/syntax error/);
+    expect(result.stderr).toContain('.a), (.b');
+  }, 30_000);
+
   it('runs through the CLI program: argv after jq reaches the command, with its stdout and exit code', async () => {
     const { buildProgram } = await import('../../index.js');
     const written: string[] = [];
