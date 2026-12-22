@@ -562,6 +562,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
+    },
+    {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
       "class": "internal"
     },
@@ -982,6 +986,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
+      "class": "public"
+    },
+    {
       "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
       "class": "public"
     },
@@ -1266,6 +1274,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1323,14 +1335,6 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_REWRITE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {
