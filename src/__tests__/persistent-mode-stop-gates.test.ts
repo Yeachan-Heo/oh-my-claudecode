@@ -2,7 +2,7 @@
 // autoresearch phases complete and canceled behind OMC_STOP_GATE_INACTIVE_FALLTHROUGH, the lower-priority fallthrough to an
 // active team, the deactivated scheduled wakeup, and the stop-reason fields behind OMC_TODO_STOP_REASON_FIELDS.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { spawnSync } from "child_process";
+import { spawnSync, type SpawnSyncReturns } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -88,6 +88,23 @@ function writeAutoresearch(sid: string, phase: string): void {
   });
 }
 
+function writeExpiredAutoresearch(sid: string): void {
+  const now = Date.now();
+  writeState(sid, "autoresearch-state.json", {
+    active: true,
+    mission_slug: "gates",
+    current_phase: "executing",
+    started_at: new Date(now - 2 * 60 * 1000).toISOString(),
+    deadline_at: new Date(now - 60 * 1000).toISOString(),
+    updated_at: new Date(now).toISOString(),
+  });
+}
+
+function writeActiveTeam(sid: string): void {
+  const now = new Date().toISOString();
+  writeState(sid, "team-state.json", { active: true, current_phase: "team-exec", started_at: now, updated_at: now });
+}
+
 function writeTranscript(sid: string): string {
   const file = path.join(TMP, `${sid}.jsonl`);
   const row = JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "text", text: "End of turn without tool calls." }] } });
@@ -95,8 +112,8 @@ function writeTranscript(sid: string): string {
   return file;
 }
 
-function runStop(hook: string, sid: string, input: Record<string, unknown> = {}, env: Record<string, string> = {}): Record<string, unknown> {
-  const result = spawnSync(process.execPath, [hook], {
+function runStopProcess(hook: string, sid: string, input: Record<string, unknown> = {}, env: Record<string, string> = {}): SpawnSyncReturns<string> {
+  return spawnSync(process.execPath, [hook], {
     cwd: PROJECT,
     input: JSON.stringify({
       hook_event_name: "Stop",
@@ -111,6 +128,10 @@ function runStop(hook: string, sid: string, input: Record<string, unknown> = {},
     encoding: "utf8",
     timeout: 120000,
   });
+}
+
+function runStop(hook: string, sid: string, input: Record<string, unknown> = {}, env: Record<string, string> = {}): Record<string, unknown> {
+  const result = runStopProcess(hook, sid, input, env);
   expect(result.status).toBe(0);
   return JSON.parse(result.stdout || "{}") as Record<string, unknown>;
 }
@@ -204,5 +225,59 @@ describe.each(HOOKS)("Stop gates of the %s", (_label, hookOf) => {
     const out = runStop(hookOf(), set, { stop_reason: "rate-limit" }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
     expect(out.decision).toBeUndefined();
     expect(out.continue).toBe(true);
+  });
+
+  it("treats a numeric stop_reason as unset without throwing, with the switch unset", () => {
+    const sid = newSession("numeric-unset");
+    writeAutoresearch(sid, "executing");
+
+    const result = runStopProcess(hookOf(), sid, { stop_reason: 401 });
+
+    expect(result.stderr).not.toContain("[persistent-mode] Error");
+    expect(JSON.parse(result.stdout || "{}").decision).toBe("block");
+  });
+
+  it("matches a numeric stop_reason as text with OMC_TODO_STOP_REASON_FIELDS=1 and releases the auth stop", () => {
+    const sid = newSession("numeric-strict");
+    writeAutoresearch(sid, "executing");
+
+    const result = runStopProcess(hookOf(), sid, { stop_reason: 401 }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
+
+    expect(result.stderr).not.toContain("[persistent-mode] Error");
+    const out = JSON.parse(result.stdout || "{}");
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("reads the generic reason field next to a populated stop_reason with OMC_TODO_STOP_REASON_FIELDS=1", () => {
+    const sid = newSession("reason-hidden");
+    writeAutoresearch(sid, "executing");
+
+    const out = runStop(hookOf(), sid, { stop_reason: "end_turn", reason: "user_cancel" }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("releases an expired mission ahead of an active team with the switch unset, as on dev", () => {
+    const sid = newSession("expired-unset");
+    writeExpiredAutoresearch(sid);
+    writeActiveTeam(sid);
+
+    const out = runStop(hookOf(), sid);
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("lets an active team block after an expired mission with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1", () => {
+    const sid = newSession("expired-fallthrough");
+    writeExpiredAutoresearch(sid);
+    writeActiveTeam(sid);
+
+    const out = runStop(hookOf(), sid, {}, { OMC_STOP_GATE_INACTIVE_FALLTHROUGH: "1" });
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("Team mode active");
   });
 });

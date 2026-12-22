@@ -88,5 +88,9 @@ describe('stop reason matching and OMC_TODO_STOP_REASON_FIELDS', () => {
       expect(isAuthenticationError({ stop_reason: 401 as unknown as string })).toBe(true);
       expect(isUserAbort({ stop_reason: 401 as unknown as string })).toBe(false);
     });
+
+    it('reads the generic reason field next to a populated stop_reason', () => {
+      expect(isUserAbort({ stop_reason: 'end_turn', reason: 'user_cancel' })).toBe(true);
+    });
   });
 });
