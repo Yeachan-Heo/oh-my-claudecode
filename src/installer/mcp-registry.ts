@@ -1081,9 +1081,14 @@ export function syncCodexConfigToml(
 ): { content: string; changed: boolean; skipped: string[] } {
   const base = stripManagedCodexBlock(existingContent);
   const existingServerNames = parseCodexMcpServerNames(base);
-  const skipped = Object.keys(registry).filter((name) => (
-    CODEX_MCP_SERVER_NAME_PATTERN.test(name) && existingServerNames.has(name)
-  ));
+  const manual = parseCodexMcpRegistryEntries(base);
+  // A manual table that equals the registry entry is in sync, so it is not skipped; only a table that differs is.
+  const skipped = Object.keys(registry).filter((name) => {
+    if (!CODEX_MCP_SERVER_NAME_PATTERN.test(name) || !existingServerNames.has(name)) return false;
+    const normalized = normalizeRegistryEntry(registry[name]);
+    const codexEntry = manual.entries[name];
+    return !(normalized && codexEntry && codexEntriesEqual(codexEntry, normalized, manual.typeFieldsPresent.has(name)));
+  });
   const managedRegistry = Object.fromEntries(
     Object.entries(registry).filter(([name]) => (
       CODEX_MCP_SERVER_NAME_PATTERN.test(name) && !existingServerNames.has(name)

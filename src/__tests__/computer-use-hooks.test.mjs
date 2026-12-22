@@ -207,7 +207,7 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
 
   it('masks a credential that lies across the cut before the cut, so no part of it is returned', () => {
     // The row starts with `  [7] <text> "` (14 bytes), then the filler, then the URL. The password starts at byte 11938 of the row.
-    // The cut of the focused row keeps 11945 bytes (the budget less the marker and ROW_MARK, see fitRow), so it splits the password.
+    // The focused row is shortened to the budget, so the cut falls inside the password. The masking runs before the cut, so no part of it is returned.
     const password = 'S3cretPassw0rd';
     const url = `postgres://admin:${password}@db`;
     const row = `  [7] <text> "${'x'.repeat(11907)}${url}${'x'.repeat(20000)}" focused`;
@@ -220,7 +220,7 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(JSON.stringify(out)).not.toContain('S3c');
     const blocks = out.hookSpecificOutput.updatedToolOutput;
     expect(bytes(blocks[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
-    expect(blocks[0].text).toContain('[focused row trimmed]');
+    expect(blocks[0].text).toContain('…" focused');
     expect(blocks[0].text).toContain('admin:***@db');
   });
 
@@ -268,22 +268,31 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(cut).toContain('lines omitted');
   });
 
-  it('cuts a focused row that alone exceeds the budget to the budget, and marks the cut', () => {
+  it('shortens a focused row that alone exceeds the budget to the budget, and marks the cut with an ellipsis', () => {
     const row = `  [7] <text> "${'x'.repeat(20000)}" focused`;
     const cut = trimTree(['window header', row].join('\n'), TREE_BUDGET_BYTES);
     expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
     expect(cut.startsWith('[tree trimmed: 1 lines omitted]\n  [7] <text> "xxx')).toBe(true);
+    expect(cut.endsWith('…" focused')).toBe(true);
+  });
+
+  it('cuts a focused row with no quoted value to the budget, and marks the cut with the row mark', () => {
+    const row = `  [7] <text> focused ${'x'.repeat(20000)}`;
+    const cut = trimTree(['window header', row].join('\n'), TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.startsWith('[tree trimmed: 1 lines omitted]\n  [7] <text> focused xxx')).toBe(true);
     expect(cut.endsWith(' [focused row trimmed]')).toBe(true);
   });
 
-  it('keeps a focused row that fits whole when another focused row must be cut, each with its own mark', () => {
+  it('keeps a focused row that fits whole when another focused row must be cut, the shortened row keeps its ellipsis', () => {
     const small = '  [1] <push button> "OK" focused';
     const big = `  [2] <text> "${'y'.repeat(11990)}" focused`;
     const cut = trimTree(['window header', small, big].join('\n'), TREE_BUDGET_BYTES);
     expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
     expect(cut.split('\n')).toContain(small);
     expect(cut).toContain('  [2] <text> "yyy');
-    expect(cut.split('\n').filter((line) => line.endsWith(' [focused row trimmed]'))).toHaveLength(1);
+    expect(cut.split('\n').filter((line) => line.endsWith('…" focused'))).toHaveLength(1);
+    expect(cut).not.toContain('[focused row trimmed]');
   });
 });
 

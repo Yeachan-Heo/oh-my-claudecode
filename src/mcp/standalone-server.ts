@@ -75,6 +75,8 @@ const server = new Server(
 
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
+// The start-up load of the custom tools, started once the host has initialized the session.
+let customToolsStartup: Promise<void> | undefined;
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
@@ -86,8 +88,13 @@ const setStandaloneCallToolRequestHandler =
 
 setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
-
-  const tool = getStandaloneTools().find(t => t.name === name);
+  // Built-in tools answer at once. A name that is not loaded yet may be a custom tool still in the start-up load, so only then
+  // wait for that load and look again.
+  let tool = getStandaloneTools().find(t => t.name === name);
+  if (!tool && customToolsStartup) {
+    await customToolsStartup;
+    tool = getStandaloneTools().find(t => t.name === name);
+  }
   if (!tool) {
     return {
       content: [{ type: 'text', text: `Unknown tool: ${name}` }],
@@ -197,7 +204,7 @@ async function main() {
     // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
     // handshake or the built-in tools. The load ends with the same notification as a reload.
     server.oninitialized = () => {
-      void loadCustomToolsAtStart();
+      customToolsStartup = loadCustomToolsAtStart();
     };
   }
   const transport = new StdioServerTransport();
