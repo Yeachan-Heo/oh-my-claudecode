@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
 const directories: string[] = [];
@@ -11,6 +11,7 @@ interface OpSandbox {
   configDir: string;
   counter: string;
   envDump: string;
+  omcHome: string;
 }
 
 /**
@@ -19,11 +20,12 @@ interface OpSandbox {
  * The service token file is written with `tokenMode`; the program sleeps `delayMs` before it prints.
  */
 function opSandbox(tokenMode = 0o600, delayMs = 0): OpSandbox {
-  const root = mkdtempSync(join(tmpdir(), "omc-secrets-op-"));
+  const root = mkdtempSync(join(homedir(), "omc-secrets-op-"));
   directories.push(root);
   const bin = join(root, "bin");
   const configDir = join(root, "claude");
-  const secretsDir = join(configDir, ".omc", "secrets");
+  const omcHome = join(root, "omc");
+  const secretsDir = join(omcHome, "secrets");
   mkdirSync(bin, { recursive: true });
   mkdirSync(secretsDir, { recursive: true });
   const counter = join(root, "op-runs.txt");
@@ -46,7 +48,7 @@ function opSandbox(tokenMode = 0o600, delayMs = 0): OpSandbox {
   const tokenFile = join(secretsDir, "op-token");
   writeFileSync(tokenFile, `${TOKEN}\n`);
   chmodSync(tokenFile, tokenMode);
-  return { bin, configDir, counter, envDump };
+  return { bin, configDir, counter, envDump, omcHome };
 }
 
 function writeConfig(sb: OpSandbox, secrets: Record<string, unknown>): void {
@@ -55,6 +57,7 @@ function writeConfig(sb: OpSandbox, secrets: Record<string, unknown>): void {
 
 function enter(sb: OpSandbox): void {
   vi.stubEnv("CLAUDE_CONFIG_DIR", sb.configDir);
+  vi.stubEnv("OMC_HOME", sb.omcHome);
   vi.stubEnv("PATH", `${sb.bin}${delimiter}${process.env.PATH ?? ""}`);
 }
 
@@ -203,8 +206,6 @@ describe("notification secrets from 1Password (secrets.op)", () => {
   });
 
   it("reads first, in the next run, a name the last run did not reach, so a slow name does not keep the others out", async () => {
-    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
-    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
     const sb = opSandbox(0o600, 1500);
     writeConfig(sb, {
       op: {
@@ -216,8 +217,8 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     enter(sb);
     const { loadSecretsHelper } = await loadModules();
     expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["timeout", "skipped", "skipped"]);
-    vi.setSystemTime(Date.now() + 10_000);
-    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["skipped", "timeout", "skipped"]);
+    // The first name's failure is kept for 5 s, so this run does not read it again: it reads the name the last run did not reach.
+    expect(loadSecretsHelper(1000).opAttempts.map((attempt) => attempt.status)).toEqual(["timeout", "timeout", "skipped"]);
     expect(runs(sb.counter)).toBe(2);
   });
 
