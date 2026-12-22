@@ -161,6 +161,10 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  discordCutoffAt?: string | null;
+  /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  telegramCutoffAt?: string | null;
   /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -655,9 +659,9 @@ function discordSentAt(id: string): number {
  * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
  * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
  */
-function routeCutoff(cursorEmpty: boolean, state: ReplyListenerState): number | null {
-  if (!cursorEmpty || state.startedAt === null) return null;
-  return Date.parse(state.startedAt);
+function routeCutoff(cutoffAt: string | null | undefined): number | null {
+  if (!cutoffAt) return null;
+  return Date.parse(cutoffAt);
 }
 
 const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
@@ -1287,7 +1291,9 @@ export async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
-    const cutoff = routeCutoff(state.discordLastMessageId === null, state);
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
@@ -1486,7 +1492,9 @@ export async function pollTelegram(
       ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
       : null;
 
-    const cutoff = routeCutoff(state.telegramLastUpdateId === null, state);
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.telegramCutoffAt);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {

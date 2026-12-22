@@ -18,7 +18,7 @@ import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
-// One fake Telegram endpoint: getUpdates returns the queued updates once, getMe returns @omc_bot (id 999), sendMessage is accepted.
+// One fake Telegram endpoint: getUpdates returns up to 100 queued updates per call, as Telegram does, getMe returns @omc_bot (id 999), sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-reply-routes-${process.pid}` }));
 
@@ -40,7 +40,7 @@ vi.mock("https", async () => {
           callback(res);
           const path = String(options.path);
           const body = path.includes("/getUpdates")
-            ? { ok: true, result: telegram.updates.splice(0) }
+            ? { ok: true, result: telegram.updates.splice(0, 100) }
             : path.endsWith("/getMe")
               ? { ok: true, result: { id: 999, is_bot: true, first_name: "OMC", username: "omc_bot" } }
               : { ok: true, result: {} };
@@ -285,6 +285,31 @@ describe("delivery of routed messages", () => {
 
     expect(sendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(9);
+  });
+
+  it("does not route messages sent before the daemon started on any page of a backlog over 100 updates", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "132", target: { pane: "%16" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    for (let id = 101; id <= 205; id++) {
+      const old = update(id, 600 + id, `old ${id}`, 42, 132);
+      (old.message as { date?: number }).date = 1000;
+      telegram.updates.push(old);
+    }
+    const fresh = withFields(update(300, 700, "fresh run", 42, 132), { date: Math.floor(Date.now() / 1000) });
+    telegram.updates.push(fresh);
+    const state = { ...daemonState(), startedAt: new Date(Date.now() - 10_000).toISOString() };
+
+    // First poll takes updates 101-200 (the first page), the second takes 201-205 and the fresh message.
+    await pollTelegram(config, state, rateLimiter);
+    expect(state.telegramLastUpdateId).toBe(200);
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%16", expect.stringContaining("fresh run"), true);
+    expect(state.telegramLastUpdateId).toBe(300);
   });
 });
 
