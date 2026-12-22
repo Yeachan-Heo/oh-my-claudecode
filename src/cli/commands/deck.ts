@@ -126,8 +126,8 @@ function readAgents(env: NodeJS.ProcessEnv): HostAgent[] | null {
 /**
  * What the host shows for the session, from its row of `claude agents --json` (agent view: "Read session state").
  * An interactive session has `status`. `waiting` names what it waits for in `waitingFor`: `permission prompt` for a
- * permission, `input needed` for a question. `busy` and `idle` mean it waits for nothing. A session with no `status` has no live process: its waiting value is not
- * verified here, so it does not match.
+ * permission, `input needed` for a question. `busy` and `idle` mean it waits for nothing. A session with no `status` has
+ * no live process: its waiting value is not verified here, so it does not match.
  * - 'match': the host waits for this kind of action.
  * - 'stale': the host is busy or idle and waits for nothing: the entry is removed.
  * - 'mismatch': the host waits for another kind, shows a value this command does not know, or has no `status`: the entry
