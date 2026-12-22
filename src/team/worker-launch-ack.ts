@@ -180,7 +180,7 @@ function encodePowerShell(source: string): string {
 const WINDOWS_RESERVED_ENV_KEYS = new Set([...WORKER_LAUNCH_INTERNAL_ENV_KEYS, 'SystemRoot'].map(key => key.toUpperCase()));
 const SAFE_BASELINE_ENV_KEYS = ['PATH', 'TEMP', 'TMP', 'TERM', 'COLORTERM'] as const;
 
-function canonicalAuthorityDigest(input: {
+interface CanonicalAuthorityInput {
   identity: WorkerLaunchIdentity;
   providerArgv: readonly string[];
   providerEnv: Record<string, string>;
@@ -189,10 +189,17 @@ function canonicalAuthorityDigest(input: {
   supervisorSourceSha256?: string;
   binaryAttestation?: WorkerBinaryAttestation;
   attestationRequired?: boolean;
-}): string {
+}
+
+// The single source of the authority preimage: the digest and the Windows supervisor's
+// canonical_json are both built here, so the two cannot disagree on any field.
+function canonicalAuthorityJson(input: CanonicalAuthorityInput): string {
   const env = Object.fromEntries(Object.entries(input.providerEnv).sort(([a], [b]) => a.localeCompare(b)));
-  const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), ...(input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {}), ...(input.attestationRequired ? { attestation_required: true } : {}) });
-  return createHash('sha256').update(payload, 'utf8').digest('hex');
+  return JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), ...(input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {}), ...(input.attestationRequired ? { attestation_required: true } : {}) });
+}
+
+function canonicalAuthorityDigest(input: CanonicalAuthorityInput): string {
+  return createHash('sha256').update(canonicalAuthorityJson(input), 'utf8').digest('hex');
 }
 
 interface WorkerLaunchIdentity {
@@ -2132,17 +2139,16 @@ export function buildWindowsSupervisorInvocation(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): MaterializedProviderSpawnInvocation {
-  const authorityEnv = Object.fromEntries(Object.entries(spec.provider_env).sort(([a], [b]) => a.localeCompare(b)));
   const env = Object.fromEntries(Object.entries(buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32')).sort(([a], [b]) => a.localeCompare(b)));
-  const canonical_json = JSON.stringify({
-    protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL,
-    nonce: spec.containment_nonce,
-    supervisor_source_sha256: spec.supervisor_source_sha256,
-    identity: identityOf(spec),
-    provider_argv: [...spec.provider_argv],
-    provider_env: authorityEnv,
-    cwd: resolve(spec.cwd),
-    ...(spec.binary_attestation ? { binary_attestation: spec.binary_attestation } : {}),
+  const canonical_json = canonicalAuthorityJson({
+    identity: spec as WorkerLaunchIdentity,
+    providerArgv: spec.provider_argv,
+    providerEnv: spec.provider_env,
+    cwd: spec.cwd,
+    containmentNonce: spec.containment_nonce,
+    supervisorSourceSha256: spec.supervisor_source_sha256,
+    binaryAttestation: spec.binary_attestation,
+    attestationRequired: spec.binary_attestation_required === true,
   });
   const payload = Buffer.from(JSON.stringify({
     canonical_json,
