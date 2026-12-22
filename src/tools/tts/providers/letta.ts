@@ -15,6 +15,13 @@ export const LETTA_SPEECH_MODEL = 'eleven_v4';
 
 const OUTPUT_FORMAT: Record<SpeechCodec, string> = { mp3: 'mp3_44100_128', wav: 'wav_44100' };
 
+/**
+ * The longest text sent as wav. A wav_44100 reply is about 88 kB per second and the reply limit is 32 MiB (about 6 minutes of
+ * audio), so a longer text is refused before the paid request. The length of the audio is not known until it arrives, so this
+ * is a limit on characters, set with margin.
+ */
+export const LETTA_WAV_MAX_CHARS = 3000;
+
 export interface LettaSpeechRequest {
   text: string;
   codec: SpeechCodec;
@@ -37,6 +44,9 @@ export interface LettaSpeechReply {
 
 /** The audio of one request, and the word timings when the request asked for them. */
 export async function synthesizeLetta(settings: LettaSettings, request: LettaSpeechRequest): Promise<LettaSpeechReply> {
+  if (request.codec === 'wav' && request.text.length > LETTA_WAV_MAX_CHARS) {
+    throw new Error(`The text is too long for wav (more than ${LETTA_WAV_MAX_CHARS} characters): use mp3, or a shorter text.`);
+  }
   const body = {
     text: request.text,
     voice_id: request.voice,
