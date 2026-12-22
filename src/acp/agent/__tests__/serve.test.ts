@@ -24,8 +24,12 @@ const TOKEN = 'tk-test';
 const ENV = { OMC_ACP_AGENT: '1', OMC_SERVE_TOKEN: TOKEN };
 const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 
+/** Texts the SDK was sent, in order. */
+const received: string[] = [];
+
 /** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
+  received.push(text);
   if (text === 'crash') throw new Error('sdk crash');
   if (text === 'slow') {
     yield assistantText('s', 'working');
@@ -48,6 +52,7 @@ let base: string;
 
 beforeEach(async () => {
   queryControls.length = 0;
+  received.length = 0;
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
@@ -158,6 +163,41 @@ describe('omc serve (06.6)', () => {
 
     const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
     expect(events).toContain('"text":"allow"');
+  });
+
+  it('a permission request answered deny reaches the tool as a denial', async () => {
+    const runId = await startRun('ask');
+    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
+    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
+
+    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'deny' });
+    expect(decided.status).toBe(200);
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('"text":"deny"');
+    expect(events).not.toContain('"text":"allow"');
+  });
+
+  it('POST /v1/chat/completions sends the system text and the earlier turns with the last user message', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [
+        { role: 'system', content: 'Answer briefly.' },
+        { role: 'user', content: 'pytanie A' },
+        { role: 'assistant', content: 'odpowiedz A' },
+        { role: 'user', content: [{ type: 'text', text: 'pytanie B' }] },
+      ],
+    });
+    expect(response.status).toBe(200);
+    expect(received).toEqual(['Answer briefly.\n\nEarlier conversation:\nUser: pytanie A\nAssistant: odpowiedz A\n\npytanie B']);
+  });
+
+  it('POST /v1/chat/completions refuses a message part that is not text with 400', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.test/a.png' } }] }],
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'unsupported_content' } });
+    expect(received).toEqual([]);
   });
 
   it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {

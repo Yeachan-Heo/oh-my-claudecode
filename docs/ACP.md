@@ -18,7 +18,7 @@ OMC_ACP_AGENT=1 omc acp agent --check
 ```
 
 `--status --json` prints the protocol envelope. `--check` reports whether the SDK loads, whether
-`claude` is on the PATH, and whether an API key or Claude Code credentials file exists.
+`claude` is on the PATH, and whether an API key, a Claude Code credentials file or a macOS Keychain login exists.
 
 ## Editor setup
 
@@ -89,6 +89,6 @@ OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 | POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
 | POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
-| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied |
+| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied. The whole conversation goes to the model as one prompt, system text first. Content is a string or text parts; any other part gets 400 `unsupported_content` |
 
 Requests without the bearer token get 401.

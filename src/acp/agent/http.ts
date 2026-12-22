@@ -222,9 +222,7 @@ class ServeApp {
   /** One-shot chat: a fresh session per request. Tools that need approval are denied (no approval channel). */
   private async chatCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
-    const messages = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
-    const last = [...messages].reverse().find((message) => isRecord(message) && message.role === 'user' && typeof message.content === 'string');
-    if (!isRecord(last)) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message with string content');
+    const prompt = chatPrompt(body.messages);
     const model = typeof body.model === 'string' ? body.model : 'omc';
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
@@ -237,7 +235,7 @@ class ServeApp {
       if (body.stream === true) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
         try {
-          await session.prompt(last.content as string, {
+          await session.prompt(prompt, {
             onEvent: (event) => {
               if (event.type === 'text') streamFrame(res, JSON.stringify(chunk(id, created, model, { content: event.text }, null)));
             },
@@ -253,7 +251,7 @@ class ServeApp {
         return;
       }
       let content = '';
-      await session.prompt(last.content as string, {
+      await session.prompt(prompt, {
         onEvent: (event) => {
           if (event.type === 'text') content += event.text;
         },
@@ -270,6 +268,43 @@ class ServeApp {
       session.close();
     }
   }
+}
+
+/**
+ * The OpenAI-style conversation as one prompt: system text first, then the earlier user and assistant
+ * turns, then the last user message. Content is a string or an array of text parts.
+ */
+function chatPrompt(messages: unknown): string {
+  if (!Array.isArray(messages)) throw new HttpError(400, 'invalid_messages', 'messages must be an array');
+  const turns = messages.map((message) => {
+    if (!isRecord(message) || typeof message.role !== 'string') throw new HttpError(400, 'invalid_messages', 'each message needs a role');
+    return { role: message.role, text: contentText(message.content) };
+  });
+  const last = turns.map((turn) => turn.role).lastIndexOf('user');
+  if (last === -1) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message');
+  const parts = turns.filter((turn) => turn.role === 'system').map((turn) => turn.text);
+  const earlier = turns
+    .slice(0, last)
+    .filter((turn) => turn.role === 'user' || turn.role === 'assistant')
+    .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`);
+  if (earlier.length > 0) parts.push(`Earlier conversation:\n${earlier.join('\n')}`);
+  parts.push(turns[last].text);
+  return parts.join('\n\n');
+}
+
+/** Text of one message: a string, or an array whose parts must all be text. */
+function contentText(content: unknown): string {
+  if (content === undefined || content === null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) throw new HttpError(400, 'invalid_messages', 'message content must be a string or an array of text parts');
+  return content
+    .map((part) => {
+      if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') {
+        throw new HttpError(400, 'unsupported_content', 'only text content parts are supported');
+      }
+      return part.text;
+    })
+    .join('\n');
 }
 
 /** A run asks the client to decide one tool use; the decision comes back through POST /approval. */
