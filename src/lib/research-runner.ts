@@ -123,6 +123,9 @@ function startFailure(error: NodeJS.ErrnoException, python: string): Error {
 }
 
 function onLine(runner: Runner, line: string): void {
+  // A stopped interpreter settles its calls only at its exit event. A line that arrives later, such as the partial line
+  // readline flushes when stdout ends, must not decide them.
+  if (runner.stopReason !== null) return;
   let reply: RunnerReply;
   try {
     reply = JSON.parse(line) as RunnerReply;
@@ -168,8 +171,14 @@ function startRunner(projectRoot: string): Runner {
   });
   child.stdout.on('data', (chunk: Buffer) => countReplyBytes(runner, chunk));
   createInterface({ input: child.stdout }).on('line', (line) => onLine(runner, line));
-  child.on('error', (error: NodeJS.ErrnoException) => failRunner(runner, startFailure(error, python)));
-  child.stdin.on('error', (error) => failRunner(runner, error));
+  // After a stop the exit event settles the calls. A process that never started has no exit event, but then the stop
+  // has already failed the calls (see terminate).
+  child.on('error', (error: NodeJS.ErrnoException) => {
+    if (runner.stopReason === null) failRunner(runner, startFailure(error, python));
+  });
+  child.stdin.on('error', (error) => {
+    if (runner.stopReason === null) failRunner(runner, error);
+  });
   child.on('exit', (code, signal) =>
     failRunner(
       runner,
@@ -209,6 +218,8 @@ export function executeInResearchRunner(
   const id = active.nextId++;
   return new Promise<RunnerReply>((resolve, reject) => {
     const timer = setTimeout(() => {
+      // A stopping interpreter already decides this call at its exit, with the reason of the stop.
+      if (active.stopReason !== null) return;
       active.pending.delete(id);
       // Rejects once the killed process has exited, so the caller never sees a process that is still alive.
       void terminate(active, stoppedError(researchSessionID)).finally(() =>
