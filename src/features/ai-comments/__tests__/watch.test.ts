@@ -44,7 +44,7 @@ describe('startAiCommentWatch with a tmux sink', () => {
     mkdirSync(bin);
     tmuxLog = join(dir, 'tmux.log');
     // display-message answers with the command the pane runs (pane-command); every other call is logged as typed input.
-    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nif [ "$1" = display-message ]; then cat "${dir}/pane-command"; exit 0; fi\nprintf '%s\\n' "$*" >> "${tmuxLog}"\n`);
+    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nif [ "$1" = -u ]; then shift; fi\nif [ "$1" = display-message ]; then cat "${dir}/pane-command"; exit 0; fi\nprintf '%s\\n' "$*" >> "${tmuxLog}"\n`);
     writeFileSync(join(dir, 'pane-command'), 'node\n');
     chmodSync(join(bin, 'tmux'), 0o755);
     previousPath = process.env.PATH;
@@ -118,6 +118,23 @@ describe('startAiCommentWatch with a tmux sink', () => {
       expect(prompts[0]).not.toContain('Tk9a7Lp2');
       expect(prompts[0]).toContain('[REDACTED]');
       expect(prompts[0]).toContain('AI! take the token from the environment');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not show a note from inside a masked key block, and keeps the request outside it', async () => {
+    const begin = ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join('');
+    const end = ['-----END ', 'RSA PRIVATE KEY', '-----'].join('');
+    writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n//AI+ rotate the signing key after the release\nMIIEowIBAAKCAQEAabcdef12\n${end}\n# AI! read the key path from the environment\nafter = 1\n`);
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    try {
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]).not.toContain('MIIEpAIB');
+      expect(prompts[0]).not.toContain('rotate the signing key');
+      expect(prompts[0]).toContain('[REDACTED]');
+      expect(prompts[0]).toContain('█# AI! read the key path from the environment');
     } finally {
       watch.close();
     }
@@ -500,7 +517,7 @@ describe('startAiCommentWatch with a tmux sink', () => {
     const previousTmux = process.env.TMUX;
     process.env.TMUX = '/tmp/omc-other-server/default,1,0';
     // Both calls log the TMUX variable they see: the question about the pane and each typed key.
-    writeFileSync(join(dir, 'bin', 'tmux'), `#!/bin/sh\nif [ "$1" = display-message ]; then echo "display TMUX=\${TMUX-unset}" >> "${tmuxLog}"; echo node; exit 0; fi\necho "send TMUX=\${TMUX-unset} $*" >> "${tmuxLog}"\n`);
+    writeFileSync(join(dir, 'bin', 'tmux'), `#!/bin/sh\nif [ "$1" = -u ]; then shift; fi\nif [ "$1" = display-message ]; then echo "display TMUX=\${TMUX-unset}" >> "${tmuxLog}"; echo node; exit 0; fi\necho "send TMUX=\${TMUX-unset} $*" >> "${tmuxLog}"\n`);
     try {
       expect(deliverToTmuxPane('%9', '# AI! x')).toBe(true);
 
@@ -575,6 +592,19 @@ describe('startAiCommentWatch: git state and nested repositories', () => {
       expect(deliveries[0]).toContain('│# AI delete the old fixtures');
       expect(deliveries[0]).toContain('█# AI! fix typo');
       expect(deliveries[0]).not.toContain('█# AI delete');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('keeps the code before a request whose text holds a secret', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'settings.py'), 'token = load()  # AI! use AKIAABCDEFGHIJKLMNOP\n');
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).not.toContain('AKIAABCDEFGHIJKLMNOP');
+      expect(deliveries[0]).toContain('token = load()');
+      expect(deliveries[0]).toContain('AI! use [REDACTED]');
     } finally {
       watch.close();
     }

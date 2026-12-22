@@ -511,13 +511,16 @@ function maskSecrets(text: string): string {
 }
 
 /**
- * The text with its secrets masked (see maskSecrets). A masked block can take the line of an AI comment inside it: that line then shows
- * the masked text of the comment alone, so the session still gets the request.
+ * The text with its secrets masked (see maskSecrets). A masked block can take the line of an AI request inside it: that line then shows
+ * the masked text of the request alone, so the session still gets the request. Only requests and questions get their text back: a note
+ * inside a masked block stays masked. The line is compared with the masked text, so a secret in the comment keeps the code before it.
  */
 function maskFile(content: string, comments: readonly AiComment[]): string {
   const lines = maskSecrets(content).split(/\r?\n/);
   for (const comment of comments) {
-    if (!lines[comment.line - 1].includes(comment.text)) lines[comment.line - 1] = maskSecrets(comment.text);
+    if (comment.kind === 'note') continue;
+    const masked = maskSecrets(comment.text);
+    if (!lines[comment.line - 1].includes(masked)) lines[comment.line - 1] = masked;
   }
   return lines.join('\n');
 }
