@@ -12,6 +12,13 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
+  try {
+    const { recordTeamLeaderTransition } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
+    recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
+  } catch (error) {
+    console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
+  }
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {
@@ -35,6 +42,8 @@ export async function runSessionEndHook() {
   } catch {
     console.log(JSON.stringify(fallback));
   }
+  // The Herdr report comes last: it is advisory, and a slow Herdr socket or a contended seq lock must not delay the seal.
+  if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionEnd', frame.value), () => {});
 }
 
 if (!isMainThread || (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) void runSessionEndHook();

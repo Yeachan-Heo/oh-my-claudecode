@@ -286,7 +286,28 @@ describe('toolPruneProjectKey', () => {
   });
 });
 
+import { chmodSync } from 'node:fs';
+
 describe('applyTools and restoreTools', () => {
+  it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{"model":"opus"}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['WebSearch']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ model: 'opus', permissions: { deny: ['WebSearch'] } }));
+
+      restoreTools(repo);
+
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebSearch']);
+    });
+  });
+
   it('adds the deny rules next to the user entries and restores only the rules it added', () => {
     withTempDir((repo) => {
       mkdirSync(join(repo, '.claude'), { recursive: true });
@@ -331,6 +352,16 @@ describe('applyTools and restoreTools', () => {
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
       expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    });
+  });
+
+  it('writes no deny rule when the ownership file cannot be written', () => {
+    withTempDir((repo) => {
+      // .omc/state is a file, so the ownership file has no directory to be written into.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
 

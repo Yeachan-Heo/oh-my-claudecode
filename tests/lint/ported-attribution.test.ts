@@ -7,8 +7,10 @@ const NOTICE = readFileSync(join(REPO_ROOT, 'NOTICE-qwen-code.md'), 'utf8');
 const CREDITS = readFileSync(join(REPO_ROOT, 'docs', 'CREDITS.md'), 'utf8');
 const PACKAGE = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
 
-// A file carries a qwen-code credit when its frontmatter says so or its header says it is adapted from qwen-code.
-const APACHE_CREDIT = /^\s*license: Apache-2\.0\s*$|^# Adapted from qwen-code/m;
+// A file carries a qwen-code credit when its frontmatter names the qwen-code repository or its header says it is
+// adapted from qwen-code. The Apache-2.0 licence alone does not: skills from other Apache-2.0 projects are credited
+// in docs/CREDITS.md.
+const APACHE_CREDIT = /^\s*url: "https:\/\/github\.com\/QwenLM\/qwen-code"\s*$|^# Adapted from qwen-code/m;
 
 function filesUnder(dir: string): string[] {
   return readdirSync(dir).flatMap((entry) => {
