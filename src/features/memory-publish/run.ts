@@ -72,9 +72,8 @@ export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.
   const given = new Set<string>();
   const unseen = (): boolean => listPublishQueue(project).some(name => !given.has(name));
   while (sinks.length > 0 && unseen()) {
-    const role = claimDrain(project);
     // A live drain holds the role. It looks at the queue again after it releases the role, so this entry is not lost.
-    if (role === null) return;
+    if (!claimDrain(project)) return;
     try {
       while (sinks.length > 0 && unseen()) {
         for (const name of listPublishQueue(project)) given.add(name);
@@ -82,7 +81,7 @@ export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.
         sinks = sinks.filter(sink => report.stopped[sink.name] === undefined);
       }
     } finally {
-      releaseDrain(role);
+      releaseDrain(project);
     }
   }
 }

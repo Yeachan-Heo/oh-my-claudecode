@@ -1,21 +1,19 @@
 /**
  * Starts the publish drain in a detached process, as the reply listener starts its daemon. Hook processes are short, so the drain cannot
- * live in them. One drain runs per project. The drain role is the lock file `drain.pid`, created exclusively; a lock whose process is dead
- * is reaped. The detached process writes its stderr to `drain.log` in the OMC state directory of the project.
+ * live in them. One drain runs per project. The drain role is the lock file `drain.pid`, which names the pid and start identity of the
+ * drain process; a lock whose process is dead, or whose pid now belongs to another process, is reaped. The detached process writes its
+ * stderr to `drain.log` in the OMC state directory of the project.
  */
 import { spawn } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { isProcessAlive } from '../../platform/index.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import { childEnv } from '../../utils/windows-search.js';
 
 const here = fileURLToPath(import.meta.url);
-
-/** A drain lock whose process is dead is reaped once it is this old. Short, so a crashed drain does not hold the queue back. */
-const DRAIN_STALE_LOCK_MS = 1_000;
 
 function drainStateDir(project: string): string {
   return join(getOmcRoot(project), 'state', 'memory-publish');
@@ -41,24 +39,69 @@ export function publishRunModulePath(from: string): string {
   return join(dir, extname(from) === '.ts' ? 'run.ts' : 'run.js');
 }
 
-/** Whether the drain lock names a live process. */
-function drainRunning(project: string): boolean {
+/** The drain lock: the pid of the drain process and its start identity. The identity is null when it could not be read. */
+interface DrainLock {
+  pid: number;
+  identity: string | null;
+}
+
+function readDrainLock(project: string): DrainLock | null {
   try {
-    const pid = Number((JSON.parse(readFileSync(drainPidFile(project), 'utf8')) as { pid?: unknown }).pid);
-    return Number.isSafeInteger(pid) && pid > 0 && isProcessAlive(pid);
+    const payload = JSON.parse(readFileSync(drainPidFile(project), 'utf8')) as { pid?: unknown; identity?: unknown };
+    return { pid: Number(payload.pid), identity: typeof payload.identity === 'string' ? payload.identity : null };
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Takes the drain role of a project. Null when a live drain holds it. */
-export function claimDrain(project: string): FileLockHandle | null {
-  return acquireFileLockSync(drainPidFile(project), { staleLockMs: DRAIN_STALE_LOCK_MS });
+/**
+ * Whether the lock belongs to a live drain. A live pid whose start identity differs belongs to another process. When the identity cannot
+ * be read, the pid is trusted: the lock holds the role rather than letting a second drain run.
+ */
+function lockHeld(lock: DrainLock): boolean {
+  if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0 || !isProcessAlive(lock.pid)) return false;
+  if (lock.identity === null) return true;
+  const current = getProcessStartIdentitySync(lock.pid);
+  return current === null || current === lock.identity;
 }
 
-/** Gives the drain role back. */
-export function releaseDrain(handle: FileLockHandle): void {
-  releaseFileLockSync(handle);
+/** Whether a live drain holds the role of a project. */
+function drainRunning(project: string): boolean {
+  const lock = readDrainLock(project);
+  return lock !== null && lockHeld(lock);
+}
+
+/**
+ * Takes the drain role of a project. Returns false when a live drain holds it. The lock is a hard link to a file that already holds the pid
+ * and the identity, so no reader sees a lock without its owner. A lock that is not held is reaped.
+ */
+export function claimDrain(project: string): boolean {
+  const path = drainPidFile(project);
+  mkdirSync(dirname(path), { recursive: true });
+  const staging = `${path}.${randomBytes(6).toString('hex')}.tmp`;
+  writeFileSync(staging, `${JSON.stringify({ pid: process.pid, identity: getProcessStartIdentitySync(process.pid) })}\n`, { flag: 'wx', mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        linkSync(staging, path);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const lock = readDrainLock(project);
+        if (lock !== null && lockHeld(lock)) return false;
+        rmSync(path, { force: true });
+      }
+    }
+    return false;
+  } finally {
+    rmSync(staging, { force: true });
+  }
+}
+
+/** Gives the drain role back, unless the lock has passed to another process since. */
+export function releaseDrain(project: string): void {
+  const lock = readDrainLock(project);
+  if (lock !== null && lock.pid === process.pid) rmSync(drainPidFile(project), { force: true });
 }
 
 /** Starts a detached drain of the project unless one is alive. Start failures are logged; the caller's write has already happened. */
