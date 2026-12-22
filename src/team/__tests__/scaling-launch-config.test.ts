@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
-import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
@@ -149,11 +149,12 @@ const workerLaunchMocks = vi.hoisted(() => ({
   retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (_attempt: unknown, _reason: string, cleanup: () => Promise<boolean>) => cleanup()),
 }));
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
   assertHeadlessSupported: () => {},
@@ -618,6 +619,60 @@ describe('scaleUp launch config', () => {
     expect(existsSync(join(resolve(cwd), '.omc', 'state', 'team', 'demo-team', 'workers', 'worker-1'))).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a scale-up whose worker binary was replaced between preflight and spawn', async () => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    try {
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
+      // The binary is swapped after preflight and before the recheck that precedes the pane split.
+      modelContractMocks.buildWorkerArgv.mockImplementationOnce(() => {
+        writeFileSync(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n');
+        chmodSync(`${binaryPath}.new`, 0o755);
+        renameSync(`${binaryPath}.new`, binaryPath);
+        return [binaryPath];
+      });
+
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toEqual(expect.objectContaining({
+        ok: false,
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      }));
+      expect(tmuxSessionMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('starts a scale-up whose attested binary is unchanged', async () => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    try {
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
+      modelContractMocks.buildWorkerArgv.mockReturnValue([binaryPath]);
+
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('rejects scale-up before external effects when recovery is already reserved', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2,
       active_recovery: { request_id: 'request-1', recovery_id: 'recovery-1', worker_name: 'worker-1', owner_epoch: 1,
@@ -715,6 +770,91 @@ describe('scaleUp launch config', () => {
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Failed to install worker overlay') });
     expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-1', resolve(cwd));
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // The team PR flow is the team's stored decision: a scale-up worker gets the flag in its pane env and the publish step in its overlay
+  // only when the team stored the base branch, whatever the caller's environment says.
+  it.each([
+    ['stored on, caller off', 'main', {}, '1'],
+    ['stored off, caller on', undefined, { OMC_TEAM_PR_FLOW: '1' }, undefined],
+  ] as const)('a scale-up worker follows the stored PR flow (%s)', async (_label, baseBranch, callerEnv, expectedFlag) => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({
+      agent_type: 'codex',
+      worktree_mode: 'named',
+      ...(baseBranch === undefined ? {} : { pr_flow_base_branch: baseBranch }),
+    });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', ...callerEnv } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const spawned = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as unknown as { envVars: Record<string, string | undefined> } | undefined;
+    expect(spawned?.envVars.OMC_TEAM_PR_FLOW).toBe(expectedFlag);
+    const overlay = gitWorktreeMocks.installWorktreeRootAgents.mock.calls[0]?.[4] as string | undefined;
+    expect(overlay).toBeDefined();
+    expect(overlay!.includes('gh pr create --fill --base main')).toBe(baseBranch !== undefined);
+  });
+
+  // A reviewer judges and does not publish, also when it is added by scale-up: the stored base branch does not give it the publication step.
+  it('a scale-up reviewer worker gets no publication step in its overlay under the stored PR flow', async () => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({
+      agent_type: 'codex',
+      worktree_mode: 'named',
+      pr_flow_base_branch: 'main',
+    });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      // The owner and the role are set: the worker's role is read from its owned task (see scaleUpOwned), not from the subject text.
+      [{ subject: 'review', description: 'read the change and judge it', owner: 'worker-1', role: 'critic' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const overlay = gitWorktreeMocks.installWorktreeRootAgents.mock.calls[0]?.[4] as string | undefined;
+    expect(overlay).toBeDefined();
+    expect(overlay).not.toContain('**Publish**');
+    expect(overlay).not.toContain('gh pr create');
+    expect(overlay).not.toContain('PR: <url>');
   });
 
   it('restores managed overlays for reused worktrees during scale-down without deleting them', async () => {

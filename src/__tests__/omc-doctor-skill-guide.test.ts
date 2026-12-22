@@ -78,7 +78,7 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
       'the `installPath` of any other plugin or `OMC_PLUGIN_ROOT` or `CLAUDE_PLUGIN_ROOT` points into it',
       'or when a running session occupies it',
       '.omc/cache-occupancy/',
-      'an old date alone never ignores a record, and this command never deletes one',
+      'an old date alone never ignores a local record, and this command never deletes one',
       'Every refusal',
       'ends the command with exit code 1, so that it cannot be taken for a success',
       'If every cached version is protected, move nothing and report the protection instead of running the command below.',

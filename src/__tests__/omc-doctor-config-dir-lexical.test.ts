@@ -410,9 +410,9 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   });
 
   test('every shell block that uses the directory sets C first, and the skill says to run a block whole', () => {
-    expect(blocks).toHaveLength(5);
+    expect(blocks).toHaveLength(6);
     const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
-    expect(standard).toHaveLength(4);
+    expect(standard).toHaveLength(5);
     for (const block of standard) expect(block.split('\n')[0]).toBe(configDirLine);
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
@@ -426,8 +426,9 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   test('every line of the skill that uses $S sits in a shell block that sets it first, with the same locator line', () => {
     expect(locatorLine).not.toBe('');
     const users = bashBlocks().filter((block) => /\$\{?S\b/.test(block.replace(locatorLine, '')));
-    // Nine blocks use $S: eight run the nine commands (Step 1 and the npm line share one), and the Guide block prints a section.
-    expect(users).toHaveLength(9);
+    // Ten blocks use $S: eight run the nine commands (Step 1 and the npm line share one), the Guide block prints a section,
+    // and the CLAUDE.md fix runs the coordinator script.
+    expect(users).toHaveLength(10);
     // Twelve calls: the nine commands, the call of the Guide block and the check of each of the two cache repair blocks that the guide can be printed.
     expect(skillAndGuide.match(/^node "\$S" /gm)).toHaveLength(12);
     for (const block of users) {

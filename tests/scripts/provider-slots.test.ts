@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -116,7 +116,10 @@ const probeStandIn = (binDir: string, platform: 'darwin' | 'win32', log: string,
       ? `const real = require("node:child_process").spawnSync(${JSON.stringify(REAL_PS)}, args, { encoding: "utf8" }); process.stdout.write(real.stdout || ""); process.exit(real.status ?? 1);`
       : 'const named = /\\.Id\\b/.test(script); for (const id of ids) if (table[id]) process.stdout.write((named ? id + " " : "") + table[id] + "\\n");',
   ].join('\n');
-  writeFileSync(join(binDir, platform === 'darwin' ? 'ps' : 'powershell'), source, { mode: 0o755 });
+  // The Windows probe is found under SystemRoot, where the code runs the system PowerShell by its absolute path.
+  const file = platform === 'darwin' ? join(binDir, 'ps') : join(binDir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, source, { mode: 0o755 });
   return binDir;
 };
 // The calls of a probe stand-in, each the list of pids it was asked about.
@@ -351,7 +354,8 @@ describe('session slots', () => {
       writeFileSync(slotPath, JSON.stringify({ pid: owner, ts: Date.now(), start: named(owner) }), 'utf8');
       const preload = simulatedHostPreload(join(dir, `unreadable-${platform}.cjs`), platform, hidden);
       const log = join(dir, `unreadable-${platform}-probe.log`);
-      const path = probe ? `${probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true)}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
+      const bin = probe ? probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true) : '';
+      const path = probe ? `${bin}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
       const judge = [
         'const fs = require("node:fs");',
         `require(${JSON.stringify(preload)});`,
@@ -365,7 +369,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ live, pauseTake, markerStays, poolTake, slotStays: fs.existsSync(slotPath) }), "utf8");',
       ].join('\n');
       const report = join(dir, `unreadable-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path }, timeout: 30000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path, SystemRoot: bin || process.env.SystemRoot }, timeout: 30000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       if (probe) expect(probeCalls(log).flat(), 'the reader asked the probe of the platform about the holder').toContain(holder);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { live: number[]; pauseTake: string | null; markerStays: boolean; poolTake: string | null; slotStays: boolean };
@@ -431,7 +435,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ holders, taken }), "utf8");',
       ].join('\n');
       const report = join(dir, `batch-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }, timeout: 60000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, SystemRoot: bin }, timeout: 60000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { holders: number[]; taken: string | null };
       expect(outcome.holders, 'the live holders hold the pause, the recycled one holds nothing').toEqual([...holders].sort((a, b) => a - b));
@@ -562,6 +566,19 @@ async function waitFor(fn: () => boolean, ms = 10000, what = 'condition'): Promi
     if (fn()) return;
     if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** Poll until a file the child writes holds a complete JSON document (existence alone may race the flush). */
+async function waitForJson<T>(path: string, ms = 10000, what = path): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    try {
+      return JSON.parse(readFileSync(path, 'utf8')) as T;
+    } catch {
+      if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 }
 
@@ -788,8 +805,8 @@ describe('provider-task start and overlapping holders', () => {
     const dead = await reapedPid();
     const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', JSON.stringify({ pid: dead, ts: Date.now() }), fifo], { timeout: 15000 });
     expect(feed.status, 'the staller was blocked in the scan when the claim was published').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
-    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
+    const stalled = await waitForJson<{ taken: string | null }>(report, 10000, 'the staller reports its attempt');
+    expect(stalled.taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
     expect(existsSync(fifo), 'the blocking file went out with the scan of the staller (a dead owner)').toBe(false);
   });
@@ -824,9 +841,9 @@ describe('provider-task start and overlapping holders', () => {
     // would hang the feed into a loud timeout.
     const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', 'x', fifo], { timeout: 15000 });
     expect(feed.status, 'the staller was blocked in the slot scan while the markers appeared').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
+    const stalled = await waitForJson<{ taken: string | null }>(report, 10000, 'the staller reports its attempt');
     expect(markerFiles(), 'the live claim survived the read of the staller').toEqual([`.pause-${process.pid}`]);
-    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the taker still writes no slot: the claim the recheck read refuses it').toBeNull();
+    expect(stalled.taken, 'the taker still writes no slot: the claim the recheck read refuses it').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
     expect(existsSync(fifo), 'the blocking slot file went out with the scan of the staller (not JSON)').toBe(false);
     expect(existsSync(join(slotsDir, '.pause-old')), 'the marker past the age limit is cleaned up').toBe(false);
@@ -867,8 +884,7 @@ describe('provider-task start and overlapping holders', () => {
     expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'no marker was published inside the critical section of the taker').toBe(false);
     // The take completes before any claim stands: the feed releases the parked write and with it the lock.
     spawnSync('sh', ['-c', 'printf x > "$1"', 'sh', fifo], { timeout: 15000 });
-    await waitFor(() => existsSync(report), 10000, 'the parked taker reports its take');
-    const parkedTake = JSON.parse(readFileSync(report, 'utf8')) as { taken: string | null };
+    const parkedTake = await waitForJson<{ taken: string | null }>(report, 10000, 'the parked taker reports its take');
     expect(parkedTake.taken, 'the take of the parked taker completed before the claim landed').toBeTruthy();
     // The claim lands first once the critical section is closed, and the standing pause keeps a fresh taker out
     // beside the slot the first taker kept.
@@ -882,8 +898,8 @@ describe('provider-task start and overlapping holders', () => {
     ].join('\n');
     const refuseReport = join(dir, 'refused-report.json');
     tracked(spawn(process.execPath, ['-e', FRESH, SLOTS_LIB, slotsDir, refuseReport], { stdio: 'ignore' }));
-    await waitFor(() => existsSync(refuseReport), 10000, 'the fresh taker reports its attempt');
-    expect(JSON.parse(readFileSync(refuseReport, 'utf8')).taken, 'the standing pause keeps the fresh taker out').toBeNull();
+    const refused = await waitForJson<{ taken: string | null }>(refuseReport, 10000, 'the fresh taker reports its attempt');
+    expect(refused.taken, 'the standing pause keeps the fresh taker out').toBeNull();
   });
   it.skipIf(!HAS_MKFIFO)('the set a pause read returns names a claim published while the read ran', async () => {
     // The fifo parks the reader inside its first pass; the writer that feeds it publishes the claim first, so the
@@ -924,9 +940,27 @@ describe('provider-task start and overlapping holders', () => {
     // Second feed: blocks until the reader opened the fifo again (its last pass), then hands it the payload.
     const feedLast = spawnSync('sh', ['-c', 'exec 3>"$1"; printf "%s" "$2" >&3; exec 3>&-', 'sh', fifo, payload], { timeout: 30000 });
     expect(feedLast.status, 'the last pass of the read was still reading the markers while the claim stood').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the reader reports the set it returned');
-    expect(JSON.parse(readFileSync(report, 'utf8')), 'the returned set names the holder of the fifo and the claim published during the read')
+    const returned = await waitForJson<number[]>(report, 10000, 'the reader reports the set it returned');
+    expect(returned, 'the returned set names the holder of the fifo and the claim published during the read')
       .toEqual(expect.arrayContaining([holder.pid as number, claimer.pid as number]));
+  });
+  it('the Windows identity probe runs the system PowerShell by its absolute path, so a powershell planted in the cwd cannot run', () => {
+    // The probe is reached on win32 only when no procfs answers; a pid past pid_max has no /proc entry, so the probe runs.
+    const script = [
+      "Object.defineProperty(process, 'platform', { value: 'win32' });",
+      "const cp = require('node:child_process');",
+      'const calls = [];',
+      "cp.spawnSync = (cmd) => { calls.push(cmd); return { status: 0, stdout: '' }; };",
+      `const { startIdentities } = require(${JSON.stringify(SLOTS_LIB)});`,
+      'startIdentities([2000000000]);',
+      'process.stdout.write(JSON.stringify(calls));',
+    ].join('\n');
+    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+    expect(res.status, res.stderr).toBe(0);
+    const calls = JSON.parse(res.stdout) as string[];
+    expect(calls, 'one probe for the one pid').toHaveLength(1);
+    expect(win32.isAbsolute(calls[0]), `the probe is an absolute path, not the bare name: ${calls[0]}`).toBe(true);
+    expect(calls[0].toLowerCase(), 'the probe is the PowerShell executable').toMatch(/[\\/]powershell\.exe$/);
   });
   it('the read-only start check judges a slot identified by the platform probe by that identity', () => {
     // A slot file of a host without procfs carries a platform identity (ps on macOS); the start check must read it

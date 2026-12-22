@@ -29,9 +29,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-// == windows exe search ==
-// On win32 a bare-name child (git, npm) is looked up in the current directory first, so a planted git.exe in a checked-out
-// repository would run. The same logic as scripts/lib/windows-search.mjs, inline because this file imports node: modules only.
+// Windows executable search (the same as hardenWindowsExeSearch in src/utils/windows-search.ts, inline so that the doctor
+// does not depend on plugin files): cmd.exe, which runs the shell:true spawns below, searches the current directory before PATH
+// unless this variable is set. It is set here, before the first spawn of the script.
 if (process.platform === 'win32') {
   for (const key of Object.keys(process.env)) {
     if (key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH') delete process.env[key];
@@ -1121,12 +1121,16 @@ const placeId = () => {
   return machine + '|' + namespace;
 };
 const isForeignOwner = (record) => typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
-// A record is ignored only when its owner is proven gone: the process does not exist, on Linux its start time
+// A local record is ignored only when its owner is proven gone: the process does not exist, on Linux its start time
 // differs from the recorded one, or the record is dated more than 5 minutes in the future (not for a record of another place, whose clock this
 // system cannot judge).
+// A record that no local probe can judge (another host or PID namespace, no host field, or a machine that names nothing) is gone once its
+// updatedAt is this old: the runtime reader removes it then, so the doctor and the runtime agree.
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const ownerGone = (record) => {
   // A record of another host or PID namespace cannot be judged by a local probe (isForeignOwner, as the runtime reader treats it).
-  if (Number.isSafeInteger(record.pid) && record.pid > 0 && !isForeignOwner(record)) {
+  if (isForeignOwner(record)) return typeof record.updatedAt == 'string' && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS;
+  if (Number.isSafeInteger(record.pid) && record.pid > 0) {
     try {
       process.kill(record.pid, 0);
     } catch (error) {
@@ -1142,8 +1146,8 @@ const ownerGone = (record) => {
       if (start && start != record.processStartIdentity) return true;
     }
   }
-  // The clock of another host is not judged here: a record of another place is not ignored for its date.
-  return typeof record.updatedAt == 'string' && Date.parse(record.updatedAt) - Date.now() > 300000 && !isForeignOwner(record);
+  // Only a local record reaches this line: a record of another place is judged by its age above, never by a date in the future.
+  return typeof record.updatedAt == 'string' && Date.parse(record.updatedAt) - Date.now() > 300000;
 };
 
 // == modification dates ==
@@ -1255,6 +1259,9 @@ const protectionOf = (dir, versions, foldCase = false) => {
       try {
         if (!fs.lstatSync(file).isFile()) continue;
         const record = readJson(file);
+        // A record of another place that is past its age bound is ignored before the path-format rejection below, as the runtime reader
+        // removes it then: an expired record of a Windows session must not keep refusing cleanup on POSIX.
+        if (isForeignOwner(record) && ownerGone(record)) continue;
         // A record of a Windows session (a Windows or a relative plugin root, a tick-count start identity) cannot be judged here: neither
         // "owner gone" nor the root can be read, so the command stops instead of treating the record as gone or as relative.
         if ((typeof record.pluginRoot == 'string' && record.pluginRoot.trim() && (foreignToHost(record.pluginRoot.trim()) || relativePath(record.pluginRoot.trim()))) || (path.sep != '\\' && typeof record.processStartIdentity == 'string' && record.processStartIdentity.startsWith('ticks:'))) {
@@ -1295,7 +1302,7 @@ const protectionOf = (dir, versions, foldCase = false) => {
   const stray = foreignRoots.find((root) => !insideCache(root));
   if (stray !== undefined) {
     unreadable = true;
-    unmapped = 'an occupancy record of another host or PID namespace has the plugin root ' + JSON.stringify(stray) + ', which lies in no cache of this system (the profile may be mounted under another path there), so the version it holds cannot be told; delete the record from ' + occupancyDir + ' once that session has ended';
+    unmapped = 'an occupancy record of another host or PID namespace has the plugin root ' + JSON.stringify(stray) + ', which lies in no cache of this system (the profile may be mounted under another path there), so the version it holds cannot be told; the record is ignored once its updatedAt is more than 30 days old, or delete it from ' + occupancyDir + ' once that session has ended';
   }
   const pinChains = pinPaths.flatMap(chainOf);
   // The version that holds this script is in use too, wherever the root variables point: a command must not move the directory it runs from.
@@ -1726,6 +1733,8 @@ const cacheRepair = (kind) => {
 // The details that the skill leaves out are in omc-doctor-guide.md beside this script, one section per `## name` heading.
 // `guide <name>` prints that section. A file that cannot be read ends with exit code 1 and a message, a name that is no
 // section with 2 (naming the sections), so that a shell block that must have the guide can stop on it.
+// The host substitutes ${CLAUDE_SKILL_DIR} and ${CLAUDE_PLUGIN_ROOT} only in the skill's own text, and the shell does not export
+// them, so a block printed here would run with them empty. The printed text names the plugin this script belongs to instead.
 const guide = () => {
   const file = path.join(path.dirname(fileURLToPath(import.meta.url)), 'omc-doctor-guide.md');
   let text;
@@ -1748,7 +1757,13 @@ const guide = () => {
     process.exitCode = 2;
     return;
   }
-  console.log(found.trimEnd());
+  const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').split(path.sep).join('/');
+  console.log(
+    found
+      .trimEnd()
+      .split('${CLAUDE_SKILL_DIR}').join(pluginRoot + '/skills/omc-doctor')
+      .split('${CLAUDE_PLUGIN_ROOT}').join(pluginRoot),
+  );
 };
 
 // == contained-fs native module ==
