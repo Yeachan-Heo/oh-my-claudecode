@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import * as jevMask from '../../scripts/lib/jev-mask.mjs';
 import { maskSecrets as shellChecksMaskSecrets } from '../../scripts/lib/shell-checks.mjs';
 import { maskListText } from '../../scripts/lib/jev-task-list.mjs';
-import { cleanForJevLong } from '../../scripts/lib/jev-series-mask.mjs';
 import { maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
 const { maskSecrets, maskSplitValues } = jevMask;
@@ -139,18 +138,17 @@ describe('maskSecrets: provider key prefixes behind an underscore or a dash', ()
 describe('the split rule is one text in every file that holds it', () => {
   const MARK = '// A value on the line after its name';
   const readSource = (file) => readFileSync(new URL(`../../scripts/lib/${file}`, import.meta.url), 'utf8');
-  // From the rule to the next block of the file (jev-mask.mjs and shell-checks.mjs keep it in their shared rules; jev-series-mask.mjs has no imports).
+  // From the rule to the next block of the file (jev-mask.mjs and shell-checks.mjs keep it in their shared rules).
   const ruleOf = (file, end) => {
     const source = readSource(file);
     const from = source.indexOf(MARK);
     return source.slice(from, source.indexOf(end, from));
   };
 
-  it('is the same in jev-mask.mjs, shell-checks.mjs and jev-series-mask.mjs', () => {
+  it('is the same in jev-mask.mjs and shell-checks.mjs', () => {
     const rule = ruleOf('jev-mask.mjs', '// A field key that holds JSON');
     expect(rule).toContain('function maskSplitValues(');
     expect(ruleOf('shell-checks.mjs', '// A field key that holds JSON')).toBe(rule);
-    expect(ruleOf('jev-series-mask.mjs', 'function maskSecrets(text) {')).toBe(rule);
   });
 });
 
@@ -206,15 +204,15 @@ describe('the other copies read the same rules', () => {
     expect(maskListText(`TOKEN:\n|${VALUE}`)).not.toContain(VALUE);
   });
 
-  it('the series mask masks an hf_ token behind an underscore', () => {
-    expect(cleanForJevLong(`env_hf_${'a1'.repeat(10)}`)).toBe('env_hf_***');
+  it('the shared mask masks an hf_ token behind an underscore', () => {
+    expect(maskSecrets(`env_hf_${'a1'.repeat(10)}`)).toBe('env_hf_***');
   });
 
-  it('the series mask masks an sk- key behind an underscore', () => {
-    expect(cleanForJevLong(`env_sk-${'a'.repeat(12)}`)).toBe('env_sk-***');
+  it('the shared mask masks an sk- key behind an underscore', () => {
+    expect(maskSecrets(`env_sk-${'a'.repeat(12)}`)).toBe('env_sk-***');
   });
 
-  it('the series mask masks a value on the line after its name', () => {
-    expect(cleanForJevLong(`credentials:\\n"${VALUE}"`)).not.toContain(VALUE);
+  it('the shared mask masks a value on the line after its name', () => {
+    expect(maskSecrets(`credentials:\\n"${VALUE}"`)).not.toContain(VALUE);
   });
 });
