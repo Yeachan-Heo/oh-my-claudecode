@@ -44,7 +44,7 @@ Run the checks for the host OS only when requested or approved; otherwise ask on
 - macOS: the commands are in `macos.md`, section `Check commands`.
 - Windows: the commands are in `windows.md`, section `Check commands`.
 
-Backups have no check command here: name your backup tool and its status command, or report backups as a gap. SSH values come from `sshd -T`, which may need root; without it, report SSH as a gap.
+Backup checks exist only for Time Machine (`tmutil`, in `macos.md`). For other tools, name your backup tool and its status command, or report backups as a gap. SSH values come from `sshd -T` on each OS; it may need root, and without it, report SSH as a gap.
 
 Read-only checks exclude configuration, service and firewall changes. Run `/oh-my-claudecode:omc-doctor` for the OMC installation; it does not check the host.
 
@@ -68,4 +68,4 @@ If unclear, ask which posture to use for hardening:
 
 ## Hardening
 
-Propose only the items that fit the posture, from `hardening.md`, section `Hardening menu`. Each item has a rollback. Apply one item at a time, after its approval.
+Propose only the items that fit the posture, from `hardening.md`, section `Hardening menu`, and from `hardening-access.md`, section `Hardening menu`. Each item names a verification and a rollback, or states that none exists. Apply one item at a time, after its approval.

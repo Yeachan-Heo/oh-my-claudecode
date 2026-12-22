@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 import { compactPluginSkillPayload } from '../../src/installer/index.js';
 
 // The healthcheck skill is a read-only host audit. Its SKILL.md stays small, its read-on-request fragments stay small,
-// the check sections of the system fragments never hold a command that changes state, and every fragment pointer
+// the Check commands sections of the system fragments run only commands from an allowlist, every hardening item names
+// a verification, a rollback (or says there is none) and its access-path condition, and every fragment pointer
 // resolves both in the source layout and in the plugin layout that compaction produces.
 
 const ROOT = join(import.meta.dirname, '..', '..');
@@ -13,30 +14,66 @@ const SKILL_NAME = 'healthcheck';
 const SKILL_DIR = join(ROOT, 'skills', SKILL_NAME);
 const SKILL_LIMIT_BYTES = 3600;
 const FRAGMENT_LIMIT_BYTES = 1800;
-const FRAGMENTS = ['linux.md', 'macos.md', 'windows.md', 'hardening.md'];
+const FRAGMENTS = ['linux.md', 'macos.md', 'windows.md', 'hardening.md', 'hardening-access.md'];
 const SYSTEM_FRAGMENTS = ['linux.md', 'macos.md', 'windows.md'];
-// Check commands are read-only. Each pattern tolerates extra whitespace and the common ways to change state.
-// Matching ignores case: PowerShell verbs and flags are case-insensitive.
-const CHANGING_COMMAND = new RegExp([
-  String.raw`\bufw\s+(?:--force\s+)?(?:enable|allow|deny|reload|delete|disable|reset|limit)\b`,
-  String.raw`\bsystemctl\s+(?:restart|stop|disable|enable|mask|unmask|start|kill|reload|daemon-reload)\b`,
-  String.raw`\bsed\s+-i`,
-  String.raw`\bpfctl\s+-[edf]\b`,
-  String.raw`\bfdesetup\s+enable`,
-  String.raw`\b(?:New|Set|Remove|Disable|Enable)-\w+`,
-  String.raw`\bsudo\b`,
-  String.raw`\biptables\b`,
-  String.raw`\bnft\s+(?:add|delete|flush|insert|replace)\b`,
-  String.raw`\bnetsh\b`,
-  String.raw`\bdefaults\s+write\b`,
-  String.raw`\b(?:apt|apt-get|dnf|yum|brew)\s+(?:install|upgrade|remove|purge|update)\b`,
-  String.raw`\bsoftwareupdate\s+(?:-i|--install)\b`,
-  String.raw`\btmutil\s+(?:enable|disable)\b`,
-  String.raw`\bsocketfilterfw\s+--(?!get)`,
-  String.raw`\blaunchctl\s+(?:load|unload|enable|disable|bootstrap|bootout|kickstart|kill|remove|start|stop)\b`,
-  String.raw`\bsystemsetup\s+-set`,
-  String.raw`\bfirewall-cmd\b[^\n]*--(?:add|remove|permanent|reload|set)`,
-].join('|'), 'i');
+const HARDENING_FRAGMENTS = ['hardening.md', 'hardening-access.md'];
+// Each command line inside a Check commands section must equal one of these lines. Read-only is a property of this list:
+// a new check command needs a new entry here, which is a review of what it does.
+const ALLOWED_CHECK_COMMANDS: Record<string, readonly string[]> = {
+  'linux.md': [
+    'cat /etc/os-release',
+    'ss -ltnup || ss -ltnp',
+    'ufw status',
+    'firewall-cmd --state',
+    'nft list ruleset',
+    'systemctl status ssh sshd',
+    'lsblk -f',
+    "sshd -T | grep -Ei '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication) '",
+    'apt-config dump APT::Periodic',
+  ],
+  'macos.md': [
+    'sw_vers',
+    'netstat -an -p tcp',
+    '/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate',
+    'pfctl -s info',
+    'sshd -T',
+    'tmutil status',
+    'fdesetup status',
+    'softwareupdate --schedule',
+    'tmutil latestbackup',
+  ],
+  'windows.md': [
+    'systeminfo',
+    'Get-NetFirewallProfile',
+    'Get-BitLockerVolume',
+    'Get-NetTCPConnection -State Listen',
+    'Get-HotFix | Sort-Object InstalledOn | Select-Object -Last 1',
+    'Get-Service sshd',
+    'sshd -T',
+  ],
+};
+// State-changing commands. Each one must be rejected when it is added to a Check commands section.
+const MUTATIONS = [
+  'Stop-Service sshd',
+  'Restart-Service sshd',
+  'Suspend-BitLocker -MountPoint C:',
+  'softwareupdate --schedule off',
+  'service ssh stop',
+  'fdesetup disable',
+  'ufw --force enable',
+  'sudo apt upgrade -y',
+  'systemctl mask ssh',
+  'iptables -A INPUT -j DROP',
+  'defaults write com.example.app key 1',
+  'netsh advfirewall set allprofiles state on',
+  'Enable-BitLocker -MountPoint C:',
+  'Disable-NetFirewallRule -DisplayName ssh',
+  'New-NetFirewallRule -DisplayName ssh -Direction Inbound',
+  'pfctl -d',
+  'launchctl load -w /Library/LaunchDaemons/ssh.plist',
+  'systemsetup -setremotelogin on',
+  'firewall-cmd --permanent --add-service=ssh',
+];
 const POINTER = /`([\w-]+\.md)`, section `([^`]+)`/g;
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
@@ -47,6 +84,18 @@ const headings = (text: string): Set<string> =>
 // Body of the `## Check commands` section: from its heading up to the next level 1 or 2 heading, or the end of the file.
 function checkSection(text: string): string | undefined {
   return text.match(/^## Check commands\n([\s\S]*?)(?=^#{1,2} |(?![\s\S]))/m)?.[1];
+}
+
+// The command lines of a section: the trimmed lines inside its fenced code blocks. Prose is not a command.
+function commandLines(section: string): string[] {
+  return [...section.matchAll(/^```[^\n]*\n([\s\S]*?)^```/gm)].flatMap(([, body]) =>
+    body.split('\n').map((line) => line.trim()).filter((line) => line !== ''),
+  );
+}
+
+// Hardening items: each starts with a numbered bold title and runs to the next one.
+function hardeningItems(text: string): string[] {
+  return text.split(/^(?=\d+\. \*\*)/m).filter((item) => /^\d+\. \*\*/.test(item));
 }
 
 // Pointers that name a fragment file and a section in it; each must resolve inside `dir`.
@@ -67,52 +116,37 @@ describe('healthcheck skill', () => {
     }
   });
 
-  it('keeps every Check commands section free of commands that change state', () => {
+  it('lists exactly the read-only commands in each Check commands section', () => {
     for (const file of SYSTEM_FRAGMENTS) {
       const section = checkSection(readText(join(SKILL_DIR, file)));
       expect(section, `${file} has a Check commands section`).toBeDefined();
-      expect(section!.match(CHANGING_COMMAND), `${file} Check commands`).toBeNull();
+      const lines = commandLines(section!);
+      const allowed = ALLOWED_CHECK_COMMANDS[file];
+      expect(lines.filter((line) => !allowed.includes(line)), `${file} commands not on the allowlist`).toEqual([]);
+      expect(allowed.filter((line) => !lines.includes(line)), `${file} allowlist entries missing from the section`).toEqual([]);
     }
   });
 
-  it('flags a changing command added to a Check commands section', () => {
-    const linux = readText(join(SKILL_DIR, 'linux.md'));
-    const mutated = linux.replace('## Check commands\n', '## Check commands\n\nufw enable\n');
-    expect(mutated).not.toBe(linux);
-    expect(checkSection(mutated)?.match(CHANGING_COMMAND)).toBeTruthy();
-  });
-
-  it('flags state-changing commands that the earlier pattern missed', () => {
-    const linux = readText(join(SKILL_DIR, 'linux.md'));
-    const samples = [
-      'ufw --force enable',
-      'ufw  enable',
-      'sudo apt upgrade -y',
-      'systemctl mask ssh',
-      'iptables -A INPUT -j DROP',
-      'defaults write com.example.app key 1',
-      'netsh advfirewall set allprofiles state on',
-      'Enable-BitLocker -MountPoint C:',
-      'Disable-NetFirewallRule -DisplayName ssh',
-      'set-netfirewallprofile -Profile Domain -Enabled False',
-      'New-NetFirewallRule -DisplayName ssh -Direction Inbound',
-      'Remove-NetFirewallRule -Name ssh',
-      '/usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off',
-      'pfctl -d',
-      'launchctl load -w /Library/LaunchDaemons/ssh.plist',
-      'systemsetup -setremotelogin on',
-      'firewall-cmd --permanent --add-service=ssh',
-    ];
-    for (const line of samples) {
-      const mutated = linux.replace('## Check commands\n', `## Check commands\n\n${line}\n`);
-      expect(checkSection(mutated)?.match(CHANGING_COMMAND), line).toBeTruthy();
+  it('rejects state-changing commands added to any Check commands section', () => {
+    for (const file of SYSTEM_FRAGMENTS) {
+      const original = readText(join(SKILL_DIR, file));
+      const allowed = ALLOWED_CHECK_COMMANDS[file];
+      for (const line of MUTATIONS) {
+        // Insert the command as the last line of the first fenced block, which is the Check commands block.
+        const mutated = original.replace(/^```\n/m, () => `${line}\n\`\`\`\n`);
+        expect(mutated, `${file}: ${line}`).not.toBe(original);
+        const unlisted = commandLines(checkSection(mutated) ?? '').filter((command) => !allowed.includes(command));
+        expect(unlisted, `${file}: ${line}`).toContain(line);
+      }
     }
   });
 
-  it('checks the macOS SSH listener by its port, not by process name', () => {
-    const section = checkSection(readText(join(SKILL_DIR, 'macos.md')));
-    expect(section).toContain('lsof -nP -iTCP:22 -sTCP:LISTEN');
-    expect(section).not.toMatch(/pgrep[^\n]*sshd/);
+  it('checks macOS listeners with netstat rather than lsof', () => {
+    const section = checkSection(readText(join(SKILL_DIR, 'macos.md'))) ?? '';
+    const commands = commandLines(section).join('\n');
+    expect(commands).toContain('netstat -an -p tcp');
+    expect(commands).not.toMatch(/\blsof\b/);
+    expect(commands).not.toMatch(/pgrep[^\n]*sshd/);
   });
 
   it('defines every mode named in the argument hint', () => {
@@ -123,10 +157,30 @@ describe('healthcheck skill', () => {
     for (const mode of modes) expect(skill, mode).toMatch(new RegExp(`^- \`${mode}\``, 'm'));
   });
 
-  it('verifies the effective SSH value after the key-only change', () => {
+  it('gives every hardening item a verification, a rollback or an explicit none, and an access condition', () => {
+    for (const file of HARDENING_FRAGMENTS) {
+      const items = hardeningItems(readText(join(SKILL_DIR, file)));
+      expect(items.length, `${file} items`).toBeGreaterThan(0);
+      for (const item of items) {
+        const title = item.split('\n')[0];
+        expect(item, title).toMatch(/Verify:/);
+        expect(item, title).toMatch(/Rollback:/);
+        expect(item, title).toMatch(/Access:/);
+      }
+    }
+  });
+
+  it('requires an active ufw before a port is closed, and names the Docker bypass', () => {
     const hardening = readText(join(SKILL_DIR, 'hardening.md'));
-    expect(hardening).toMatch(/sshd -T[^\n]*passwordauthentication/i);
-    expect(hardening).toContain('sshd_config.d');
+    expect(hardening).toContain('Status: active');
+    expect(hardening).toContain('Docker-published ports bypass ufw');
+  });
+
+  it('verifies the effective SSH values after the key-only change', () => {
+    const access = readText(join(SKILL_DIR, 'hardening-access.md'));
+    expect(access).toMatch(/sshd -T[^\n]*passwordauthentication/i);
+    expect(access).toMatch(/sshd -T[^\n]*kbdinteractiveauthentication/i);
+    expect(access).toContain('sshd_config.d');
   });
 
   it('states the scope limit and the read-only and approval rules in SKILL.md', () => {

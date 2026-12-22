@@ -174,6 +174,7 @@ describe('Builtin Skills', () => {
         'guard',
         'handoff',
         'harbor',
+        'healthcheck',
         'hillclimb',
         'how',
         'hud',
