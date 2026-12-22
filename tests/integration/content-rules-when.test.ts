@@ -262,6 +262,21 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: path })).not.toContain('Cut tail rule.');
   });
 
+  it('a PreToolUse subagent without its own transcript reads no intent from the main transcript', async () => {
+    resetRules();
+    writeRule('.omc/rules/pre-subagent-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by subagent intent.');
+    const main = writeTranscript('pre-subagent-main.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: main, agent_id: 'pre-no-file-agent' }));
+    expect(out.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('a PreToolUse deny whose when does not hold does not refuse a call whose text was cut', async () => {
+    resetRules();
+    writeRule('.omc/rules/deny-migrations.md', ['action: deny', 'on: tool-input', 'tools: Write', 'condition: "DROP TABLE"', 'when: { path: "migrations/**" }'].join('\n'), 'Denied for migrations.');
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'docs/x.md', content: 'x'.repeat(70 * 1024) } }));
+    expect(out.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
   it('reads intent for a PreToolUse deny from the transcript of the main session', async () => {
     writeRule('.omc/rules/pre-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by intent.');
     const transcript = writeTranscript('pre-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);

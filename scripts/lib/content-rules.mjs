@@ -328,9 +328,15 @@ function matchRules(session, input, isSpent) {
 function ruleMatches(session, rule, input) {
   const { when } = rule.metadata;
   if (when === undefined) return true;
-  if (!whenHolds(when, { ...input, ...session.context, injector: session.injector, projectRoot: rule.projectRoot })) return false;
+  if (!whenHoldsFor(session, rule, input)) return false;
   if (judgeKeysOf(when).length === 0) return true;
   return judgeKeysHold(when, judgeFactsOf(session, rule, input));
+}
+
+/** Whether the non-judge keys of the rule's when block hold for the call. A rule without a when block always holds. */
+function whenHoldsFor(session, rule, input) {
+  const { when } = rule.metadata;
+  return when === undefined || whenHolds(when, { ...input, ...session.context, injector: session.injector, projectRoot: rule.projectRoot });
 }
 
 /** The judge's facts for one rule and call, or null when no answer counts. A judge error is logged with its short reason only. */
@@ -396,16 +402,18 @@ function isFired(session, key) {
  */
 export function preToolContentDecision(session, { toolName, toolInput }) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const { matches, skipped } = matchRules(session, {
+  const callInput = {
     on: 'tool-input',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
     command: typeof input.command === 'string' ? input.command : undefined,
     text: toolInputText(toolInput),
-  }, (rule) => rule.metadata.action !== 'deny' && rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
+  };
+  const { matches, skipped } = matchRules(session, callInput, (rule) => rule.metadata.action !== 'deny' && rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
   if (deny) return { deny: ruleText(deny), remind: null };
-  const undecided = skipped.find((rule) => rule.metadata.action === 'deny');
+  // A skipped deny rule refuses the call only when its when block holds for the call: the keys of the call do not need the cut text.
+  const undecided = skipped.find((rule) => rule.metadata.action === 'deny' && whenHoldsFor(session, rule, callInput));
   if (undecided) {
     return {
       deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not be checked: the input is over 65536 characters or the rules ran out of their time budget.`,
