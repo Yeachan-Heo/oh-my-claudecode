@@ -531,8 +531,10 @@ describe('tool policy hook: review fixes', () => {
 
 describe('tool policy hook: off without a switch file', () => {
   it('gives no decision for 100 calls and writes no log without a switch file', () => {
+    // Commands that enabled policies refuse: if the catalog ran without a switch file, these would be denied.
+    const commands = ['sudo ls', 'rm -rf src', 'kubectl delete pod x'];
     for (let index = 0; index < 100; index += 1) {
-      expect(decisionOf(callTool('Bash', { command: `echo ${index}` }))).toBe('allow');
+      expect(decisionOf(callTool('Bash', { command: commands[index % commands.length] }))).toBe('allow');
     }
     expect(existsSync(logPath)).toBe(false);
   }, 300000);
