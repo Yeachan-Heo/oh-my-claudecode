@@ -136,6 +136,14 @@ export default () => ({
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
   });
 
+  it('reads the .omc/tools of a directory outside git from that directory, when OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    // Not a git repository and no OMC_STATE_DIR: the directory is its own root, so its own .omc/tools is read.
+    writeModule(join(root, '.omc', 'tools'), 'outside_tool.mjs', ECHO_UPPER.replace('echo_upper', 'outside_tool'));
+
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' }, root);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('outside_tool');
+  });
+
   it('logs a configured path that cannot be read, and loads the tools of the other paths', async () => {
     writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
     const notDirectory = join(root, 'not-a-directory');
@@ -161,6 +169,18 @@ export default () => ({
 
     expect(logs).toContain(`${missing}: configured in OMC_CUSTOM_TOOLS_PATHS, but the directory does not exist`);
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  });
+
+  it('frames a schema error of a module tool as untrusted output, and names the field and the reason', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((item) => item.name === 'echo_upper');
+    const result = await tool!.handler({ text: 5 });
+    const text = result.content[0].text;
+    expect(result.isError).toBe(true);
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (echo_upper:custom) ---');
+    expect(text).toContain('text: ');
+    expect(text.split('--- END UNTRUSTED CLI RESPONSE ---')).toHaveLength(2);
   });
 
   it('frames a module handler error as untrusted output, within the result limit', async () => {
@@ -480,6 +500,30 @@ describe('custom tools: reload', () => {
     expect(result.content[0].text).toContain('second_tool');
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(listedTools(env).map((tool) => tool.name)).toEqual(expect.arrayContaining(['echo_upper', 'second_tool']));
+  });
+
+  it('applies the newer of two overlapping reloads, so an older load that finishes last does not replace its tools', async () => {
+    const slowTool = `export default async ({ z }) => {
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  return {
+    name: 'slow_tool',
+    description: 'Upper-cases the text, after a delay.',
+    schema: { text: z.string() },
+    handler: ({ text }) => text.toUpperCase(),
+  };
+};
+`;
+    writeModule(toolsDir, 'slow_tool.mjs', slowTool);
+    configureCustomTools({ env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir }, cwd: root, reserved: builtinToolNames(), log: (line) => logs.push(line) });
+    // The older load reads the directory now, so it imports slow_tool.mjs, whose factory takes 300 ms.
+    const older = reloadCustomTools();
+    rmSync(join(toolsDir, 'slow_tool.mjs'));
+    writeModule(toolsDir, 'fast_tool.mjs', ECHO_UPPER.replace('echo_upper', 'fast_tool'));
+    await reloadCustomTools();
+    await older;
+    const names = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name);
+    expect(names).toContain('fast_tool');
+    expect(names).not.toContain('slow_tool');
   });
 
   it('drops a tool whose file was removed on reload', async () => {

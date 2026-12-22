@@ -61,7 +61,7 @@ export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = 
 
 /**
  * The worktree that holds cwd, resolved as the state of this server is (the git top level under OMC_STATE_DIR). A directory outside
- * git is its own root: resolveToWorktreeRoot falls back to the process root there, which may be another project.
+ * git is its own root and reads its own .omc/tools; the process directory is never read for it.
  */
 function worktreeOf(cwd: string, env: CustomToolsEnv): string {
   return (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? resolve(cwd);
