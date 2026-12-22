@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { collectThreadEvents, checkSlackSource, SlackError, SlackSource, type SlackFetch, type SlackResponse } from '../sources/slack.js';
-import { runSlackAdd, slackNotice } from '../sources/slack-add.js';
+import { collectThreadEvents, checkSlackSource, SlackError, SlackSource, windowStartOf, type SlackFetch, type SlackProgress, type SlackResponse } from '../sources/slack.js';
+import { readSlackProgress, runSlackAdd, slackNotice, writeSlackProgress } from '../sources/slack-add.js';
 import { ChatObserver } from '../observer.js';
 import { DEFAULT_WINDOW_OPTIONS, type ChatWindow } from '../windows.js';
 import type { ChatEvent } from '../types.js';
@@ -30,12 +30,14 @@ interface Route {
 }
 
 // A fake Slack Web API keyed by the method name. A route can be a function of the request URL.
-function slackApi(routes: Record<string, Route | ((url: URL) => Route)>): { fetch: SlackFetch; calls: string[] } {
+function slackApi(routes: Record<string, Route | ((url: URL) => Route)>): { fetch: SlackFetch; calls: string[]; authorizations: string[] } {
   const calls: string[] = [];
-  const fetch: SlackFetch = async (rawUrl): Promise<SlackResponse> => {
+  const authorizations: string[] = [];
+  const fetch: SlackFetch = async (rawUrl, init): Promise<SlackResponse> => {
     const url = new URL(rawUrl);
     const method = url.pathname.replace('/api/', '');
     calls.push(`${method}${url.search}`);
+    authorizations.push(init.headers.Authorization);
     const entry = routes[method];
     const route = typeof entry === 'function' ? entry(url) : entry;
     if (!route) throw new Error(`no fake route for ${method}`);
@@ -49,7 +51,7 @@ function slackApi(routes: Record<string, Route | ((url: URL) => Route)>): { fetc
       json: async () => route.body,
     };
   };
-  return { fetch, calls };
+  return { fetch, calls, authorizations };
 }
 
 // What collectThreadEvents delivers for one call, in order.
@@ -127,6 +129,18 @@ describe('Slack token and channel checks', () => {
     expect((failure as SlackError).reason).toBe('channel_private');
   });
 
+  it.each([
+    ['is_ext_shared', 'channel_external'],
+    ['is_archived', 'archived'],
+  ])('refuses a channel with %s set', async (flag, reason) => {
+    const { fetch } = slackApi({
+      'auth.test': { body: authOk, scopes: READ_SCOPES },
+      'conversations.info': { body: publicChannel('C1', 'general', { [flag]: true }) },
+    });
+    const failure = await checkSlackSource({ token: BOT_TOKEN, channelIds: ['C1'], fetch }).catch((error: unknown) => error);
+    expect((failure as SlackError).reason).toBe(reason);
+  });
+
   it('names the bot to invite when the app is not in a channel', async () => {
     const { fetch } = slackApi({
       'auth.test': { body: authOk, scopes: READ_SCOPES },
@@ -139,6 +153,42 @@ describe('Slack token and channel checks', () => {
 });
 
 describe('Slack threads', () => {
+  it('starts the window the backfill days before the add time', () => {
+    const added = Date.parse('2026-12-18T10:00:00Z');
+    expect(windowStartOf(added, 0)).toBe(added);
+    expect(windowStartOf(added, 30)).toBe(Date.parse('2026-11-18T10:00:00Z'));
+  });
+
+  it('sends the bot token, and the window start in seconds', async () => {
+    const { fetch, calls, authorizations } = slackApi({ 'conversations.history': { body: { ok: true, messages: [] } } });
+    await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress: {} });
+    expect(authorizations).toEqual([`Bearer ${BOT_TOKEN}`]);
+    expect(calls).toEqual(['conversations.history?channel=C1&oldest=1734510000.000000&limit=200']);
+  });
+
+  it('keeps every page of a thread, not only its first', async () => {
+    const root = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 2, user: 'U1', text: 'Long thread' };
+    const { fetch, calls } = slackApi({
+      'conversations.history': { body: { ok: true, messages: [root] } },
+      'conversations.replies': (url) => (url.searchParams.get('cursor') === 'page-2'
+        ? { body: { ok: true, messages: [{ ts: '1734516200.000100', thread_ts: root.ts, user: 'U2', text: 'Late reply' }], has_more: false } }
+        : { body: { ok: true, messages: [root, { ts: '1734516100.000100', thread_ts: root.ts, user: 'U2', text: 'Early reply' }], has_more: true, response_metadata: { next_cursor: 'page-2' } } }),
+    });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress: {} });
+    expect(events.map(event => event.text)).toEqual(['Long thread', 'Early reply', 'Late reply']);
+    expect(calls.filter(call => call.startsWith('conversations.replies'))).toHaveLength(2);
+  });
+
+  it('reads the replies of a thread whose root is a bot message, and not the root', async () => {
+    const root = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 1, subtype: 'bot_message', text: 'Alert: disk full' };
+    const { fetch } = slackApi({
+      'conversations.history': { body: { ok: true, messages: [root] } },
+      'conversations.replies': { body: { ok: true, messages: [root, { ts: '1734516060.000100', thread_ts: root.ts, user: 'U1', text: 'On it' }] } },
+    });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress: {} });
+    expect(events.map(event => event.text)).toEqual(['On it']);
+  });
+
   it('reads the threads started inside the window and none started before it', async () => {
     const windowStart = 1_734_510_000_000;
     const roots = [
@@ -153,7 +203,7 @@ describe('Slack threads', () => {
         return { body: { ok: true, messages: [root, { ts: String(Number(root.ts) + 60), thread_ts: root.ts, user: 'U9', text: 'Reply' }] } };
       },
     });
-    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart, fetch, seen: new Set() });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart, fetch, progress: {} });
     const threads = new Set(events.map(event => event.thread));
     expect([...threads].sort()).toEqual(['1734516000.000100', '1734520000.000100']);
 
@@ -182,7 +232,7 @@ describe('Slack threads', () => {
         ? { body: { ok: true, messages: page2, has_more: false, response_metadata: { next_cursor: '' } } }
         : { body: { ok: true, messages: page1, has_more: true, response_metadata: { next_cursor: 'next-1' } } }),
     });
-    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, seen: new Set() });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress: {} });
     expect(events.map(event => event.text)).toEqual(['Oldest', 'Middle', 'Newest']);
     expect(calls.filter(call => call.startsWith('conversations.history'))).toHaveLength(2);
   });
@@ -193,7 +243,7 @@ describe('Slack threads', () => {
     });
     const logs: string[] = [];
     await collect({
-      token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, seen: new Set(), log: message => logs.push(message),
+      token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress: {}, log: message => logs.push(message),
     });
     // 50 is the page cap of the history reader.
     expect(calls.filter(call => call.startsWith('conversations.history'))).toHaveLength(50);
@@ -208,19 +258,19 @@ describe('Slack threads', () => {
     // Slack lists the newest first; the reader works from the oldest.
     const history = { body: { ok: true, messages: [second, first] } };
     const replies = (url: URL) => ({ body: { ok: true, messages: [url.searchParams.get('ts') === first.ts ? first : second] } });
-    const seen = new Set<string>();
+    const progress: SlackProgress = {};
 
     const limited = slackApi({
       'conversations.history': history,
       'conversations.replies': (url) => (url.searchParams.get('ts') === second.ts ? { status: 429, body: {}, retryAfter: '1' } : replies(url)),
     });
     const delivered: ChatEvent[] = [];
-    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart, fetch: limited.fetch, seen, deliver: event => delivered.push(event) }))
+    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart, fetch: limited.fetch, progress, deliver: event => delivered.push(event) }))
       .rejects.toBeInstanceOf(SlackError);
     expect(delivered.map(event => event.text)).toEqual(['First thread']);
 
     const healthy = slackApi({ 'conversations.history': history, 'conversations.replies': replies });
-    const events = await collect({ token: BOT_TOKEN, channel, windowStart, fetch: healthy.fetch, seen });
+    const events = await collect({ token: BOT_TOKEN, channel, windowStart, fetch: healthy.fetch, progress });
     expect(events.map(event => event.text)).toEqual(['Second thread']);
   });
 
@@ -237,9 +287,9 @@ describe('Slack threads', () => {
         ? { body: { ok: false, error: 'thread_not_found' } }
         : { body: { ok: true, messages: [url.searchParams.get('ts') === first.ts ? first : third] } }),
     });
-    const seen = new Set<string>();
+    const progress: SlackProgress = {};
     const logs: string[] = [];
-    const poll = () => collect({ token: BOT_TOKEN, channel, windowStart, fetch, seen, log: message => logs.push(message) });
+    const poll = () => collect({ token: BOT_TOKEN, channel, windowStart, fetch, progress, log: message => logs.push(message) });
 
     expect((await poll()).map(event => event.text)).toEqual(['First thread', 'Third thread']);
     expect(await poll()).toEqual([]);
@@ -248,20 +298,19 @@ describe('Slack threads', () => {
 
   it('keeps polling after a network error, which is not a Slack error', async () => {
     let calls = 0;
-    const fetch: SlackFetch = async (): Promise<SlackResponse> => {
+    const fetch: SlackFetch = async (rawUrl): Promise<SlackResponse> => {
+      const method = new URL(rawUrl).pathname.replace('/api/', '');
       calls += 1;
-      if (calls === 1) throw new TypeError('fetch failed');
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => ({ ok: true, messages: [{ ts: '1734516000.000100', user: 'U1', text: 'Still here' }] }),
-      };
+      if (method === 'conversations.history' && calls === 2) throw new TypeError('fetch failed');
+      const body = method === 'conversations.info'
+        ? { ok: true, channel: { id: 'C1', name: 'general', is_member: true } }
+        : { ok: true, messages: [{ ts: '1734516000.000100', user: 'U1', text: 'Still here' }] };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => body };
     };
     const logs: string[] = [];
     const events: ChatEvent[] = [];
     const source = new SlackSource({
-      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, fetch, log: message => logs.push(message),
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: message => logs.push(message),
     });
     await source.start(event => {
       events.push(event);
@@ -271,12 +320,129 @@ describe('Slack threads', () => {
     expect(logs.some(message => message.includes('fetch failed'))).toBe(true);
   });
 
-  it('waits for the time Slack asks for when it limits the requests', async () => {
-    const { fetch } = slackApi({ 'conversations.history': { status: 429, body: {}, retryAfter: '7' } });
-    const failure = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 0, fetch, seen: new Set() })
-      .catch((error: unknown) => error);
-    expect((failure as SlackError).reason).toBe('rate_limited');
-    expect((failure as SlackError).detail).toEqual({ retry_after_s: 7 });
+  it('waits for the time Slack asks for before it asks again', async () => {
+    const times: number[] = [];
+    let source: SlackSource | undefined;
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        times.push(Date.now());
+        if (times.length === 1) return { status: 429, body: {}, retryAfter: '1' };
+        void source?.stop();
+        return { body: { ok: true, messages: [] } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 0, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(() => undefined);
+    expect(times).toHaveLength(2);
+    expect(times[1] - times[0]).toBeGreaterThanOrEqual(950);
+  });
+});
+
+describe('Slack progress is stored only when the observer stored its window', () => {
+  const ADDED_AT = '2026-12-01T00:00:00.000Z';
+  const channels = [{ id: 'C1', name: 'general' }];
+  const history = [
+    { ts: '1734516100.000100', user: 'U1', text: 'Stored one' },
+    { ts: '1734516200.000100', user: 'U2', text: 'Stored two' },
+  ];
+  const windowOf = (events: ChatEvent[]): ChatWindow => ({
+    key: JSON.stringify(['C1', null]),
+    chatId: 'C1',
+    chatName: 'general',
+    direct: false,
+    conversation: 1,
+    openedAt: 0,
+    lines: events.map(event => ({ id: event.id, ts: event.ts, author: event.author, kind: 'message' as const, text: event.text })),
+  });
+
+  it('delivers each message once per run while its window is open, and saves nothing before the window is stored', async () => {
+    let polls = 0;
+    let source: SlackSource | undefined;
+    const api = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        polls += 1;
+        if (polls === 2) void source?.stop();
+        return { body: { ok: true, messages: history } };
+      },
+    });
+    const saved: SlackProgress[] = [];
+    source = new SlackSource({
+      token: BOT_TOKEN, channels, windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: progress => saved.push(progress), fetch: api.fetch, log: () => undefined,
+    });
+    const delivered: ChatEvent[] = [];
+    await source.start(event => {
+      delivered.push(event);
+    });
+    expect(delivered.map(event => event.text)).toEqual(['Stored one', 'Stored two']);
+    expect(polls).toBe(2);
+    expect(saved).toEqual([]);
+  });
+
+  it('a stored window is not read again after a restart', async () => {
+    const file = join(dir, 'slack-progress.json');
+    const api = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': { body: { ok: true, messages: history } },
+    });
+    const first = new SlackSource({
+      token: BOT_TOKEN, channels, windowStart: 1_734_510_000_000, pollMs: 1, progress: {},
+      saveProgress: progress => writeSlackProgress(file, 'Eng', ADDED_AT, progress), fetch: api.fetch, log: () => undefined,
+    });
+    const delivered: ChatEvent[] = [];
+    await first.start(event => {
+      delivered.push(event);
+      if (delivered.length === 2) void first.stop();
+    });
+    first.markStored(windowOf(delivered));
+    expect(readSlackProgress(file, 'Eng', ADDED_AT)).toEqual({ C1: { top: 1734516200000, threads: {} } });
+
+    // The restarted source reads the same history again and delivers nothing.
+    let restartPolls = 0;
+    let restarted: SlackSource | undefined;
+    const restartedApi = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        restartPolls += 1;
+        if (restartPolls === 2) void restarted?.stop();
+        return { body: { ok: true, messages: history } };
+      },
+    });
+    restarted = new SlackSource({
+      token: BOT_TOKEN, channels, windowStart: 1_734_510_000_000, pollMs: 1, progress: readSlackProgress(file, 'Eng', ADDED_AT),
+      saveProgress: () => undefined, fetch: restartedApi.fetch, log: () => undefined,
+    });
+    const restartedEvents: ChatEvent[] = [];
+    await restarted.start(event => {
+      restartedEvents.push(event);
+    });
+    expect(restartedEvents).toEqual([]);
+    expect(restartPolls).toBe(2);
+  });
+
+  it.each([
+    ['is_private', 'channel_private'],
+    ['is_ext_shared', 'channel_external'],
+    ['is_archived', 'archived'],
+  ])('stops a channel that became %s while the source runs, and reads nothing from it', async (flag, reason) => {
+    const api = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general', { [flag]: true }) },
+      'conversations.history': { body: { ok: true, messages: history } },
+    });
+    const logs: string[] = [];
+    const events: ChatEvent[] = [];
+    const source = new SlackSource({
+      token: BOT_TOKEN, channels, windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch: api.fetch, log: message => logs.push(message),
+    });
+    await source.start(event => {
+      events.push(event);
+    });
+    expect(events).toEqual([]);
+    expect(api.calls.some(call => call.startsWith('conversations.history'))).toBe(false);
+    expect(logs.join('\n')).toContain(reason);
   });
 });
 
@@ -318,8 +484,37 @@ describe('omc observe slack add', () => {
     const stored = readFileSync(sourcesFile, 'utf8');
     const digest = createHash('sha256').update(notice).digest('hex');
     expect(JSON.parse(stored).sources[0]).toMatchObject({ name: 'Engineering', backfillDays: 30, noticeSha256: digest, channels: [{ id: 'C1', name: 'general' }] });
-    expect(stored).not.toContain('This channel');
+    expect(stored).not.toContain('OMC now reads');
     expect(stored).not.toContain(token);
+  });
+
+  it('--dry-run prints the notice and the channels, and saves nothing', async () => {
+    const sourcesFile = join(dir, 'slack.json');
+    const out: string[] = [];
+    const code = await runSlackAdd({
+      name: 'Engineering', channelIds: ['C1'], backfillDays: 30, dryRun: true, membersNotified: true,
+      token, sourcesFile, fetch: apiForAdd().fetch, now: fixedNow, log: message => out.push(message), error: () => {},
+    });
+    expect(code).toBe(0);
+    expect(out.join('\n')).toContain(slackNotice({ name: 'Engineering', backfillDays: 30 }));
+    expect(out.join('\n')).toContain('Channels: #general.');
+    expect(existsSync(sourcesFile)).toBe(false);
+  });
+
+  it('saving a name that is already saved replaces that source and keeps the others', async () => {
+    const sourcesFile = join(dir, 'slack.json');
+    writeFileSync(sourcesFile, JSON.stringify({ sources: [
+      { name: 'Other', channels: [{ id: 'C9', name: 'ops' }], backfillDays: 1, addedAt: '2026-12-01T00:00:00.000Z', noticeSha256: 'x', membersNotified: true },
+      { name: 'Engineering', channels: [{ id: 'C0', name: 'old' }], backfillDays: 30, addedAt: '2026-11-01T00:00:00.000Z', noticeSha256: 'y', membersNotified: true },
+    ] }));
+    const code = await runSlackAdd({
+      name: 'Engineering', channelIds: ['C1'], backfillDays: 30, dryRun: false, membersNotified: true,
+      token, sourcesFile, fetch: apiForAdd().fetch, now: fixedNow, log: () => {}, error: () => {},
+    });
+    expect(code).toBe(0);
+    const sources = (JSON.parse(readFileSync(sourcesFile, 'utf8')) as { sources: Array<{ name: string; channels: unknown[] }> }).sources;
+    expect(sources.map(source => source.name).sort()).toEqual(['Engineering', 'Other']);
+    expect(sources.find(source => source.name === 'Engineering')?.channels).toEqual([{ id: 'C1', name: 'general' }]);
   });
 
   it('refuses a backfill outside 0 to 365 days before it asks Slack', async () => {
@@ -356,7 +551,7 @@ describe('Slack delivery guards (06.6)', () => {
       },
     });
     const channel = { id: 'C1', name: 'general' };
-    const seen = new Set<string>();
+    const progress: SlackProgress = {};
     const delivered: string[] = [];
     let failOnce = true;
     const deliver = (event: ChatEvent): void => {
@@ -367,9 +562,9 @@ describe('Slack delivery guards (06.6)', () => {
       delivered.push(event.text);
     };
 
-    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, seen, deliver })).rejects.toThrow('handler fault');
+    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, progress, deliver })).rejects.toThrow('handler fault');
     expect(delivered).toEqual(['one']);
-    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, seen, deliver });
+    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, progress, deliver });
     expect(delivered).toEqual(['one', 'two', 'three']);
   });
 
@@ -382,16 +577,16 @@ describe('Slack delivery guards (06.6)', () => {
         ] },
       },
     });
-    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 0, fetch: api.fetch, seen: new Set() });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 0, fetch: api.fetch, progress: {} });
     expect(events.map((event) => event.text)).toEqual(['the plan is attached']);
   });
 
   it('a question read before its first reply is delivered again in the thread, with its answer', async () => {
     const root = { ts: '1767000001.000100', user: 'U1', text: 'can we ship on friday?', reply_count: 0 };
     const first = slackApi({ 'conversations.history': { body: { ok: true, messages: [root] } } });
-    const seen = new Set<string>();
+    const progress: SlackProgress = {};
     const channel = { id: 'C1', name: 'general' };
-    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: first.fetch, seen, deliver: () => undefined });
+    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: first.fetch, progress, deliver: () => undefined });
 
     const rootThreaded = { ...root, reply_count: 1, thread_ts: root.ts };
     const reply = { ts: '1767000002.000100', thread_ts: root.ts, user: 'U2', text: 'yes, after the migration' };
@@ -399,7 +594,7 @@ describe('Slack delivery guards (06.6)', () => {
       'conversations.history': { body: { ok: true, messages: [rootThreaded] } },
       'conversations.replies': { body: { ok: true, messages: [rootThreaded, reply] } },
     });
-    const events = await collect({ token: BOT_TOKEN, channel, windowStart: 0, fetch: later.fetch, seen });
+    const events = await collect({ token: BOT_TOKEN, channel, windowStart: 0, fetch: later.fetch, progress });
     expect(events.filter((event) => event.thread === root.ts).map((event) => event.text)).toEqual([
       'can we ship on friday?',
       'yes, after the migration',
