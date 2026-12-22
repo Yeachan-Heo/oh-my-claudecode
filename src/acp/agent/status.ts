@@ -57,11 +57,15 @@ export async function acpAgentChecks(env: NodeJS.ProcessEnv = process.env): Prom
   const hasCredentials = existsSync(join(getClaudeConfigDir(), '.credentials.json'));
   // On macOS Claude Code keeps the login in the Keychain, not in the credentials file.
   const hasKeychainLogin = readKeychainCredentials().status === 'found';
-  const loggedIn = hasKey || hasCredentials || hasKeychainLogin;
+  // A token in the environment, or a cloud provider the SDK is set to use, is a login as well.
+  const hasEnvLogin = [env.CLAUDE_CODE_OAUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN].some((value) => typeof value === 'string' && value !== '')
+    || env.CLAUDE_CODE_USE_BEDROCK === '1'
+    || env.CLAUDE_CODE_USE_VERTEX === '1';
+  const loggedIn = hasKey || hasEnvLogin || hasCredentials || hasKeychainLogin;
   checks.push({
     name: 'login',
     ok: loggedIn,
-    detail: loggedIn ? 'an API key or Claude Code credentials are present' : 'no API key and no Claude Code login found',
+    detail: loggedIn ? 'an API key, a token or Claude Code credentials are present' : 'no API key, token or Claude Code login found',
   });
   return checks;
 }
