@@ -419,10 +419,11 @@ describe("transcribeQueued order, empty text, limits and deadline", () => {
     expect(calls("whisper")).toBe(1);
   });
 
-  it("refuses a local transcript over the recognizer output limit", async () => {
+  it("cuts a local transcript over the recognizer output limit at a whole character, and returns it", async () => {
     const bins = join(dir, "bin");
-    localRecognizer(bins, "whisper", "w".repeat(64 * 1024 + 1));
-    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).rejects.toThrow(/wrote more than/);
+    // One byte of "a" puts the 64 KiB cut inside a two-byte character: that character is left out, not split.
+    localRecognizer(bins, "whisper", `a${"ą".repeat(40 * 1024)}`);
+    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).resolves.toEqual({ text: `a${"ą".repeat(32767)}` });
   });
 
   it("starts no recognizer when the deadline has already passed", async () => {

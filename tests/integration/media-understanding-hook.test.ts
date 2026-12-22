@@ -178,6 +178,22 @@ describe('media understanding hook: audio', () => {
     expect(context).toContain('cut');
   });
 
+  it('gives each file after a cut transcript a short line that names it, and recognizes only the first', () => {
+    writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(20000));
+    writeFileSync(join(paths.project, 'b.mp3'), Buffer.alloc(4096, 'y'));
+    writeFileSync(join(paths.project, 'c.mp3'), Buffer.alloc(4096, 'z'));
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/$stem.txt"`);
+    const prompt = `przeczytaj ${paths.audio} ${join(paths.project, 'b.mp3')} ${join(paths.project, 'c.mp3')}`;
+    const context = contextOf(runHook(prompt, { OMC_MEDIA_MAX_CHARS: '20000' }).stdout);
+    // The media text of one prompt has CONTEXT_CHARS (9500) characters at most, as scripts/skill-injector.mjs sets it.
+    expect(context.length).toBeLessThanOrEqual(9500);
+    expect(context).toContain('cut');
+    expect(context).toContain('b.mp3 is left out');
+    expect(context).toContain('c.mp3 is left out');
+    // Only the first file has room for a transcript, so only it is recognized.
+    expect(calls('whisper')).toBe(1);
+  });
+
   it('refuses an audio file over OMC_MEDIA_MAX_BYTES in one line, before any recognizer runs', () => {
     fakeRecognizer('whisper', 'ala ma kota');
     const context = contextOf(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_MAX_BYTES: '2000' }).stdout);
@@ -187,13 +203,17 @@ describe('media understanding hook: audio', () => {
   });
 
   it('stops at the deadline: prints the deadline line and exits 0 before the recognizer finishes', () => {
-    // The recognizer sleeps far past the deadline. Its child keeps the output pipe open after the shell is killed, so the
-    // hook returns in time only when the whole process tree of the recognizer is killed at the deadline.
-    fake('whisper', `${SLEEP} 10\n${PARSE_OUT}\nprintf 'late' > "$out/$stem.txt"`);
+    // The recognizer starts a child in the background that writes a marker one second later, then sleeps far past the
+    // deadline. The hook must kill the whole process tree at the deadline, so the marker must not appear afterwards.
+    const marker = join(paths.dir, 'late-marker');
+    fake('whisper', `(${SLEEP} 1; touch "${marker}") &\n${SLEEP} 10\n${PARSE_OUT}\nprintf 'late' > "$out/$stem.txt"`);
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_DEADLINE_MS: '200' });
     expect(result.status).toBe(0);
     expect(contextOf(result.stdout)).toContain('deadline reached');
     expect(result.elapsed).toBeLessThan(5000);
+    // Two seconds later: the child would have written the marker after one.
+    spawnSync(SLEEP, ['2']);
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('reads an audio file named with a leading @, as Claude Code writes a file mention', () => {
