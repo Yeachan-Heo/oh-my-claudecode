@@ -171,8 +171,8 @@ export function buildChromeArgs({ port, userDataDir, headless, root = process.ge
 }
 
 /** Chrome user-data directory of a profile. It sits under the user's home, not the repository, so every repository shares it. */
-export function browserDataDir(profileName, home = homedir()) {
-  return join(home, '.omc', 'browser', profileName);
+export function browserDataDir(profileName) {
+  return join(homedir(), '.omc', 'browser', profileName);
 }
 
 /**
@@ -288,11 +288,13 @@ function realPathOf(path, pathMod, hops = 0) {
  * Throw when the profile's data dir (~/.omc/browser/<name>, after symlinks are resolved) is a personal browser profile,
  * lies inside one, or contains one. Case is folded on macOS and Windows. Returns the profile unchanged otherwise.
  */
-export function refusePersonalProfile(profile, { home = homedir(), platform = process.platform, env = process.env } = {}) {
+export function refusePersonalProfile(
+  profile,
+  { home = homedir(), platform = process.platform, env = process.env, dataDir = browserDataDir(profile.name) } = {},
+) {
   const pathMod = platform === 'win32' ? win32 : posix;
   const fold = platform === 'darwin' || platform === 'win32' ? (path) => path.toLowerCase() : (path) => path;
   const withSep = (path) => (path.endsWith(pathMod.sep) ? path : path + pathMod.sep);
-  const dataDir = browserDataDir(profile.name, home);
   const target = fold(realPathOf(pathMod.resolve(dataDir), pathMod));
   for (const dir of personalBrowserDirs({ home, env })) {
     const personal = fold(realPathOf(pathMod.resolve(dir), pathMod));

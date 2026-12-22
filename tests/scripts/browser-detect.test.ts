@@ -229,7 +229,7 @@ describe('personal browser profile guard', () => {
   }
 
   function refuse(name: string, home: string, platform = 'linux'): () => unknown {
-    return () => refusePersonalProfile({ mode: 'managed', name }, { home, platform, env: {} });
+    return () => refusePersonalProfile({ mode: 'managed', name }, { home, platform, env: {}, dataDir: join(home, '.omc', 'browser', name) });
   }
 
   it('refuses a data dir that is a symlink to a personal Chrome profile', () => {
@@ -274,7 +274,7 @@ describe('personal browser profile guard', () => {
     const xdg = join(home, 'xdg');
     mkdirSync(join(xdg, 'google-chrome'), { recursive: true });
     symlinkSync(join(xdg, 'google-chrome'), join(home, '.omc', 'browser', 'work'));
-    expect(() => refusePersonalProfile({ mode: 'managed', name: 'work' }, { home, platform: 'linux', env: { XDG_CONFIG_HOME: xdg } }))
+    expect(() => refusePersonalProfile({ mode: 'managed', name: 'work' }, { home, platform: 'linux', env: { XDG_CONFIG_HOME: xdg }, dataDir: join(home, '.omc', 'browser', 'work') }))
       .toThrow(/refusing personal browser profile/);
   });
 

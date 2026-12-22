@@ -793,6 +793,7 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(result.status).toBe(1);
     expect(`${result.stdout}${result.stderr}`).toMatch(/refusing personal browser profile/);
     expect(existsSync(join(sb.root, 'chrome-starts.log'))).toBe(false);
+    expect(existsSync(join(sb.home, '.omc', 'browser', '.state'))).toBe(false);
   });
 
   it('doctor reports a personal profile reached through a symlink as a failure', () => {
