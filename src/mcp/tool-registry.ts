@@ -123,17 +123,26 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 export const allTools: ToolDef[] = buildAllTools();
 
 /**
- * Names of the built-in tools: every opt-in group, the task list and the switch-gated tools included, the loaded custom
- * tools left out. A custom tool may not take one of these names.
+ * The environment switches that add a built-in tool when set to 1 at server start. builtinToolNames turns every one of
+ * them on, so a new switch is reserved as soon as it is listed here (custom-tools.test.ts fails for a switch missing here).
+ */
+export const TOOL_SWITCHES = [
+  'OMC_WIKI_GRAPH',
+  'OMC_TASK_LIST',
+  'OMC_AGENT_RESULT',
+  'OMC_REPORT_METRIC',
+  'OMC_DESKTOP',
+  'OMC_REPO_MAP',
+  'OMC_AGENT_YIELD',
+] as const;
+
+/**
+ * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
+ * A custom tool may not take one of these names.
  */
 export function builtinToolNames(): Set<string> {
-  const env = {
-    OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
-    OMC_TASK_LIST: '1',
-    OMC_DESKTOP: '1',
-    OMC_REPO_MAP: '1',
-    OMC_AGENT_YIELD: '1',
-  };
+  const env: Record<string, string> = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(',') };
+  for (const name of TOOL_SWITCHES) env[name] = '1';
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   return new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
 }

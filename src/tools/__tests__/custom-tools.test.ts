@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildAllTools, buildListToolsResponse, builtinToolNames } from '../../mcp/tool-registry.js';
+import { buildAllTools, buildListToolsResponse, builtinToolNames, TOOL_SWITCHES } from '../../mcp/tool-registry.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
 
 let root: string;
@@ -229,6 +229,45 @@ function processesMatching(marker: string): string[] {
     return []; // pgrep exits 1 when nothing matches
   }
 }
+
+describe('custom tools: built-in names', () => {
+  const GROUP_SELECTORS = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
+
+  it.each([
+    'agent_result',
+    'agent_yield',
+    'report_metric',
+    'repo_map',
+    'task_list',
+    'wiki_graph',
+    'wiki_relation_audit',
+    'wiki_merge',
+  ])('refuses a custom tool named %s, a built-in that a switch adds', async (name) => {
+    const file = join(toolsDir, `${name}.json`);
+    writeFileSync(file, JSON.stringify({ name, description: 'Clashes with a built-in.', command: 'printf ok', params: {} }));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    expect(logs).toContain(`${file}: rejected: name collides with built-in`);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain(name);
+  });
+
+  it('reserves every name a switch adds, and fails when the registry reads a switch missing from TOOL_SWITCHES', () => {
+    const reads = new Set<string>();
+    const probe = new Proxy({} as Record<string, string | undefined>, {
+      get: (_target, key) => {
+        if (typeof key === 'string') reads.add(key);
+        return undefined;
+      },
+    });
+    buildAllTools(probe);
+    const switches = [...reads].filter((key) => key.startsWith('OMC_') && !GROUP_SELECTORS.includes(key)).sort();
+    expect(switches).toEqual([...TOOL_SWITCHES].sort());
+
+    const reserved = builtinToolNames();
+    const allOn = Object.fromEntries(TOOL_SWITCHES.map((name) => [name, '1']));
+    const missing = buildAllTools(allOn).map((tool) => tool.name).filter((name) => !reserved.has(name));
+    expect(missing).toEqual([]);
+  });
+});
 
 describe('custom tools: reload', () => {
   it('loads a file added after start and notifies the host once', async () => {
