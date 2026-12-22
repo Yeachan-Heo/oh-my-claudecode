@@ -21,6 +21,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -602,6 +603,22 @@ function resolveGitToplevel(cwd: string): string {
 }
 
 /**
+ * Workspace markers of `dirs` that lie outside `workspace`. getOmcRoot resolves the team state directory by walking up
+ * to the nearest marker; a marker above the mounted top level is invisible in the container, so the walk would pick
+ * another directory there. Mounting the same marker read-only at its own path keeps the resolution identical.
+ */
+function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): string[] {
+  const markers = new Set<string>();
+  for (const dir of dirs) {
+    const anchor = findWorkspaceRoot(dir);
+    if (!anchor) continue;
+    const marker = resolve(anchor, WORKSPACE_MARKER);
+    if (!marker.startsWith(`${workspace}${sep}`)) markers.add(marker);
+  }
+  return [...markers];
+}
+
+/**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
  * The team start and scale-up still validate and attest the host provider binary before they call this,
@@ -633,13 +650,15 @@ function buildContainerWorkerLaunchDescriptor(
   const binary = resolveContainerRuntimeBinary(runtime);
   assertContainerImageAvailable(binary, containerConfig.image);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const workspace = resolveGitToplevel(config.cwd);
   const args = buildContainerRunArgv({
     name,
     runtime,
     image: containerConfig.image,
-    workspace: resolveGitToplevel(config.cwd),
+    workspace,
     workdir: config.cwd,
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
+    markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,

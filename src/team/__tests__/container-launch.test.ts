@@ -318,6 +318,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(descriptor.args).not.toContain(`${sub}:${sub}:rw`);
     });
 
+    it('mounts a workspace marker above the top level read-only, so the state directory resolves as on the host', () => {
+      const anchor = realpathSync(mkdtempSync(join(ROOT, 'anchor-')));
+      const repo = join(anchor, 'repo');
+      mkdirSync(repo);
+      writeFileSync(join(anchor, '.omc-workspace'), '', 'utf8');
+      execFileSync('git', ['init', '-q', repo]);
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd: repo, leaderCwd: repo }, [], env);
+      const marker = join(anchor, '.omc-workspace');
+      expect(descriptor.args).toEqual(expect.arrayContaining(['-v', `${marker}:${marker}:ro`]));
+      expect(descriptor.args).not.toContain(`${join(repo, '.omc-workspace')}:${join(repo, '.omc-workspace')}:ro`);
+    });
+
     it('fails closed without a leader directory', () => {
       const env = { ...process.env, ...CONTAINER_ENV };
       expect(() => buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, leaderCwd: undefined }, [], env))

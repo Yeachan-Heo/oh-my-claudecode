@@ -141,6 +141,11 @@ export interface ContainerRunOptions {
   workdir?: string;
   /** Team state root, mounted read-write at the same path, so the trigger, the inbox and `omc team api` reach it. */
   stateRoot: string;
+  /**
+   * Workspace marker files (`.omc-workspace`) outside `workspace`, mounted read-only at the same path. The state
+   * directory is resolved by walking up to the nearest marker, so the container needs the same marker to resolve it.
+   */
+  markers?: readonly string[];
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
   envNames: readonly string[];
@@ -182,6 +187,10 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
     else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
+  }
+  for (const marker of options.markers ?? []) {
+    assertMountPath(marker);
+    argv.push('-v', `${marker}:${marker}:ro`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
   for (const name of new Set([...WORKER_ENV_NAMES, ...options.envNames])) argv.push('-e', name);
