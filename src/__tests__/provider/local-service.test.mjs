@@ -156,11 +156,21 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
 
   it('(1) a foreground start with a service that is not running: the service starts, the child runs, the settings copy carries the endpoint, and the service stops within 4 s after the child ended (idleStopMs 1000)', async () => {
     const f = await fixture();
-    const r = await launch(f);
+    // A claude stand-in that keeps a copy of the --settings file it was given: the launcher removes its copy when the child ends.
+    const copier = join(f.dir, 'copy-claude');
+    writeFileSync(copier, [
+      `#!${process.execPath}`,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "fs.writeFileSync(process.env.HOME + '/fake.argv', JSON.stringify(args));",
+      "fs.copyFileSync(args[args.indexOf('--settings') + 1], process.env.HOME + '/copy.json');",
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const r = await launch(f, { env: { OMC_PROVIDER_CLAUDE_BIN: copier } });
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
     expect(starts(f)).toHaveLength(1);
-    const copy = JSON.parse(readFileSync(join(f.settingsDir, 'lane-provider.json'), 'utf8'));
+    const copy = JSON.parse(readFileSync(join(f.home, 'copy.json'), 'utf8'));
     expect(copy.env.ANTHROPIC_BASE_URL).toBe(f.baseUrl);
     expect(await waitProcessGone(serverPid(f), 4000)).toBe(true);
   });

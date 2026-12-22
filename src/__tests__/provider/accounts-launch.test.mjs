@@ -22,6 +22,8 @@ const PORT = 41777;
 const ANTHROPIC_TARGET = 'https://api.anthropic.com';
 const FOREIGN_TARGET = 'https://llm.acme.example/anthropic';
 const json = JSON.stringify;
+// The settings copy of a start made by provider-launch: the one file in the copies directory of the fixture state (named for the launcher pid).
+const copyFile = (f) => join(f.dir, 'state', 'copies', readdirSync(join(f.dir, 'state', 'copies'))[0]);
 
 describe.skipIf(process.platform === 'win32')('account session launcher', () => {
   let tmp;
@@ -453,7 +455,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     });
     expect(r.stderr).not.toMatch(/subscription account/);
     expect(r.status).toBe(3);
-    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
@@ -465,7 +467,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.status).toBe(3);
     expect(r.stderr).toMatch(/subscription account/);
     expect(r.stderr).not.toContain(KEY);
-    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
@@ -479,7 +481,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.stderr).not.toMatch(/subscription account/);
       expect(r.status, r.stderr).toBe(0);
       expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
-      const copyText = readFileSync(join(f.dir, 'lane-provider.json'), 'utf8');
+      const copyText = readFileSync(copyFile(f), 'utf8');
       const copy = JSON.parse(copyText);
       expect(copy.env.ANTHROPIC_AUTH_TOKEN).toBe(TOKEN);
       expect(copyText).not.toContain(KEY);
@@ -498,7 +500,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).not.toMatch(/subscription account/);
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
-    expect(JSON.parse(readFileSync(join(f.dir, 'lane-provider.json'), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+    expect(JSON.parse(readFileSync(copyFile(f), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
   });
 
   it('(19) the launcher ends with the exit code of claude (7 as 7, a signal as 128 + its number) and removes the session copy of a start without --bg', async () => {

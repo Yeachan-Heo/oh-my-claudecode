@@ -131,7 +131,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     const at = r.argv.indexOf('--settings');
     const copy = r.argv[at + 1];
     expect(copy).not.toBe(f.original);
-    expect(dirname(copy)).toBe(dirname(f.original));
+    expect(dirname(copy)).toBe(join(f.dir, 'state', 'copies'));
     expect(statSync(copy).mode & 0o777).toBe(0o600);
     expect(readFileSync(f.original, 'utf8')).toBe(before);
     expect(r.argv.slice(0, at)).toEqual(['--bg', '--name', 'Lane A']);
@@ -189,13 +189,15 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     for (const name of ['PATH', 'HOME', 'LANG']) expect(r.env, name).toContain(name);
   });
 
-  it('(6) a repeated start on the same file (a repeat of the launcher without flags) overwrites the same copy, no new files', async () => {
+  it('(6) a repeated start on the same file gets its own copy, named for its launcher pid: two starts keep two copies, none is overwritten', async () => {
     const f = fixture();
-    const before = readdirSync(f.settingsDir).length;
     const a = await f.run(bg(f, 'p'));
     const b = await f.run(bg(f, 'p'));
-    expect(a.argv[a.argv.indexOf('--settings') + 1]).toBe(b.argv[b.argv.indexOf('--settings') + 1]);
-    expect(readdirSync(f.settingsDir).length).toBe(before + 1);
+    const copyA = a.argv[a.argv.indexOf('--settings') + 1];
+    const copyB = b.argv[b.argv.indexOf('--settings') + 1];
+    expect(copyA).not.toBe(copyB);
+    expect(existsSync(copyA)).toBe(true);
+    expect(existsSync(copyB)).toBe(true);
   });
 
   it('(7) the exit code of the child passes on (3 and 0); a missing binary gives 127', async () => {
@@ -587,11 +589,19 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(copy.startsWith(`${join(f.dir, 'state', 'copies')}/`)).toBe(true);
     expect(copy).toMatch(/\/acme-\d+\.json$/);
     expect(existsSync(copy)).toBe(false);
-    expect(existsSync(join(f.settingsDir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
     const b = await f.run(bg(f, 'p'));
     const kept = b.argv[b.argv.indexOf('--settings') + 1];
     expect(b.status, b.stderr).toBe(0);
     expect(existsSync(kept)).toBe(true);
+  });
+
+  it('a start refused after its copy was written leaves no key copy, also with --bg', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'no-such-claude') });
+    expect(r.status).toBe(127);
+    expect(r.called).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
   });
 
   it('the session environment carries OMC_STATE_DIR, so the hooks of a provider session write the state of a plain session', async () => {
@@ -601,15 +611,26 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.env).toContain('OMC_STATE_DIR');
   });
 
-  it('a main session refuses a translated model of the fallback profile too: exit 2, starter not called', async () => {
+  it('a translated fallback profile without a running gateway: a warning names it with its role and wireApi, the healthy main profile starts (exit 0, claude called)', async () => {
     const f = fixture();
     const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
-    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated } } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
     writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
     const r = await f.run(bg(f, 'p'));
-    expect(r.status).toBe(2);
-    expect(r.called).toBe(false);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas"');
     expect(r.stderr).toContain('wireApi');
+  });
+
+  it('a translated main profile without a running gateway: exit 3, claude not called', async () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, models: translated } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
   });
 
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {
