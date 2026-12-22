@@ -246,23 +246,22 @@ function quarantine(file: string, bucket: "corrupt" | "expired"): void {
 
 /**
  * Takes a queue file for this drain by moving it into sending/. Returns the claimed
- * path, or null when the file is gone because another drain took it first. The
- * mtime of the claim is its claim time, which releaseStaleClaims measures.
+ * path, or null when the file is gone because another drain took it first.
+ *
+ * The mtime is set to the claim time before the move: a rename keeps the mtime, so a
+ * file queued long ago would otherwise sit in sending/ looking abandoned. ENOENT from
+ * utimesSync means another drain took the file already, so the claim is lost.
  */
 function claim(file: string): string | null {
   const dir = join(outboxRoot(), SENDING_DIR);
   const target = join(dir, basename(file));
   try {
     mkdirSync(dir, { recursive: true });
+    const now = new Date();
+    utimesSync(file, now, now);
     renameSync(file, target);
   } catch {
     return null;
-  }
-  try {
-    const now = new Date();
-    utimesSync(target, now, now);
-  } catch {
-    // The claim stays; without a fresh mtime it is released by the next drain that sees it as stale.
   }
   return target;
 }

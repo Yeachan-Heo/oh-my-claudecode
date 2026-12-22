@@ -17,6 +17,7 @@ import {
   enqueueDelivery,
   flushChildArgs,
   outboxRoot,
+  type DrainReport,
   type OutboxInput,
 } from "../outbox.js";
 import { sendWebhook } from "../dispatcher.js";
@@ -43,6 +44,19 @@ vi.mock("../tmux.js", () => ({
 
 // The flush child is recorded, not started: the tests run the drain in this process.
 const spawned = vi.hoisted(() => ({ args: [] as string[][] }));
+
+// A test can run code at the moment a drain claims a queue file (before its utimes call).
+const fsHooks = vi.hoisted(() => ({ beforeUtimes: null as null | ((file: string) => void) }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    utimesSync: (...args: Parameters<typeof actual.utimesSync>) => {
+      fsHooks.beforeUtimes?.(String(args[0]));
+      return actual.utimesSync(...args);
+    },
+  };
+});
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
@@ -117,6 +131,7 @@ describe("notification outbox", () => {
   let previousWebhook: string | undefined;
 
   beforeEach(async () => {
+    spawned.args.length = 0;
     home = mkdtempSync(join(tmpdir(), "omc-outbox-"));
     previousHome = process.env.OMC_HOME;
     previousSwitch = process.env.OMC_NOTIFY_OUTBOX;
@@ -208,6 +223,41 @@ describe("notification outbox", () => {
 
     expect(first.sent + second.sent).toBe(2);
     expect(receiver.received.map((item) => item.requestId).sort()).toEqual(["par-1", "par-2"]);
+  });
+
+  it("counts a delivery another drain took between listing and claiming as not sent here", async () => {
+    enqueueDelivery("lost-1", queuedInput(receiver.url));
+    receiver.status = 200;
+    const queued = join(outboxRoot(), "lost-1.json");
+    fsHooks.beforeUtimes = (file) => {
+      if (file !== queued) return;
+      fsHooks.beforeUtimes = null;
+      rmSync(queued);
+    };
+
+    try {
+      expect(await drainOutbox()).toMatchObject({ sent: 0, pending: 0 });
+    } finally {
+      fsHooks.beforeUtimes = null;
+    }
+    expect(receiver.received).toHaveLength(0);
+  });
+
+  it("does not treat a freshly claimed delivery queued long ago as an abandoned claim", async () => {
+    enqueueDelivery("old-1", queuedInput(receiver.url));
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(join(outboxRoot(), "old-1.json"), elevenMinutesAgo, elevenMinutesAgo);
+    receiver.status = 200;
+    let concurrent: DrainReport | undefined;
+    // The delivery is in flight while a second drain runs: it must not release the claim.
+    const fetchImpl: typeof fetch = async (input, init) => {
+      concurrent ??= await drainOutbox();
+      return fetch(input, init);
+    };
+
+    expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 1 });
+    expect(concurrent).toMatchObject({ sent: 0 });
+    expect(receiver.received.map((item) => item.requestId)).toEqual(["old-1"]);
   });
 
   it("returns a claim left by a stopped drain to the queue only after ten minutes", async () => {
