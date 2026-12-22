@@ -57,6 +57,7 @@
     "./skills/drydock/",
     "./skills/execute/",
     "./skills/external-context/",
+    "./skills/extragoal/",
     "./skills/figma/",
     "./skills/figure-it-out/",
     "./skills/fix-ci/",
