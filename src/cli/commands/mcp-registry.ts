@@ -250,6 +250,10 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       console.log(`Added ${name} to the Claude Code project scope.`);
     } else {
       const sync = addUnifiedMcpRegistryEntry(name, config);
+      if (sync.unreadablePaths.length > 0) {
+        console.error(chalk.red(`Error: ${name} is in the OMC MCP registry (${sync.registryPath}), but these config files are not readable JSON and were left unchanged: ${sync.unreadablePaths.join(', ')}`));
+        return 1;
+      }
       console.log(`${replaces ? 'Replaced' : 'Added'} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     }
     return 0;

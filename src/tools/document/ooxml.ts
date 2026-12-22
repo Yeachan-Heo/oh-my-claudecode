@@ -12,6 +12,8 @@ import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** The deepest element nesting of a part. The parts of the packages nest far less. */
 const MAX_XML_DEPTH = 256;
+/** The most elements one part may hold. Nesting depth does not bound this: empty elements add no depth. */
+export const MAX_XML_ELEMENTS = 1_000_000;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
 /** The Markdown of one table is built up to this many bytes. The tool keeps 32 KB of the whole text, so no more is ever shown. */
@@ -354,10 +356,11 @@ function malformedXml(part: string): Error {
  * Parses a part into a tree under a root with an empty name. Comments, processing instructions and declarations are
  * dropped. A closing tag must match the open element, and every element must close before the end of the part.
  */
-function parseXml(xml: string, part: string): XmlElement {
+export function parseXml(xml: string, part: string): XmlElement {
   const token = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<(\/?)([^\s\/>]+)((?:\s+[^\s=\/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
   const root: XmlElement = { name: '', attrs: new Map(), children: [] };
   const open: XmlElement[] = [root];
+  let elements = 0;
   let position = 0;
   for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
     if (match.index !== position) throw malformedXml(part);
@@ -375,6 +378,7 @@ function parseXml(xml: string, part: string): XmlElement {
         open.pop();
       } else {
         if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
+        if (++elements > MAX_XML_ELEMENTS) throw malformedXml(part);
         const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
         parent.children.push(element);
         if (!selfClosing) open.push(element);

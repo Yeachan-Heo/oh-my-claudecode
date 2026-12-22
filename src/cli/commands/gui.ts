@@ -24,6 +24,10 @@ export function runGuiInstall(): number {
       args: ['mcp'],
       env: { CUA_DRIVER_PERMISSION_MODE: 'standard' },
     });
+    if (sync.unreadablePaths.length > 0) {
+      console.error(chalk.red(`Error: ${DRIVER_SERVER_NAME} is in the OMC MCP registry (${sync.registryPath}), but these config files are not readable JSON and were left unchanged: ${sync.unreadablePaths.join(', ')}`));
+      return 1;
+    }
     console.log(`Added ${DRIVER_SERVER_NAME} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     return 0;
   } catch (error) {

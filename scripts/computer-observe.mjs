@@ -33,6 +33,10 @@ function cutToBytes(text, budget) {
     if (bytes(text.slice(0, mid)) <= budget) low = mid;
     else high = mid - 1;
   }
+  // A cut between the two halves of a surrogate pair leaves a lone surrogate, which encodes as U+FFFD: step back over the pair.
+  const before = text.charCodeAt(low - 1);
+  const after = text.charCodeAt(low);
+  if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) low -= 1;
   return text.slice(0, low);
 }
 

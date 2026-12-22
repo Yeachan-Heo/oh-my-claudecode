@@ -138,6 +138,8 @@ export function builtinToolNames(): Set<string> {
     OMC_DESKTOP: '1',
     OMC_REPO_MAP: '1',
     OMC_AGENT_YIELD: '1',
+    OMC_WIKI_GRAPH: '1',
+    OMC_REPORT_METRIC: '1',
   };
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   const names = [...buildAllTools(env), ...(sharedMemoryTools as unknown as ToolDef[])].map((tool) => tool.name);
