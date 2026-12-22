@@ -1,0 +1,195 @@
+/* global process */
+/**
+ * MCP server health at session start (ESM).
+ *
+ * `claude mcp list` reports each configured server with its connection status. A refresh runs it in the project
+ * directory and stores the result per directory. The SessionStart hook reads the stored result and never runs claude
+ * itself (the hook budget is 5 s). The notice names only the servers that are not connected and that the model
+ * cannot learn about from the host: the required ones, and every one when tool search is off.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+import { getGlobalOmcStatePath } from './global-state-root.mjs';
+import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
+import { childEnv } from './windows-search.mjs';
+
+export const MCP_HEALTH_REFRESH_TIMEOUT_MS = 20_000;
+export const MCP_HEALTH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// A record older than this is refreshed at the next session, and a refresh is started at most once per this interval.
+export const MCP_HEALTH_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
+export const MCP_HEALTH_NOTICE_MAX_BYTES = 600;
+
+const KNOWN_STATUSES = new Set(['connected', 'needs-auth', 'failed', 'pending-approval', 'disabled', 'blocked']);
+// The status phrases that `claude mcp list` prints (symbols are not matched, only the words).
+const STATUS_PHRASES = [
+  ['connected', /\bConnected\b/],
+  ['needs-auth', /Needs authentication/],
+  ['failed', /Failed to connect/],
+  ['pending-approval', /Pending approval/],
+  ['disabled', /Disabled for this project/],
+  ['blocked', /Blocked by enterprise managed policy/],
+];
+// A row starts with the server name, which ends at the first colon followed by whitespace (plugin names hold colons too).
+const ROW = /^(\S+?):\s+(.*)$/;
+// The progress line that `claude mcp list` prints before its rows.
+const LIST_HEADER = /^Checking MCP server health\b/;
+// A row ends with ` - <status>`: the status is read from the text after the last separator only, not from the command or URL.
+const STATUS_SEPARATOR = ' - ';
+const NAME_LIMIT = 100;
+
+function digestOf(cwd) {
+  return createHash('sha1').update(resolve(cwd)).digest('hex');
+}
+
+function healthPath(cwd) {
+  return getGlobalOmcStatePath('mcp-health', `${digestOf(cwd)}.json`);
+}
+
+function attemptPath(cwd) {
+  return getGlobalOmcStatePath('mcp-health', `${digestOf(cwd)}.attempt`);
+}
+
+/**
+ * Reads `claude mcp list` text into [{name, status}]. A row without a recognised status after its last separator is
+ * skipped: it is not a server row (or its status is unknown to the parser), so it is never named in the notice.
+ */
+export function parseMcpList(text) {
+  const servers = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const row = ROW.exec(line.trim());
+    if (!row) continue;
+    const cut = row[2].lastIndexOf(STATUS_SEPARATOR);
+    if (cut < 0) continue;
+    const statusText = row[2].slice(cut + STATUS_SEPARATOR.length);
+    const status = STATUS_PHRASES.find(([, pattern]) => pattern.test(statusText))?.[0];
+    if (status) servers.push({ name: row[1], status });
+  }
+  return servers;
+}
+
+// True when the output holds anything beyond blank lines and the progress header.
+function hasListBody(text) {
+  return String(text ?? '').split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    return trimmed !== '' && !LIST_HEADER.test(trimmed);
+  });
+}
+
+/**
+ * Runs `claude mcp list` in cwd and stores the result. Returns the record, or null when the list could not be read
+ * (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
+ * Blocking: call only from the detached refresh child or the doctor command.
+ */
+export function refreshMcpHealth(cwd, nowMs = Date.now()) {
+  const result = spawnSync('claude', ['mcp', 'list'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,
+    windowsHide: true,
+    env: childEnv(process.env),
+  });
+  if (result.error || result.status !== 0) return null;
+  const servers = parseMcpList(result.stdout);
+  // Text without a parsed row means a list in a shape the parser does not read: storing it would report every required server as not listed.
+  if (servers.length === 0 && hasListBody(result.stdout)) return null;
+  const record = { checkedAt: new Date(nowMs).toISOString(), servers };
+  atomicWriteFileSync(healthPath(cwd), `${JSON.stringify(record, null, 2)}\n`);
+  return record;
+}
+
+/**
+ * Starts a refresh for cwd: returns true, and records the start, unless the last start is younger than
+ * MCP_HEALTH_REFRESH_INTERVAL_MS. A failed refresh stores nothing, so this start record is what stops the next session
+ * from spawning again; it also stops parallel sessions from starting duplicate refreshes. Call it before spawning the refresh.
+ */
+export function claimMcpHealthRefresh(cwd, nowMs = Date.now()) {
+  let lastMs = NaN;
+  try {
+    lastMs = Date.parse(readFileSync(attemptPath(cwd), 'utf-8').trim());
+  } catch {
+    // No refresh started yet.
+  }
+  const age = nowMs - lastMs;
+  if (age >= 0 && age < MCP_HEALTH_REFRESH_INTERVAL_MS) return false;
+  atomicWriteFileSync(attemptPath(cwd), `${new Date(nowMs).toISOString()}\n`);
+  return true;
+}
+
+/** The stored record for cwd, or null when there is none, it is unreadable, or its check is older than maxAgeMs (or dated in the future). */
+export function readMcpHealth(cwd, maxAgeMs = MCP_HEALTH_MAX_AGE_MS, nowMs = Date.now()) {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(healthPath(cwd), 'utf-8'));
+  } catch {
+    return null;
+  }
+  const checkedMs = typeof parsed?.checkedAt === 'string' ? Date.parse(parsed.checkedAt) : NaN;
+  const age = nowMs - checkedMs;
+  if (!(age >= 0 && age <= maxAgeMs)) return null;
+  const servers = Array.isArray(parsed.servers)
+    ? parsed.servers.filter((server) => typeof server?.name === 'string' && KNOWN_STATUSES.has(server?.status))
+    : [];
+  return { checkedAt: parsed.checkedAt, servers };
+}
+
+/** The server names listed in `mcp.required` of the OMC config (an object, or null when it could not be read). */
+export function requiredMcpServers(omcConfig) {
+  const value = omcConfig?.mcp?.required;
+  return Array.isArray(value) ? value.filter((name) => typeof name === 'string' && name !== '') : [];
+}
+
+/** True when tool search is off, so the host does not report failed servers to the model (ENABLE_TOOL_SEARCH=false or the experimental-betas switch). */
+export function toolSearchDisabled(env) {
+  return env.ENABLE_TOOL_SEARCH === 'false' || isTruthyProviderFlag(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS);
+}
+
+// Names and statuses go into the hook output: keep them to plain ASCII, so that the byte cap is the length cap.
+function plain(text, limit) {
+  return String(text).replace(/[^A-Za-z0-9_.:@/ -]/g, '_').slice(0, limit);
+}
+
+/**
+ * The notice for the model: the servers that are not connected and that need a note, or null when there are none.
+ * A required server that the list does not name is "not listed". The notice holds names and statuses only, never
+ * the commands, URLs or environment of a server, and it is cut to MCP_HEALTH_NOTICE_MAX_BYTES with a marker.
+ */
+export function mcpHealthNotice(health, { required = [], toolSearchOff = false } = {}) {
+  const listed = new Map(health.servers.map((server) => [server.name, server.status]));
+  const rows = [];
+  for (const name of required) {
+    const status = listed.get(name) ?? 'not listed';
+    if (status !== 'connected') rows.push({ name, status, required: true });
+  }
+  if (toolSearchOff) {
+    for (const server of health.servers) {
+      if (server.status !== 'connected' && !required.includes(server.name)) {
+        rows.push({ name: server.name, status: server.status, required: false });
+      }
+    }
+  }
+  if (rows.length === 0) return null;
+
+  const lines = [
+    '<system-reminder>',
+    `[OMC] MCP servers not connected when last checked (${plain(health.checkedAt, 40)}, from claude mcp list):`,
+  ];
+  for (const row of rows) {
+    lines.push(`- ${plain(row.name, NAME_LIMIT)}: ${plain(row.status, 40)}${row.required ? ' (required)' : ''}`);
+  }
+  if (rows.some((row) => row.required)) {
+    lines.push('A required MCP server is not connected: do not assume its tools are available.');
+  }
+  if (rows.some((row) => !row.required)) {
+    lines.push('Tool search is off, so the host does not report these failures to the model.');
+  }
+  lines.push('</system-reminder>');
+  const text = lines.join('\n');
+  if (text.length <= MCP_HEALTH_NOTICE_MAX_BYTES) return text;
+  const cut = '\n[OMC] notice cut</system-reminder>';
+  return `${text.slice(0, MCP_HEALTH_NOTICE_MAX_BYTES - cut.length)}${cut}`;
+}

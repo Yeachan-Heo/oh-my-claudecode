@@ -89,13 +89,17 @@ describe("notification outbox", () => {
   let receiver: Receiver;
   let previousHome: string | undefined;
   let previousSwitch: string | undefined;
+  let previousWebhook: string | undefined;
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "omc-outbox-"));
     previousHome = process.env.OMC_HOME;
     previousSwitch = process.env.OMC_NOTIFY_OUTBOX;
+    previousWebhook = process.env.OMC_WEBHOOK;
     process.env.OMC_HOME = home;
     process.env.OMC_NOTIFY_OUTBOX = "1";
+    // The webhook platform sends only while its OMC_* switch is set (getEnabledPlatforms).
+    process.env.OMC_WEBHOOK = "1";
     receiver = await startReceiver();
     notificationConfig.current = { enabled: true, webhook: { enabled: true, url: receiver.url } };
   });
@@ -107,6 +111,8 @@ describe("notification outbox", () => {
     else process.env.OMC_HOME = previousHome;
     if (previousSwitch === undefined) delete process.env.OMC_NOTIFY_OUTBOX;
     else process.env.OMC_NOTIFY_OUTBOX = previousSwitch;
+    if (previousWebhook === undefined) delete process.env.OMC_WEBHOOK;
+    else process.env.OMC_WEBHOOK = previousWebhook;
     rmSync(home, { recursive: true, force: true });
   });
 
