@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
@@ -341,6 +341,25 @@ describe('applyTools and restoreTools', () => {
       const result = applyTools(repo, ['NotebookEdit']);
       expect(result.ok).toBe(false);
       expect(readFileSync(settingsPath, 'utf8')).toBe(before);
+    });
+  });
+
+  // Read-only directories stop the settings write for a non-root user, on POSIX only.
+  const canDenyWrites = process.platform !== 'win32' && process.getuid?.() !== 0;
+  (canDenyWrites ? it : it.skip)('restores the previous ownership record when the settings cannot be written, so a rule the user adds later is kept', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [] });
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
     });
   });
 
