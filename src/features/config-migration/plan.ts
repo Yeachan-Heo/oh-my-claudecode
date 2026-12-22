@@ -48,10 +48,17 @@ function maskValue(flag: string, value: string): string {
 
 // The value of a secret option, both as `--flag value` and as `--flag=value`, is masked. A `KEY=value` argument is masked
 // when its key names a secret, and a url argument loses its userinfo and query. Other arguments are kept.
+// The password in the userinfo of a url anywhere in an argument (`jdbc:mysql://user:pw@h`, `exec srv postgres://user:pw@h`) is masked.
+const EMBEDDED_PASSWORD = /(:\/\/[^\s/@:]*):[^\s/@]+@/g;
+
+function maskEmbeddedPasswords(arg: string): string {
+  return arg.replace(EMBEDDED_PASSWORD, `$1:${MASKED_VALUE}@`);
+}
+
 function maskArgs(args: string[]): string[] {
   const masked: string[] = [];
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
+    const arg = maskEmbeddedPasswords(args[index]);
     const flagValue = /^(--?[^=]+)=([\s\S]*)$/.exec(arg);
     if (flagValue) {
       masked.push(`${flagValue[1]}=${maskValue(flagValue[1], flagValue[2])}`);
