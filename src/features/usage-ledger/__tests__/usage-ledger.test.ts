@@ -84,6 +84,43 @@ describe('budget plan through the feature module and the command', () => {
     }
   });
 
+  it('rejects a plan without a goal share in the command and writes no plan', async () => {
+    const root = stateRoot();
+    const previous = process.cwd();
+    process.chdir(root);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const program = new Command();
+      program.exitOverride();
+      budgetCommand(program);
+      await program.parseAsync(['budget', 'plan', '--total', '1000'], { from: 'user' });
+      expect(process.exitCode).toBe(2);
+      expect(errorSpy.mock.calls[0][0]).toContain('a plan needs at least one --goal');
+      expect(await readBudgetPlanOf(join(root, '.omc'))).toBeNull();
+    } finally {
+      process.chdir(previous);
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('accepts a paused plan without a goal share', async () => {
+    const root = stateRoot();
+    const previous = process.cwd();
+    process.chdir(root);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const program = new Command();
+      program.exitOverride();
+      budgetCommand(program);
+      await program.parseAsync(['budget', 'plan', '--total', '1000', '--paused'], { from: 'user' });
+      expect(process.exitCode).toBeUndefined();
+      expect(logSpy.mock.calls[0][0]).toContain('"ok": true');
+    } finally {
+      process.chdir(previous);
+      logSpy.mockRestore();
+    }
+  });
+
   it('decides throttled once the running goal share is spent', async () => {
     const root = stateRoot();
     writeLedger(root, [{ ts: iso(NOW - 2 * 3600_000), event: 'goal_started', goalId: 'G001' }]);
