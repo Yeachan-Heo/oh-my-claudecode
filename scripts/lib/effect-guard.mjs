@@ -29,6 +29,11 @@ const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:sudo|env)(?
  */
 const COMMAND_WRITE_WORD = new RegExp(`${COMMAND_START}(?:copy|install|ln|dd|rsync)(?![\\w-])`, 'i');
 /**
+ * `find` with `-delete` removes what it matches, so it is a write when its command names the journal. Like the words above, it
+ * counts only in command position: `find .omc/state -name x` without `-delete` is a read.
+ */
+const FIND_DELETE = new RegExp(`${COMMAND_START}find\\b[^;|&\\r\\n]*\\s-delete(?![\\w-])`, 'i');
+/**
  * The short PowerShell write aliases. They count only in command position, so a bare word `ac` or `sc` in a PowerShell
  * argument or in a Bash command is not a write.
  */
@@ -36,7 +41,7 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
 
 /** Whether a shell command has a write verb: the shared names anywhere, the others only in command position. */
 function hasWriteVerb(toolName, command) {
-  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command)) return true;
+  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command)) return true;
   return toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command);
 }
 

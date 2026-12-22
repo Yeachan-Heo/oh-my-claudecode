@@ -256,6 +256,17 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('denies find -delete over the effect journal', () => {
+    writeRules([RELEASE_RULE]);
+
+    for (const command of ['find .omc/state -name x -delete', 'find .omc/state/effects -type f -delete']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
   it('denies a POSIX dd that writes an effect journal record', () => {
     writeRules([RELEASE_RULE]);
     const dd = runHook(BASH('dd if=forged.json of=.omc/state/effects/release/abc.json'));
@@ -302,6 +313,7 @@ describe('effect acceptance guard through the production hook entry', () => {
       BASH('grep -rn install .omc/'),
       BASH('ls .omc && npm install'),
       BASH('grep copy .omc/state/effects/release/abc.json'),
+      BASH('find .omc/state -name x'),
       // In Bash ac is a plain word, so the PowerShell alias does not apply even after `&&`.
       BASH('cat .omc/state/effects/release/abc.json && ac'),
       { tool_name: 'PowerShell', tool_input: { command: 'Select-String install .omc\\state\\effects\\release\\abc.json' } },
