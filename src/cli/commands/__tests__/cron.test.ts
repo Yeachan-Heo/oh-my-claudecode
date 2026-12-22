@@ -327,6 +327,40 @@ describe('omc cron run', () => {
     }
   });
 
+  it('a run is delivered only when every platform of the job confirms it; the failing one is named and the output saved', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [
+        { platform: 'telegram', success: true },
+        { platform: 'webhook', success: false },
+      ],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
+      expect(errors.mock.calls.join('\n')).not.toContain('telegram');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('a run exits 0 when every platform of the job confirms it', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [
+        { platform: 'telegram', success: true },
+        { platform: 'webhook', success: true },
+      ],
+      anySuccess: true,
+    });
+
+    expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+  });
+
   it('refuses to register deliver notify without a platform, so no run ends in a delivery failure', () => {
     const host = fakeHost('');
     writeScript('.omc/cron-scripts/disk.sh', "printf 'disk 91%%\\n'\n");

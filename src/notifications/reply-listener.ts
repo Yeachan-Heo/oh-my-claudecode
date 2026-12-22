@@ -146,6 +146,9 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  // Same notify state root as `omc notify pair approve`, which resolves it from these variables.
+  "XDG_STATE_HOME",
+  "OMC_HOME",
   "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
@@ -610,6 +613,40 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
+
+/**
+ * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
+ * to `handle` (handleAdapterMessage in the daemon). The loops run until `signal` aborts.
+ */
+export function startAdapterInbound(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  handle: (
+    message: InboundMessage,
+    config: ReplyListenerDaemonConfig,
+    state: ReplyListenerState,
+    rateLimiter: RateLimiter,
+  ) => Promise<void> = handleAdapterMessage,
+): void {
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    adapter
+      .startInbound(
+        (message) => {
+          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+          });
+        },
+        signal,
+        log,
+      )
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+}
 
 /**
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
@@ -2123,21 +2160,7 @@ async function pollLoop(): Promise<void> {
 
   // Chat adapters that take input (platforms/): each runs until shutdown.
   const adapterAbort = new AbortController();
-  for (const adapter of platformAdapters()) {
-    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
-    adapter
-      .startInbound(
-        (message) => {
-          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
-            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
-          });
-        },
-        adapterAbort.signal,
-        log,
-      )
-      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
-    log(`${adapter.id} adapter listener started`);
-  }
+  startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
   // Graceful shutdown handlers
   const shutdown = () => {

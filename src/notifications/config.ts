@@ -282,6 +282,8 @@ export function buildConfigFromEnv(): NotificationConfig | null {
     hasAnyPlatform = true;
   }
 
+  // A chat adapter is switched on by OMC_<ID>=1 and reads its own settings, so the switch alone is a configuration.
+  if (platformAdapters().some((adapter) => isAdapterActivated(adapter.id))) hasAnyPlatform = true;
   if (!hasAnyPlatform) return null;
 
   config.enabled = true;

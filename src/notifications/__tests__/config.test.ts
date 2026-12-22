@@ -324,6 +324,20 @@ describe("buildConfigFromEnv", () => {
     expect(buildConfigFromEnv()).toBeNull();
   });
 
+  it("builds a config from a chat adapter switch alone, as it does for telegram", () => {
+    vi.stubEnv("OMC_NTFY", "1");
+    vi.stubEnv("OMC_NTFY_TOPIC", "omc-test-topic");
+    const config = buildConfigFromEnv();
+    expect(config).not.toBeNull();
+    expect(config!.enabled).toBe(true);
+  });
+
+  it("returns null when the adapter switch is not set to 1", () => {
+    vi.stubEnv("OMC_NTFY", "0");
+    vi.stubEnv("OMC_NTFY_TOPIC", "omc-test-topic");
+    expect(buildConfigFromEnv()).toBeNull();
+  });
+
   it("builds discord-bot config from env vars", () => {
     vi.stubEnv("OMC_DISCORD_NOTIFIER_BOT_TOKEN", "test-token");
     vi.stubEnv("OMC_DISCORD_NOTIFIER_CHANNEL", "123456");
