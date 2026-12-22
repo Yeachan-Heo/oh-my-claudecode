@@ -19,6 +19,8 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
+import type { CliAgentType } from './model-contract.js';
 import {
   isTerminalTeamTaskStatus,
   canTransitionTeamTaskStatus,
@@ -51,6 +53,7 @@ import type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -63,6 +66,7 @@ import type {
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
   claimTask as claimTaskImpl,
+  releaseRecoveryReservation as releaseRecoveryReservationImpl,
   requeueRecoveredTask as requeueRecoveredTaskImpl,
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
@@ -78,6 +82,7 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { workerWorktreeHead } from './git-worktree.js';
 
 // Re-export types for consumers
 export type {
@@ -104,6 +109,7 @@ export type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -372,6 +378,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     team_state_root: manifest.team_state_root,
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
+    ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -514,7 +521,7 @@ export async function teamCreateTask(
     // below advances past it, so the counter is not a reliable predictor of
     // the assigned id and a self-link against it may be a valid dependency
     // on the orphan. Only preflight self-links the counter can still know.
-    && !existsSync(canonicalTaskFilePath(teamName, String(preflightConfig.next_task_id), cwd))) {
+    && !taskFileCandidates(teamName, String(preflightConfig.next_task_id), cwd).some((path) => existsSync(path))) {
     validateTaskDependencies({
       ...requestedDependencies,
       id: String(preflightConfig.next_task_id),
@@ -538,11 +545,10 @@ export async function teamCreateTask(
       // Never overwrite that file: advance past it so the orphaned task
       // (potentially claimed and in progress) stays intact.
       let idNumber = revisioned.config.next_task_id ?? 1;
-      let createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
-      while (existsSync(createdTaskPath)) {
+      while (taskFileCandidates(teamName, String(idNumber), cwd).some((path) => existsSync(path))) {
         idNumber += 1;
-        createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
       }
+      const createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
       const nextId = String(idNumber);
       validateTaskDependencies({
         id: nextId,
@@ -669,6 +675,51 @@ export async function teamUpdateTask(
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
+/**
+ * The roster a claim sees. While a team starts up the leader may have written worker_count but not
+ * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
+ */
+function claimRoster(config: TeamConfig, workerName: string): WorkerInfo[] {
+  if (config.workers.length > 0) return config.workers;
+  const match = /^worker-(\d+)$/.exec(workerName);
+  const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
+  const workerCount = config.worker_count ?? 0;
+  if (workerIndex < 1 || workerIndex > workerCount) return config.workers;
+  return Array.from({ length: workerCount }, (_, index) => ({ name: `worker-${index + 1}` } as WorkerInfo));
+}
+
+async function isTeamWorkerClaimFenced(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  launchAttemptId?: string,
+): Promise<boolean> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config) return true;
+  const worker = claimRoster(config, workerName).find((candidate) => candidate.name === workerName);
+  if (!worker) return true;
+  for (const recovery of [config.active_recovery, config.last_recovery]) {
+    if (
+      recovery?.worker_name === workerName &&
+      existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(teamName, recovery.recovery_id)))
+    ) {
+      return true;
+    }
+  }
+  if (!launchAttemptId || !worker.launch_attempt_id) return false;
+  if (launchAttemptId !== worker.launch_attempt_id) return true;
+  const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+  if (!config.instance_id || !worker.pane_id || !provider) return true;
+  const current = await loadCurrentWorkerLaunchAttempt({
+    cwd,
+    teamName,
+    workerName,
+    instanceId: config.instance_id,
+    provider: provider as CliAgentType,
+  });
+  return current?.attempt_id !== launchAttemptId;
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -688,33 +739,34 @@ export async function teamClaimTask(
     }
   }
 
+  const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
   return claimTaskImpl(taskId, workerName, expectedVersion, {
     teamName,
     cwd,
     readTask: teamReadTask,
+    claimGate: governance.plan_approval_required
+      ? async (task) => !task.requires_code_change
+        || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+      : undefined,
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
       if (!cfg) return null;
-      if (cfg.workers.length > 0) return cfg;
-
-      const match = /^worker-(\d+)$/.exec(workerName);
-      const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
-      if (workerIndex >= 1 && workerIndex <= (cfg.worker_count ?? 0)) {
-        return {
-          ...cfg,
-          workers: Array.from({ length: cfg.worker_count ?? 0 }, (_, index) => ({
-            name: `worker-${index + 1}`,
-          })),
-        };
-      }
-      return cfg;
+      const workers = claimRoster(cfg, workerName);
+      return workers === cfg.workers ? cfg : { ...cfg, workers };
     },
     withTaskClaimLock,
     normalizeTask,
     isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
-    launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    launchAttemptId,
+    isClaimFenced: () => isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId),
+    taskBaseline: async (ownerName) => {
+      const worker = config?.workers.find((entry) => entry.name === ownerName);
+      if (!worker?.worktree_path) return undefined;
+      const head = workerWorktreeHead(worker.worktree_path);
+      return head ? { worktree_baseline_commit: head } : undefined;
+    },
   });
 }
 
@@ -811,6 +863,11 @@ export async function teamRequeueRecoveredTask(teamName: string, cwd: string, in
   return requeueRecoveredTaskImpl(input, recoveryTransitionDeps(teamName, cwd));
 }
 
+/** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
+export async function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string, workerName?: string): Promise<TaskRecoveryReleaseResult> {
+  return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd), workerName);
+}
+
 /** Runtime-owner-only continuation adoption; call before provider launch. */
 export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]> {
   return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId));
@@ -876,11 +933,21 @@ async function readLegacyMailboxJsonl(teamName: string, workerName: string, cwd:
   }
 }
 
-async function readMailbox(teamName: string, workerName: string, cwd: string): Promise<TeamMailbox> {
+async function readMailbox(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  { failClosed = false }: { failClosed?: boolean } = {},
+): Promise<TeamMailbox> {
   const p = absPath(cwd, TeamPaths.mailbox(teamName, workerName));
-  const mailbox = await readJsonSafe<TeamMailbox>(p);
-  if (mailbox && Array.isArray(mailbox.messages)) {
-    return { worker: workerName, messages: mailbox.messages };
+  // Write paths pass failClosed: a canonical mailbox that exists but cannot be
+  // parsed or has no message array must not be replaced by a write. Read-only
+  // callers keep the legacy JSONL fallback.
+  const state = await readPersistedJson<TeamMailbox>(p);
+  if (state.kind === 'invalid' && failClosed) throw persistedStateError(p, state.cause);
+  if (state.kind === 'value') {
+    if (Array.isArray(state.value?.messages)) return { worker: workerName, messages: state.value.messages };
+    if (failClosed) throw persistedStateError(p, 'schema');
   }
   return readLegacyMailboxJsonl(teamName, workerName, cwd);
 }
@@ -919,7 +986,8 @@ function validateStrictCanonicalMailboxMessage(
   if (!isStrictCanonicalMailboxText(raw.message_id)) return { kind: 'malformed_message', messageIndex, field: 'message_id' };
   if (!isStrictCanonicalMailboxText(raw.from_worker)) return { kind: 'malformed_message', messageIndex, field: 'from_worker' };
   if (!isStrictCanonicalMailboxText(raw.to_worker)) return { kind: 'malformed_message', messageIndex, field: 'to_worker' };
-  if (!isStrictCanonicalMailboxText(raw.body)) return { kind: 'malformed_message', messageIndex, field: 'body' };
+  // The body is content, so edge whitespace is kept as written; only an empty body is malformed.
+  if (typeof raw.body !== 'string' || raw.body.trim() === '') return { kind: 'malformed_message', messageIndex, field: 'body' };
   if (!isStrictCanonicalMailboxTimestamp(raw.created_at)) return { kind: 'malformed_message', messageIndex, field: 'created_at' };
   if ('notified_at' in raw && !isStrictCanonicalMailboxTimestamp(raw.notified_at)) {
     return { kind: 'malformed_message', messageIndex, field: 'notified_at' };
@@ -997,7 +1065,7 @@ export async function teamSendMessage(
   cwd: string,
 ): Promise<TeamMailboxMessage> {
   return withMailboxLock(teamName, toWorker, cwd, async () => {
-    const mailbox = await readMailbox(teamName, toWorker, cwd);
+    const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
     const message: TeamMailboxMessage = {
       message_id: randomUUID(),
       from_worker: fromWorker,
@@ -1052,7 +1120,7 @@ export async function teamMarkMessageDelivered(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.delivered_at = new Date().toISOString();
@@ -1068,7 +1136,7 @@ export async function teamMarkMessageNotified(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.notified_at = new Date().toISOString();
@@ -1107,8 +1175,18 @@ export async function teamReadTaskApproval(
   taskId: string,
   cwd: string,
 ): Promise<TaskApprovalRecord | null> {
-  const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
-  return readJsonSafe<TaskApprovalRecord>(p);
+  let normalizedId: string;
+  try {
+    normalizedId = normalizeTaskId(taskId);
+  } catch {
+    return null;
+  }
+  // Approvals saved before ids were normalized may sit under the raw `task-N` name.
+  for (const name of [normalizedId, `task-${normalizedId}`]) {
+    const record = await readJsonSafe<TaskApprovalRecord>(absPath(cwd, TeamPaths.approval(teamName, name)));
+    if (record) return record;
+  }
+  return null;
 }
 
 export async function teamWriteTaskApproval(
@@ -1116,13 +1194,14 @@ export async function teamWriteTaskApproval(
   approval: TaskApprovalRecord,
   cwd: string,
 ): Promise<void> {
-  const p = absPath(cwd, TeamPaths.approval(teamName, approval.task_id));
-  await writeAtomic(p, JSON.stringify(approval, null, 2));
+  const taskId = normalizeTaskId(approval.task_id);
+  const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
+  await writeAtomic(p, JSON.stringify({ ...approval, task_id: taskId }, null, 2));
 
   await teamAppendEvent(teamName, {
     type: 'approval_decision',
     worker: approval.reviewer,
-    task_id: approval.task_id,
+    task_id: taskId,
     reason: `${approval.status}: ${approval.decision_reason}`,
   }, cwd);
 }

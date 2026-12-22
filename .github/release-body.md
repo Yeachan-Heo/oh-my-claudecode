@@ -1,28 +1,21 @@
-# oh-my-claudecode v5.22.0: content rules behind, opt-in LSP apply,
+# oh-my-claudecode v5.29.1: standalone SessionStart fix, whats-new decision ledger and opt-in Hindsight memory tools
 
 ## Release Notes
 
-Release with **2 new features**, **3 bug fixes** across **5 merged PRs**.
-
-### Highlights
-
-- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
-- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
+Release with **2 new features** and **1 bug fix** across **2 merged PRs**.
 
 ### New Features
 
-- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
-- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
+- **feat(whats-new): add omc whats-new decision ledger and opt-in session notice** (#5806)
+- **feat(tools): add the opt-in Hindsight memory tools** (#5818)
 
 ### Bug Fixes
 
-- **fix(jev): mask a secret value on the line after its name and key prefixes behind an underscore** (#5648)
-- **fix(git-guard): block omc checkpoint rollback --force and omc undo** (#5649)
-- **fix(ralph-gate): keep ultragoal out of the ralplan redirect and keep inline-code anchors** (#5678)
+- **fix(installer): SessionStart hook crashed on standalone installs/updates because scripts/lib/beads-detect.mjs was not copied to ~/.claude/hooks/lib (installer manifest fix)**
 
 ### Stats
 
-- **5 PRs merged** | **2 new features** | **3 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **2 PRs merged** | **2 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -31,7 +24,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.22.0
+npm install -g oh-my-claude-sisyphus@5.29.1
 ```
 
 **Claude Code plugin:**
@@ -40,10 +33,10 @@ npm install -g oh-my-claude-sisyphus@5.22.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.21.0...v5.22.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.29.0...v5.29.1
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@maciejdrazkowski

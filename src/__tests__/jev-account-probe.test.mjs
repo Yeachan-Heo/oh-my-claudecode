@@ -17,7 +17,7 @@ const NOW = Date.now();
 const iso = (t) => new Date(t).toISOString();
 
 const root = mkdtempSync(join(tmpdir(), 'jev-account-probe-'));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 let count = 0;
 /** A fresh state directory (breaker files) and log directory. */
@@ -227,5 +227,36 @@ describe('account probe', () => {
     for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'slop-warning', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
     appendRows(join(f.logs, 'shadow.jsonl'), rows);
     expect(run(f).code).toBe(0);
+  });
+});
+
+describe('account probe with empty state variables', () => {
+  it('empty OMC_JEV_BREAKER_DIR and OMC_JEV_LOG_DIR fall back to the default state directory, as the writers do', () => {
+    const home = join(root, 'home-empty-env');
+    const state = join(home, '.omc', 'state', 'jev', 'breaker');
+    const cwd = join(root, 'empty-cwd');
+    mkdirSync(cwd, { recursive: true });
+    writeJson(join(state, 'abcdef0123456789', 'breaker.json'), { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN, since_all: NOW - 20 * MIN });
+    const result = spawnSync(process.execPath, [PROBE, '--now', String(NOW)], {
+      cwd,
+      env: { ...process.env, HOME: home, OMC_JEV_BREAKER_DIR: '', OMC_JEV_LOG_DIR: '' },
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
+  });
+
+  it('an empty OMC_JEV_LOG_DIR alone reads the Jev logs of the default directory', () => {
+    const home = join(root, 'home-empty-log');
+    const state = join(root, 'empty-log-state');
+    const cwd = join(root, 'empty-log-cwd');
+    mkdirSync(state, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    appendRows(join(home, '.omc', 'state', 'jev', 'shadow.jsonl'), [error402(NOW - 10 * MIN)]);
+    const env = { ...process.env, HOME: home, OMC_JEV_LOG_DIR: '' };
+    delete env.OMC_JEV_BREAKER_DIR;
+    const result = spawnSync(process.execPath, [PROBE, '--state-dir', state, '--now', String(NOW)], { cwd, env, encoding: 'utf8' });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
   });
 });

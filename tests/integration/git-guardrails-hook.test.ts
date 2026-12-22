@@ -231,6 +231,33 @@ describe('git-guardrails hook', () => {
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
     ['A=1 { git push; }', 'git push'],
+    // An assignment or `!` after `{` is skipped as before the command word: bash runs git push (or git reset --hard) there.
+    ['{ A=1 git push origin main; }', 'git push'],
+    ["{ GIT_SSH_COMMAND='ssh -i k' git push origin main; }", 'git push'],
+    ['{ ! git push; }', 'git push'],
+    ['{ { A=1 git push; }; }', 'git push'],
+    ['time { A=1 git reset --hard; }', 'git reset --hard'],
+    // The repetition of skipPrefix: a keyword and an assignment alternate before the command word. Each row needs the second pass.
+    ['{ ! A=1 git push; }', 'git push'],
+    ['! A=1 git push', 'git push'],
+    ['if A=1 git push; then :; fi', 'git push'],
+    // An assignment before `!` is skipped as a prefix too: an over-block, kept as a block (no allow replaces it).
+    ['A=1 ! git push', 'git push'],
+    // `!` after a brace group, `if` and `while` after a brace group, and `!` after time: bash runs the command word after them.
+    ['{ ! git reset --hard; }', 'git reset --hard'],
+    ['{ if git push --force; then :; fi; }', 'git push'],
+    ['{ while git clean -fd; do break; done; }', 'git clean -f'],
+    ['time ! git push --force', 'git push'],
+    // An append (NAME+=v) and a subscripted (NAME[i]=v) assignment are prefixes too, as the first word and after `{`: bash runs the
+    // command word after them. `env` reads NAME+=v and NAME[i]=v as operands that set a variable, so git push runs after them.
+    ['A+=1 git push', 'git push'],
+    ['{ A+=1 git push; }', 'git push'],
+    ['A[1]=x git push', 'git push'],
+    ['{ A[1]=x git push; }', 'git push'],
+    // A subscript with a nested or an escaped ']' is still an assignment prefix: bash runs git push after it.
+    ['A[x[1]]=7 git push', 'git push'],
+    ['{ A[1\\]]=x git push; }', 'git push'],
+    ['env A+=1 git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -412,6 +439,11 @@ describe('git-guardrails hook', () => {
     ['xargs -n1 sh', 'command from input to inspect'],
     ['xargs bash -x', 'command from input to inspect'],
     ['xargs bash -o pipefail', 'command from input to inspect'],
+    ["xargs bash -- -c 'git push -f'", 'command from input to inspect'],
+    ["xargs bash - -c 'git push -f'", 'command from input to inspect'],
+    // The input can be the script after a -c whose separator has nothing after it, so a missing script is refused under xargs.
+    ['xargs bash -c --', 'command from input to inspect'],
+    ['xargs bash -c -', 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
     ['xargs zsh', 'command from input to inspect'],
@@ -514,6 +546,15 @@ describe('git-guardrails hook', () => {
     ["mksh -oc pipefail 'git push -f'", 'git push'],
     ["bash -eo pipefail -c 'git push -f'", 'git push'],
     ["bash -co pipefail 'git push -f'", 'git push'],
+    // The options after -c end with --, or are read as options: the script is the first word that is no option. bash, dash, sh and ksh take it.
+    ["bash -c -- 'git push -f'", 'git push'],
+    ["sh -c -- 'git reset --hard'", 'git reset --hard'],
+    ["bash -c - 'git push -f'", 'git push'],
+    ["bash -c -e - 'git push -f'", 'git push'],
+    ["bash -c -e 'git push -f'", 'git push'],
+    ["bash -c -x 'git push -f'", 'git push'],
+    ["bash -c -o pipefail 'git push -f'", 'git push'],
+    ["ksh -c -- 'git push -f'", 'git push'],
     // csh and tcsh: -D takes the rest of its word, and the -c after it is read.
     ["tcsh -DFOO -c 'git push -f'", 'git push'],
     ["csh -Dfoo -c 'git push -f'", 'git push'],
@@ -571,6 +612,12 @@ describe('git-guardrails hook', () => {
     ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
     ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
     ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // A newline inside a substitution reads no body of a here-document opened on the line before it: the push in the substitution is a command.
+    // The apostrophe of the outer body blinds the splitter, so only the tokenizer finds it.
+    ["cat <<A\nit's\nA\ncat <<EOF $(echo a\ngit push origin main)\nx\nEOF\n", 'git push'],
+    // UNTERMINATED: a here-document that a substitution opens and never reads has no body. The closing EOF line matters: read after the
+    // outer newline (the old reading) it is a terminated body, so this row is allowed without the fix.
+    ['x=$(cat <<EOF)\nfoo\nEOF\n', 'unterminated here-document to inspect'],
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
@@ -753,6 +800,19 @@ describe('git-guardrails hook', () => {
     "fish -C'echo ok'",
     "fish -d 1 -c 'echo ok'",
     "bash -cl 'echo ok'",
+    // The options after -c end with --, or are read as options: the script after them is echo ok.
+    "bash -c -- 'echo ok'",
+    "bash -c -e 'echo ok'",
+    // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
+    'bash -c --',
+    'bash -c -',
+    // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
+    "bash -- -c 'git push -f'",
+    "bash - -c 'git push -f'",
+    // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
+    "bash -c -- --login -c 'git push -f'",
+    // A bare - ends the options too: the script is the function definition, and the -c after it is a positional parameter.
+    "bash -c - '-(){ :; }; -' -c 'git push -f'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
@@ -783,6 +843,14 @@ describe('git-guardrails hook', () => {
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
+    '{ A=1 git status; }',
+    'time ! git status',
+    '{ if A=1 git status; then :; fi; }',
+    // The append and subscripted forms of an assignment before the command word, as the contrast of the blocked rows above.
+    'A+=1 git status',
+    '{ A+=1 git status; }',
+    'A[1]=x git status',
+    'env A+=1 git status',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
     'echo "git push"',
@@ -936,6 +1004,85 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
   });
+
+  it('allows a long tail of -c options without recursing', async () => {
+    const command = `bash ${'-c '.repeat(3000)}'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('allows a long tail of -c clusters without exceeding the argument limit', async () => {
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('bounds the script text accumulated by a long option scan', async () => {
+    const huge = `bash ${Array(15).fill(`-${'c'.repeat(8500)}`).join(' ')} 'echo ok'`;
+    const result = await runHook(huge, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('shell text too large to inspect');
+    const withPush = await runHook(`${huge}; git push -f`, enabled);
+    expect(withPush.code).toBe(2);
+    expect(withPush.stderr).toContain('blocked "git push"');
+    const splitterOnly = await runHook(huge.replace(' ', '\u00a0'), enabled);
+    expect(splitterOnly.code).toBe(2);
+    expect(splitterOnly.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('bounds generated commands from a semicolon-heavy -c option scan', async () => {
+    const command = `bash -c '-${'c;'.repeat(3000)}' || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the candidate count independently of text size', async () => {
+    const command = `bash ${Array(150000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('charges raw suffix length before resolving positional parameters', async () => {
+    const command = `bash -c '-${'c'.repeat(100000)}${'x'.repeat(2000000)}$@' unused || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('shares the expansion budget across the entire command', async () => {
+    const command = `${`bash -c '-${'c;'.repeat(1400)}' || :; `.repeat(12)}g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the scan work of expanded option suffixes under the hook deadline', async () => {
+    const command = `bash -c '-${'c'.repeat(20)}; find ${'git '.repeat(24000)}' || :; g$'it' push -f`;
+    const child = spawn('node', [runner, script], {
+      cwd: root,
+      env: childEnvironment(enabled),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const startedAt = performance.now();
+    const exit = new Promise<{ code: number | null; elapsedMs: number }>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, elapsedMs: performance.now() - startedAt }));
+    });
+    child.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: root }));
+    child.stdin.end();
+    const result = await exit;
+    expect(result.code).toBe(2);
+    expect(stderr).toContain('blocked "');
+    expect(result.elapsedMs).toBeLessThan(10000);
+  }, 40000);
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
   // here-document bodies below are expanded, so their substitutions run.
