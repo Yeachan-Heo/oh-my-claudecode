@@ -8,7 +8,7 @@
  * Bash hook scripts were removed in v3.9.0.
  */
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, readdirSync, cpSync, unlinkSync, rmSync, realpathSync, statSync, lstatSync, renameSync, openSync, closeSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, readdirSync, cpSync, unlinkSync, rmSync, realpathSync, statSync, lstatSync, renameSync, openSync, closeSync, fstatSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import { join, dirname, resolve, isAbsolute, basename, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -31,6 +31,7 @@ import { buildHudWrapper } from '../lib/hud-wrapper-template.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
+import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
 import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
@@ -2499,6 +2500,53 @@ export function syncPersistedSetupVersion(options?: {
   return true;
 }
 
+/** A user file read through one descriptor, with the identity a later replace is checked against. */
+interface UserFileRead {
+  readonly text: string;
+  readonly snapshot: UserFileSnapshot;
+}
+
+/** Read a user file; `null` when it does not exist. */
+function readUserFileSync(filePath: string): UserFileRead | null {
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    const text = readFileSync(fd, 'utf-8');
+    return { text, snapshot: { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs } };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Replace a user file read by readUserFileSync, or create it when it did not exist. */
+function replaceUserFileSync(filePath: string, text: string, base: UserFileRead | null): void {
+  if (base === null) {
+    atomicWriteFileSync(filePath, text);
+  } else {
+    atomicReplaceUserFileSync(filePath, text, base.snapshot);
+  }
+}
+
+/** Write settings.json, keeping the bytes it had before in settings.json.bak when they change. */
+function writeSettingsFileSync(settings: Record<string, unknown>, base: UserFileRead | null): void {
+  const text = JSON.stringify(settings, null, 2);
+  if (base !== null && base.text !== text) {
+    atomicWriteFileSync(`${SETTINGS_FILE}.bak`, base.text);
+  }
+  replaceUserFileSync(SETTINGS_FILE, text, base);
+}
+
+/** True when a user file changed between its read and its replace; reading again can resolve that. */
+function isUserFileChangedError(error: unknown): boolean {
+  return error instanceof Error && /target was (?:replaced|modified after it was read)/.test(error.message);
+}
+
 /**
  * Install OMC agents, commands, skills, and hooks
  */
@@ -2814,23 +2862,21 @@ export function install(options: InstallOptions = {}): InstallResult {
       log('Configuring settings.json...');
     }
     if (!projectScoped) try {
-      let existingSettings: Record<string, unknown> = {};
-      let initialSettingsSnapshot = '{}';
-      if (existsSync(SETTINGS_FILE)) {
-        const settingsContent = readFileSync(SETTINGS_FILE, 'utf-8');
-        existingSettings = JSON.parse(settingsContent);
-        initialSettingsSnapshot = JSON.stringify(existingSettings);
-      }
-
-      existingSettings = configureInstallerSettings(existingSettings, {
+      const configure = (settings: Record<string, unknown>, quiet: boolean) => configureInstallerSettings(settings, {
         allowPluginHookRefresh: !!allowPluginHookRefresh,
         hudScriptPath,
-        log,
+        log: quiet ? () => {} : log,
         options,
         pluginProvidesHookFiles,
         result,
         runningAsPlugin,
       });
+      const parseSettings = (read: UserFileRead | null): Record<string, unknown> =>
+        read === null ? {} : JSON.parse(read.text) as Record<string, unknown>;
+
+      let settingsRead = readUserFileSync(SETTINGS_FILE);
+      const initialSettingsSnapshot = JSON.stringify(parseSettings(settingsRead));
+      let existingSettings = configure(parseSettings(settingsRead), false);
 
       // 3. Persist the detected node binary path into .omc-config.json so that
       //    find-node.sh can locate it at hook runtime on Unix, where a published
@@ -2838,37 +2884,34 @@ export function install(options: InstallOptions = {}): InstallResult {
       //    The shipped hooks.json spawns node directly and does not call it.
       try {
         const configPath = join(CLAUDE_CONFIG_DIR, OMC_CONFIG_FILE_REL);
-        let omcConfig: Record<string, unknown> = {};
-        if (existsSync(configPath)) {
-          omcConfig = JSON.parse(readFileSync(configPath, 'utf-8'));
-        }
+        const configRead = readUserFileSync(configPath);
+        const omcConfig: Record<string, unknown> = configRead === null ? {} : JSON.parse(configRead.text);
         const detectedNode = resolveNodeBinary();
         if (detectedNode !== 'node') {
           omcConfig.nodeBinary = detectedNode;
-          writeFileSync(configPath, JSON.stringify(omcConfig, null, 2));
+          replaceUserFileSync(configPath, JSON.stringify(omcConfig, null, 2), configRead);
           log(`  Saved node binary path to .omc-config.json: ${detectedNode}`);
         }
       } catch {
         log('  Warning: Could not save node binary path (non-fatal)');
       }
 
-      const staleSettings = existsSync(SETTINGS_FILE)
-        ? JSON.parse(readFileSync(SETTINGS_FILE, 'utf-8')) as Record<string, unknown>
-        : {};
-      if (JSON.stringify(staleSettings) !== initialSettingsSnapshot) {
-        existingSettings = configureInstallerSettings(staleSettings, {
-          allowPluginHookRefresh: !!allowPluginHookRefresh,
-          hudScriptPath,
-          log: () => {},
-          options,
-          pluginProvidesHookFiles,
-          result,
-          runningAsPlugin,
-        });
+      // Re-read settings.json: a concurrent change made while configuring is merged in.
+      settingsRead = readUserFileSync(SETTINGS_FILE);
+      if (JSON.stringify(parseSettings(settingsRead)) !== initialSettingsSnapshot) {
+        existingSettings = configure(parseSettings(settingsRead), true);
       }
 
       // 5. Single atomic write
-      writeFileSync(SETTINGS_FILE, JSON.stringify(existingSettings, null, 2));
+      try {
+        writeSettingsFileSync(existingSettings, settingsRead);
+      } catch (error) {
+        if (!isUserFileChangedError(error)) throw error;
+        // settings.json changed after it was read: configure the fresh content once more and write once more.
+        settingsRead = readUserFileSync(SETTINGS_FILE);
+        existingSettings = configure(parseSettings(settingsRead), true);
+        writeSettingsFileSync(existingSettings, settingsRead);
+      }
       log('  settings.json updated');
     } catch (_e) {
       log('  Warning: Could not configure settings.json (non-fatal)');
