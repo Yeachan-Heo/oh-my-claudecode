@@ -67,7 +67,6 @@ export interface ToolDef {
   inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
-    options?: { signal?: AbortSignal },
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
@@ -148,7 +147,6 @@ export const allTools: ToolDef[] = buildAllTools();
 export function builtinToolNames(): Set<string> {
   const env = {
     OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
-    OMC_OUTPUT_INDEX: '1',
     OMC_TASK_LIST: '1',
     OMC_AGENT_RESULT: '1',
     OMC_ACP: '1',
