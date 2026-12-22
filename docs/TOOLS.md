@@ -905,13 +905,13 @@ Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about
 With the switch on:
 
 - `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
-- `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim.
-- `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, writes must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
-- `wiki_claims` searches the active claims in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
-- `wiki_timeline` lists the active claims by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
+- `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim. `annotate` takes its own `assertionOrigin`, author, confidence and dates and inherits none of them; `reaffirms` repeats the statement (omit `text`), `contradicts` needs `text`. `correct` and `annotate` apply the fields they are given.
+- `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, `add`, `correct` and `annotate` must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
+- `wiki_claims` searches the live claims (active, and a confirmation or contradiction only while the claim it annotates is live; a confirmation is never a hit of its own) in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
+- `wiki_timeline` lists the live claims, except confirmations, by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
 - `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
-- `wiki_lint` adds `claim-contradiction` (two active claims of one subject and kind with different statements and no `reaffirms` link), `claim-health` (no evidence, drift, missing file, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
-- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`.
+- `wiki_lint` adds `claim-contradiction` (a `contradicts` annotation and the claim it annotates, both live), `claim-health` (no evidence, drift, missing file, missing subject or relation target page, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
+- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`; a `reaffirms` or `contradicts` annotation is not an edge of its own.
 
 ## Task List
 

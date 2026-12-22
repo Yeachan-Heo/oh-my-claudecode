@@ -19,6 +19,7 @@ import {
   type ClaimWriteOutcome,
 } from '../claims.js';
 import { attachEvidence } from '../evidence.js';
+import { searchClaims } from '../claims-query.js';
 import { ontologyFingerprint } from '../ontology.js';
 import { listPages, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -286,6 +287,7 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
       requestId: rid(),
       id,
       relation: 'contradicts',
+      assertionOrigin: 'source',
       text: 'The login limit is 500 requests per minute.',
       evidence: [evidenceId()],
     });
@@ -298,6 +300,7 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
       requestId: rid(),
       id,
       relation: 'updates',
+      assertionOrigin: 'source',
       text: 'The login limit is 60 requests per minute.',
       evidence: [evidenceId()],
     });
@@ -332,10 +335,95 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
   it('a reaffirms annotation adds an active claim that annotates the original', () => {
     const [id] = claimIds(runClaimWrite(tempDir, addInput()));
     const [reaffirmId] = claimIds(runClaimWrite(tempDir, {
-      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', evidence: [evidenceId()],
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', assertionOrigin: 'source', evidence: [evidenceId()],
     }));
     expect(readClaim(tempDir, id)?.frontmatter.lifecycle).toBe('active');
     expect(readClaim(tempDir, reaffirmId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms' });
+  });
+
+  it('a confirmation is not a second hit, and a withdrawn claim does not come back through it', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({ text: 'The login limit is 100.' })));
+    runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', assertionOrigin: 'source', evidence: [evidenceId()],
+    });
+    expect(searchClaims(tempDir, 'login limit', 'raw-claim').claims.map(hit => hit.matchedClaimId)).toEqual([id]);
+    expect(searchClaims(tempDir, 'login limit', 'route-question').subjects).toEqual([{ subject: 'auth.md', hits: 1 }]);
+
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'wrong' });
+    expect(searchClaims(tempDir, 'login limit', 'raw-claim').claims).toEqual([]);
+    expect(searchClaims(tempDir, 'login limit', 'route-question').subjects).toEqual([]);
+  });
+
+  it('an annotation takes no author, confidence or date from the claim it annotates', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({
+      text: 'The login limit is 100.',
+      attribution: 'Ana Kowal',
+      confidence: 'high',
+      occurredAt: '2026-12-01T10:00:00.000Z',
+    })));
+    const [annotationId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'contradicts',
+      text: 'The login limit is 500.',
+      assertionOrigin: 'agent_inference',
+      evidence: [evidenceId()],
+    }));
+    const fm = readClaim(tempDir, annotationId)?.frontmatter;
+    expect(fm).toMatchObject({ annotates: id, relation: 'contradicts', assertion_origin: 'agent_inference' });
+    expect(fm?.attribution).toBeUndefined();
+    expect(fm?.confidence).toBeUndefined();
+    expect(fm?.occurred_at).toBeUndefined();
+  });
+
+  it('a reaffirms annotation keeps the statement of its claim, and a contradicts annotation needs its own', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    expect(() => runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', text: 'Something else.', assertionOrigin: 'source', evidence: [evidenceId()],
+    })).toThrow(/reaffirms keeps the statement/);
+    expect(() => runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'contradicts', assertionOrigin: 'source', evidence: [evidenceId()],
+    })).toThrow(/contradicts needs text/);
+  });
+
+  it('a correction applies the expiry it is given instead of the old one', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({ expiresAt: '2026-06-01T00:00:00.000Z' })));
+    const [newId] = claimIds(runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: rid(),
+      id,
+      text: 'The login limit is 60 requests per minute.',
+      expectedRevision: 1,
+      expiresAt: '2027-06-01T00:00:00.000Z',
+      reason: 'renewed',
+    }));
+    expect(readClaim(tempDir, newId)?.frontmatter.expires_at).toBe('2027-06-01T00:00:00.000Z');
+  });
+
+  it('statements that differ only in symbols are two claims, and case, spacing and final punctuation are not', () => {
+    expect(runClaimWrite(tempDir, addInput({ text: 'x > 5' })).status).toBe('written');
+    expect(runClaimWrite(tempDir, addInput({ text: 'x < 5' })).status).toBe('written');
+    expect(runClaimWrite(tempDir, addInput({ text: 'Use C++' })).status).toBe('written');
+    expect(runClaimWrite(tempDir, addInput({ text: 'Use C#' })).status).toBe('written');
+    expect(runClaimWrite(tempDir, addInput({ text: 'use   the cache' })).status).toBe('written');
+    expect(runClaimWrite(tempDir, addInput({ text: 'Use the cache.' })).status).toBe('reused');
+  });
+
+  it('two relation claims with the same text and another target are two claims', () => {
+    const first = runClaimWrite(tempDir, addInput({ claimKind: 'relation', text: 'Auth uses the service.', to: 'other.md', relationType: 'USES' }));
+    const second = runClaimWrite(tempDir, addInput({ claimKind: 'relation', text: 'Auth uses the service.', to: 'auth.md', relationType: 'USES' }));
+    expect(first.status).toBe('written');
+    expect(second.status).toBe('written');
+  });
+
+  it('a correction needs the ontology fingerprint while ontology.json exists, a withdraw does not', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    fs.writeFileSync(path.join(tempDir, '.omc', 'wiki', 'ontology.json'), JSON.stringify({ claim_kinds: ['extra'] }));
+    expect(() => runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id, text: 'The login limit is 60.', expectedRevision: 1, reason: 'number',
+    })).toThrow(/ontology_fingerprint_required/);
+    expect(() => runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'gone' })).not.toThrow();
   });
 
   it('refuses a claim whose text is blacklisted while the guard is on, and writes nothing', () => {

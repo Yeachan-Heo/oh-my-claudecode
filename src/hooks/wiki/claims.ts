@@ -262,6 +262,23 @@ export function listClaims(root: string): Claim[] {
     });
 }
 
+/**
+ * The claims that count: active ones, and for a reaffirms or contradicts annotation, only while the claim it annotates
+ * counts too. A confirmation or a contradiction of a withdrawn, corrected or superseded claim drops out with it.
+ */
+export function listLiveClaims(root: string): Claim[] {
+  const all = listClaims(root);
+  const byId = new Map(all.map(claim => [claim.frontmatter.id, claim]));
+  const live = (claim: Claim): boolean => {
+    const fm = claim.frontmatter;
+    if (fm.lifecycle !== 'active') return false;
+    if (fm.relation !== 'reaffirms' && fm.relation !== 'contradicts') return true;
+    const target = fm.annotates === undefined ? undefined : byId.get(fm.annotates);
+    return target !== undefined && live(target);
+  };
+  return all.filter(live);
+}
+
 /** Write a claim record. MUST be called inside withWikiLock. */
 export function writeClaimUnsafe(root: string, claim: Claim): void {
   const dir = join(getWikiDir(root), CLAIMS_DIR);
@@ -305,7 +322,7 @@ export interface ClaimWriteInput {
   recallProjects?: string[];
   /** correct, withdraw: the revision the claim must be at. annotate: optional. */
   expectedRevision?: number;
-  /** Required for add while ontology.json exists: its fingerprint from wiki_status. correct and annotate do not check it: the kind was checked when the claim was added. */
+  /** Required for add, correct and annotate while ontology.json exists: its fingerprint from wiki_status. withdraw writes no claim record and does not check it. */
   expectedOntologyFingerprint?: string;
   /** Why the change is made; kept in the receipt */
   reason?: string;
@@ -328,9 +345,12 @@ export type ClaimWriteOutcome =
 
 type Applied = { claimIds: string[] } | { reused: string };
 
-/** Lowercase words and numbers only, so one statement written two ways compares equal. */
+/**
+ * One statement written two ways compares equal: case, whitespace, Unicode composition and final punctuation are
+ * ignored. Symbols and digits stay, so "x > 5" and "x < 5" are different statements.
+ */
 export function normalizeClaimText(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim().replace(/[.!?;:,]+$/u, '').trim();
 }
 
 function nowIso(): string {
@@ -394,6 +414,23 @@ function writeReceiptFile(root: string, receipt: ClaimReceipt): void {
   atomicWriteFileSync(receiptPath(root, receipt.requestId), `${JSON.stringify(receipt, null, 2)}\n`);
 }
 
+/** The text a write stores that the memory guard checks: the statement, the author and the recall fields. */
+function guardedTexts(text: string, input: ClaimWriteInput): string[] {
+  return [text, input.attribution, input.recallSummary, ...(input.recallTriggers ?? [])]
+    .filter((part): part is string => part !== undefined);
+}
+
+/** A correction may give the relation fields of a relation claim; other claims have none. */
+function applyRelationChange(root: string, fm: ClaimFrontmatter, input: ClaimWriteInput): void {
+  if (input.to === undefined && input.relationType === undefined) return;
+  if (fm.claim_kind !== 'relation') throw new Error('to and relationType apply to relation claims only');
+  if (input.to !== undefined) fm.to = requirePage(root, input.to, 'to', 'relation_target_not_found');
+  if (input.relationType !== undefined) {
+    requireRelationType(root, input.relationType);
+    fm.relation_type = input.relationType;
+  }
+}
+
 /** The fields a new claim takes from an add request. */
 function copyAddFields(fm: ClaimFrontmatter, input: ClaimWriteInput): void {
   if (input.attribution !== undefined) fm.attribution = input.attribution;
@@ -448,10 +485,12 @@ function addClaim(root: string, input: ClaimWriteInput): Applied {
   if (isRelation) requireRelationType(root, input.relationType);
 
   const normalized = normalizeClaimText(text);
-  const existing = listClaims(root).find(claim =>
-    claim.frontmatter.lifecycle === 'active' &&
+  const existing = listLiveClaims(root).find(claim =>
+    claim.frontmatter.annotates === undefined &&
     claim.frontmatter.subject === subject &&
     claim.frontmatter.claim_kind === claimKind &&
+    claim.frontmatter.to === to &&
+    claim.frontmatter.relation_type === (isRelation ? input.relationType : undefined) &&
     normalizeClaimText(claim.text) === normalized);
   if (existing) return { reused: existing.frontmatter.id };
 
@@ -474,7 +513,7 @@ function addClaim(root: string, input: ClaimWriteInput): Applied {
     frontmatter.to = to;
     frontmatter.relation_type = input.relationType;
   }
-  assertNotBlacklisted(root, [text]);
+  assertNotBlacklisted(root, guardedTexts(text, input));
   writeClaimUnsafe(root, { frontmatter, text });
   return { claimIds: [frontmatter.id] };
 }
@@ -494,7 +533,7 @@ function withdrawClaim(root: string, target: Claim): Applied {
 
 function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
   const text = requireString(input.text, 'text');
-  assertNotBlacklisted(root, [text]);
+  assertNotBlacklisted(root, guardedTexts(text, input));
   const evidence = input.evidence === undefined ? target.frontmatter.evidence : requireEvidence(root, input.evidence);
   const now = nowIso();
   const orphan = activeSuccessorOf(root, target);
@@ -506,6 +545,8 @@ function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Appl
   const id = randomUUID();
   const replacement = successor(target.frontmatter, id, now, evidence);
   replacement.supersedes = [target.frontmatter.id];
+  copyAddFields(replacement, input);
+  applyRelationChange(root, replacement, input);
   writeClaimUnsafe(root, { frontmatter: replacement, text });
   markSuperseded(root, target, id, now);
   return { claimIds: [id, target.frontmatter.id] };
@@ -521,11 +562,24 @@ function activeSuccessorOf(root: string, target: Claim): string | undefined {
 function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
   if (input.relation === undefined) throw new Error('annotate needs relation: reaffirms, updates or contradicts');
   requireRevisionOf(target, input.expectedRevision);
+  if (input.to !== undefined || input.relationType !== undefined) {
+    throw new Error('annotate does not change to or relationType: an annotation keeps the relation of its claim');
+  }
+  if (input.assertionOrigin === undefined) {
+    throw new Error('assertionOrigin is needed: source, user_belief or agent_inference');
+  }
   if (input.relation === 'updates' && input.text === undefined) {
     throw new Error('updates needs text: the statement that replaces the claim');
   }
+  if (input.relation === 'contradicts' && input.text === undefined) {
+    throw new Error('contradicts needs text: the statement that contradicts the claim');
+  }
+  if (input.relation === 'reaffirms' && input.text !== undefined
+    && normalizeClaimText(input.text) !== normalizeClaimText(target.text)) {
+    throw new Error('reaffirms keeps the statement of the claim: omit text');
+  }
   const text = input.text === undefined ? target.text : requireString(input.text, 'text');
-  if (input.text !== undefined) assertNotBlacklisted(root, [text]);
+  assertNotBlacklisted(root, guardedTexts(text, input));
   const evidence = requireEvidence(root, input.evidence);
   const now = nowIso();
   if (input.relation === 'updates') {
@@ -535,16 +589,32 @@ function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): App
       return { claimIds: [orphan, target.frontmatter.id] };
     }
   }
+  // An annotation takes its subject, kind and links from the claim it annotates. Its author, confidence and dates come from the request.
   const id = randomUUID();
-  const frontmatter = successor(target.frontmatter, id, now, evidence);
-  frontmatter.annotates = target.frontmatter.id;
-  frontmatter.relation = input.relation;
-  if (input.relation !== 'updates') {
-    writeClaimUnsafe(root, { frontmatter, text });
-    return { claimIds: [id] };
+  const frontmatter: ClaimFrontmatter = {
+    format: 1,
+    id,
+    revision: 1,
+    lifecycle: 'active',
+    subject: target.frontmatter.subject,
+    claim_kind: target.frontmatter.claim_kind,
+    assertion_origin: input.assertionOrigin,
+    evidence,
+    annotates: target.frontmatter.id,
+    relation: input.relation,
+    recorded_at: now,
+    updated_at: now,
+  };
+  copyAddFields(frontmatter, input);
+  if (input.relation === 'updates') {
+    // The replacement states a new text of the same claim, so it keeps the links of a relation claim.
+    frontmatter.supersedes = [target.frontmatter.id];
+    frontmatter.from = target.frontmatter.from;
+    frontmatter.to = target.frontmatter.to;
+    frontmatter.relation_type = target.frontmatter.relation_type;
   }
-  frontmatter.supersedes = [target.frontmatter.id];
   writeClaimUnsafe(root, { frontmatter, text });
+  if (input.relation !== 'updates') return { claimIds: [id] };
   markSuperseded(root, target, id, now);
   return { claimIds: [id, target.frontmatter.id] };
 }
@@ -552,6 +622,7 @@ function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): App
 function changeClaim(root: string, input: ClaimWriteInput): Applied {
   const target = requireClaimRecord(root, input.id);
   requireActiveClaim(target);
+  if (input.action !== 'withdraw') requireOntologyFingerprint(root, input.expectedOntologyFingerprint);
   if (input.action === 'annotate') return annotateClaim(root, target, input);
   if (input.expectedRevision === undefined) throw new Error(`${input.action} needs expectedRevision`);
   requireRevisionOf(target, input.expectedRevision);

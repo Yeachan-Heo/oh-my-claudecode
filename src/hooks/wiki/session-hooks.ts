@@ -216,8 +216,12 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
     const root = data.cwd || process.cwd();
     const wikiDir = getWikiDir(root);
 
+    // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
+    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
+    const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
     if (!existsSync(wikiDir)) {
-      return {}; // No wiki yet, nothing to inject
+      // No wiki yet, nothing to inject, but the conflict notice still applies.
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
     }
 
     // Lazy index rebuild
@@ -235,9 +239,6 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
 
     // Build context summary
     const index = readIndex(root);
-    // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
-    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
-    const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
     if (!index || pages.length === 0) {
       return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
     }
