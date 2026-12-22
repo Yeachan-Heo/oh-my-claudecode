@@ -21,6 +21,13 @@ vi.mock('../../cli/commands/capabilities.js', () => ({
   }),
 }));
 
+// The hook conflicts are read from the doctor module; the test sets the commands of the hooks it needs.
+const hookState = vi.hoisted(() => ({ conflicts: [] as Array<{ event: string; command: string; isOmc: boolean }> }));
+vi.mock('../../cli/commands/doctor-conflicts.js', () => ({
+  checkHookConflicts: () => hookState.conflicts,
+  checkEnvFlags: () => ({ disableOmc: false, skipHooks: [] }),
+}));
+
 const KEYS = [
   'OMC_DISABLE_TOOLS',
   'OMC_ENABLE_TOOLS',
@@ -131,6 +138,21 @@ describe('omc_info report', () => {
     expect(text).not.toContain('slacksecret');
     expect(text).not.toContain('discordsecret');
     expect(text).not.toContain('querysecret');
+  });
+
+  it('shows only the program of a hook command, without leading assignments or arguments', async () => {
+    hookState.conflicts = [
+      { event: 'PreToolUse', command: 'API_TOKEN=abc123 /opt/hooks/notify.sh --key=arg456', isOmc: false },
+      { event: 'Stop', command: 'DSN="x y" ./done.sh secret789', isOmc: true },
+    ];
+    try {
+      const text = await report({ section: 'hooks' });
+      expect(text).toContain('- PreToolUse: other hook (notify.sh)');
+      expect(text).toContain('- Stop: OMC hook (done.sh)');
+      expect(text).not.toMatch(/abc123|API_TOKEN|arg456|secret789/);
+    } finally {
+      hookState.conflicts = [];
+    }
   });
 
   it('masks variables whose names look like credentials, and the password in a URL', async () => {

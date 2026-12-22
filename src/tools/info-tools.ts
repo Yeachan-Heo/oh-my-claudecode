@@ -44,6 +44,12 @@ const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEA
 const MAX_VALUE_CHARS = 200;
 const META = { tool: 'omc_info', source: 'harness state' };
 
+/** The program of a hook command. Leading NAME=value assignments (quoted values included) and the arguments are not shown. */
+function hookProgram(command: string): string {
+  const rest = command.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/, '');
+  return basename(rest.split(/\s+/)[0] ?? '');
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -140,9 +146,9 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     const { checkEnvFlags, checkHookConflicts } = await import('../cli/commands/doctor-conflicts.js');
     const conflicts = checkHookConflicts();
     const flags = checkEnvFlags();
-    // Only the program name of each hook is shown: its arguments may hold values that are not for the model.
+    // Only the program name of each hook is shown: its arguments and assignments may hold values that are not for the model.
     const lines = conflicts.map((hook) => {
-      const program = basename(hook.command.trim().split(/\s+/)[0]);
+      const program = hookProgram(hook.command);
       return `- ${hook.event}: ${hook.isOmc ? 'OMC' : 'other'} hook (${program})`;
     });
     return [
