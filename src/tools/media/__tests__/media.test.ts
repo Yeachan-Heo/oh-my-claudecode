@@ -3,7 +3,7 @@
  * that runs a job, the wake hook and the delivery at session start. Provider HTTP is a real local server; no test
  * reaches an external service.
  */
-import { fork, spawn } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { buildOptInTools } from '../../opt-in-tools.js';
 import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { musicGenerateTool, videoGenerateTool } from '../tool.js';
+import { mediaWorkerScriptPath, musicGenerateTool, videoGenerateTool } from '../tool.js';
 import {
   MUSIC_REUSE_WINDOW_MS,
   TERMINAL_STATES,
@@ -42,6 +42,7 @@ const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', imp
 const WAKE = fileURLToPath(new URL('../../../../scripts/media-wake.mjs', import.meta.url));
 const HOOKS_JSON = fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url));
 const SESSION_ADVISORY = fileURLToPath(new URL('../../../../scripts/lib/session-advisory.mjs', import.meta.url));
+const SESSION_START = fileURLToPath(new URL('../../../../scripts/session-start.mjs', import.meta.url));
 
 let root = '';
 let omcRoot = '';
@@ -121,6 +122,10 @@ describe('media jobs: the job store (08.1)', () => {
   });
 
   it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] });
+    // The files that these ids address: <omcRoot>/secret.json, and a jobs file under a name that is not a UUID.
+    writeFileSync(join(omcRoot, 'secret.json'), JSON.stringify({ ...job, id: '../../secret' }));
+    writeFileSync(join(jobsDirOf(omcRoot), 'not-a-uuid.json'), JSON.stringify({ ...job, id: 'not-a-uuid' }));
     expect(readJob(omcRoot, '../../secret')).toBeNull();
     expect(readJob(omcRoot, 'not-a-uuid')).toBeNull();
   });
@@ -539,7 +544,7 @@ describe('media wake hook (08.5)', { timeout: 20_000 }, () => {
       hook_event_name: 'PostToolUse',
       tool_name: PLUGIN_TOOL('video_generate'),
       tool_input: { action, prompt: 'x' },
-      tool_response: { content: [{ type: 'text', text: JSON.stringify({ job_id: jobId, status: 'queued' }) }] },
+      tool_response: [{ type: 'text', text: JSON.stringify({ job_id: jobId, status: 'queued' }) }],
     };
   }
 
@@ -645,11 +650,10 @@ describe('media delivery at session start (08.6)', () => {
     });
     child.kill();
 
-    expect(reply).toBe(expected);
-    expect(String(reply)).toContain(ids[0]);
+    expect(reply).toEqual({ text: expected, jobIds: [ids[1], ids[0]] });
   });
 
-  it('the advisory child step marks the jobs it reports as delivered, so the next session start does not repeat them', async () => {
+  it('the advisory child step leaves the jobs it reports undelivered; SessionStart marks them once their notice is in its output', async () => {
     const ids = finishedJobs(2, () => false);
     const child = fork(SESSION_ADVISORY, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
     const reply = await new Promise((resolve) => {
@@ -658,8 +662,60 @@ describe('media delivery at session start (08.6)', () => {
     });
     child.kill();
 
-    expect(String(reply)).toContain(ids[0]);
-    expect(undeliveredSummary(omcRoot)).toBeNull();
+    expect((reply as { text: string }).text).toContain(ids[0]);
+    expect(undeliveredSummary(omcRoot)).toContain(ids[0]);
+  });
+});
+
+describe('media notice at SessionStart (session-start.mjs)', () => {
+  it('reports a finished job that is not delivered only with the media group on, and marks it delivered only then', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+
+    const sessionStart = (media: boolean): string => {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude') };
+      delete env.OMC_ENABLE_TOOLS;
+      delete env.OMC_DISABLE_TOOLS;
+      if (media) env.OMC_ENABLE_TOOLS = 'media';
+      const result = spawnSync(process.execPath, [SESSION_START], {
+        cwd: root,
+        input: JSON.stringify({
+          hook_event_name: 'SessionStart',
+          session_id: `media-${Math.random().toString(36).slice(2)}`,
+          cwd: root,
+          source: 'startup',
+        }),
+        encoding: 'utf8',
+        env,
+        timeout: 60_000,
+      });
+      return String(result.stdout);
+    };
+
+    expect(sessionStart(false)).not.toContain(job.id);
+    expect(readJob(omcRoot, job.id)?.delivered).toBe(false);
+
+    expect(sessionStart(true)).toContain(job.id);
+    expect(readJob(omcRoot, job.id)?.delivered).toBe(true);
+
+    expect(sessionStart(true)).not.toContain(job.id);
+  });
+});
+
+describe('media worker script location (tool.ts)', () => {
+  it('finds scripts/media-worker.mjs from the source tree and from the bundled bridge/ script', () => {
+    expect(mediaWorkerScriptPath(fileURLToPath(new URL('..', import.meta.url)))).toBe(WORKER);
+
+    // The bundle layout: <root>/bridge/mcp-server.cjs next to <root>/scripts/media-worker.mjs.
+    const bundle = mkdtempSync(join(tmpdir(), 'omc-media-bundle-'));
+    try {
+      mkdirSync(join(bundle, 'bridge'));
+      mkdirSync(join(bundle, 'scripts'));
+      writeFileSync(join(bundle, 'scripts', 'media-worker.mjs'), '');
+      expect(mediaWorkerScriptPath(join(bundle, 'bridge'))).toBe(join(bundle, 'scripts', 'media-worker.mjs'));
+    } finally {
+      rmSync(bundle, { recursive: true, force: true });
+    }
   });
 });
 
