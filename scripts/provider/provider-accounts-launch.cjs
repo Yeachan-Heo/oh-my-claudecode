@@ -26,7 +26,7 @@ const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/prof
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { configDirOf, isAnthropicUrl, withoutGatewayEnv } = require('./lib/env.cjs');
-const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
+const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
@@ -110,8 +110,12 @@ if (argv.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file
 const at = argv.indexOf('--settings');
 if (at >= 0 && (at + 1 >= argv.length || argv[at + 1] === '')) fail(2, '--settings has no file; start aborted');
 const source = at >= 0 ? argv[at + 1] : null;
+// The process transport checks every --settings value in startProcessResume (subscriptionSettingsRefusal), which reads an inline JSON too. The file
+// checks here would refuse an inline JSON as a missing file, so they run for the gateway transport only.
+const processTransport = resume.account !== null && profile.accountPool.transport === 'process';
 let settings = {};
-if (source) {
+if (source && !processTransport) {
+  if (isInlineJson(source)) fail(2, 'the --settings JSON is read only with --resume-on and the process transport; the gateway copy takes a settings file; start aborted');
   settings = readSettingsObject(source, 'the --settings file');
   if (settings === null) fail(2, 'the --settings file does not exist; start aborted');
   if (settings.apiKeyHelper) fail(2, 'the --settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
@@ -174,7 +178,7 @@ function startProcessResume(profile) {
   runChild(claude, ['--resume', resume.session, ...resume.rest], env, { unstarted: () => {}, ended: () => {} });
 }
 
-if (resume.account !== null && profile.accountPool.transport === 'process') {
+if (processTransport) {
   startProcessResume(profile);
   // The child runs on its own and ends the starter with its exit code; the gateway code below must not run for it.
   return;

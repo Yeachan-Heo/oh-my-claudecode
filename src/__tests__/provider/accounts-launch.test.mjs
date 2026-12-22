@@ -706,6 +706,15 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
     });
 
+    it('gateway transport refuses an inline --settings JSON: exit 2, claude not called, the message says that the JSON is read only with the process transport', () => {
+      const f = fixture();
+      const r = f.run(['--settings', json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain('the --settings JSON is read only with --resume-on and the process transport');
+      expect(r.stderr).not.toContain('does not exist');
+    });
+
     it('(10) an unknown account or a missing session id: exit 2, claude not called', () => {
       const f = fixture({ transport: 'process' });
       expect(f.run(['--resume-on', 'nobody', '--session', 'sess-1']).status).toBe(2);
