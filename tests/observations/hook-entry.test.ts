@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startObserverInBackground } from '../../scripts/lib/observer-launch.mjs';
-import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { appendEvent, closeEvents, eventSessions, eventsDbPath, insertObservation, memRowId, observationRows, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 // The hook scripts run as real processes, with a payload on stdin and the environment of the test: the sandbox home and
@@ -20,6 +21,51 @@ function runHook(script: string, payload: Record<string, unknown>, env: Record<s
     timeout: 20_000,
   });
   return result.stdout;
+}
+
+// The claude binary of the observer in these tests: it logs the prompt it gets and answers with one observation.
+const FAKE_CLAUDE = `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+let prompt = '';
+try { prompt = fs.readFileSync(0, 'utf8'); } catch { prompt = ''; }
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ prompt }) + '\\n');
+const answer = '<observation><type>decision</type><title>Fake observation</title><narrative>one</narrative><files>a.ts</files><concepts>test</concepts></observation>';
+process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answer }) + '\\n');
+`;
+
+const bashPayload = (session: string, command: string, cwd: string) => ({
+  session_id: session,
+  cwd,
+  tool_name: 'Bash',
+  tool_input: { command },
+  tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false },
+});
+
+// The observer environment: the switch, the sandbox home and the stand-in binary, which logs its prompts to calls.jsonl in root.
+function observerEnv(home: string, root: string, extra: Record<string, string> = {}): Record<string, string> {
+  const bin = join(root, 'claude-fake.cjs');
+  writeFileSync(bin, FAKE_CLAUDE);
+  chmodSync(bin, 0o755);
+  return { OMC_OBSERVATIONS: '1', HOME: home, OMC_CLAUDE_CHILD_BIN: bin, FAKE_LOG: join(root, 'calls.jsonl'), ...extra };
+}
+
+// The prompts the stand-in received, one per observer call.
+function observerPrompts(root: string): string {
+  const log = join(root, 'calls.jsonl');
+  if (!existsSync(log)) return '';
+  return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line).prompt as string).join('\n');
+}
+
+// The observations of one session in the events database of a project.
+function observationsOf(omcRoot: string, session: string) {
+  const db = openEvents(omcRoot, { create: false });
+  if (!db) return [];
+  try {
+    return observationRows(db, 100).filter((row) => row.session === session);
+  } finally {
+    closeEvents(db);
+  }
 }
 
 describe('observation hooks as processes', () => {
@@ -133,5 +179,98 @@ describe('observation hooks as processes', () => {
   it('starts no observer without the switch or inside an observer child', () => {
     expect(startObserverInBackground({ directory: proj, env: {} })).toBe(false);
     expect(startObserverInBackground({ directory: proj, env: { OMC_OBSERVATIONS: '1', OMC_HOOK_BACKGROUND_CHILD: '1' } })).toBe(false);
+  });
+
+  it('capture stores nothing for an off-record session, marked on disk', async () => {
+    const omcRoot = await resolveOmcStateRoot(proj);
+    setOffRecord({ sessionId: 's-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home });
+
+    runHook('observation-capture.mjs', bashPayload('s-off', 'npm test', proj), { OMC_OBSERVATIONS: '1', OMC_OFF_RECORD: '1', HOME: home });
+
+    expect(openEvents(omcRoot, { create: false })).toBeNull();
+  });
+
+  it('session end starts the observer, which stores the observations of the ended session', async () => {
+    const omcRoot = await resolveOmcStateRoot(proj);
+    const env = observerEnv(home, root);
+    for (const command of ['npm test', 'npm run lint', 'git status']) {
+      runHook('observation-capture.mjs', bashPayload('s-end', command, proj), env);
+    }
+
+    runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's-end', cwd: proj }, env);
+
+    await vi.waitFor(() => expect(observationsOf(omcRoot, 's-end')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    expect(observerPrompts(root)).toContain('npm run lint');
+  });
+
+  it('session end leaves an off-record session out of the observer', async () => {
+    const omcRoot = await resolveOmcStateRoot(proj);
+    const env = observerEnv(home, root, { OMC_OFF_RECORD: '1' });
+    setOffRecord({ sessionId: 's-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home });
+    runHook('observation-capture.mjs', bashPayload('s-off', 'off-cmd', proj), env);
+    expect(openEvents(omcRoot, { create: false })).toBeNull();
+    // The events of the off-record session are queued directly, so only the observer can keep them from the model.
+    const queue = openEvents(omcRoot)!;
+    try {
+      appendEvent(queue, { session: 's-off', ts: Date.now(), tool: 'Bash', paths: null, command: 'off-cmd', exit_code: null, result_tail: '' });
+    } finally {
+      closeEvents(queue);
+    }
+    runHook('observation-capture.mjs', bashPayload('s-on', 'on-cmd', proj), env);
+
+    runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's-on', cwd: proj }, env);
+
+    await vi.waitFor(() => expect(observationsOf(omcRoot, 's-on')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    expect(observationsOf(omcRoot, 's-off')).toHaveLength(0);
+    expect(observerPrompts(root)).not.toContain('off-cmd');
+    const after = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(eventSessions(after)).not.toContain('s-off');
+    } finally {
+      closeEvents(after);
+    }
+  });
+
+  it('session start starts the observer: an idle session gets its partial batch, a live session keeps its events', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: proj });
+    const omcRoot = await resolveOmcStateRoot(proj);
+    const now = Date.now();
+    const queue = openEvents(omcRoot)!;
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        appendEvent(queue, { session: 's-idle', ts: now - 2 * 60 * 60 * 1000 + i, tool: 'Bash', paths: null, command: `idle-cmd ${i}`, exit_code: null, result_tail: '' });
+        appendEvent(queue, { session: 's-live', ts: now, tool: 'Bash', paths: null, command: `live-cmd ${i}`, exit_code: null, result_tail: '' });
+      }
+    } finally {
+      closeEvents(queue);
+    }
+
+    runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup', session_id: 's-current', cwd: proj }, observerEnv(home, root));
+
+    await vi.waitFor(() => expect(observationsOf(omcRoot, 's-idle')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    const after = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(after, 's-live', 50)).toHaveLength(3);
+    } finally {
+      closeEvents(after);
+    }
+    expect(observerPrompts(root)).toContain('idle-cmd 0');
+    expect(observerPrompts(root)).not.toContain('live-cmd');
+  });
+
+  it('a damaged events database leaves the rest of the session start context', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: proj });
+    const omcRoot = await resolveOmcStateRoot(proj);
+    mkdirSync(join(omcRoot, 'state', 'observations'), { recursive: true });
+    writeFileSync(eventsDbPath(omcRoot), 'this file is not a sqlite database\n'.repeat(100));
+    const payload = { hook_event_name: 'SessionStart', source: 'startup', cwd: proj };
+    const base = { OMC_HOOK_BACKGROUND_CHILD: '1', HOME: home };
+
+    const without = runHook('session-start.mjs', payload, base);
+    const damaged = runHook('session-start.mjs', payload, { ...base, OMC_OBSERVATIONS: '1' });
+
+    const lastLine = (out: string) => JSON.parse(out.trim().split('\n').pop() ?? '');
+    expect(lastLine(without)).toHaveProperty('hookSpecificOutput');
+    expect(lastLine(damaged)).toEqual(lastLine(without));
   });
 });
