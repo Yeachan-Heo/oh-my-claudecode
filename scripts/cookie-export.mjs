@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process, console, Buffer */
+/* global process, console, Buffer, URL */
 /**
  * Export the cookies of one domain from a dedicated automation browser profile into a Playwright
  * storage state file. The controlled browser (scripts/browser-mcp.mjs) reads that file through the
@@ -9,26 +9,28 @@
  *
  * Opt-in: OMC_COOKIE_EXPORT=1. The output holds a live session, so it is written with mode 0600 to
  * ${XDG_STATE_HOME:-~/.local/state}/omc/cookies/<domain>.json. A relative XDG_STATE_HOME is ignored, and the file is
- * refused inside the git worktree of the working directory.
+ * refused inside the git worktree of the working directory, after resolving links. The file is renamed into place, so a
+ * link at its path is replaced and not written through.
  * A profile inside the user's own browser data directory is refused: attach to that browser over CDP.
  *
  * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds. Firefox session cookies are
- * not stored in cookies.sqlite, so they are not exported.
+ * not stored in cookies.sqlite, so they are not exported. A partitioned cookie is exported only when its top-level site is
+ * the domain or a parent of it; a partitioned copy is dropped when an unpartitioned cookie has the same name, host and path.
  *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
- * the v11 key (keyring); from cookie database schema version 24 the plaintext starts with the SHA-256 of
- * the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
- * The live-profile guard covers the common locations of Firefox on Linux, macOS and Windows, and of Chromium, Chrome,
- * Brave, Edge and Vivaldi on Linux, including beta and dev channels and Flatpak (after resolving links); a profile
+ * the v11 key (keyring, under application chrome or chromium, whichever decrypts); from cookie database schema version 24
+ * the plaintext starts with the SHA-256 of the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
+ * The live-profile guard covers the common locations of Firefox on Linux, macOS and Windows, and of the Chromium family
+ * on Linux (beta, dev, nightly, snap and Flatpak builds included; the list is in liveRoots), after resolving links; a profile
  * elsewhere is not checked. Firefox also keeps its profiles under $XDG_CONFIG_HOME/mozilla/firefox from version 147.
  * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
  */
 import { spawnSync } from 'node:child_process';
-import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, writeFileSync, chmodSync } from 'node:fs';
+import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -51,9 +53,13 @@ const CHROMIUM_CONFIG_NAMES = [
   'chromium-browser',
   'BraveSoftware/Brave-Browser',
   'BraveSoftware/Brave-Browser-Beta',
+  'BraveSoftware/Brave-Browser-Dev',
+  'BraveSoftware/Brave-Browser-Nightly',
   'microsoft-edge',
+  'microsoft-edge-beta',
   'microsoft-edge-dev',
   'vivaldi',
+  'vivaldi-snapshot',
 ];
 // Flatpak keeps each browser's config under its app id, in the sandbox XDG_CONFIG_HOME. This layout is not verified on a live system.
 const FLATPAK_BROWSER_CONFIGS = [
@@ -61,6 +67,7 @@ const FLATPAK_BROWSER_CONFIGS = [
   ['org.chromium.Chromium', 'chromium'],
   ['com.brave.Browser', 'BraveSoftware/Brave-Browser'],
   ['com.microsoft.Edge', 'microsoft-edge'],
+  ['com.vivaldi.Vivaldi', 'vivaldi'],
 ];
 const EXIT_CODES = {
   usage: 2,
@@ -74,7 +81,7 @@ const EXIT_CODES = {
   keyring_unavailable: 3,
   inside_repository: 3,
 };
-const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync };
+const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync, renameSync, rmSync };
 const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync, createHash };
 
 export class CookieExportError extends Error {
@@ -120,6 +127,7 @@ function liveRoots(env) {
     join(home, 'Library', 'Application Support', 'Firefox'),
     join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Mozilla', 'Firefox'),
     join(home, 'snap', 'chromium', 'common', 'chromium'),
+    join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware', 'Brave-Browser'),
     ...configs.flatMap((config) => CHROMIUM_CONFIG_NAMES.map((name) => join(config, name))),
     ...FLATPAK_BROWSER_CONFIGS.map(([id, name]) => join(home, '.var', 'app', id, 'config', name)),
   ];
@@ -131,6 +139,20 @@ function realPath(path) {
     return realpathSync.native(resolve(path));
   } catch {
     return resolve(path);
+  }
+}
+
+// The real path of `path` through its nearest existing ancestor, for a directory that is not created yet.
+function realPathOfNearest(path) {
+  const missing = [];
+  for (let current = resolve(path); ; current = dirname(current)) {
+    try {
+      return join(realpathSync.native(current), ...missing);
+    } catch {
+      // Not there: the next ancestor is resolved, and this name is appended back.
+    }
+    if (dirname(current) === current) return resolve(path);
+    missing.unshift(basename(current));
   }
 }
 
@@ -158,15 +180,56 @@ function firefoxSchemaVersion(db) {
   return Number(db.prepare('PRAGMA user_version').get().user_version);
 }
 
+// Firefox keeps the container and the partition of a cookie in originAttributes, such as ^partitionKey=%28https%2Cex.com%29.
+// Only the default container is exported: any attribute other than a partition key marks a container cookie (null).
+function firefoxOrigin(originAttributes) {
+  if (originAttributes === '') return { partitioned: false, site: null };
+  const attributes = originAttributes.startsWith('^') ? originAttributes.slice(1).split('&') : [];
+  if (attributes.length !== 1 || !attributes[0].startsWith('partitionKey=')) return null;
+  let partition;
+  try {
+    partition = decodeURIComponent(attributes[0].slice('partitionKey='.length));
+  } catch {
+    return { partitioned: true, site: null };
+  }
+  // The partition key is (scheme,site) or (scheme,site,port).
+  const match = /^\([^,()]+,([^,()]+)(?:,\d+)?\)$/.exec(partition);
+  return { partitioned: true, site: match ? match[1] : null };
+}
+
+// Chromium keeps the top-level site of a partitioned cookie as a serialized origin, such as https://ex.com.
+function chromiumSite(topFrameSite) {
+  if (!topFrameSite) return null;
+  try {
+    return new URL(topFrameSite).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function cookieKey(host, name, path) {
+  return JSON.stringify([host, name, path]);
+}
+
+// Keeps the unpartitioned cookies and the partitioned ones whose top-level site is the domain or a parent of it, so the
+// first-party session of the domain stays. A partitioned copy is dropped when an unpartitioned cookie has the same key.
+function keepFirstParty(entries, domain) {
+  const plain = new Set(entries.filter((entry) => !entry.partitioned).map((entry) => entry.key));
+  return entries.filter((entry) => !entry.partitioned || (entry.site !== null && inDomain(domain, entry.site) && !plain.has(entry.key)));
+}
+
 function readFirefox(profileDir, domain, fs) {
   const dbPath = join(profileDir, 'cookies.sqlite');
   if (!fs.existsSync(dbPath)) throw new CookieExportError('no_database', 'no cookies.sqlite in the profile directory');
   const db = openDatabase(dbPath);
   try {
     const scale = firefoxSchemaVersion(db) >= FIREFOX_MILLISECOND_SCHEMA ? 1000 : 1;
-    // Only the default container and unpartitioned cookies: others share the name and domain of a plain one.
-    const rows = db.prepare("SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies WHERE originAttributes = ''").all();
-    return rows.filter((row) => inDomain(row.host, domain)).map((row) => ({
+    const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite, originAttributes FROM moz_cookies').all();
+    const entries = rows.filter((row) => inDomain(row.host, domain)).flatMap((row) => {
+      const origin = firefoxOrigin(row.originAttributes);
+      return origin ? [{ ...origin, key: cookieKey(row.host, row.name, row.path), row }] : [];
+    });
+    return keepFirstParty(entries, domain).map(({ row }) => ({
       name: row.name,
       value: row.value,
       domain: row.host,
@@ -188,33 +251,35 @@ function chromiumDatabase(profileDir, fs) {
   throw new CookieExportError('no_database', 'no Cookies database in the profile directory');
 }
 
-// Chrome and Chromium keep the v11 key under different keyring applications (Chromium os_crypt freedesktop provider).
-function keyringApplication(profileDir) {
-  return realPath(profileDir).split(sep).some((segment) => segment.startsWith('google-chrome')) ? 'chrome' : 'chromium';
-}
+// Chrome and Chromium keep the v11 key under different keyring applications, and the profile path does not say which one
+// wrote the cookie: both keys are tried. Each application is looked up at most once, and only when a v11 value exists.
+const V11_KEYRING_APPLICATIONS = ['chrome', 'chromium'];
 
-// One key per prefix, derived on first use. The keyring is queried only when a v11 value exists.
-function chromiumKeys(crypto, run, application) {
+// Candidate keys per encryption prefix, derived on first use.
+function chromiumKeys(crypto, run) {
   const cache = new Map();
   return (prefix) => {
     if (!cache.has(prefix)) {
-      let password = CHROMIUM_V10_PASSWORD;
-      if (prefix === 'v11') password = keyringPassword(run, application);
-      cache.set(prefix, crypto.pbkdf2Sync(password, CHROMIUM_SALT, 1, 16, 'sha1'));
+      const passwords = prefix === 'v11' ? keyringPasswords(run) : [CHROMIUM_V10_PASSWORD];
+      cache.set(prefix, passwords.map((password) => crypto.pbkdf2Sync(password, CHROMIUM_SALT, 1, 16, 'sha1')));
     }
     return cache.get(prefix);
   };
 }
 
+function keyringPasswords(run) {
+  const passwords = V11_KEYRING_APPLICATIONS.map((application) => keyringPassword(run, application)).filter((password) => password !== '');
+  if (passwords.length === 0) throw new CookieExportError('keyring_unavailable', 'the system keyring has no chrome or chromium Safe Storage key');
+  return passwords;
+}
+
+// The keyring password of one application, or '' when the keyring has none.
 function keyringPassword(run, application) {
-  let secret = '';
   try {
-    secret = run('secret-tool', ['lookup', 'application', application]).trim();
+    return run('secret-tool', ['lookup', 'application', application]).trim();
   } catch {
-    secret = '';
+    return '';
   }
-  if (!secret) throw new CookieExportError('keyring_unavailable', `the system keyring has no ${application} Safe Storage key`);
-  return secret;
 }
 
 function chromiumValue(row, keyFor, crypto, hashed) {
@@ -224,29 +289,33 @@ function chromiumValue(row, keyFor, crypto, hashed) {
   if (prefix !== 'v10' && prefix !== 'v11') {
     throw new CookieExportError('unsupported_encryption', `cookie ${row.name} uses an unknown encryption prefix`);
   }
-  const key = keyFor(prefix);
+  // The first candidate key whose plaintext has the known shape is the key the browser used.
+  for (const key of keyFor(prefix)) {
+    const value = decryptValue(encrypted.subarray(3), key, row.host_key, crypto, hashed);
+    if (value !== null) return value;
+  }
+  throw new CookieExportError('unsupported_encryption', `cookie ${row.name} does not decrypt with a known key and scheme`);
+}
+
+// The text of one candidate key, or null when the key does not give the known shape.
+function decryptValue(encrypted, key, hostKey, crypto, hashed) {
   let plain;
   try {
     const decipher = crypto.createDecipheriv('aes-128-cbc', key, CHROMIUM_IV);
-    plain = Buffer.concat([decipher.update(encrypted.subarray(3)), decipher.final()]);
+    plain = Buffer.concat([decipher.update(encrypted), decipher.final()]);
   } catch {
-    throw new CookieExportError('unsupported_encryption', `cookie ${row.name} does not decrypt with the known scheme`);
+    return null;
   }
   let value = plain;
   if (hashed) {
-    // From schema version 24 the plaintext starts with the SHA-256 of the host key. Any other prefix means a changed scheme.
-    const digest = crypto.createHash('sha256').update(row.host_key).digest();
-    if (plain.length < digest.length || !plain.subarray(0, digest.length).equals(digest)) {
-      throw new CookieExportError('unsupported_encryption', `cookie ${row.name} has no host hash prefix that this reader knows`);
-    }
+    // From schema version 24 the plaintext starts with the SHA-256 of the host key.
+    const digest = crypto.createHash('sha256').update(hostKey).digest();
+    if (plain.length < digest.length || !plain.subarray(0, digest.length).equals(digest)) return null;
     value = plain.subarray(digest.length);
   }
-  // RFC 6265 cookie values are printable ASCII. Other bytes mean the scheme differs from the one above.
+  // RFC 6265 cookie values are printable ASCII. Other bytes mean the key or the scheme differs.
   const text = value.toString('latin1');
-  if (!/^[\x20-\x7e]*$/.test(text)) {
-    throw new CookieExportError('unsupported_encryption', `cookie ${row.name} decrypts to bytes that are not text`);
-  }
-  return text;
+  return /^[\x20-\x7e]*$/.test(text) ? text : null;
 }
 
 function chromiumExpires(expiresUtc) {
@@ -272,11 +341,17 @@ function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
   try {
     const hashed = chromiumSchemaVersion(db) >= CHROMIUM_HASHED_SCHEMA;
     const columns = db.prepare('PRAGMA table_info(cookies)').all().map((column) => column.name);
-    // A partitioned cookie (top_frame_site_key set) is not a plain cookie. The column exists from a later schema.
-    const where = columns.includes('top_frame_site_key') ? " WHERE top_frame_site_key = ''" : '';
-    const rows = db.prepare(`SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies${where}`).all();
-    const keyFor = chromiumKeys(crypto, run, keyringApplication(profileDir));
-    return rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
+    // The partition column exists from a later schema; without it every cookie is unpartitioned.
+    const site = columns.includes('top_frame_site_key') ? 'top_frame_site_key' : "'' AS top_frame_site_key";
+    const rows = db.prepare(`SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, ${site} FROM cookies`).all();
+    const keyFor = chromiumKeys(crypto, run);
+    const entries = rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
+      partitioned: Boolean(row.top_frame_site_key),
+      site: chromiumSite(row.top_frame_site_key),
+      key: cookieKey(row.host_key, row.name, row.path),
+      row,
+    }));
+    return keepFirstParty(entries, domain).map(({ row }) => ({
       name: row.name,
       value: chromiumValue(row, keyFor, crypto, hashed),
       domain: row.host_key,
@@ -345,14 +420,22 @@ export function exportCookies(options) {
   const stateHome = isAbsolute(env.XDG_STATE_HOME ?? '') ? env.XDG_STATE_HOME : join(homeDir(env), '.local', 'state');
   const dir = join(stateHome, 'omc', 'cookies');
   const repo = gitRootOf(process.cwd(), fs);
-  if (repo && isInside(resolve(dir), repo)) {
+  if (repo && isInside(realPathOfNearest(dir), realPath(repo))) {
     throw new CookieExportError('inside_repository', 'the cookie file would be written inside the git worktree of the working directory; set XDG_STATE_HOME outside it');
   }
   const file = join(dir, `${name}.json`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
-  fs.writeFileSync(file, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  // Written beside the file and renamed over it: a link at the file's path is replaced, never written through.
+  const temp = join(dir, `.${name}.${randomUUID()}.tmp`);
+  fs.writeFileSync(temp, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  try {
+    fs.chmodSync(temp, 0o600);
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
   return { file, count: cookies.length };
 }
 
