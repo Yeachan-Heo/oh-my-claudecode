@@ -581,7 +581,10 @@ function openBreaker(settings, seconds, reason, now) {
           record();
           return current;
         }
-        const state = { until, reason, since: current ? Math.min(current.since, since) : since };
+        // With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a no-response opening that only extends an open breaker of another reason keeps that
+        // reason: its notice and its openings-log row then stay those of the other reason.
+        const writtenReason = settings.openingsLog && reason === "no-response" && current && current.reason !== "no-response" ? current.reason : reason;
+        const state = { until, reason: writtenReason, since: current ? Math.min(current.since, since) : since };
         const replaced = replaceFileIf(settings.dir, "breaker.json", JSON.stringify(state), () => holdsLock(lockPath, token));
         // The lock was taken over meanwhile (stale, or another holder's token): read again.
         if (replaced === "lost") continue;
@@ -904,6 +907,15 @@ export function outageMessage(breaker) {
     "); hooks decide without Jev until then.";
 }
 
+// With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a breaker opened by no-response failures only is silent while it has lasted at most
+// QUIET_NO_RESPONSE_MAX_MS: `since` is the start of the outage (openings less than 15 minutes apart are one outage).
+const QUIET_NO_RESPONSE_MAX_MS = 10 * 60_000;
+
+function noticeWanted(breaker) {
+  if (breaker.reason !== "no-response") return true;
+  return breaker.until - breaker.since > QUIET_NO_RESPONSE_MAX_MS;
+}
+
 /**
  * Claim the notice for this session and outage: the first process to create
  * the claim file wins. Without a session id the claim is per outage for the
@@ -912,6 +924,7 @@ export function outageMessage(breaker) {
  */
 export function claimOutageNotice(settings, sessionId, breaker, now = Date.now()) {
   if (!settings?.breaker || !breaker) return undefined;
+  if (settings.openingsLog && !noticeWanted(breaker)) return undefined;
   try {
     const dir = join(settings.dir, "notices");
     ensureDir(dir);
