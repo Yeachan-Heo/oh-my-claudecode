@@ -1427,6 +1427,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
