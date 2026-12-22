@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import safeRegex from 'safe-regex';
 import { openConflicts, resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
 import {
   addBlacklistEntry,
@@ -13,6 +14,7 @@ import {
   removeBlacklistEntry,
   type BlacklistEntry,
   type BlacklistKind,
+  validatePattern,
 } from '../lib/memory-guard/blacklist.js';
 import {
   candidateOf,
@@ -202,9 +204,11 @@ export const memoryBlacklistTool: ToolDefinition<{
       }
 
       if (args.pattern === undefined) throw new Error('add needs pattern');
+      const kind = args.kind ?? 'substring';
+      if (kind === 'regex') assertSafeRegex(args.pattern);
       const entry = addBlacklistEntry(root, {
         pattern: args.pattern,
-        kind: args.kind ?? 'substring',
+        kind,
         reason: args.reason ?? '',
       });
       let text = `Added blacklist entry ${entry.id} (${entry.kind}): ${JSON.stringify(entry.pattern)}`;
@@ -237,6 +241,17 @@ export const memoryBlacklistTool: ToolDefinition<{
     }
   },
 };
+
+/**
+ * Throws when a regex pattern is invalid or can take exponential time. safe-regex runs here, when an entry is added: the bundled
+ * server has the package, and the hook and the write checks never load it.
+ */
+function assertSafeRegex(pattern: string): void {
+  validatePattern(pattern, 'regex');
+  if (!safeRegex(new RegExp(pattern, 'i'))) {
+    throw new Error('regex pattern is unsafe: nested repetition can run in exponential time');
+  }
+}
 
 /** The memory guard tools, for the server surface when OMC_MEMORY_GUARD=1. */
 export const memoryGuardTools = [memoryConflictsTool, memoryBlacklistTool];

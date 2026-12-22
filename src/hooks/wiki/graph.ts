@@ -90,6 +90,8 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
       if (fm.lifecycle !== 'active' || fm.claim_kind !== 'relation') continue;
       // A reaffirms or contradicts annotation carries no from or to, so it is not an edge of its own.
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
+      // A merge can make both ends one page; a page related to itself is not an edge.
+      if (fm.from === fm.to) continue;
       if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
       const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
       if (seen.has(key)) continue;

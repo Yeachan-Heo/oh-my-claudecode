@@ -76,8 +76,11 @@ export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
   | { kind: 'archive'; filename: string; sha256: string; revision?: number }
-  /** filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named */
-  | { kind: 'claim'; filename: string; claimId: string; survivor: string; before: ClaimLinks };
+  /**
+   * filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named;
+   * supersededBy holds the replacements the claim had before the merge, which an undo leaves as they are
+   */
+  | { kind: 'claim'; filename: string; claimId: string; survivor: string; before: ClaimLinks; supersededBy: string[] };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -346,7 +349,14 @@ function merge(
       frontmatter[field] = survivor.filename;
     }
     writeClaimUnsafe(root, { frontmatter, text: claim.text });
-    effects.push({ kind: 'claim', filename: other.filename, claimId: claim.frontmatter.id, survivor: survivor.filename, before });
+    effects.push({
+      kind: 'claim',
+      filename: other.filename,
+      claimId: claim.frontmatter.id,
+      survivor: survivor.filename,
+      before,
+      supersededBy: claim.frontmatter.superseded_by ?? [],
+    });
   }
 
   // The archived page keeps its current version in its history, so reads at earlier times still find it.
@@ -390,7 +400,10 @@ function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: s
     for (const claim of all) {
       const id = claim.frontmatter.id;
       if (moved.has(id)) continue;
-      const origin = claim.frontmatter.supersedes?.map(replaced => moved.get(replaced)).find(effect => effect !== undefined);
+      // A replacement that existed before the merge is not part of it, so its links stay as the merge left them.
+      const origin = claim.frontmatter.supersedes
+        ?.map(replaced => moved.get(replaced))
+        .find(effect => effect !== undefined && !effect.supersededBy.includes(id));
       if (origin === undefined) continue;
       moved.set(id, origin);
       grew = true;

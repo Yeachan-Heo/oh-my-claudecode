@@ -3,8 +3,8 @@
  *
  * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list.
  * A substring entry matches without regard to case;
- * a regex entry is compiled case-insensitively and must pass safe-regex, when that package is installed, when it is added and again
- * when it is checked. safe-regex is a heuristic: it refuses nested repetition and too many
+ * a regex entry is compiled case-insensitively. memory_blacklist add runs safe-regex on it (memory-guard-tools.ts), so a regex entry
+ * that can take exponential time is refused when it is added; the hook and the write checks only compile it. safe-regex is a heuristic: it refuses nested repetition and too many
  * quantifiers, but some overlapping alternations under a repetition (for example (a|aa)+$) pass it,
  * so a regex entry can still run slowly. The pattern length is capped at MAX_REGEX_LENGTH.
  */
@@ -13,7 +13,6 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
-import { createRequire } from 'module';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
 import { memoryGuardEnabled } from './config.js';
@@ -91,24 +90,6 @@ function writeBlacklist(root: string, entries: BlacklistEntry[]): void {
   atomicWriteFileSync(blacklistPath(root), `${JSON.stringify(entries, null, 2)}\n`);
 }
 
-const requireFromHere = createRequire(import.meta.url);
-let safeRegexFunction: ((regex: RegExp) => boolean) | null | undefined;
-
-/**
- * The safe-regex check of the package, or null when the package is not installed (a plugin cache without node_modules).
- * Loaded on first use, so the hook can import this module without it: a regex entry then runs without the heuristic, as content-rules.mjs does.
- */
-function safeRegexCheck(): ((regex: RegExp) => boolean) | null {
-  if (safeRegexFunction === undefined) {
-    try {
-      safeRegexFunction = requireFromHere('safe-regex') as (regex: RegExp) => boolean;
-    } catch {
-      safeRegexFunction = null;
-    }
-  }
-  return safeRegexFunction;
-}
-
 /** The compiled regex of a regex entry. Throws when the pattern is too long, invalid or unsafe. */
 function compileRegex(pattern: string): RegExp {
   if (pattern.length > MAX_REGEX_LENGTH) {
@@ -119,10 +100,6 @@ function compileRegex(pattern: string): RegExp {
     compiled = new RegExp(pattern, 'i');
   } catch {
     throw new Error('regex pattern does not compile');
-  }
-  const safe = safeRegexCheck();
-  if (safe && !safe(compiled)) {
-    throw new Error('regex pattern is unsafe: nested repetition can run in exponential time');
   }
   return compiled;
 }

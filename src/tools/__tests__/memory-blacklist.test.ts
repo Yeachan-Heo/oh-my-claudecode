@@ -271,7 +271,7 @@ describe('memory_blacklist', () => {
     await add('test');
     const scripts = await projectMemoryWriteTool.handler({
       memory: {
-        version: '1.0.0',
+        version: '2.0.0',
         projectRoot: root,
         lastScanned: Date.now(),
         build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: { test: 'vitest run' } },
@@ -280,6 +280,26 @@ describe('memory_blacklist', () => {
       workingDirectory: root,
     });
     expect(scripts.content[0].text).toContain('BLACKLISTED:');
+    expect(scripts.content[0].text).toContain('build.scripts.test');
+  });
+
+  it('refuses a regex entry that can take exponential time, and adds no entry', async () => {
+    const refused = await add('(a+)+$', 'regex');
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('regex pattern is unsafe');
+    const listed = await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root });
+    expect(listed.content[0].text).toBe('No blacklist entries.');
+  });
+
+  it('accepts a regex entry that safe-regex passes', async () => {
+    const added = await add('api_key=\\d+', 'regex');
+    expect(added.isError).toBeUndefined();
+  });
+
+  it('the blacklist module does not import safe-regex, so the hook loads it without node_modules; the tool module imports it', () => {
+    const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf-8');
+    expect(source('../../lib/memory-guard/blacklist.ts')).not.toMatch(/['"]safe-regex['"]/);
+    expect(source('../memory-guard-tools.ts')).toMatch(/^import safeRegex from ['"]safe-regex['"];$/m);
   });
 
   it('refuses a note source, text or key that matches an entry', async () => {

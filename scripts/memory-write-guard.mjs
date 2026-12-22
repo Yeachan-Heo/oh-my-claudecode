@@ -55,7 +55,7 @@ function blacklistMatch(entries, text) {
     if (entry.kind === 'substring') {
       if (text.toLowerCase().includes(String(entry.pattern).toLowerCase())) return { entry, unusable: false };
     } else {
-      // Regex entries are checked by the MCP side, where safe-regex runs; the hook reads the same file.
+      // A regex entry was checked by safe-regex when memory_blacklist added it; the hook only compiles it.
       let regex;
       try {
         regex = new RegExp(entry.pattern, 'i');

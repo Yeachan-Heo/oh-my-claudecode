@@ -12,6 +12,7 @@ import { readClaim, runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome 
 import { claimTimeline, searchClaims } from '../claims-query.js';
 import { attachEvidence } from '../evidence.js';
 import { runWikiGraph } from '../graph.js';
+import { runWikiLifecycle } from '../lifecycle.js';
 import { writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
@@ -194,6 +195,39 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
       const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' });
       expect(text).toContain('auth.md -[CONTRIBUTED_TO]-> other.md');
     } finally {
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    }
+  });
+
+  it('a relation claim that a merge makes a page relate to itself is not an edge of wiki_graph', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const id = add({
+      claimKind: 'relation',
+      text: 'Ana contributed to the project.',
+      to: 'other.md',
+      relationType: 'CONTRIBUTED_TO',
+    });
+    const previousHistory = process.env.OMC_WIKI_HISTORY;
+    const previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_HISTORY = '1';
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'other.md',
+        other: 'auth.md',
+        requestId: 'graph-self-merge',
+        reason: 'same project',
+      });
+      expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ from: 'other.md', to: 'other.md' });
+      expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'other.md' })).not.toContain('other.md -[CONTRIBUTED_TO]-> other.md');
+    } finally {
+      if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previousHistory;
       if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
       else process.env.OMC_WIKI_GRAPH = previousGraph;
     }

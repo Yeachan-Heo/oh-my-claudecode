@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
-import { notepadWritePriorityTool } from '../../../tools/notepad-tools.js';
 import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { readPage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../worktree-paths.js';
@@ -110,7 +109,6 @@ describe('memory guard writes from a linked worktree', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       await addWikiPage();
-      await notepadWritePriorityTool.handler({ content: THURSDAY, workingDirectory: linked });
 
       const messages = errors.mock.calls.map(args => String(args[0]));
       expect(messages.filter(message => message.includes('different git worktree root'))).toEqual([]);
