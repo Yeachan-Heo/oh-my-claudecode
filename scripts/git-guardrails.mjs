@@ -806,11 +806,27 @@ function shellCommand(tokens) {
   return texts.length > 0 ? texts.join('\n') : null;
 }
 
-function optionsBeforeSeparator(args, valueOptions = []) {
+// The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
+// word that abbreviates one of them is read as that option; the verdict tests the full name.
+const RESET_LONGS = ['--hard'];
+const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude'];
+const BRANCH_LONGS = ['--delete', '--force', '--format', '--sort'];
+
+// The long option a word names, with the value it carries (--exclude=x): the full name of the option of longs that it abbreviates, or the word as written.
+function fullLongOption(word, longs) {
+  if (!word.startsWith('--')) return word;
+  const eq = word.indexOf('=');
+  const name = eq === -1 ? word : word.slice(0, eq);
+  // An abbreviation of two or more options is ambiguous, and git refuses it, so it is read as written.
+  const full = longs.filter((long) => long.startsWith(name)).length === 1 ? longOption(longs, name) : undefined;
+  return full === undefined ? word : full + word.slice(name.length);
+}
+
+function optionsBeforeSeparator(args, valueOptions = [], longs = []) {
   const values = new Set(valueOptions);
   const options = [];
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
-    const option = args[index];
+    const option = fullLongOption(args[index], longs);
     options.push(option);
     if (values.has(option)) index += 1;
   }
@@ -832,6 +848,19 @@ function containsForceFlag(options, valueOptions = []) {
   return (
     options.includes('--force') || hasShortOption(options, 'f', valueOptions)
   );
+}
+
+// git's dry run is a boolean: -n and --dry-run set it, --no-dry-run clears it, and the last of them given decides.
+function cleanDryRun(options) {
+  let dryRun = false;
+  for (const option of options) {
+    if (option === '--no-dry-run') {
+      dryRun = false;
+    } else if (option === '--dry-run' || hasShortOption([option], 'n', ['e'])) {
+      dryRun = true;
+    }
+  }
+  return dryRun;
 }
 
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
@@ -947,20 +976,19 @@ function destructiveLabel(tokens, topLevel = false) {
   if (subcommand === 'commit') return commitLabel(args, xargs);
 
   if (subcommand === 'reset') {
-    const options = optionsBeforeSeparator(args);
+    const options = optionsBeforeSeparator(args, [], RESET_LONGS);
     return options.includes('--hard') ? LABELS.hardReset : null;
   }
 
   if (subcommand === 'clean') {
-    const options = optionsBeforeSeparator(args, ['-e', '--exclude']);
-    const dryRun =
-      options.includes('--dry-run') || hasShortOption(options, 'n', ['e']);
+    const options = optionsBeforeSeparator(args, ['-e', '--exclude'], CLEAN_LONGS);
+    const dryRun = cleanDryRun(options);
     const force = containsForceFlag(options, ['e']);
     return force && !dryRun ? LABELS.clean : null;
   }
 
   if (subcommand === 'branch') {
-    const options = optionsBeforeSeparator(args, ['--format', '--sort']);
+    const options = optionsBeforeSeparator(args, ['--format', '--sort'], BRANCH_LONGS);
     const deletes = options.some(
       (option) =>
         option === '--delete' ||
