@@ -48,6 +48,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'mem': 'mem',
   'sandbox': 'sandbox',
+  'media': 'media',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.

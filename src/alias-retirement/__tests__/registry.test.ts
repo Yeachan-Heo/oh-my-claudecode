@@ -125,7 +125,7 @@ describe('alias-retirement registry', () => {
     // directories; additions, not alias retirements.
     // Raised 118 -> 120 canonical when memory-review shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 125 -> 118 canonical when memory-palace shipped as real skill
+    // Raised 115 -> 118 canonical when memory-palace shipped as real skill
     // directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(127);
