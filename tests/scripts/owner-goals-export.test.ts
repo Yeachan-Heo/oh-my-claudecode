@@ -264,6 +264,50 @@ describe('owner-goals export: owner prompts', () => {
     expect(owner).not.toContain('Run the nightly report');
   });
 
+  it('reads the owner messages from the user_message events and drops the context items beside them', () => {
+    const codexFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-5.jsonl');
+    mkdirSync(dirname(codexFile), { recursive: true });
+    const responseUser = (text: string): string =>
+      JSON.stringify({ timestamp: at(60), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+    writeFileSync(codexFile, [
+      JSON.stringify({ timestamp: at(200), type: 'session_meta', payload: { id: 'c-5', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } }),
+      responseUser('<user_shell_command>\n<command>git status</command>\n</user_shell_command>'),
+      responseUser('<skill>\n<name>review</name>\n</skill>'),
+      JSON.stringify({ timestamp: at(30), type: 'event_msg', payload: { type: 'user_message', message: 'Tidy the Codex export test so it reads the events.' } }),
+      responseUser('Tidy the Codex export test so it reads the events.'),
+    ].join('\n') + '\n');
+
+    runExport(['--days', '31']);
+
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner.match(/^## /gm)).toHaveLength(1);
+    expect(owner).toContain('Tidy the Codex export test so it reads the events.');
+    expect(owner).not.toContain('git status');
+    expect(owner).not.toContain('<skill>');
+  });
+
+  it('reads Codex prompts only from sessions a person starts, whatever the other fields say', () => {
+    const dir = join(home, '.codex', 'sessions', '2026', '12', '10');
+    mkdirSync(dir, { recursive: true });
+    const session = (name: string, payload: Record<string, unknown>, text: string): void => {
+      writeFileSync(join(dir, `${name}.jsonl`), [
+        JSON.stringify({ timestamp: at(200), type: 'session_meta', payload: { id: name, cwd: '/work/proj', ...payload } }),
+        JSON.stringify({ timestamp: at(30), type: 'event_msg', payload: { type: 'user_message', message: text } }),
+      ].join('\n') + '\n');
+    };
+    session('only-originator', { source: 'cli', originator: 'codex_exec' }, 'Prompt from a headless run that names cli as its source.');
+    session('only-source', { source: 'exec', originator: 'codex_tui' }, 'Prompt from a session whose source is exec.');
+    session('object-source', { source: { subagent: { thread_spawn: { parent_thread_id: 'p-1' } } }, originator: 'codex_tui' }, 'Prompt from a subagent whose source is an object.');
+    session('mcp-source', { source: 'mcp', originator: 'codex_tui' }, 'Prompt from an MCP server session that an agent drives.');
+    session('interactive', { source: 'vscode', originator: 'codex_tui' }, 'Prompt from the VS Code session the owner types in.');
+
+    runExport(['--days', '31']);
+
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner.match(/^## /gm)).toHaveLength(1);
+    expect(owner).toContain('the owner types in');
+  });
+
   it('drops Codex injected context such as the AGENTS.md block and the environment block', () => {
     const codexFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-3.jsonl');
     mkdirSync(dirname(codexFile), { recursive: true });

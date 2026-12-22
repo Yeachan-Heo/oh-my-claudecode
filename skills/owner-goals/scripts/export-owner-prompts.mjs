@@ -29,6 +29,8 @@ const DAY_MS = 86_400_000;
 const PROVENANCE_DAYS = 9;
 const SINCE_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+// Codex sources a person starts a session from. Other sources (exec, subagents, MCP servers) write their prompts as an agent does.
+const CODEX_INTERACTIVE_SOURCES = ['cli', 'vscode'];
 
 export function parseOptions(argv) {
   const { values } = parseArgs({
@@ -86,27 +88,38 @@ function parseLine(line) {
 function readCodexSession(file) {
   const lines = readFileSync(file, 'utf-8').split('\n').filter((line) => line.trim());
   const meta = parseLine(lines[0] ?? '')?.payload ?? {};
-  const interactive = typeof meta.source === 'string' && meta.originator !== 'codex_exec' && meta.source !== 'exec';
+  const interactive = CODEX_INTERACTIVE_SOURCES.includes(meta.source) && meta.originator !== 'codex_exec';
+  const records = lines.slice(1).map(parseLine).filter((record) => record && record.timestamp);
+  // The owner's messages are the user_message events when the session has them. The response items carry the same messages beside injected
+  // context (instructions, environment, shell commands, skills), so they are read only from a session without the events.
+  const hasEvents = records.some((record) => record.type === 'event_msg' && record.payload?.type === 'user_message');
   const prompts = [];
   const chunks = [];
-  for (const line of lines.slice(1)) {
-    const record = parseLine(line);
-    if (!record || record.type !== 'response_item' || !record.timestamp) continue;
+  const addPrompt = (epoch, text) => {
+    const kept = stripMemoryTags(text);
+    if (!interactive || !kept || CODEX_INJECTED_PREFIXES.some((prefix) => kept.startsWith(prefix))) return;
+    prompts.push({ epoch, tool: 'codex', project: basename(meta.cwd || '?'), session: String(meta.id ?? basename(file, '.jsonl')), text: kept });
+  };
+  for (const record of records) {
     const epoch = Date.parse(record.timestamp);
     const payload = record.payload ?? {};
-    if (payload.role === 'user') {
-      const text = stripMemoryTags((Array.isArray(payload.content) ? payload.content : [])
-        .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
-        .map((block) => block.text)
-        .join('\n'));
-      if (!interactive || !text || CODEX_INJECTED_PREFIXES.some((prefix) => text.startsWith(prefix))) continue;
-      prompts.push({ epoch, tool: 'codex', project: basename(meta.cwd || '?'), session: String(meta.id ?? basename(file, '.jsonl')), text });
-    } else if (payload.type === 'message' && payload.role === 'assistant') {
-      const text = (Array.isArray(payload.content) ? payload.content : []).map((block) => (block && block.text) || '').join(' ');
-      chunks.push({ epoch, text: normalizeText(text) });
-    } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
-      const text = String(payload.arguments || payload.input || '');
-      chunks.push({ epoch, text: normalizeText(unescapeJsonText(text)) });
+    if (record.type === 'event_msg') {
+      if (payload.type === 'user_message') addPrompt(epoch, typeof payload.message === 'string' ? payload.message : '');
+    } else if (record.type === 'response_item') {
+      if (payload.role === 'user') {
+        if (!hasEvents) {
+          addPrompt(epoch, (Array.isArray(payload.content) ? payload.content : [])
+            .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('\n'));
+        }
+      } else if (payload.type === 'message' && payload.role === 'assistant') {
+        const text = (Array.isArray(payload.content) ? payload.content : []).map((block) => (block && block.text) || '').join(' ');
+        chunks.push({ epoch, text: normalizeText(text) });
+      } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+        const text = String(payload.arguments || payload.input || '');
+        chunks.push({ epoch, text: normalizeText(unescapeJsonText(text)) });
+      }
     }
   }
   return { prompts, chunks };

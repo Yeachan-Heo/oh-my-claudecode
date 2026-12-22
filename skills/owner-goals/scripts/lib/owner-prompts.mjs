@@ -3,7 +3,7 @@
 // agent wrote first, and the stripping of memory tags before anything is stored.
 
 export const OWNER_ENTRYPOINTS = ['cli', 'claude-desktop', 'claude-vscode'];
-export const CODEX_INJECTED_PREFIXES = ['# AGENTS.md', '<environment_context', '<user_instructions', '<permissions', '<INSTRUCTIONS', '<turn_aborted'];
+export const CODEX_INJECTED_PREFIXES = ['# AGENTS.md', '<environment_context', '<user_instructions', '<permissions', '<INSTRUCTIONS', '<turn_aborted', '<user_shell_command', '<skill', '<subagent_notification'];
 export const MINIMUM_CHECKABLE_LENGTH = 160;
 export const FINGERPRINT_LENGTH = 120;
 export const LONG_ROLE_PROMPT_LENGTH = 400;
