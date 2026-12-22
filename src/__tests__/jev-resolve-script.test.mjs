@@ -22,7 +22,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { namedLauncherMode, resolveLauncherMode } from '../../scripts/jev-session.mjs';
 import { isJevShadowOptedIn, jevModeFor, mayRequestJev } from '../../scripts/lib/jev-shadow.mjs';
-import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
+import { parseJevConfig, pointState } from '../hooks/jev/config.ts';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -328,32 +328,32 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   });
 });
 
-describe('excerpt limit parity with the TS config contract', () => {
+describe('excerpt limit per point', () => {
   it.each([
-    [{}, 'model-routing'],
-    [{}, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{}, 'model-routing'],
-    [{}, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'delegation'],
-    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'delegation'],
-    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: ' 80 ' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '80' }, 'model-routing'],
-    [{}, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_SESSION_ROUTING: '200' }, 'session-routing'],
-  ])('script and TS agree for %j and point %s', (env, point) => {
-    expect(resolveExcerptChars(point, env)).toBe(excerptCharsFor(point, parseJevConfig(env)));
+    [{}, 'model-routing', 12000],
+    [{}, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{}, 'model-routing', 12000],
+    [{}, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'delegation', 512],
+    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'delegation', 300],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: ' 80 ' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '80' }, 'model-routing', 80],
+    [{}, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing', 12000],
+    [{ OMC_JEV_EXCERPT_CHARS_SESSION_ROUTING: '200' }, 'session-routing', 200],
+  ])('reads %j for point %s as %s characters', (env, point, expected) => {
+    expect(resolveExcerptChars(point, env)).toBe(expected);
   });
 
   it('reads only the point variable in pointExcerptChars', () => {
