@@ -894,8 +894,8 @@ An invalid section (a key that is not a list of strings, or an expression that d
 
 `omc public-check` reads the same rules without a write:
 
-- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
-- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped, a symlink read as its target, and a sparse-checkout entry that is not on disk read from the index. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff, and every staged file under `.omc/state/` by its path, also an empty, binary or renamed one that has no added line.
 - `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
 - `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
 
