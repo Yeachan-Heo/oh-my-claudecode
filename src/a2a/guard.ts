@@ -18,6 +18,10 @@ const GUARD_TIMEOUT_MS = 120_000;
 const COMMIT_LINK = /github\.com\/[\w.-]+\/[\w.-]+\/(?:commit|blob|tree)\/[0-9a-f]{40}\b/g;
 const TOKEN_RUN = /[A-Za-z0-9+]{32,}/g;
 const ENTROPY_BITS = 4.0;
+/** A value assigned to a name that ends in KEY, TOKEN, SECRET, PASSWORD or PASSWD, as `NAME=value` or `name: value`. */
+const ASSIGNMENT = /\b[A-Za-z_][A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*[:=]\s*["'`]?([^\s"'`,;]{8,})/gi;
+/** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or path does not use. */
+const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 
 const GUARD_ARGS = [
   '-p',
@@ -55,10 +59,39 @@ function shannonBits(text: string): number {
   return bits;
 }
 
+/**
+ * Whether a secret-named assignment carries a value that is not prose. A value of letters only is taken as a word ("password:
+ * required"); a URL is a link. Any other value of 8 characters or more counts.
+ */
+function hasAssignedSecret(text: string): boolean {
+  for (const match of text.matchAll(ASSIGNMENT)) {
+    const value = match[1] ?? '';
+    if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the text holds a base64 run that looks like key material: `+` or `/` inside it, and upper case, lower case and a digit.
+ * A path of lower-case segments has no upper case, so it is not taken for a key. URLs are removed first.
+ */
+function hasKeyMaterial(text: string): boolean {
+  for (const run of text.replace(/https?:\/\/\S+/gi, ' ').match(BASE64_RUN) ?? []) {
+    const inner = run.replace(/=+$/, '');
+    if (!/[+/]/.test(inner.slice(1, -1))) continue;
+    if (!/[a-z]/.test(inner) || !/[A-Z]/.test(inner) || !/[0-9]/.test(inner)) continue;
+    return true;
+  }
+  return false;
+}
+
 /** Names of the findings in the text: `secret-pattern` for a token rule, `high-entropy` for a long random-looking token. */
 export function scanSecrets(text: string): string[] {
   const cleaned = text.replace(COMMIT_LINK, 'github.com/x/x/commit/');
   const findings: string[] = [];
+  if (hasAssignedSecret(cleaned)) findings.push('assigned-secret');
+  if (hasKeyMaterial(cleaned)) findings.push('key-material');
   // Prose mode masks a Bot or Bearer value only after an Authorization header. The key-shape scan stays off: its NAME=value
   // rule would mask ordinary prose such as "All tests pass: 42/42".
   if (redactTokens(cleaned, { prose: true, keyShapes: false }) !== cleaned) findings.push('secret-pattern');

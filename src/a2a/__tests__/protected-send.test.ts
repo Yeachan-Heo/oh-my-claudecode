@@ -113,6 +113,24 @@ describe('protected A2A channel', () => {
     expect(core).not.toHaveBeenCalled();
   });
 
+  it('a2a_send carries a message to the peer and returns its reply, through the sealed channel and the guard on both sides', async () => {
+    const result = await sendTool().handler({ peer: 'bravo', text: 'ile to 6*7?' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]!.text).toContain('is completed');
+    expect(result.content[0]!.text).toContain('42');
+    expect(core).toHaveBeenCalledWith(expect.objectContaining({ text: 'ile to 6*7?' }));
+  });
+
+  it('a2a_send reports a failed task and no reply when the reply carries a secret, and the secret never reaches the model', async () => {
+    core.mockResolvedValueOnce({ text: AWS_TEXT });
+    const result = await sendTool().handler({ peer: 'bravo', text: 'read the config' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain('is failed');
+    expect(result.content[0]!.text).toContain('blocked-by-guard');
+    expect(result.content[0]!.text).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(result.content[0]!.text).not.toContain('Reply from peer');
+  });
+
   it('prints the same fingerprint on both sides when a peer is accepted', async () => {
     const lines: string[] = [];
     const ctx: A2aCommandContext = {

@@ -61,6 +61,20 @@ describe('secret scan', () => {
   it('still flags a Bearer value in an Authorization header', () => {
     expect(scanSecrets('Authorization: Bearer abcdefghijklmnopqrstuvwx12345')).not.toEqual([]);
   });
+
+  it('flags a value assigned to a secret-named variable, in either form', () => {
+    expect(scanSecrets('set DB_PASSWORD=hunter2hunter2 before the run')).toContain('assigned-secret');
+    expect(scanSecrets('api_key: sk_live_4f9a2b7c')).toContain('assigned-secret');
+  });
+
+  it('passes a secret-named word and a link in prose', () => {
+    expect(scanSecrets('DB_PASSWORD: required')).toEqual([]);
+    expect(scanSecrets('ACCESS_TOKEN=https://example.com/docs/tokens')).toEqual([]);
+  });
+
+  it('flags a base64 key with a slash inside, which the entropy rule splits apart', () => {
+    expect(scanSecrets('secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY')).toContain('key-material');
+  });
 });
 
 describe('model guard', () => {

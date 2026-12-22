@@ -2,16 +2,25 @@
  * Sending side of A2A: one message to an accepted peer, signed with this instance's identity. With OMC_A2A_GUARD=1 the text
  * goes through the guard before it leaves, and it travels as a sealed envelope both ways. The request goes to the peer's
  * address from the trust file; no other address is ever used.
+ *
+ * The peer answers SendMessage at once with the task in state working. This side then reads the task with GetTask until it
+ * is no longer working, or until TASK_WAIT_MS passes. Every reply from the peer is checked against the peer's key, and with the
+ * guard on, the reply is opened and checked by the guard too.
  */
 
 import { randomUUID } from 'node:crypto';
-import { open, readChannel, seal } from './channel.js';
+import { open, readChannel, seal, type Envelope } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { rpcMethods } from './rpc.js';
-import { A2A_PATH, signedHeaders } from './request-sig.js';
-import { cardOf, readIdentity, readTrust } from './trust.js';
+import { A2A_PATH, REPLY_SIGNATURE_HEADER, signedHeaders, verifyReply } from './request-sig.js';
+import { cardOf, readIdentity, readTrust, type Identity, type TrustedPeer } from './trust.js';
 
 const REQUEST_TIMEOUT_MS = 120_000;
+/** Longest wait for a task. The peer's own limits add up to less: guard on the message, core, guard on the reply. */
+const TASK_WAIT_MS = 600_000;
+const POLL_INTERVAL_MS = 1_000;
+/** Attempts of one request. A retry repeats the same messageId, so the peer returns the task it already has. */
+const ATTEMPTS = 3;
 
 export class PeerNotApprovedError extends Error {
   constructor() {
@@ -20,6 +29,16 @@ export class PeerNotApprovedError extends Error {
 }
 
 export class BlockedByGuardError extends Error {}
+
+/** A refusal that the peer put in its own words. The tool frames it as untrusted text. */
+export class PeerTextError extends Error {
+  constructor(
+    readonly peer: string,
+    readonly detail: string,
+  ) {
+    super(`peer ${peer} refused the message`);
+  }
+}
 
 export interface A2aSendOptions {
   stateDir: string;
@@ -33,13 +52,26 @@ export interface A2aSendOptions {
 export interface A2aSendResult {
   taskId: string;
   contextId: string;
+  /** The A2A task state: working, input-required (held or a question), completed, failed or canceled. */
   state: string;
-  reply: string;
+  /** The reply, when the peer sent one for this state. */
+  reply?: string;
+  /** The error the peer gave for a failed task. */
+  error?: string;
+}
+
+interface TaskView {
+  id: string;
+  contextId: string;
+  status: { state: string };
+  reply?: string;
+  sealed?: unknown;
+  error?: string;
 }
 
 interface RpcResponse {
-  result?: { id: string; contextId: string; status: { state: string }; reply?: string; sealed?: unknown };
-  error?: { message: string };
+  result?: TaskView;
+  error?: { message: string } | string;
 }
 
 /**
@@ -66,9 +98,70 @@ export async function sendKnock(options: {
   });
   const json = (await response.json()) as RpcResponse & { result?: { status?: string } };
   if (!response.ok || json.error || typeof json.result?.status !== 'string') {
-    throw new Error(`the knock was refused: ${json.error?.message ?? `HTTP ${response.status}`}`);
+    const detail = typeof json.error === 'string' ? json.error : json.error?.message;
+    throw new Error(`the knock was refused: ${detail ?? `HTTP ${response.status}`}`);
   }
   return json.result.status;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One signed JSON-RPC call to the peer. The reply must carry the peer's signature over this request. */
+async function rpcCall(
+  peer: TrustedPeer,
+  identity: Identity,
+  address: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<TaskView> {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const headers = signedHeaders(identity, A2A_PATH, body, peer.publicKey);
+  const response = await fetch(`${address}${A2A_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const text = await response.text();
+  const replySignature = response.headers.get(REPLY_SIGNATURE_HEADER);
+  if (!replySignature || !verifyReply(peer.publicKey, headers['x-a2a-sig'], text, replySignature)) {
+    throw new Error(`peer ${peer.name} sent a reply that its key does not sign`);
+  }
+  const json = JSON.parse(text) as RpcResponse;
+  if (!response.ok || !json.result) {
+    const detail = typeof json.error === 'string' ? json.error : (json.error?.message ?? `HTTP ${response.status}`);
+    throw new PeerTextError(peer.name, detail);
+  }
+  return json.result;
+}
+
+/** Repeats a call that failed in transit. A refusal from the peer is final and is not repeated. */
+async function callWithRetry<T>(call: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof PeerTextError || attempt >= ATTEMPTS) throw error;
+    }
+  }
+}
+
+/** The reply of a task that carries one: opened and checked by the guard when it is on. */
+async function replyOf(options: A2aSendOptions, peer: TrustedPeer, view: TaskView): Promise<string> {
+  if (!guardEnabled(options.env)) {
+    if (view.reply === undefined) throw new Error(`peer ${peer.name} sent only a sealed reply: set OMC_A2A_GUARD=1 here too`);
+    return view.reply;
+  }
+  const keys = readChannel(options.stateDir);
+  if (!keys || typeof view.sealed !== 'object' || view.sealed === null) {
+    throw new Error(`peer ${peer.name} sent no sealed reply`);
+  }
+  const text = open(view.sealed as Envelope, keys.privateKey);
+  const verdict = await checkMessage(text, options.env);
+  if (!verdict.ok) {
+    throw new BlockedByGuardError(`blocked-by-guard: the reply from peer ${peer.name} was withheld (${verdict.reason})`);
+  }
+  return text;
 }
 
 export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendResult> {
@@ -77,6 +170,7 @@ export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendRe
   const peer = readTrust(options.stateDir).peers.find((entry) => entry.name === options.peer && entry.status === 'accepted');
   if (!peer) throw new PeerNotApprovedError();
   if (!peer.address) throw new Error(`peer ${peer.name} has no address`);
+  const address = peer.address.replace(/\/$/, '');
 
   const guard = guardEnabled(options.env);
   const message = {
@@ -93,28 +187,18 @@ export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendRe
     params = { message: { ...message, parts: [{ kind: 'text', text: options.text }] } };
   }
 
-  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: rpcMethods({}).send, params });
-  const response = await fetch(`${peer.address.replace(/\/$/, '')}${A2A_PATH}`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...signedHeaders(identity, A2A_PATH, body, peer.publicKey),
-    },
-    body,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  const json = (await response.json()) as RpcResponse;
-  if (!response.ok || json.error || !json.result) {
-    throw new Error(`peer ${peer.name} refused the message: ${json.error?.message ?? `HTTP ${response.status}`}`);
+  const sendMethod = rpcMethods({}).send;
+  let view = await callWithRetry(() => rpcCall(peer, identity, address, sendMethod, params));
+  const taskId = view.id;
+  const deadline = Date.now() + TASK_WAIT_MS;
+  while (view.status.state === 'working' && Date.now() < deadline) {
+    await sleep(POLL_INTERVAL_MS);
+    view = await callWithRetry(() => rpcCall(peer, identity, address, 'GetTask', { id: taskId }));
   }
-  const result = json.result;
-  let reply = result.reply ?? '';
-  if (guard) {
-    const keys = readChannel(options.stateDir);
-    if (!keys || typeof result.sealed !== 'object' || result.sealed === null) {
-      throw new Error(`peer ${peer.name} sent no sealed reply`);
-    }
-    reply = open(result.sealed as Parameters<typeof open>[0], keys.privateKey);
-  }
-  return { taskId: result.id, contextId: result.contextId, state: result.status.state, reply };
+
+  const state = view.status.state;
+  const base: A2aSendResult = { taskId, contextId: view.contextId, state };
+  if (state === 'failed') return { ...base, error: view.error ?? 'the peer failed the task' };
+  if (view.reply === undefined && view.sealed === undefined) return base;
+  return { ...base, reply: await replyOf(options, peer, view) };
 }
