@@ -17,6 +17,7 @@ import {
   callsUsed,
   clearFailures,
   closeEvents,
+  dropExpiredPendingEvents,
   dropPendingEvents,
   dropSessionEvents,
   eventSessions,
@@ -39,7 +40,6 @@ import {
   pendingCount,
   pendingEvents,
   pendingSessions,
-  PROCESSED_RETENTION_MS,
   pruneProcessedEvents,
   summaryRows,
 } from './observation-store.mjs';
@@ -229,12 +229,15 @@ export async function runObserver({
           }
           break;
         }
-        // Events of a session whose calls keep failing are removed by age only, the same age as processed events.
-        if (failuresUsed(db, session) > 0 && batch[0].ts < now - PROCESSED_RETENTION_MS) {
-          logLine(dir, { event: 'aged_out', session, events: pendingCount(db, session) });
-          dropPendingEvents(db, session);
-          clearFailures(db, session);
-          break;
+        // Events of a session whose calls keep failing are removed by age only, the same age as processed events. The newer ones stay queued.
+        if (failuresUsed(db, session) > 0) {
+          const removed = dropExpiredPendingEvents(db, session, now);
+          if (removed > 0) {
+            logLine(dir, { event: 'aged_out', session, events: removed });
+            // Nothing is left to retry: the session starts again without failures. Otherwise the pause still applies to the newer events.
+            if (pendingCount(db, session) === 0) clearFailures(db, session);
+            continue;
+          }
         }
         if (failureRetryAt(db, session) > now) break;
         if (!renewLease(dir, owner)) {

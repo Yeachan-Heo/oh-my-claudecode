@@ -188,6 +188,12 @@ export function dropPendingEvents(db, session) {
   db.prepare('DELETE FROM events WHERE processed = 0 AND session = ?').run(session);
 }
 
+/** Removes the unprocessed events of a session older than PROCESSED_RETENTION_MS and returns their number. The newer ones stay queued. */
+export function dropExpiredPendingEvents(db, session, now = Date.now()) {
+  return db.prepare('DELETE FROM events WHERE processed = 0 AND session = ? AND ts < ?')
+    .run(session, now - PROCESSED_RETENTION_MS).changes;
+}
+
 /** Removes every event of a session (an off-record session). */
 export function dropSessionEvents(db, session) {
   db.prepare('DELETE FROM events WHERE session = ?').run(session);

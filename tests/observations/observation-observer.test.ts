@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
@@ -69,7 +69,7 @@ describe('observer run', () => {
   let omcRoot: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-observer-'));
+    root = mkdtempSync(join(homedir(), 'omc-observer-'));
     omcRoot = join(root, '.omc');
   });
 
@@ -370,6 +370,39 @@ describe('observer run', () => {
       expect(callsUsed(db, 's1')).toBe(0);
     } finally {
       closeEvents(db);
+    }
+    expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('aged_out');
+  });
+
+  it('removes only the events past the retention when a failing session has old and new events, and processes the new ones', async () => {
+    const now = Date.now();
+    const MINUTE = 60 * 1000;
+    const db = openEvents(omcRoot)!;
+    try {
+      appendEvent(db, { session: 's1', ts: now - 8 * DAY, tool: 'Bash', paths: null, command: 'old', exit_code: null, result_tail: '' });
+      appendEvent(db, { session: 's1', ts: now - 2 * MINUTE, tool: 'Bash', paths: null, command: 'fresh-1', exit_code: null, result_tail: '' });
+      appendEvent(db, { session: 's1', ts: now - MINUTE, tool: 'Bash', paths: null, command: 'fresh-2', exit_code: null, result_tail: '' });
+      markSessionEnded(db, 's1');
+    } finally {
+      closeEvents(db);
+    }
+    const failing = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    await runObserver({ omcRoot, directory: root, env: ON, runModel: failing, isOff: noOff, now });
+    expect(failing).toHaveBeenCalledTimes(1);
+
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + 6 * MINUTE });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const after = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(after.prepare('SELECT command, processed FROM events ORDER BY id').all()).toEqual([
+        { command: 'fresh-1', processed: 1 },
+        { command: 'fresh-2', processed: 1 },
+      ]);
+      expect(observationRows(after, 50)).toHaveLength(1);
+    } finally {
+      closeEvents(after);
     }
     expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('aged_out');
   });
