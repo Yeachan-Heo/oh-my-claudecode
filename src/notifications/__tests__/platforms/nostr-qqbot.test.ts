@@ -191,7 +191,7 @@ describe("qqbot", () => {
     expect(qqBotInbound({ op: 11 })).toBeNull();
   });
 
-  it("identifies on the gateway and delivers a dispatched message from an allowed openid only", async () => {
+  it("identifies on the gateway and hands every dispatched message to the listener, unknown senders included", async () => {
     const gateway = await startFakeWsServer({
       onConnect: (connection) => connection.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 60000 } })),
       onFrame: (connection, text) => {
@@ -218,13 +218,15 @@ describe("qqbot", () => {
       },
       signal: controller.signal,
       log: () => undefined,
-      senderAllowed: (senderId) => senderId === "u-ok",
       fetchImpl,
     });
-    await waitFor(() => received.length === 1);
+    await waitFor(() => received.length === 2);
     controller.abort();
     await run;
-    expect(received.map((message) => message.messageId)).toEqual(["m1"]);
+    expect(received.map((message) => [message.messageId, message.senderId])).toEqual([
+      ["m1", "u-ok"],
+      ["m2", "u-no"],
+    ]);
     const identify = JSON.parse(gateway.connections[0].received[0]) as { op: number; d: { token: string; intents: number } };
     expect(identify.op).toBe(2);
     expect(identify.d.token).toBe("QQBot tok");
