@@ -69,6 +69,11 @@ export function twilioAnswerPath(callId: string): string {
   return `/voice/twilio?callId=${encodeURIComponent(callId)}`;
 }
 
+/** The address Twilio reports the status of a call to: the signed answer address, marked as a status report. */
+export function twilioStatusPath(callId: string): string {
+  return `${twilioAnswerPath(callId)}&event=status`;
+}
+
 export function mediaPath(streamSecret: string): string {
   return `/voice/media/${streamSecret}`;
 }
@@ -101,7 +106,15 @@ export class TwilioProvider implements CallProvider {
 
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
     const answer = this.settings.publicBaseUrl + twilioAnswerPath(request.callId);
-    const body = await this.post('/Calls.json', { To: request.to, From: request.from ?? this.settings.from, Url: answer, Method: 'POST' });
+    // The end of the call, including a hangup by the callee, comes back to the signed status address.
+    const body = await this.post('/Calls.json', {
+      To: request.to,
+      From: request.from ?? this.settings.from,
+      Url: answer,
+      Method: 'POST',
+      StatusCallback: this.settings.publicBaseUrl + twilioStatusPath(request.callId),
+      StatusCallbackMethod: 'POST',
+    });
     const sid = body.sid;
     if (typeof sid !== 'string') throw new Error('twilio returned no call sid');
     return { providerCallId: sid };
@@ -153,12 +166,14 @@ export async function handleTwilioWebhook(
   request: IngressRequest,
   params: Readonly<Record<string, string>>,
 ): Promise<IngressResult> {
-  const callId = new URL(request.target, 'http://127.0.0.1').searchParams.get('callId');
+  const url = new URL(request.target, 'http://127.0.0.1');
+  const callId = url.searchParams.get('callId');
   if (callId === null || callId === '') return { status: 404 };
   const signature = headerValue(request.headers['x-twilio-signature']);
   if (!verifyTwilioSignature(deps.authToken, deps.publicBaseUrl + request.target, params, signature)) {
     return { status: 403 };
   }
+  if (url.searchParams.get('event') === 'status') return statusReport(deps.manager, callId, params);
   let record: CallRecord;
   try {
     record = deps.manager.get(callId);
@@ -205,6 +220,23 @@ export async function handleTwilioWebhook(
   }
   // A ready turn is spoken once: it was taken above. A turn taken by another webhook leaves the gather silent.
   return xml(gatherTwiml(action, deps.language, turn.state === 'ready' ? turn.spoken : ''));
+}
+
+/** Twilio reports how a call ended. A final status ends the call here; a repeated report finds the call final and changes nothing. */
+function statusReport(manager: CallManager, callId: string, params: Readonly<Record<string, string>>): IngressResult {
+  let record: CallRecord;
+  try {
+    record = manager.get(callId);
+  } catch {
+    return { status: 404 };
+  }
+  if (record.provider !== 'twilio') return { status: 404 };
+  const status = params.CallStatus ?? '';
+  if (status === 'completed') manager.setState(callId, 'completed');
+  else if (status === 'busy' || status === 'no-answer' || status === 'failed' || status === 'canceled') {
+    manager.setState(callId, 'failed', { failure: `provider: ${status}` });
+  }
+  return { status: 200 };
 }
 
 function xml(body: string): IngressResult {
