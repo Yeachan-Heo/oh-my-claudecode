@@ -502,6 +502,18 @@ describe('debug session', () => {
     releaseSessionStart();
   });
 
+  it('setActiveSession releases the start reservation, so a live session blocks the next start', async () => {
+    beginSessionStart();
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    expect(() => beginSessionStart()).toThrow('still active');
+
+    session.handleEvent({ event: 'terminated', body: {} });
+    expect(() => beginSessionStart()).not.toThrow();
+    releaseSessionStart();
+  });
+
   it('a second session cannot replace a live active one, and is closed instead', async () => {
     const first = await DebugSession.open(spec);
     const second = await DebugSession.open(spec);
