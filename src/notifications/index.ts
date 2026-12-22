@@ -33,11 +33,13 @@ export type {
   TemplateVariable,
 } from "./hook-config-types.js";
 
+export type { TelegramDocumentInput } from "./dispatcher.js";
 export {
   dispatchNotifications,
   sendDiscord,
   sendDiscordBot,
   sendTelegram,
+  sendTelegramDocument,
   sendSlack,
   sendSlackBot,
   sendWebhook,
@@ -92,6 +94,20 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
 
 import type {
   NotificationEvent,
@@ -102,6 +118,7 @@ import type {
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
@@ -128,7 +145,12 @@ import { getOmcRoot } from "../lib/worktree-paths.js";
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -269,9 +291,16 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session,
+    // narrowed to data.platforms when the caller names them (an empty list sends nothing)
+    const enabledPlatforms = getEnabledPlatforms(config, event);
+    const activePlatforms = new Set(
+      data.platforms === undefined
+        ? enabledPlatforms
+        : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
+    );
     const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
+      config, event, payload, platformMessages, activePlatforms,
     );
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers

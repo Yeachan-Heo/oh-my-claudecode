@@ -7,9 +7,11 @@
 import { writeFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { ensureSkillsDir, getSkillsDir } from './finder.js';
+import { loadAllSkills } from './loader.js';
 import { generateSkillFrontmatter } from './parser.js';
 import { validateExtractionRequest } from './validator.js';
 import { DEBUG_ENABLED } from './constants.js';
+import { withSkillLifecycleLock } from './curator.js';
 import { ensureClaudeCodeUserSkillCompat } from '../../utils/user-skill-compat.js';
 import type { SkillMetadata, SkillExtractionRequest, QualityValidation } from './types.js';
 
@@ -97,30 +99,34 @@ ${request.problem}
 ${request.solution}
 `;
 
-  const safeSkillName = sanitizeFilename(skillName);
+  // A name without ASCII letters or digits sanitizes to '', which would write '.md'.
+  // Mixed names that share an ASCII fragment (e.g. '인증 v2' and '데이터 v2') still map
+  // to one file name; the second write is refused below and nothing is overwritten.
+  const safeSkillName = sanitizeFilename(skillName) || metadata.id;
   const filename = `${safeSkillName}.md`;
   const skillsDir = getSkillsDir(request.targetScope, projectRoot || undefined);
   const filePath = join(skillsDir, filename);
 
-  // Check for duplicates
-  if (existsSync(filePath)) {
-    return {
-      success: false,
-      error: `Skill file already exists: ${filename}`,
-      validation,
-    };
-  }
-
+  // The duplicate check and the write share the lifecycle lock, so an archive cannot move the file in between.
   try {
-    writeFileSync(filePath, content);
-    if (request.targetScope === 'user') {
-      ensureClaudeCodeUserSkillCompat(safeSkillName, filePath);
-    }
-    return {
-      success: true,
-      path: filePath,
-      validation,
-    };
+    return withSkillLifecycleLock(() => {
+      if (existsSync(filePath)) {
+        return {
+          success: false,
+          error: `Skill file already exists: ${filename}`,
+          validation,
+        };
+      }
+      writeFileSync(filePath, content);
+      if (request.targetScope === 'user') {
+        ensureClaudeCodeUserSkillCompat(safeSkillName, filePath);
+      }
+      return {
+        success: true,
+        path: filePath,
+        validation,
+      };
+    });
   } catch (e) {
     if (DEBUG_ENABLED) {
       console.error('[learner] Error writing skill file:', e);
@@ -140,8 +146,11 @@ export function checkDuplicateTriggers(
   triggers: string[],
   projectRoot: string | null
 ): { isDuplicate: boolean; existingSkillId?: string } {
-  // Import dynamically to avoid circular dependency
-  const { loadAllSkills } = require('./loader.js');
+  // With no triggers, the overlap test below would be 0 >= 0 and match any skill.
+  if (triggers.length === 0) {
+    return { isDuplicate: false };
+  }
+
   const skills = loadAllSkills(projectRoot);
 
   const normalizedTriggers = new Set(triggers.map(t => t.toLowerCase()));
