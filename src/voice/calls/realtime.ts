@@ -139,6 +139,11 @@ class RealtimeBridge {
     const { settings } = this.deps;
     const connect = settings.connect ?? connectWebSocket;
     const model = await connect(settings.url ?? DEFAULT_URL, { Authorization: `Bearer ${settings.apiKey}` });
+    // The media stream may have ended while the session was connecting. Teardown could not close a session it did not have yet.
+    if (this.closed) {
+      model.close();
+      return;
+    }
     this.model = model;
     model.on('message', (text: string) => {
       void this.onModel(text).catch((error: unknown) => this.fail(`session: ${reason(error)}`));
