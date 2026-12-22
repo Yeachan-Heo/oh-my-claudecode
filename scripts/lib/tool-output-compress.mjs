@@ -41,13 +41,18 @@ const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
 // A hit is `path:line:` whose path has no space and looks like a path: a slash, an extension, or a bare name such as
 // `Makefile`. A time stamp (`2026-12-22 10:23:45`, `Dec 22 10:23:45`, `[10:23:45]`, `12:34:56`) is not a path.
 const HIT_LINE = /^([^\s:]+):\d+:/;
+// A date prefix (`[22/Dec/2026:10:23:45]`, `2026/12/22`) has slashes but is a time stamp, so it is not a path.
+const DATE_PREFIX = /^\[?(?:\d{1,4}[/-]\d{1,2}[/-]\d{1,4}|\d{1,2}\/[A-Za-z]{3}\/\d{4})$/;
 const PATH_LIKE = /[\\/]|\.[A-Za-z][A-Za-z0-9]*$|^[A-Za-z_][\w.-]*$/;
 const COMMIT_LINE = /^commit [0-9a-f]{7,40}\b/;
 const DIFF_HEADER = /^(diff --git |index |--- |\+\+\+ |@@ )/;
 const DIFF_CHANGE = /^[+-]/;
 // A diff starts with `diff --git `, with a hunk `@@ -<n>`, or with a `--- ` line followed by `+++ `. A banner such as
-// `--- build log ---` before a log does not start a diff.
+// `--- build log ---` before a log does not start a diff. A `diff --git ` line among the first DIFF_BANNER_LINES non-empty
+// lines does start one, so a banner printed before a diff does not hide its changes.
 const DIFF_START = /^(diff --git |@@ -\d)/;
+const DIFF_GIT_HEADER = /^diff --git /;
+const DIFF_BANNER_LINES = 5;
 const startsDiff = (lines, i) =>
   DIFF_START.test(lines[i]) || (lines[i].startsWith('--- ') && (lines[i + 1] ?? '').startsWith('+++ '));
 
@@ -172,15 +177,17 @@ function detectKind(lines) {
   if (nonEmpty.length === 0) return 'log';
   const first = nonEmpty[0];
   const diffLines = nonEmpty.filter((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line)).length;
-  if (startsDiff(lines, lines.indexOf(first)) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
+  const banner = nonEmpty.slice(0, DIFF_BANNER_LINES).some((line) => DIFF_GIT_HEADER.test(line));
+  if (banner || startsDiff(lines, lines.indexOf(first)) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
   const hits = nonEmpty.filter((line) => hitPath(line) !== null).length;
   return hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
 }
 
-// The path of a hit line, or null when the line is not a `path:line:` hit.
+// The path of a hit line, or null when the line is not a `path:line:` hit or its prefix is a date.
 function hitPath(line) {
   const match = HIT_LINE.exec(line);
-  return match && PATH_LIKE.test(match[1]) ? match[1] : null;
+  if (!match || !PATH_LIKE.test(match[1]) || DATE_PREFIX.test(match[1])) return null;
+  return match[1];
 }
 
 function cutLog(lines) {

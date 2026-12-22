@@ -134,6 +134,8 @@ describe('compressToolOutput: time stamps are not search hits', () => {
     ['syslog or journalctl', (i) => `Dec 22 10:23:45 host app[${i}]: step ${i} ${pad}`],
     ['bracketed clock', (i) => `[10:23:45] step ${i} ${pad}`],
     ['bare clock', (i) => `12:34:56 step ${i} ${pad}`],
+    ['CherryPy bracketed date', (i) => `[22/Dec/2026:10:23:45] ENGINE step ${i} ${pad}`],
+    ['slash date and time', (i) => `2026/12/22 10:23:45 step ${i} ${pad}`],
   ];
 
   it.each(formats)('keeps the error and summary lines of a log with %s time stamps', (_name, line) => {
@@ -146,6 +148,13 @@ describe('compressToolOutput: time stamps are not search hits', () => {
     expect(result!.kind).toBe('log');
     expect(result!.text).toContain('ERROR connection refused on port 5432');
     expect(result!.text).toContain('Tests: 1 failed, 199 passed');
+  });
+
+  it('keeps a path that starts with digits as a search hit', () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `2026/raport-${i}.md:${i}: a match ${pad}`);
+    const result = compressToolOutput({ toolName: 'Bash', text: lines.join('\n') + '\n' });
+
+    expect(result!.kind).toBe('search');
   });
 });
 
@@ -277,6 +286,26 @@ describe('compressToolOutput: a banner line is not a diff', () => {
     expect(result!.kind).toBe('log');
     expect(result!.text.startsWith(`--- build log ---\n${lines[0]}\n`)).toBe(true);
     expect(result!.text).toContain(lines[199]);
+  });
+
+  it('keeps a change in the middle of the context of a diff that follows a banner', () => {
+    const context = (i: number) => ` context line ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`;
+    const text = [
+      '--- diff ---',
+      'diff --git a/src/app.ts b/src/app.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,200 +1,201 @@',
+      ...Array.from({ length: 100 }, (_, i) => context(i)),
+      '+added middle line',
+      ...Array.from({ length: 100 }, (_, i) => context(100 + i)),
+    ].join('\n') + '\n';
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('diff');
+    expect(result!.text).toContain('+added middle line');
   });
 });
 
