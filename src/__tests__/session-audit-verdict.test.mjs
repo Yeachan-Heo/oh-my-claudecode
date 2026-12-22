@@ -116,6 +116,21 @@ describe('session audit verdict', () => {
     expect(JSON.parse(r.stdout).verdict).toBe('OKAY');
   });
 
+  it('SubagentStop with the verdict gate accepts token-validated audit verdicts', () => {
+    const hook = (payload) => spawnSync(process.execPath, [RUN, TRACKER, 'stop'], {
+      encoding: 'utf8', cwd: work, input: JSON.stringify(payload), env: env({ OMC_VERDICT_GATE: '1', OMC_VERDICT_GATE_AGENTS: 'critic' }), timeout: 60000,
+    });
+    for (const word of ['OKAY', 'INSUFFICIENT_EVIDENCE']) {
+      rmSync(join(auditDir(), 'verdict.md'), { force: true });
+      const r = hook({ hook_event_name: 'SubagentStop', session_id: SID, cwd: work, agent_type: 'oh-my-claudecode:critic', last_assistant_message: answer(word) });
+      expect(r.status, r.stderr).toBe(0);
+      expect(JSON.parse(r.stdout).decision).not.toBe('block');
+      expect(readFileSync(join(auditDir(), 'verdict.md'), 'utf8')).toContain(`VERDICT: ${word}`);
+    }
+    const invalid = hook({ hook_event_name: 'SubagentStop', session_id: SID, cwd: work, agent_type: 'oh-my-claudecode:critic', last_assistant_message: answer('OKAY', 'wrong-token') });
+    expect(JSON.parse(invalid.stdout).decision).toBe('block');
+  });
+
   it('SubagentStop through run.cjs and the tracker: the critic payload with the token writes verdict.md; another agent writes nothing', () => {
     rmSync(join(auditDir(), 'verdict.md'), { force: true });
     const hook = (payload) => spawnSync(process.execPath, [RUN, TRACKER, 'stop'], {

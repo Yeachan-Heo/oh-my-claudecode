@@ -6,7 +6,8 @@
 //   { ts, role, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
-// written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// written by the assistant), 'notification' (native task-notification envelopes in user-role text), 'text' (assistant
+// text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
 import { createReadStream } from 'node:fs';
@@ -22,6 +23,17 @@ function targetOf(input) {
   if (!isObject(input)) return null;
   for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return input[key];
   return null;
+}
+
+// Native background-task notification envelopes arrive as user-role text without isMeta; they are evidence, not user requests.
+function isTaskNotificationText(text) {
+  const trimmed = text.trim();
+  if (/^<task-notification(?:\s[^>]*)?>[\s\S]*<\/task-notification>$/.test(trimmed)) return true;
+  if (/^<(?:task[-_]id)>[^<]+<\/(?:task[-_]id)>[\s\S]*<status>/i.test(trimmed)) return true;
+  const nativeAt = trimmed.indexOf('<task-notification');
+  return nativeAt > 0 && nativeAt <= 100
+    && /^\[(?:SYSTEM NOTIFICATION|Background task)/i.test(trimmed)
+    && /<\/task-notification>\s*$/.test(trimmed);
 }
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
@@ -54,7 +66,8 @@ export function entriesOf(record, agent = null) {
     if (!isObject(block)) continue;
     const base = { ts, role, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
-      entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
+      const kind = role === 'user' ? (meta ? 'meta' : isTaskNotificationText(block.text) ? 'notification' : 'user') : 'text';
+      entries.push({ ...base, kind, text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
