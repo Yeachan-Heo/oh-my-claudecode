@@ -16,7 +16,14 @@ function cloudflarePagesProvider(env: NodeJS.ProcessEnv): ArtifactProvider | und
   if (!publishSwitchOn(env)) return undefined;
   const settings = cloudflarePagesSettings(env);
   if (settings.accountId === undefined || settings.apiToken === undefined) return undefined;
-  return createCloudflarePagesProvider({ env, fetchFn: fetch });
+  const provider = createCloudflarePagesProvider({ env, fetchFn: fetch });
+  // The tool path reads and removes only. Publishing goes through `omc publish`, which masks secrets and asks for consent.
+  return {
+    ...provider,
+    async publish() {
+      throw new Error('Cloudflare Pages publishes only through omc publish: set OMC_PUBLISH=1 and run `omc publish <session-id> --yes`.');
+    },
+  };
 }
 
 export function artifactProviders(env: NodeJS.ProcessEnv): ArtifactProviders {

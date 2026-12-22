@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { cloudflarePagesAssetId, createCloudflarePagesProvider } from '../../../tools/artifact/cloudflare-pages.js';
-import { deleteArtifact, type ArtifactReceipt } from '../../../tools/artifact/core.js';
+import { deleteArtifact, publishArtifact, type ArtifactReceipt } from '../../../tools/artifact/core.js';
 import { artifactProviders } from '../../../tools/artifact/providers.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
@@ -483,6 +483,19 @@ describe('T3d a published session is removed through the production provider map
     expect(result).toContain('Deleted session-abc from Cloudflare Pages');
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1']);
     expect(existsSync(receiptFile())).toBe(false);
+  });
+
+  it('artifact_publish refuses cloudflare-pages before any request and names omc publish', async () => {
+    mkdirSync(join(root, 'site'));
+    writeFileSync(join(root, 'site', 'index.html'), '<h1>hi</h1>');
+    const fake = cloudflareFake({ projectStatus: 200 });
+    vi.stubGlobal('fetch', fake.fetchFn);
+    const providers = artifactProviders(CLOUD_ENV);
+    await expect(
+      publishArtifact({ dir: 'site', provider: 'cloudflare-pages', id: 'session-abc', confirm_public: true }, { root, providers }),
+    ).rejects.toThrow('omc publish');
+    expect(fake.calls).toEqual([]);
+    expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(false);
   });
 
   it('is not registered without OMC_PUBLISH=1, so the delete is refused and the receipt is kept', async () => {
