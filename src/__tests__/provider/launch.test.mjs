@@ -281,10 +281,10 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       expect(r.omcjev).toBe('off');
     });
 
-    it('(14e) without -p: an inherited all:active gives a copy with compaction:off and a child env with the inherited value unchanged', async () => {
+    it('(14e) without -p: an inherited all:active stays in the copy and in the child env (the switch acts only with -p)', async () => {
       const f = fixture(switches);
       const r = await f.run(bg(f, 'prompt'), { OMC_JEV: 'all:active' });
-      expect(f.copyOf(r).env.OMC_JEV).toBe('all:active,compaction:off');
+      expect(f.copyOf(r).env.OMC_JEV).toBe('all:active');
       expect(r.omcjev).toBe('all:active');
     });
 
