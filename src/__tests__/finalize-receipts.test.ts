@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { commandProblems, isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
@@ -117,6 +117,16 @@ describe('finalize receipts', () => {
     expect(isReceiptValid(receiptOf(repo, omcRoot, 'commit'), repoState(repo, omcRoot))).toBe(false);
   });
 
+  it('a receipt that cannot be written rejects with a readable error instead of throwing from the exit of the command', async () => {
+    const repo = makeRepo('receipt-blocked');
+    const omcRoot = join(repo, '.omc');
+    const dir = repoState(repo, omcRoot).dir;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'receipts'), 'a file where the receipts directory belongs\n');
+    await expect(runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/could not write the receipt of unit/);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
+  });
+
   it('receipts are written under the state root they are given, not under the repository', async () => {
     const repo = makeRepo('central');
     const omcRoot = join(TMP, 'central-state', 'project-id');
@@ -141,6 +151,19 @@ describe('finalize command names and the commands they run', () => {
     recordReview(dir, { head: git(repo, ['rev-parse', 'HEAD']).trim(), verdict: 'APPROVE', evidence: 'reviewed', source: 'manual' });
     await expect(runCheck({ name: '../review', run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/plain identifier/);
     expect(readReview(dir)).toMatchObject({ verdict: 'APPROVE' });
+  });
+
+  it('refuses a name longer than 64 characters before anything is spawned, and writes no receipt for it', async () => {
+    const repo = makeRepo('name-long');
+    const omcRoot = join(repo, '.omc');
+    const name = 'a'.repeat(65);
+    await expect(runCheck({ name, run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/longer than 64 characters/);
+    expect(existsSync(join(repoState(repo, omcRoot).dir, 'receipts', `${name}.json`))).toBe(false);
+  });
+
+  it('accepts a name of exactly 64 characters', () => {
+    expect(commandProblems([{ name: 'a'.repeat(64), run: 'true' }])).toEqual([]);
+    expect(commandProblems([{ name: 'a'.repeat(65), run: 'true' }])).toEqual([{ name: 'a'.repeat(65), reason: expect.stringContaining('longer than 64') }]);
   });
 
   it('refuses an entry without a run before anything is spawned', async () => {

@@ -126,6 +126,17 @@ describe('omc finalize run', () => {
     expect(readReceipt(state.dir, 'lint')).toBeNull();
   });
 
+  it('a receipt that cannot be written fails the run with a readable message instead of throwing', async () => {
+    const dir = makeProject('run-receipt-blocked', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const state = repoState(dir, getOmcRoot(dir)).dir;
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, 'receipts'), 'a file where the receipts directory belongs\n');
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain('could not write the receipt of unit');
+  });
+
   it('a command that commits fails the run with its name, and leaves no valid receipt', async () => {
     const dir = makeProject('run-head-moved', {});
     writeProjectFinalize(dir, [{ name: 'commit', run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' }]);
@@ -206,6 +217,7 @@ describe('finalize run refuses a command entry it cannot run, and runs the comma
     ['a name with a slash', { name: 'ci/unit', run: 'true' }, 'plain identifier'],
     ['a name that climbs out of receipts/', { name: '../review', run: 'true' }, 'plain identifier'],
     ['no run', { name: 'unit' }, 'non-empty run'],
+    ['a name longer than 64 characters', { name: 'a'.repeat(65), run: 'true' }, 'longer than 64 characters'],
   ])('%s: exit 1 with a message that names the problem', async (label, command, message) => {
     const dir = makeProject(`refuse-${label.replace(/\W+/g, '-')}`, {});
     writeProjectFinalize(dir, [command as { name: string; run: string }]);

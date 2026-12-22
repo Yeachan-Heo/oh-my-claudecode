@@ -203,7 +203,13 @@ export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions
   }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
-    const receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;
+    let receipt: FinalizeReceipt;
+    try {
+      receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;
+    } catch (error) {
+      out(`omc finalize run: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
     if (receipt.changed) {
       out(`${command.name}: failed (${CHANGED_REASON[receipt.changed]}); the run stops here.`);
       return 1;

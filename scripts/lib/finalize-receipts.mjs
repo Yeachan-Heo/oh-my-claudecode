@@ -18,6 +18,8 @@ const AUTOMATIC_REVIEW_SOURCES = new Set(['advisor', 'ultragoal-checkpoint']);
 const REPOSITORY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'];
 // A finalize command name is also the receipt file name, so it must be a plain identifier.
 const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// The receipt file name is the command name plus '.json', which stays far below the name limit of common file systems.
+const COMMAND_NAME_MAX = 64;
 
 /** The environment of a child process of the finalize gate: the process environment without the repository variables. */
 export function childEnv(extra = {}) {
@@ -161,6 +163,7 @@ function entryProblem(command, index) {
   if (typeof command.name !== 'string' || !COMMAND_NAME_RE.test(command.name)) {
     return `${label} has a name that is not a plain identifier (letters, digits, dot, underscore, dash; starting with a letter or digit)`;
   }
+  if (command.name.length > COMMAND_NAME_MAX) return `finalize command ${command.name} has a name longer than ${COMMAND_NAME_MAX} characters`;
   if (typeof command.run !== 'string' || command.run.trim() === '') return `finalize command ${command.name} needs a non-empty run`;
   if (command.lane != null && typeof command.lane !== 'string') return `finalize command ${command.name} has a lane that is not a string`;
   if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0)) {
@@ -217,9 +220,18 @@ export function runCheck(command, { cwd, omcRoot }) {
   if (problem) return Promise.reject(new Error(problem));
   const state = repoState(cwd, omcRoot);
   const timeoutMs = Math.round((command.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
-  return new Promise((done) => {
+  return new Promise((done, reject) => {
     let timedOut = false;
     let settled = false;
+    const fail = (error) => reject(new Error(`could not write the receipt of ${command.name}: ${error instanceof Error ? error.message : String(error)}`));
+    // The receipt of an earlier run is removed before the command starts, so that a run whose receipt cannot be written
+    // leaves no earlier pass behind. A failure here stops the run before the command is spawned.
+    try {
+      rmSync(join(state.dir, 'receipts', `${command.name}.json`), { force: true });
+    } catch (error) {
+      fail(error);
+      return;
+    }
     const finish = (exitCode) => {
       if (settled) return;
       settled = true;
@@ -235,7 +247,12 @@ export function runCheck(command, { cwd, omcRoot }) {
         changed,
         at: new Date().toISOString(),
       };
-      writeReceipt(state.dir, receipt);
+      try {
+        writeReceipt(state.dir, receipt);
+      } catch (error) {
+        fail(error);
+        return;
+      }
       done(receipt);
     };
     const child = spawn('bash', ['-lc', command.run], {
