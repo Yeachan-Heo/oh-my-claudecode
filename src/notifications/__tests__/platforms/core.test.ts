@@ -5,9 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dispatchNotifications } from "../../dispatcher.js";
 import { getEnabledPlatforms } from "../../config.js";
 import {
+  adapterMessageKey,
   bindMessageToAdapter,
   decideAdapterMessage,
   MessageDeduper,
+  recordAdapterMessage,
   senderAllowed,
   type AdapterInboundContext,
 } from "../../platforms/inbound.js";
@@ -97,6 +99,15 @@ describe("dispatch to chat adapters", () => {
     expect(result.anySuccess).toBe(true);
   });
 
+  it("sends only to the platforms the caller names", async () => {
+    process.env.OMC_DISPATCH_FAKE = "1";
+    await dispatchNotifications(config, "session-start", payload, undefined, new Set(["telegram"]));
+    expect(send).not.toHaveBeenCalled();
+
+    await dispatchNotifications(config, "session-start", payload, undefined, new Set(["dispatch-fake"]));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("does not call send without the switch", async () => {
     await dispatchNotifications(config, "session-start", payload);
     expect(send).not.toHaveBeenCalled();
@@ -123,10 +134,13 @@ describe("decideAdapterMessage", () => {
     expect(decideAdapterMessage(message({ text: "   " }), context())).toEqual({ action: "drop", reason: "empty-text" });
   });
 
-  it("injects a redelivered message once", () => {
+  it("injects a redelivered message only after an earlier attempt did not fail", () => {
     const deduper = new MessageDeduper();
-    const ctx = context({ firstSeen: (platform, id) => deduper.firstSeen(`${platform}:${id}`) });
+    const ctx = context({ firstSeen: (platform, id) => !deduper.has(adapterMessageKey(platform, id)) });
     expect(decideAdapterMessage(message(), ctx).action).toBe("route");
+    recordAdapterMessage(deduper, message(), "failed");
+    expect(decideAdapterMessage(message(), ctx).action).toBe("route");
+    recordAdapterMessage(deduper, message(), "handled");
     expect(decideAdapterMessage(message(), ctx)).toEqual({ action: "drop", reason: "duplicate" });
   });
 
@@ -202,13 +216,14 @@ describe("bindMessageToAdapter", () => {
 });
 
 describe("MessageDeduper", () => {
-  it("reports a repeat inside the window and a new message after it", () => {
+  it("reports a remembered key inside the window and forgets it after", () => {
     let now = 0;
     const deduper = new MessageDeduper(1000, 10, () => now);
-    expect(deduper.firstSeen("a")).toBe(true);
+    expect(deduper.has("a")).toBe(false);
+    deduper.remember("a");
     now = 500;
-    expect(deduper.firstSeen("a")).toBe(false);
+    expect(deduper.has("a")).toBe(true);
     now = 1500;
-    expect(deduper.firstSeen("a")).toBe(true);
+    expect(deduper.has("a")).toBe(false);
   });
 });

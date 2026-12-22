@@ -17,7 +17,7 @@ const DEDUP_LIMIT = 5000;
 
 /** Remembers message keys for a while, so a redelivered message is injected once. */
 export class MessageDeduper {
-  private readonly seen = new Map<string, number>();
+  private readonly remembered = new Map<string, number>();
 
   constructor(
     private readonly ttlMs = DEDUP_TTL_MS,
@@ -25,20 +25,34 @@ export class MessageDeduper {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** True the first time `key` is seen inside the window; false for a repeat. */
-  firstSeen(key: string): boolean {
-    const now = this.now();
-    const seenAt = this.seen.get(key);
-    if (seenAt !== undefined && now - seenAt < this.ttlMs) return false;
-    this.seen.delete(key);
-    this.seen.set(key, now);
-    while (this.seen.size > this.limit) {
-      const oldest = this.seen.keys().next().value;
+  /** True when `key` was remembered inside the window. */
+  has(key: string): boolean {
+    const rememberedAt = this.remembered.get(key);
+    return rememberedAt !== undefined && this.now() - rememberedAt < this.ttlMs;
+  }
+
+  /** Remember `key` from now on; the oldest keys go first once the limit is reached. */
+  remember(key: string): void {
+    this.remembered.delete(key);
+    this.remembered.set(key, this.now());
+    while (this.remembered.size > this.limit) {
+      const oldest = this.remembered.keys().next().value;
       if (oldest === undefined) break;
-      this.seen.delete(oldest);
+      this.remembered.delete(oldest);
     }
+  }
+
+  /** True the first time `key` is seen inside the window, and remembers it; false for a repeat. */
+  firstSeen(key: string): boolean {
+    if (this.has(key)) return false;
+    this.remember(key);
     return true;
   }
+}
+
+/** The key a message is remembered under: the platform and the message id. */
+export function adapterMessageKey(platform: string, messageId: string): string {
+  return `${platform}:${messageId}`;
 }
 
 /** Sender ids allowed for a platform: the list in OMC_<ID>_ALLOWED_USERS and the pairing file. */
@@ -95,7 +109,7 @@ export type AdapterDecision =
 export interface AdapterInboundContext {
   routes: readonly ReplyRoute[];
   allowed(platform: string, senderId: string): boolean;
-  /** True the first time a message id is seen. */
+  /** True when the message is not handled yet, i.e. not remembered. Only the caller's remember step writes. */
   firstSeen(platform: string, messageId: string): boolean;
   /** The notification a message replies to, from the session registry. */
   lookupReply(platform: string, messageId: string): SessionMapping | null;
@@ -114,4 +128,19 @@ export function decideAdapterMessage(message: InboundMessage, context: AdapterIn
   const match = resolveRoute(message, context.routes, context.paneOfSession);
   if (match) return { action: "route", match };
   return { action: "none" };
+}
+
+/** How the caller finished the action for a decided message. */
+export type AdapterMessageOutcome = "handled" | "failed";
+
+/**
+ * Remember a message once its action did not fail. A failed action (injection refused, rate limit, route not queued)
+ * leaves the message unremembered, so a redelivery is tried again rather than dropped as a duplicate.
+ */
+export function recordAdapterMessage(
+  deduper: MessageDeduper,
+  message: InboundMessage,
+  outcome: AdapterMessageOutcome,
+): void {
+  if (outcome === "handled") deduper.remember(adapterMessageKey(message.platform, message.messageId));
 }

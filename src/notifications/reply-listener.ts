@@ -68,7 +68,15 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
-import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import {
+  adapterMessageKey,
+  bindMessageToAdapter,
+  decideAdapterMessage,
+  MessageDeduper,
+  recordAdapterMessage,
+  senderAllowed,
+  type AdapterMessageOutcome,
+} from "./platforms/inbound.js";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
@@ -616,12 +624,15 @@ async function handleAdapterMessage(
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
-    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
+    firstSeen: (platform, messageId) => !adapterDeduper.has(adapterMessageKey(platform, messageId)),
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
+  // Remembered only when its action did not fail, so a redelivered message whose injection failed is tried again.
+  let outcome: AdapterMessageOutcome = "handled";
   switch (decision.action) {
     case "drop":
+      if (decision.reason === "duplicate") return;
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
       if (decision.reason === "sender-not-allowed") {
         const adapter = platformAdapter(message.platform);
@@ -631,33 +642,41 @@ async function handleAdapterMessage(
           });
         }
       }
-      return;
+      break;
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
-      return;
+      break;
     case "route":
-      if (!routeInbound(message, config)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
-      return;
+      if (!routeInbound(message, config)) {
+        log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+        outcome = "failed";
+      }
+      break;
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
         if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
           log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
         }
-        return;
+        break;
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        return;
+        outcome = "failed";
+        break;
       }
       const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
       if (success) state.messagesInjected++;
-      else state.errors++;
+      else {
+        state.errors++;
+        outcome = "failed";
+      }
       writeDaemonState(state);
-      return;
+      break;
     }
   }
+  recordAdapterMessage(adapterDeduper, message, outcome);
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {
