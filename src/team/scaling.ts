@@ -956,6 +956,7 @@ export async function scaleUpOwned(
           await cleanupPane(
             pendingPaneId,
             pendingWorkerName,
+            pendingWorkerName,
           );
         }
         for (const worker of addedWorkers) {

@@ -71,7 +71,9 @@ describe('skill-injector.mjs early disable guard', () => {
     const sentinel = join(poisonDir, 'bridge-loaded');
     const poisonPath = join(poisonDir, 'poison-bridge.cjs');
     writeFileSync(poisonPath, `
+const Module = require('module');
 const fs = require('fs');
+const originalLoad = Module._load;
 const originalReaddirSync = fs.readdirSync;
 const projectDir = ${JSON.stringify(projectDir)}.replaceAll('\\\\', '/');
 function normalizedPath(value) { return typeof value === 'string' ? value.replaceAll('\\\\', '/') : ''; }
