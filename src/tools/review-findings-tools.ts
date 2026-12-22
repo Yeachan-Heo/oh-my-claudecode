@@ -88,7 +88,7 @@ const reportFindingsRoundsSchema = z.object({
     .string()
     .regex(HEAD_SHA_PATTERN)
     .optional()
-    .describe('Required while OMC_REVIEW_ROUNDS=1: the head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
+    .describe('Required while OMC_REVIEW_ROUNDS=1: the head commit SHA of the pull request this review covers, or the output of git rev-parse HEAD for a review without a pull request. A review of a new head starts a new round.'),
   profile: z
     .enum(REVIEW_PROFILES)
     .optional()
@@ -350,7 +350,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const input: ReportFindingsInput = parsed.data;
   if (roundsEnabled() && input.head === undefined) {
     return fail(
-      'head is required while OMC_REVIEW_ROUNDS=1: pass head, the head commit SHA of the pull request this review covers (the head.sha field of GET repos/<owner>/<repo>/pulls/<n>).',
+      'head is required while OMC_REVIEW_ROUNDS=1: pass head, the head commit SHA of the pull request this review covers (the head.sha field of GET repos/<owner>/<repo>/pulls/<n>), or for a review without a pull request the output of git rev-parse HEAD.',
     );
   }
   // The server keeps the id of the session it started in, which stays the same after /clear. A reviewer that knows its session

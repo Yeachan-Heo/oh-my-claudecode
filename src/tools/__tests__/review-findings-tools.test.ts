@@ -154,6 +154,7 @@ describe('report_findings', () => {
       expect(reply.isError).toBe(true);
       expect(reply.content[0].text).toContain('head is required while OMC_REVIEW_ROUNDS=1');
       expect(reply.content[0].text).toContain('pulls/<n>');
+      expect(reply.content[0].text).toContain('git rev-parse HEAD');
     });
   });
 
@@ -281,7 +282,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `head` and `profile`); a failed call is reported and never changes the review. While OMC_REVIEW_ROUNDS=1, `head` is required: pass the pull request head SHA, or, for a review without a pull request, the output of `git rev-parse HEAD`. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
