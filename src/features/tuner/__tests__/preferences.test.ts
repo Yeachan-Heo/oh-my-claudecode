@@ -20,7 +20,10 @@ afterEach(() => {
 });
 
 async function memoryWithDirective(text: string, timestamp: number): Promise<void> {
-  const directive: UserDirective = { id: 'dir-tabs', timestamp, directive: text, context: '', source: 'explicit', priority: 'normal' };
+  await memoryWithDirectives([{ id: 'dir-tabs', timestamp, directive: text, context: '', source: 'explicit', priority: 'normal' }]);
+}
+
+async function memoryWithDirectives(userDirectives: UserDirective[]): Promise<void> {
   const memory: ProjectMemory = {
     version: SCHEMA_VERSION,
     lastScanned: NOW,
@@ -32,7 +35,7 @@ async function memoryWithDirective(text: string, timestamp: number): Promise<voi
     customNotes: [],
     directoryMap: {},
     hotPaths: [],
-    userDirectives: [directive],
+    userDirectives,
   } as ProjectMemory;
   await saveProjectMemory(box.project, memory);
 }
@@ -296,5 +299,30 @@ describe('preference tuner', () => {
 
     expect(report.lines.join('\n')).toContain('rejected before');
     expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('a directive the model cannot read three runs in a row is checked after the others, so a daily limit of one still reaches them', async () => {
+    process.env.OMC_TUNER_DAILY_CALLS = '1';
+    setTunerMode(box.project, 'on');
+    await memoryWithDirectives([
+      { id: 'dir-tabs', timestamp: NOW - 2 * HOUR, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' },
+      { id: 'dir-commas', timestamp: NOW - 2 * HOUR, directive: 'Use commas', context: '', source: 'explicit', priority: 'normal' },
+    ]);
+    writeTranscript(box, 'sess-later', [
+      { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'we use semicolons now', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, 'I think the user means semicolons.');
+    // Each run is a day after the last, so the daily limit of one call does not stop the run. "Use tabs" is first each time.
+    for (const hours of [0, 25, 50]) await tunePreferences({ directory: box.project, now: NOW + hours * HOUR });
+
+    setAnswer(box, JSON.stringify({ correction: 'Use semicolons', evidence: 'we use semicolons now' }));
+    await tunePreferences({ directory: box.project, now: NOW + 75 * HOUR });
+
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(4);
+    expect(calls[0].prompt).toContain('Use tabs');
+    expect(calls[3].prompt).toContain('Use commas');
+    expect((await directives()).find((directive) => directive.id === 'dir-commas')?.provisional?.text).toBe('Use semicolons');
   });
 });

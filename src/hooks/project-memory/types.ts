@@ -129,6 +129,8 @@ export interface UserDirective {
   provisional?: DirectiveProvisional;
   /** Epoch ms of the newest user message the offline tuner has sent to the model; only later user messages are checked again. */
   checkedAt?: number;
+  /** Answers in a row that the offline tuner could not read for this directive. From 3 on the directive is checked after the others. */
+  unreadableRuns?: number;
   /** Corrections the user rejected. The offline tuner does not propose them again. */
   rejected?: string[];
 }

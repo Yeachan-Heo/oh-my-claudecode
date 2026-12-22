@@ -20,6 +20,10 @@ const MAX_STATEMENTS = 30;
 const MAX_CORRECTION_CHARS = 300;
 // A quote shorter than this is too little to show that the user said the correction.
 const MIN_EVIDENCE_CHARS = 12;
+// After this many unreadable answers in a row the directive is checked after the other directives, so a daily limit does not
+// keep the others waiting.
+const UNREADABLE_LIMIT = 3;
+const isBehindOthers = (directive: UserDirective): boolean => (directive.unreadableRuns ?? 0) >= UNREADABLE_LIMIT;
 // A message in a prompt is cut after this many characters. The evidence is still checked against the whole message.
 const MAX_PROMPT_MESSAGE_CHARS = 2000;
 const promptText = (text: string): string => (text.length > MAX_PROMPT_MESSAGE_CHARS ? `${text.slice(0, MAX_PROMPT_MESSAGE_CHARS)}\n[cut]` : text);
@@ -89,9 +93,10 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
 
   const files = projectTranscriptFiles(projectRoot);
   // The directives checked longest ago come first, so a run that stops at the daily limit does not always skip the same ones.
+  // A directive behind the others (see UNREADABLE_LIMIT) comes last whatever its check time.
   const due = activeDirectives(memory.userDirectives, now)
     .filter((directive) => !directive.provisional)
-    .sort((a, b) => (a.checkedAt ?? 0) - (b.checkedAt ?? 0));
+    .sort((a, b) => Number(isBehindOthers(a)) - Number(isBehindOthers(b)) || (a.checkedAt ?? 0) - (b.checkedAt ?? 0));
   for (const directive of due) {
     const statements = userStatementsAfter(files, directive.checkedAt ?? directive.timestamp);
     if (statements.length === 0) continue;
@@ -112,7 +117,10 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     report.calls += 1;
     const proposal = parseCorrection(call.text);
     if (!proposal) {
-      // The messages stay unchecked, so the next run asks about them again.
+      // The messages stay unchecked, so the next run asks about them again. The count of such answers moves the directive back.
+      await updateDirective(projectRoot, directiveId(directive), (target) => {
+        target.unreadableRuns = (target.unreadableRuns ?? 0) + 1;
+      });
       report.lines.push(`${directive.directive}: the answer is not the expected JSON object; the messages are checked again on the next run`);
       continue;
     }
@@ -122,6 +130,7 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     const checkedAt = Math.max(...statements.map((message) => message.ts));
     await updateDirective(projectRoot, directiveId(directive), (target) => {
       target.checkedAt = checkedAt;
+      delete target.unreadableRuns;
       if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
     });
     report.lines.push(judged.line);
