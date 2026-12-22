@@ -12,6 +12,8 @@ const PROVENANCE_DAYS = 9;
 export const OWNER_ENTRYPOINTS = ['cli', 'claude-desktop', 'claude-vscode'];
 // Codex sources a person starts a session from. Other sources (exec, subagents, MCP servers) write their prompts as an agent does.
 const CODEX_INTERACTIVE_SOURCES = ['cli', 'vscode'];
+// Codex writes the markers of an attached picture as input_text blocks of their own; the user_message event carries the typed text alone.
+const CODEX_IMAGE_MARKER = /^<\/?image[\s>]/;
 export const CODEX_INJECTED_PREFIXES = ['# AGENTS.md', '<environment_context', '<user_instructions', '<permissions', '<INSTRUCTIONS', '<turn_aborted', '<user_shell_command', '<skill', '<subagent_notification'];
 export const MINIMUM_CHECKABLE_LENGTH = 160;
 export const FINGERPRINT_LENGTH = 120;
@@ -142,7 +144,7 @@ function readCodexSession(file) {
     } else if (record.type === 'response_item') {
       if (payload.role === 'user') {
         const text = (Array.isArray(payload.content) ? payload.content : [])
-          .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
+          .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string' && !CODEX_IMAGE_MARKER.test(block.text.trimStart()))
           .map((block) => block.text)
           .join('\n');
         const key = stripMemoryTags(text);

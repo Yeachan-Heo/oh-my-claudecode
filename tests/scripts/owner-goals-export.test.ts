@@ -383,6 +383,24 @@ describe('owner-goals export: owner prompts', () => {
     expect(owner).not.toContain('<skill>');
   });
 
+  it('keeps a Codex prompt with a picture once, when its response item carries the picture markers beside the typed text', () => {
+    const typed = 'Compare this screenshot with the spec and list every field that differs from it, then fix the labels.';
+    writeRecords(join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-8.jsonl'), [
+      { timestamp: at(500), type: 'session_meta', payload: { id: 'c-8', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } },
+      { timestamp: at(300), type: 'event_msg', payload: { type: 'user_message', message: typed } },
+      {
+        timestamp: at(300),
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<image name=[Image #1]>' }, { type: 'input_text', text: '</image>' }, { type: 'input_text', text: typed }] },
+      },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 1 });
+    expect(readFileSync(join(out, 'owner-prompts.md'), 'utf-8').split(typed).length - 1).toBe(1);
+  });
+
   it('reads Codex prompts only from sessions a person starts, whatever the other fields say', () => {
     const dir = join(home, '.codex', 'sessions', '2026', '12', '10');
     mkdirSync(dir, { recursive: true });
