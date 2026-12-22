@@ -525,22 +525,39 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(one.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('keys a repository URL in GH_REPO by the same series as OWNER/REPO', () => {
+  it('keys every GH_REPO form of one repository by the same series as OWNER/REPO', () => {
     const stateDir = join(root, 'gh-url-state');
-    const run = (ghRepo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+    const run = (ghRepo: string, dir = okDir) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       encoding: 'utf8',
-      env: { ...process.env, GH_HOST: '', GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
     });
     const plain = run('alpha/one');
-    const url = run('https://github.com/alpha/one');
-    const withHost = run('github.com/alpha/one');
-    const other = run('https://ghe.one/alpha/one');
-    for (const result of [plain, url, withHost, other]) expect(result.status, result.stderr).toBe(0);
-    expect(url.stdout).toBe(plain.stdout);
-    expect(withHost.stdout).toBe(plain.stdout);
+    expect(plain.status, plain.stderr).toBe(0);
+    const forms = [
+      'https://github.com/alpha/one',
+      'https://github.com/alpha/one.git/',
+      'github.com/alpha/one',
+      'github.com/Alpha/One',
+      'git@github.com:alpha/one.git',
+    ];
+    // Without a gh answer, every form takes the fallback and must reach the same key as OWNER/REPO.
+    for (const form of forms) {
+      const result = run(form);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout, form).toBe(plain.stdout);
+    }
+    // githubDir answers https://github.com/alpha/one for any target, so a renamed name that gh resolves to the same
+    // repository must join the same series too.
+    for (const form of [...forms, 'alpha/old']) {
+      const result = run(form, githubDir);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout, form).toBe(plain.stdout);
+    }
+    const other = run('git@ghe.one:alpha/one.git');
+    expect(other.status, other.stderr).toBe(0);
     expect(other.stdout).not.toBe(plain.stdout);
     expect(other.stdout).toContain('ghe_one_alpha_one-');
-    expect(readRows(url.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(plain.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('resolves shared helpers from hooks/lib in a standalone install', () => {
