@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runBackgroundBuild } from '../background.js';
+import { automaticBuildRefusal, runBackgroundBuild } from '../background.js';
 import { readAutoBuildError, semanticIndexDbPath } from '../store.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
 
@@ -142,6 +142,27 @@ describe('runBackgroundBuild', () => {
 
     await runBackgroundBuild(projectRoot, enabled());
     expect(readAutoBuildError(semanticIndexDbPath(projectRoot))).toBeNull();
+  });
+  it('refuses an automatic build in the home directory, and records why', async () => {
+    const savedHome = process.env.HOME;
+    process.env.HOME = projectRoot;
+    try {
+      expect(await runBackgroundBuild(projectRoot, enabled())).toBeNull();
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
+    expect(readAutoBuildError(semanticIndexDbPath(projectRoot))).toMatchObject({
+      message: expect.stringContaining('home directory'),
+    });
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('refuses the filesystem root and accepts a project directory', () => {
+    const home = join(dir, 'home');
+
+    expect(automaticBuildRefusal('/', home)).toContain('filesystem root');
+    expect(automaticBuildRefusal(projectRoot, home)).toBeNull();
   });
 });
 
