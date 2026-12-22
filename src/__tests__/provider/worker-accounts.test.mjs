@@ -38,7 +38,7 @@ const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
   'const home = process.env.HOME;',
-  "const i = process.argv.indexOf('--settings'); if (i >= 0) fs.copyFileSync(process.argv[i + 1], home + '/fake.settings.json');",
+  "const i = process.argv.lastIndexOf('--settings'); if (i >= 0) { const v = process.argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(home + '/fake.settings.json', v); else fs.copyFileSync(v, home + '/fake.settings.json'); }",
   'const seen = { argv: process.argv.slice(2), path: process.env.PATH || \'\', env: {}, hookConfigDir: null };',
   `for (const n of ${JSON.stringify(SEEN_NAMES)}) seen.env[n] = process.env[n] ?? null;`,
   `const secrets = {}; for (const n of ${JSON.stringify(SECRET_NAMES)}) secrets[n] = process.env[n] ?? null;`,

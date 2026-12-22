@@ -38,7 +38,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       "const fs = require('node:fs');",
       'const home = process.env.HOME;',
       "fs.writeFileSync(home + '/fake.argv', JSON.stringify(process.argv.slice(2)));",
-      "const i = process.argv.indexOf('--settings'); if (i >= 0) fs.copyFileSync(process.argv[i + 1], home + '/fake.settings.json');",
+      "const i = process.argv.lastIndexOf('--settings'); if (i >= 0) { const v = process.argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(home + '/fake.settings.json', v); else fs.copyFileSync(v, home + '/fake.settings.json'); }",
       "fs.writeFileSync(home + '/fake.cfg', JSON.stringify(process.env.CLAUDE_CONFIG_DIR ?? null));",
       'process.exit(0);',
       '',

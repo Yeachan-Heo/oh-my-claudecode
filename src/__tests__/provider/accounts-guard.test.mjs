@@ -89,6 +89,10 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     const r = bash(`omc team api send-message --input '${js({ team_name: 't', body: 'x' })}' && echo export`);
     expect(denied(r)).toBe(true);
     expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/word that prints or names the environment/);
+    // The word ahead of the channel form: the channel form is anchored at the start, so the same backstop refuses it by the word.
+    const ahead = bash(`echo export; omc team api send-message --input '${js({ team_name: 't', body: 'x' })}'`);
+    expect(denied(ahead)).toBe(true);
+    expect(ahead.hookSpecificOutput.permissionDecisionReason).toMatch(/word that prints or names the environment/);
   });
 
   it('refuses reading the token files, the profile file, the accounts directory and the environment of processes', () => {

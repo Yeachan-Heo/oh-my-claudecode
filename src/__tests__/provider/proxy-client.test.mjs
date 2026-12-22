@@ -23,7 +23,7 @@ describe.skipIf(process.platform === 'win32')('clients of a running local proxy'
     tmp = makeTmp('provider-proxy-client-');
     // Fake `claude`: argv as JSON and the value of ANTHROPIC_AUTH_TOKEN.
     claude = join(tmp.dir, 'fake-claude');
-    writeFileSync(claude, `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(process.env.HOME + '/fake.argv', JSON.stringify(process.argv.slice(2))); const i = process.argv.indexOf('--settings'); if (i >= 0) fs.copyFileSync(process.argv[i + 1], process.env.HOME + '/fake.settings.json');\nif (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(process.env.HOME + '/fake.auth', process.env.ANTHROPIC_AUTH_TOKEN);\n`, { mode: 0o755 });
+    writeFileSync(claude, `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(process.env.HOME + '/fake.argv', JSON.stringify(process.argv.slice(2))); const i = process.argv.lastIndexOf('--settings'); if (i >= 0) { const v = process.argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(process.env.HOME + '/fake.settings.json', v); else fs.copyFileSync(v, process.env.HOME + '/fake.settings.json'); }\nif (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(process.env.HOME + '/fake.auth', process.env.ANTHROPIC_AUTH_TOKEN);\n`, { mode: 0o755 });
     chmodSync(claude, 0o755);
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
