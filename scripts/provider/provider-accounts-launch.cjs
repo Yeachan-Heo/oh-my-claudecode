@@ -25,7 +25,7 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { configDirOf, isAnthropicUrl, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
+const { claudeConfigDirEnvOf, configDirOf, isAnthropicUrl, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -177,7 +177,7 @@ function startProcessResume(profile) {
     ...withoutVariables(withoutGatewayEnv(process.env), keyVariables),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
-    CLAUDE_CONFIG_DIR: configDir,
+    ...claudeConfigDirEnvOf(process.env, homedir()),
     OMC_CLAUDE_CONFIG_DIR: configDir,
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
@@ -272,6 +272,6 @@ if (resume.account !== null) args.unshift('--resume', resume.session);
 const removeSessionCopy = () => { if (!fileSource && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const removeUnstartedCopy = () => { if (!fileSource) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const configDir = configDirOf(process.env, homedir());
-const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', CLAUDE_CONFIG_DIR: configDir, OMC_CLAUDE_CONFIG_DIR: configDir };
+const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', ...claudeConfigDirEnvOf(process.env, homedir()), OMC_CLAUDE_CONFIG_DIR: configDir };
 for (const name of CREDENTIAL_VARIABLES) delete env[name];
 runChild(claude, args, env, { unstarted: removeUnstartedCopy, ended: removeSessionCopy });

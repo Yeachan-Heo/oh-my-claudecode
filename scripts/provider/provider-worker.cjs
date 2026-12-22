@@ -34,7 +34,7 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
+const { advisorControls, claudeConfigDirEnvOf, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
@@ -533,7 +533,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
     poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
-    poolEnv.CLAUDE_CONFIG_DIR = configDir;
+    // CLAUDE_CONFIG_DIR only when the child's environment names a directory (claudeConfigDirEnvOf); OMC_CLAUDE_CONFIG_DIR always carries the directory.
+    Object.assign(poolEnv, claudeConfigDirEnvOf(childEnvFor(undefined), home));
     poolEnv.OMC_CLAUDE_CONFIG_DIR = configDir;
     poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
     poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;

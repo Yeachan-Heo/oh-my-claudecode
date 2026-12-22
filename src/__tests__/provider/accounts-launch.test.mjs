@@ -143,7 +143,38 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const dir = join(f.dir, 'cfg');
     const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: dir });
     expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CONFIG_DIR).toBe(dir);
     expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(dir);
+  });
+
+  it('(U8) neither CLAUDE_CONFIG_DIR nor OMC_CLAUDE_CONFIG_DIR set: the process child gets no CLAUDE_CONFIG_DIR, so Claude Code reads ~/.claude.json', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: undefined });
+    expect(r.status).toBe(0);
+    expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+    // OMC_CLAUDE_CONFIG_DIR that names the default directory is no reason to set CLAUDE_CONFIG_DIR either.
+    const pinned = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: join(f.home, '.claude') });
+    expect(pinned.status).toBe(0);
+    expect(pinned.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+  });
+
+  it('(U9) a user settings file that sets a provider switch refuses the process resume: exit 2, claude not called', () => {
+    const f = fixture({ transport: 'process' });
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { CLAUDE_CODE_USE_BEDROCK: '1' } }), { mode: 0o600 });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/env\.CLAUDE_CODE_USE_BEDROCK/);
+  });
+
+  it('(U9b) a user settings file that starts with a byte order mark is read as its JSON: the process resume starts', () => {
+    const f = fixture({ transport: 'process' });
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), `\uFEFF${json({ env: { SESSION_ROLE: 'lane' } })}`, { mode: 0o600 });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
   });
 
   it('(U2b) gateway start with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory', async () => {

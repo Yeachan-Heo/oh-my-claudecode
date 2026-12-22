@@ -244,13 +244,25 @@ function withoutGatewayEnv(env) {
   return copy;
 }
 
-// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them.
+// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them. On win32 a name matches a
+// variable of any letter case: the environment of Windows is case-insensitive, and a copy of it keeps the case the variable was set with.
 function withoutVariables(env, names) {
-  const present = names.filter((name) => name in env);
+  const same = process.platform === 'win32' ? (a, b) => a.toUpperCase() === b.toUpperCase() : (a, b) => a === b;
+  const present = Object.keys(env).filter((key) => names.some((name) => same(name, key)));
   if (present.length === 0) return env;
   const copy = { ...env };
-  for (const name of present) delete copy[name];
+  for (const key of present) delete copy[key];
   return copy;
+}
+
+// The CLAUDE_CONFIG_DIR of a child the wrapper starts, as an object to spread into its environment ({} for none). It is set only when CLAUDE_CONFIG_DIR or
+// OMC_CLAUDE_CONFIG_DIR names a directory: Claude Code reads <dir>/.claude.json, while the default ~/.claude reads ~/.claude/.claude.json once the variable
+// is set, which loses the user's MCP servers and project trust. So the default that no variable names is left unset, and so is the default that only
+// OMC_CLAUDE_CONFIG_DIR names.
+function claudeConfigDirEnvOf(env, home) {
+  const configDir = configDirOf(env, home);
+  if ((env.CLAUDE_CONFIG_DIR ?? '').trim() === '' && configDir === join(home, '.claude')) return {};
+  return { CLAUDE_CONFIG_DIR: configDir };
 }
 
 module.exports = {
@@ -267,6 +279,7 @@ module.exports = {
   stripOverrides,
   executorEnv,
   configDirOf,
+  claudeConfigDirEnvOf,
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
