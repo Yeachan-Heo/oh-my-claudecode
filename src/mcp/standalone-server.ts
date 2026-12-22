@@ -27,10 +27,13 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
-import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -44,8 +47,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups add one instructions line each; the default server sends no instructions.
-const instructions = optInInstructions(process.env);
+// Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
@@ -54,6 +57,7 @@ const sshGroupEnabled = isToolGroupEnabled(
 );
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
@@ -61,11 +65,17 @@ const server = new Server(
   },
   {
     capabilities: {
+      ...serverCapabilities(sessionResources),
       tools: sshGroupEnabled ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());

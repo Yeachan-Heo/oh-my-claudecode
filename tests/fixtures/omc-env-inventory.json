@@ -150,11 +150,11 @@
       "class": "internal"
     },
     {
-      "name": "OMC_CONTENT_RULES",
+      "name": "OMC_CONTENT_RULES_WHEN",
       "class": "public"
     },
     {
-      "name": "OMC_CONTENT_RULES_WHEN",
+      "name": "OMC_CONTENT_RULES",
       "class": "public"
     },
     {
@@ -770,6 +770,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESENCE_ACTIVE_SECONDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_CMD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_HINT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_ACTIVE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_AWAY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_SKIP_EVENTS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PRESERVE_DIRTY",
       "class": "public"
     },
@@ -964,6 +992,10 @@
     {
       "name": "OMC_SESSION_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",

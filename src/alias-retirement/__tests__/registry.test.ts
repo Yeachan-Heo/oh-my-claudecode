@@ -118,7 +118,7 @@ describe('alias-retirement registry', () => {
     // directories; additions, not alias retirements.
     // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
-    // Raised 123 -> 119 canonical when aside, import-session, migrate-config,
+    // Raised 121 -> 119 canonical when aside, import-session, migrate-config,
     // ui-design-qa shipped as real skill directories; additions, not alias
     // retirements.
     // Raised 116 -> 123 canonical when streamdeck-cmux shipped as a real skill
