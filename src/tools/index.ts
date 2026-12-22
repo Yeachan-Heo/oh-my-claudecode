@@ -14,7 +14,6 @@ import { agentResultTool } from './agent-result-tools.js';
 import { reportMetricTool } from './report-metric-tools.js';
 import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
-import { reportMetricTool } from './report-metric-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
 import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
