@@ -4,7 +4,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -242,6 +242,20 @@ describe('omc-channel server', () => {
     expect(await deliverChannelInbox(server, inbox)).toBe(1);
     await waitFor(() => received.length === 1);
     expect(readdirSync(join(inbox, 'done'))).toEqual(['f.json']);
+  });
+
+  it('keeps the queued mtime on an entry whose read fails, so the stale bound counts from when it was written', async () => {
+    const { server, received } = await connect();
+    const queued = join(inbox, 'g.json');
+    writeFileSync(queued, JSON.stringify({ content: 'waits a day', meta: { kind: 'note' } }));
+    const written = new Date(Date.now() - 23 * 60 * 60_000);
+    utimesSync(queued, written, written);
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(existsSync(queued)).toBe(true);
+    expect(Math.abs(statSync(queued).mtimeMs - written.getTime())).toBeLessThan(1000);
+    expect(received).toHaveLength(0);
   });
 
   it('moves an unparseable entry to done/ without a notification', async () => {

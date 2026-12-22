@@ -2,7 +2,7 @@ import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, type Stats, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerStandaloneShutdownHandlers, type ShutdownProcessLike } from './standalone-shutdown.js';
 
@@ -83,7 +83,9 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
       throw error;
     }
     let entry: InboxEntry | null = null;
+    let queued: Stats | null = null;
     try {
+      queued = statSync(claim);
       // The claim's mtime is its acquisition time: a rename keeps the queued file's old mtime, and a stale check on that
       // would reclaim a live claim for an entry that waited in the inbox longer than the stale bound.
       const acquired = new Date();
@@ -92,6 +94,9 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
     } catch (error) {
       // A read that fails for a moment puts the entry back, and the poll goes on with the next entry; the next poll reads it again.
       console.error(`[omc-channel] ${name} cannot be read now: ${errorText(error)}; it stays in the inbox`);
+      // The entry goes back with the mtime it was queued with: the stale bound counts from when it was written, so a read that keeps
+      // failing ends in done/ after a day.
+      if (queued) utimesSync(claim, queued.atime, queued.mtime);
       renameSync(claim, path);
       continue;
     }
