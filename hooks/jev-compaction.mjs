@@ -955,6 +955,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
     OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
+    OMC_JEV_COMPACT_THINKING_SUMMARY: await $.env.get('OMC_JEV_COMPACT_THINKING_SUMMARY'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -1163,6 +1164,8 @@ export async function readConfig($) {
     taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Thinking summary (off unless 1 or active): any kept thinking runs the built-in summary, as before the kept-thinking rule (a rollback without a source edit).
+    thinkingSummary: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_THINKING_SUMMARY ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
     ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
     ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
@@ -8072,6 +8075,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // keptThinking > 0 restores the earlier rule.
   const keptThinking = messages.filter((m, i) => i >= keepFrom && m.role === 'assistant' && m.handle && !m.text && !(m.toolUses || []).length).length;
   record.kept_thinking = keptThinking;
+  if (cfg.thinkingSummary && keptThinking > 0) return { fallback: 'thinking_in_tail' };
   if (tailRedacted(messages, api, keepFrom)) return { fallback: 'thinking_in_tail' };
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
