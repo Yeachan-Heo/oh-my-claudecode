@@ -26,6 +26,7 @@ import {
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -179,14 +180,8 @@ export const memoryBlacklistTool: ToolDefinition<{
   },
   handler: async (args: MemoryBlacklistArgs) => {
     try {
-      const resolved = resolveWikiRoot(args.workingDirectory);
-      if (!resolved.ok) {
-        return {
-          content: [{ type: 'text' as const, text: `Error with memory blacklist: ${resolved.error.message}` }],
-          isError: true,
-        };
-      }
-      const root = resolved.root;
+      // The root project memory writes use: judgeMemoryWrite reads the blacklist there, so an entry added here applies to them.
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(args.workingDirectory));
 
       if (args.action === 'list') {
         const entries = readBlacklist(root);

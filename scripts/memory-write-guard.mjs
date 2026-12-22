@@ -52,17 +52,21 @@ export function isNativeMemoryPath(filePath, configDir) {
     && parts[3].endsWith('.md');
 }
 
+// The first entry the text matches, as { entry, unusable: false }. A regex entry that does not compile cannot be checked,
+// so it returns { entry, unusable: true } and the caller asks instead of passing the write.
 function blacklistMatch(entries, text) {
   for (const entry of entries) {
     if (entry.kind === 'substring') {
-      if (text.toLowerCase().includes(String(entry.pattern).toLowerCase())) return entry;
+      if (text.toLowerCase().includes(String(entry.pattern).toLowerCase())) return { entry, unusable: false };
     } else {
       // Regex entries are checked by the MCP side, where safe-regex runs; the hook reads the same file.
+      let regex;
       try {
-        if (new RegExp(entry.pattern, 'i').test(text)) return entry;
+        regex = new RegExp(entry.pattern, 'i');
       } catch {
-        // An entry that does not compile matches nothing here.
+        return { entry, unusable: true };
       }
+      if (regex.test(text)) return { entry, unusable: false };
     }
   }
   return null;
@@ -117,8 +121,12 @@ async function main() {
 
   for (const text of texts) {
     const hit = blacklistMatch(entries, text);
+    if (hit?.unusable) {
+      emit('ask', `Memory guard: blacklist entry ${hit.entry.id} is not a valid regex, so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`);
+      process.exit(0);
+    }
     if (hit) {
-      emit('deny', `BLACKLISTED:${hit.id} (${hit.reason || 'blacklisted text'}). Remove the text or remove the entry with memory_blacklist.`);
+      emit('deny', `BLACKLISTED:${hit.entry.id} (${hit.entry.reason || 'blacklisted text'}). Remove the text or remove the entry with memory_blacklist.`);
       process.exit(0);
     }
   }

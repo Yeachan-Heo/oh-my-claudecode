@@ -79,7 +79,7 @@ import {
   backupVerifyCommand,
 } from './commands/backup.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import {
   memoryDiagnoseCommand,
   memoryHistoryCommand,
@@ -1404,7 +1404,7 @@ memoryCmd
   .command('report')
   .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
   .action(async () => {
-    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
+    const exitCode = await memoryReportCommand(resolveReportRoot(process.cwd()));
     if (exitCode !== 0) process.exit(exitCode);
   });
 

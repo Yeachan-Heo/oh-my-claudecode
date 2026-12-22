@@ -128,3 +128,50 @@ export function assertNotBlacklisted(root: string, texts: string[]): void {
     if (matched) throw new Error(`BLACKLISTED:${entry.id}`);
   }
 }
+
+interface StoredText {
+  path: string;
+  text: string;
+  /** True when the text is an object key, not a value. */
+  isKey: boolean;
+}
+
+/** Every string value and every object key under `value`, with the path that holds it. */
+function storedTextsOf(value: unknown, path: string, out: StoredText[]): StoredText[] {
+  if (typeof value === 'string') {
+    out.push({ path, text: value, isKey: false });
+  } else if (Array.isArray(value)) {
+    value.forEach((item, index) => storedTextsOf(item, `${path}[${index}]`, out));
+  } else if (value !== null && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      const child = path ? `${path}.${key}` : key;
+      out.push({ path: child, text: key, isKey: true });
+      storedTextsOf(item, child, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Throws `BLACKLISTED:<id>` when a string value or an object key anywhere in `value` matches an entry.
+ * Values are matched as text, not as the JSON that holds them, so an escaped quote or a newline still matches.
+ * The message names the field and the way out. Only with the guard on.
+ */
+export function assertNoBlacklistedField(root: string, value: unknown): void {
+  if (!memoryGuardEnabled()) return;
+  const entries = readBlacklist(root);
+  if (entries.length === 0) return;
+  for (const { path, text, isKey } of storedTextsOf(value, '', [])) {
+    for (const entry of entries) {
+      let matched = false;
+      try {
+        matched = blacklistMatches(entry, text);
+      } catch (error) {
+        throw new Error(`blacklist entry ${entry.id} cannot be checked: ${(error as Error).message}; repair or remove it`);
+      }
+      if (matched) {
+        throw new Error(`BLACKLISTED:${entry.id} in project memory ${isKey ? 'key name' : 'field'} ${path}. Edit the memory to remove that text, or remove the entry with memory_blacklist (remove). A note or directive can also be deleted with memory_blacklist (add, sweep: true).`);
+      }
+    }
+  }
+}

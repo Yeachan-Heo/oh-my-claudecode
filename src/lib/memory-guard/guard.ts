@@ -11,7 +11,7 @@ import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { judgeWrite, type WriteInput, type WriteJudgement } from './verdict.js';
 import { gatherCandidates } from './candidates.js';
-import { assertNotBlacklisted } from './blacklist.js';
+import { assertNoBlacklistedField, assertNotBlacklisted } from './blacklist.js';
 import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
 import {
@@ -29,6 +29,8 @@ export interface GuardDecision {
   judgement: WriteJudgement;
   policy: ConflictPolicy;
   kind: WriteInput['kind'];
+  /** The stored text of each conflicting note, so the reply can show the text newest_wins removed. */
+  withText: Map<string, string>;
 }
 
 /**
@@ -52,7 +54,16 @@ export async function judgeMemoryWrite(
     && judgement.with.some(isWikiId) && !historyEnabled()) {
     throw new Error('OMC_MEMORY_CONFLICT_POLICY=newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1');
   }
-  return { judgement, policy, kind: input.kind };
+  const withText = new Map(candidates
+    .filter(candidate => candidate.kind === 'note' && judgement.with.includes(candidate.id))
+    .map(candidate => [candidate.id, candidate.text] as const));
+  return { judgement, policy, kind: input.kind, withText };
+}
+
+/** A conflicting side as a reply names it: a note with its text, so the text newest_wins removes is shown. */
+function sideOf(id: string, withText: Map<string, string>): string {
+  const text = withText.get(id);
+  return text === undefined ? id : `${id} ${JSON.stringify(text)}`;
 }
 
 /** The line a tool result ends with for a write that is not clear. Empty for clear or when the guard is off. */
@@ -62,7 +73,7 @@ export function guardLine(decision: GuardDecision | null): string {
   const withIds = ids.length > 0 ? ` with ${ids.join(', ')}` : '';
   // Under newest_wins the conflicting older side is removed or superseded; a notepad write settles nothing.
   const replaced = verdict === 'conflict' && decision.policy === 'newest_wins' && decision.kind !== 'notepad'
-    ? `; newest_wins replaced the older side: ${ids.join(', ')}`
+    ? `; newest_wins replaced the older side: ${ids.map(id => sideOf(id, decision.withText)).join(', ')}`
     : '';
   return `\nMemory guard: ${verdict}${withIds}${replaced}`;
 }
@@ -164,6 +175,16 @@ export function settleMemoryWrite(
   }
 }
 
+/** JSON with object keys sorted, so one stored item compares equal whatever order its keys were written in. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
 /**
  * Judge the notes and directives of `next` that are new or changed against `previous` (project memory
  * written as a whole). Each one is settled in `next`, which the caller saves.
@@ -176,11 +197,11 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
-  // A blacklisted text may not reach the memory through any field, so the whole memory is checked before anything changes.
-  assertNotBlacklisted(root, [JSON.stringify(next)]);
-  // An item is unchanged only when the same id and text were stored before.
-  const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${JSON.stringify(item)}`) : []);
-  const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${JSON.stringify(item)}`));
+  // A blacklisted text may not reach the memory through any field or key, so the whole memory is checked before anything changes.
+  assertNoBlacklistedField(root, next);
+  // An item is unchanged only when the same id and text were stored before, whatever order its keys were written in.
+  const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${canonicalJson(item)}`) : []);
+  const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${canonicalJson(item)}`));
   // Two changed items with one id (a caller-supplied timestamp) cannot be told apart later: such a write is refused.
   // An unchanged item that already shares an id is left alone, so a store that holds one can still change its other items.
   const changedPerId = new Map<string, number>();
