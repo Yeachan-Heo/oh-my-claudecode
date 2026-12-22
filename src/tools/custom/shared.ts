@@ -46,8 +46,8 @@ export function withCallLimit<T>(name: string, run: () => Promise<T>): Promise<T
 export async function withLimit<T>(name: string, ms: number, run: () => Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<never>((_, reject) => {
+    // Not unref'd: a load that never settles keeps the server up until the limit answers it, so startup cannot exit first.
     timer = setTimeout(() => reject(new Error(`${name} timed out after ${ms} ms`)), ms);
-    timer.unref();
   });
   try {
     return await Promise.race([run(), limit]);

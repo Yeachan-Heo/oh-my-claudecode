@@ -2,8 +2,8 @@
  * Custom tools through the standalone server over stdio: a command file added after start is listed once
  * custom_tools_reload has loaded it. The in-process OMC tools server does not offer custom_tools_reload.
  */
-import { spawn, type ChildProcess } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync, spawn, type ChildProcess } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -76,9 +76,37 @@ class ServerClient {
     return (response.result?.tools ?? []).map((tool) => tool.name);
   }
 
+  /** Closes the server's stdin, as a client that goes away does. */
+  endInput(): void {
+    this.child.stdin?.end();
+  }
+
+  /** Resolves when the server process exits. Register it before the event that makes the server exit. */
+  exited(): Promise<void> {
+    return new Promise((resolve) => this.child.once('exit', () => resolve()));
+  }
+
   close(): void {
     this.child.kill();
   }
+}
+
+/** True when the process no longer runs. A zombie, exited but not reaped yet, counts as stopped. */
+function processStopped(pid: number): boolean {
+  try {
+    return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
+  } catch {
+    return true; // ps exits 1 when no process has this PID
+  }
+}
+
+/** Polls for up to two seconds until the process has stopped. */
+async function stopsWithin(pid: number): Promise<boolean> {
+  for (let waited = 0; waited < 2000; waited += 50) {
+    if (processStopped(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return processStopped(pid);
 }
 
 describe('standalone server with the custom group', () => {
@@ -119,6 +147,40 @@ describe('standalone server with the custom group', () => {
     await client.waitFor((message) => message.method === 'notifications/tools/list_changed');
     expect(await client.listToolNames(4)).toContain('count_chars');
   });
+
+  it('answers ListTools while a module factory never returns, and skips that module', async () => {
+    writeFileSync(join(toolsDir, 'hang.mjs'), 'export default () => new Promise(() => {});\n');
+    client = new ServerClient(
+      { OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: toolsDir, OMC_HOME: join(root, 'omc-home'), HOME: root },
+      root,
+    );
+    await client.initialize();
+    expect(await client.listToolNames(2)).toContain('custom_tools_reload');
+  }, 30_000);
+
+  it('stops a running command when the client closes the server stdin', async () => {
+    const pidFile = join(root, 'long.pid');
+    writeFileSync(
+      join(toolsDir, 'long.json'),
+      JSON.stringify({ name: 'long_tool', description: 'Runs long.', command: `sleep 30 & echo $! > "${pidFile}"; wait`, params: {} }),
+    );
+    client = new ServerClient(
+      { OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: toolsDir, OMC_HOME: join(root, 'omc-home'), HOME: root },
+      root,
+    );
+    await client.initialize();
+    client.send({ id: 2, method: 'tools/call', params: { name: 'long_tool', arguments: {} } });
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8').endsWith('\n')) {
+      if (Date.now() > deadline) throw new Error('the long command did not start');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    const exited = client.exited();
+    client.endInput();
+    await exited;
+    expect(await stopsWithin(pid)).toBe(true);
+  }, 30_000);
 });
 
 describe('in-process OMC tools server', () => {
