@@ -3375,7 +3375,9 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(off.cfg.agentTrim).toBe(false);
     // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
     const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
-    const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    // The two profile names are blank but set: a blank name is no gap for readConfig and names no profile (a '0' would name a missing one, and the mode would go off).
+    const full = await configFor({ ...GATES, ...every, OMC_JEV_ENDPOINT_PROFILE: ' ', OMC_JEV_FALLBACK_PROFILE: ' ' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    expect(full.cfg.mode).toBe('active');
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);
     const one = await configFor(GATES, {});
