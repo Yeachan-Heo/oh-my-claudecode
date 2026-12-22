@@ -125,6 +125,58 @@ describe('request compression', () => {
     const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
     expect(sent.init.body).toBe(e.init.body);
   });
+
+  it('masks the secrets of a result before its original is stored, and the body carries no secret', async () => {
+    const secret = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123';
+    const fake = fakeDollar({ env: ON });
+    const { sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', `token ${secret}\n${LOG}`)]);
+    expect(fake.files.get(`${STORE}/t1.txt`)).toBeDefined();
+    expect(fake.files.get(`${STORE}/t1.txt`)).not.toContain(secret);
+    expect(sent.init.body).not.toContain(secret);
+  });
+
+  it('a JSON result that loses items is cut to its kept items with one marker, and the whole document is stored', async () => {
+    const items = Array.from({ length: 400 }, (_, i) => ({ [`k${i}`]: `value ${i} done` }));
+    const text = JSON.stringify(items);
+    const fake = fakeDollar({ env: ON });
+    const { sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', text)]);
+    const [head, marker, ...rest] = JSON.parse(sent.init.body).messages[2].content[0].content.split('\n');
+    expect(JSON.parse(head)).toEqual([items[0], items[1], items[2], items[397], items[398], items[399]]);
+    expect(marker).toBe(`[omc-compressed: 6 of 400 items; original: ${STORE}/t1.txt]`);
+    expect(rest).toEqual([]);
+    expect(fake.files.get(`${STORE}/t1.txt`)).toBe(text);
+  });
+
+  it('a JSON result that only loses its whitespace is sent minified, and nothing is stored', async () => {
+    const doc = { values: Array.from({ length: 1000 }, (_, i) => i) };
+    const fake = fakeDollar({ env: ON });
+    const { sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', JSON.stringify(doc, null, 4))]);
+    expect(JSON.parse(sent.init.body).messages[2].content[0].content).toBe(JSON.stringify(doc));
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('a block whose original could not be stored stays as it was in a later request, even when the store works again', async () => {
+    let failing = true;
+    const fake = fakeDollar({ env: ON, failWrite: () => failing });
+    const handlers = hooksWith();
+    const first = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    failing = false;
+    const second = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(first.sent).toBe(first.e);
+    expect(second.sent).toBe(second.e);
+  });
+
+  it('a block cut in one request keeps the same cut in a later request whose original cannot be stored', async () => {
+    let failing = false;
+    const fake = fakeDollar({ env: ON, failWrite: () => failing });
+    const handlers = hooksWith();
+    const first = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    const cut = JSON.parse(first.sent.init.body).messages[2].content[0].content;
+    failing = true;
+    const second = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(cut).toContain('[omc-compressed: ');
+    expect(JSON.parse(second.sent.init.body).messages[2].content[0].content).toBe(cut);
+  });
 });
 
 describe('the rules of the request compression', () => {
