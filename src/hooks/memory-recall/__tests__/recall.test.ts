@@ -17,6 +17,8 @@ import { readShadowTail, shadowPath } from '../log.js';
 import { readState } from '../state.js';
 import { judgeConfigFrom } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
+import { recordFeedback } from '../../memory-utility/record.js';
+import { utilityEffects } from '../../../lib/memory-utility/projection.js';
 
 const SESSION = 'session-recall-1';
 const ON = { OMC_MEMORY_RECALL: 'on' };
@@ -55,8 +57,9 @@ function deployPage(): WikiPage {
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
 
 beforeEach(async () => {
-  root = await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-root-'));
-  home = await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-home-'));
+  // Projects that write OMC state live under the home directory, not under the system temp directory.
+  root = await fsp.mkdtemp(path.join(os.homedir(), 'recall-root-'));
+  home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-home-'));
   savedHome = process.env.HOME;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
   process.env.HOME = home;
@@ -325,6 +328,26 @@ describe('approved items, reminders and the deadline', () => {
       if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
       else process.env.OMC_MEMORY_RECALL = savedMode;
     }
+  });
+});
+
+describe('memory utility effects on recall', () => {
+  const UTILITY_ON = { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' };
+
+  it('keeps a page the owner marked helpful in automatic recall', async () => {
+    writePage(root, deployPage());
+    recordFeedback(root, { id: 'wiki:deploy', verdict: 'helpful' });
+    const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
+    expect(result.context).toContain('czwartek');
+  });
+
+  it('leaves a page out of automatic recall once the owner marks it helpful and then outdated', async () => {
+    writePage(root, deployPage());
+    recordFeedback(root, { id: 'wiki:deploy', verdict: 'helpful' });
+    recordFeedback(root, { id: 'wiki:deploy', verdict: 'outdated' });
+    const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
+    expect(utilityEffects(root).get('wiki:deploy')).toMatchObject({ attenuated: true });
+    expect(result.context).toBeNull();
   });
 });
 
