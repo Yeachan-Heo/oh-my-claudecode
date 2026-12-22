@@ -422,7 +422,7 @@ describe('unified MCP registry sync', () => {
 
   it('does not duplicate a user-owned table after a multiline delimiter in a comment', () => {
     const existingToml = [
-      '# note = """',
+      'model = "x" # note = """',
       '[mcp_servers.x]',
       'command = "uvx"',
       '',
