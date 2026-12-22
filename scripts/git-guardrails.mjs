@@ -143,6 +143,7 @@ function guardMessage(label, activeMode) {
     return [
       `Git guardrail: blocked "${label}".`,
       'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
+      'Run git commit as its own command, not through xargs: under xargs the input can add the flag, and the guard does not read that input.',
     ].join('\n');
   }
   const lines = [
@@ -1283,6 +1284,40 @@ function hasUnterminatedHeredoc(tokens, heredocs) {
   return found;
 }
 
+// The operators that join the commands of one pipeline: a here-document fed through them reaches the next command.
+const PIPELINE_JOINS = new Set(['|', '|&']);
+const isListOp = (token) => token.type === 'op' && !PIPELINE_JOINS.has(token.value);
+
+// The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
+// cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
+// The substitutions of the text are read the same way, each with the here-documents of its own text (a backtick text has its own).
+function scriptBodies(source, tokens, heredocs) {
+  const bodies = [];
+  tokens.forEach((token, index) => {
+    if (token.type !== 'redir' || (token.value !== '<<' && token.value !== '<<-')) return;
+    const doc = heredocs.find((h) => h.redirStart >= token.start && h.redirStart < token.end);
+    if (doc && pipelineHoldsShell(source, tokens, index)) bodies.push(doc);
+  });
+  walkBashParts(tokens, (part) => {
+    if (!part.tokens) return;
+    const backtick = part.kind === 'backtick';
+    appendAll(bodies, scriptBodies(backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source, part.tokens, backtick ? part.heredocs : heredocs));
+  });
+  return bodies;
+}
+
+// The simple commands of the pipeline around the token at index: a shell among them runs the text that reaches it.
+function pipelineHoldsShell(source, tokens, index) {
+  let start = index;
+  while (start > 0 && !isListOp(tokens[start - 1])) start -= 1;
+  let end = index + 1;
+  while (end < tokens.length && !isListOp(tokens[end])) end += 1;
+  return parsedSubcommands(source, tokens.slice(start, end)).some((words) => {
+    const command = commandStart(words);
+    return Boolean(command) && SHELL_NAMES.has(command.executable);
+  });
+}
+
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
 function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
   if (seen.has(command)) return null;
@@ -1300,6 +1335,11 @@ function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
       const nestedLabel = textLabel(nestedCommand, seen);
       if (nestedLabel) return nestedLabel;
     }
+  }
+  // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
+  for (const doc of scriptBodies(command, parsed.tokens, parsed.heredocs)) {
+    const label = parsedDestructiveLabel(doc.body, seen);
+    if (label) return label;
   }
   return null;
 }

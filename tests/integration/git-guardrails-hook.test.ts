@@ -694,6 +694,15 @@ describe('git-guardrails hook', () => {
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
     // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
     ['bash <<EOF\ngit push origin main\nEOF', 'git push'],
+    // A here-document that a shell runs is a script: a hook-bypass commit in its body keeps the commit label, for each shell shape.
+    ["bash <<'EOF'\ngit commit --no-verify -m x\nEOF", 'git commit --no-verify'],
+    ["bash <<'EOF'\ngit commit -n -m x\nEOF", 'git commit --no-verify'],
+    ['bash <<EOF\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['bash <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['sh <<EOF\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['sh <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF | bash\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
     ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
     ['echo $(( $(git push origin main) ))', 'git push'],
     ['(( $(git push origin main) ))', 'git push'],
@@ -864,6 +873,13 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
     expect(result.stderr).toContain('Run the commit without --no-verify or -n');
     expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
+  it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
+    const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+    expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
   });
 
   const allowed = [
@@ -1128,6 +1144,11 @@ describe('git-guardrails hook', () => {
     "git commit -m \"$(cat <<'EOF'\nfix: the hook's \"head -n 5\" check\nEOF\n)\"",
     "git commit -m \"$(cat <<'EOF'\nfix: don't run \"git log -n 5\" twice\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
+    // A here-document that no shell runs is data for cat or git: a hook-bypass text or an apostrophe in its body is not the flag.
+    'cat > msg.txt <<EOF\ngit commit --no-verify -m x\nEOF',
+    "cat > msg.txt <<'EOF'\ngit commit -n -m x\nEOF",
+    'cat > msg.txt <<EOF\ndon\'t use --no-verify\nEOF',
+    "git commit -F - <<'EOF'\nfix: don't run git commit -n\nEOF",
     // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
     `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
     `a=("$(cat <<\\EOF\n# it's $(git push origin main)\nEOF\n)")`,
