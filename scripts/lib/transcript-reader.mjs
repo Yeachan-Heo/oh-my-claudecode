@@ -6,7 +6,6 @@
 //   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
-<<<<<<< HEAD
 // written by the assistant; or a system notice: promptSource system, origin task-notification, or the interruption marker),
 // 'notification' (native task-notification envelopes in user-role text), 'text' (assistant text), 'thinking', 'tool_use',
 // 'tool_result', 'image', 'compaction'.
