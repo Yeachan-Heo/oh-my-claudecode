@@ -114,6 +114,19 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(parent.stdout).toContain('ci_failure');
   });
 
+  it('a team worker or a headless run leaves the PR events for the user session, at SessionStart and PostToolUse', async () => {
+    const scopes = [{ ...env, OMC_TEAM_WORKER: 'worker-1' }, { ...env, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }];
+    const startPayload = JSON.stringify({ session_id: 's1', cwd: proj, hook_event_name: 'SessionStart', source: 'startup' });
+    for (const scoped of scopes) {
+      const tool = await run(hook('post-tool-verifier.mjs'), scoped, bash('ls', 'a'));
+      expect(tool.stdout).not.toContain('ci_failure');
+      const start = await run(hook('session-start.mjs'), scoped, startPayload, 60_000);
+      expect(start.stdout).not.toContain('ci_failure');
+    }
+    expect(record()?.pending).toHaveLength(1);
+    expect(record()?.delivered).toHaveLength(0);
+  }, 120_000);
+
   it('records the session own comment links only from commands that create a comment', async () => {
     const script = hook('post-tool-verifier.mjs');
     await run(script, env, bash('gh pr view 12 --json comments', `${PR_URL}#issuecomment-77\n`));
@@ -124,6 +137,10 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(record()?.postedCommentIds).toContain('issuecomment-79');
     await run(script, env, bash('gh api repos/acme/app/pulls/12/comments', `${PR_URL}#issuecomment-80\n`));
     expect(record()?.postedCommentIds).not.toContain('issuecomment-80');
+    await run(script, env, bash("gh api graphql -f query='query { pullRequest(number: 12) { url } }'", `${PR_URL}#issuecomment-81\n`));
+    expect(record()?.postedCommentIds).not.toContain('issuecomment-81');
+    await run(script, env, bash("gh api graphql -f query='mutation { addComment(input: {subjectId: \"x\", body: \"ok\"}) { commentEdge { node { url } } } }'", `${PR_URL}#issuecomment-82\n`));
+    expect(record()?.postedCommentIds).toContain('issuecomment-82');
   });
 
   it('PostToolUse wraps the event in the untrusted-data envelope when the envelope switch is on', async () => {
@@ -148,6 +165,15 @@ describe('pr-watch hooks, through run.cjs', () => {
     const payload = JSON.stringify({ session_id: 's1', cwd: proj, hook_event_name: 'SessionStart', source: 'startup' });
     const first = await run(hook('session-start.mjs'), env, payload, 60_000);
     expect(first.stdout).toContain('ci_failure');
+    expect(record()?.pending).toHaveLength(0);
+    expect(record()?.delivered).toHaveLength(1);
+  }, 60_000);
+
+  it('SessionStart shows an event larger than the inbox limit shortened, and confirms it', async () => {
+    setPending([{ key: 'ci_failure:big', summary: `PR #12 big ${'z'.repeat(4500)}` }]);
+    const payload = JSON.stringify({ session_id: 's1', cwd: proj, hook_event_name: 'SessionStart', source: 'startup' });
+    const shown = await run(hook('session-start.mjs'), { ...env, OMC_SESSION_START_CONTEXT_BUDGET: '20000' }, payload, 60_000);
+    expect(shown.stdout).toContain('event shortened to fit the delivery limit');
     expect(record()?.pending).toHaveLength(0);
     expect(record()?.delivered).toHaveLength(1);
   }, 60_000);

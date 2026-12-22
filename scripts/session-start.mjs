@@ -25,7 +25,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintLine } from './lib/presence-hint.mjs';
-import { prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
+import { ownsWatchEvents, prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2639,8 +2639,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
-    // They are only peeked. The block is kept whole or left out, so the ids confirmed below are exactly the events in the context.
-    const prWatch = await prWatchPeek(data);
+    // They are only peeked, and only the user's own session gets them (ownsWatchEvents). The block is kept whole or left out,
+    // so the ids confirmed below are exactly the events in the context.
+    const prWatch = ownsWatchEvents(data) ? await prWatchPeek(data) : { ids: [], text: '' };
     if (prWatch.text) {
       indivisibleMessages.add(prWatch.text);
       messages = [...messages, prWatch.text];

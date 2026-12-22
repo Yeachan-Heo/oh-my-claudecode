@@ -227,9 +227,11 @@ function boundRecords(cwd: string, sessionId: string, root: string): PrWatchReco
 
 /**
  * Takes pending events in order while they fit in `budget` bytes. An event that alone does not fit is taken shortened,
- * with an explicit marker, so one long event cannot block the queue.
+ * with an explicit marker, so one long event cannot block the queue; this happens only when `mayShorten` (nothing was taken
+ * from this claim before it). Otherwise the event stays pending for the next claim, and a shortened event is never sent
+ * ahead of a whole one.
  */
-function takeWithin(pending: readonly PrWatchEvent[], budget: number): { taken: PrWatchEvent[]; left: PrWatchEvent[]; used: number } {
+function takeWithin(pending: readonly PrWatchEvent[], budget: number, mayShorten: boolean): { taken: PrWatchEvent[]; left: PrWatchEvent[]; used: number } {
   const taken: PrWatchEvent[] = [];
   let used = 0;
   while (taken.length < pending.length) {
@@ -239,7 +241,7 @@ function takeWithin(pending: readonly PrWatchEvent[], budget: number): { taken: 
     taken.push(event);
     used += size;
   }
-  if (taken.length === 0 && pending.length > 0) {
+  if (mayShorten && taken.length === 0 && pending.length > 0) {
     const first = pending[0];
     const keep = Math.max(0, budget - Buffer.byteLength(SHORTENED_MARK));
     const summary = Buffer.from(first.summary).subarray(0, keep).toString('utf8') + SHORTENED_MARK;
@@ -248,9 +250,25 @@ function takeWithin(pending: readonly PrWatchEvent[], budget: number): { taken: 
   return { taken, left: pending.slice(taken.length), used };
 }
 
-/** The pending events for this directory and session, without taking them. */
-export function peekPending(cwd: string, sessionId: string, root: string = prWatchRoot()): PendingItem[] {
-  return boundRecords(cwd, sessionId, root).flatMap((record) => record.pending.map((event) => ({ id: pendingId(record, event), event })));
+/**
+ * The pending events for this directory and session, without taking them: what a claim with the same `maxBytes` would take,
+ * in the same order and with the same shortening rule. Confirm their ids once they are shown.
+ */
+export function peekPending(
+  cwd: string,
+  sessionId: string,
+  root: string = prWatchRoot(),
+  maxBytes: number = Number.POSITIVE_INFINITY,
+): PendingItem[] {
+  const items: PendingItem[] = [];
+  let budget = maxBytes;
+  for (const record of boundRecords(cwd, sessionId, root)) {
+    if (budget <= 0) break;
+    const part = takeWithin(record.pending, budget, items.length === 0);
+    for (const event of part.taken) items.push({ id: pendingId(record, event), event });
+    budget -= part.used;
+  }
+  return items;
 }
 
 /** Marks the pending events with these ids delivered. Ids that are no longer pending are ignored. */
@@ -283,7 +301,7 @@ export function claimPending(
   for (const record of boundRecords(cwd, sessionId, root)) {
     if (budget <= 0) break;
     mutateRecord(record, (locked) => {
-      const part = takeWithin(locked.pending, budget);
+      const part = takeWithin(locked.pending, budget, taken.length === 0);
       taken.push(...part.taken);
       locked.delivered = [...locked.delivered, ...part.taken].slice(-DELIVERED_KEEP);
       locked.pending = part.left;

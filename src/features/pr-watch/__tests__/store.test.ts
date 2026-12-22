@@ -105,6 +105,25 @@ describe('pr-watch store', () => {
     expect(claimPending('/w/app', 's1', root, 200).map((e) => e.summary)).toEqual(['next']);
   });
 
+  it('shortens only when nothing else was taken: a second PR with a small event keeps it pending', () => {
+    addWatch({ ...pr(12), url: url(12), cwd: '/w/app', nowMs: 1 }, root);
+    addWatch({ ...pr(13), url: url(13), cwd: '/w/app', nowMs: 2 }, root);
+    mutateRecord(pr(12), (rec) => { rec.pending.push(event('a'.repeat(560))); }, root);
+    mutateRecord(pr(13), (rec) => { rec.pending.push(event('b'.repeat(70))); }, root);
+    expect(claimPending('/w/app', 's1', root, 600).map((e) => e.summary)).toEqual(['a'.repeat(560)]);
+    expect(readRecord(pr(13), root)?.pending.map((e) => e.summary)).toEqual(['b'.repeat(70)]);
+    expect(claimPending('/w/app', 's1', root, 600).map((e) => e.summary)).toEqual(['b'.repeat(70)]);
+  });
+
+  it('peeks the same events a claim would take, shortening an oversized first event', () => {
+    addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
+    mutateRecord(pr(), (rec) => { rec.pending.push(event('x'.repeat(500))); }, root);
+    const [item] = peekPending('/w/app', 's1', root, 200);
+    expect(Buffer.byteLength(item.event.summary)).toBeLessThanOrEqual(200);
+    expect(item.event.summary).toContain('event shortened to fit the delivery limit');
+    expect(readRecord(pr(), root)?.pending).toHaveLength(1);
+  });
+
   it('peeks without taking and confirms the peeked events by id', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
     mutateRecord(pr(), (rec) => { rec.pending.push(event('one'), event('two')); }, root);

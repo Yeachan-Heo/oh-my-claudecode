@@ -1,9 +1,9 @@
-/* global Buffer, process */
+/* global process */
 // PR watch inbox for the hooks: the pending events of the PRs bound to this session, as text for additionalContext.
 // The events carry titles and comments from GitHub, so the text is framed as untrusted data (scripts/lib/context-text-sanitize.mjs).
 // Everything here is fail-open: a hook never fails because the watch failed.
-// A hook that shows events claims them, so no other hook or wake shows them again. A claim takes only whole events within
-// INBOX_BYTES, so the text it returns is the text the session receives. SessionStart peeks and confirms instead (see below).
+// A hook that shows events claims them, so no other hook or wake shows them again. A claim takes whole events within
+// INBOX_BYTES; an event alone over that limit is taken shortened, as in the store. SessionStart peeks and confirms instead.
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -53,7 +53,7 @@ export async function prWatchInboxText(data) {
 
 /**
  * The events pending for this directory and session, for SessionStart. Nothing is claimed here: the caller confirms the ids
- * of this text once the text is part of the final context. Only whole events within INBOX_BYTES are offered, in order.
+ * of this text once the text is part of the final context. What a claim would take within INBOX_BYTES is offered, in order.
  */
 export async function prWatchPeek(data) {
   const none = { ids: [], text: '' };
@@ -61,14 +61,7 @@ export async function prWatchPeek(data) {
   try {
     const store = await watchStore();
     if (!store) return none;
-    const picked = [];
-    let used = 0;
-    for (const item of store.peekPending(cwdOf(data), sessionOf(data))) {
-      const size = Buffer.byteLength(item.event.summary);
-      if (used + size > INBOX_BYTES) break;
-      used += size;
-      picked.push(item);
-    }
+    const picked = store.peekPending(cwdOf(data), sessionOf(data), undefined, INBOX_BYTES);
     if (picked.length === 0) return none;
     return { ids: picked.map((item) => item.id), text: await framedText(picked.map((item) => item.event.summary)) };
   } catch {
@@ -87,17 +80,31 @@ export async function prWatchConfirm(ids) {
   }
 }
 
+/**
+ * Only the user's own session takes the watch events: a subagent, a team worker or a headless run leaves them pending for it.
+ * Same rule as isTopLevelSession in session-start.mjs.
+ */
+export function ownsWatchEvents(data) {
+  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
+}
+
+const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'session-summary']);
+
 // A gh command that creates a comment or review. Its output links the session's own comment.
 const CREATES_COMMENT = /\bgh\s+(?:pr|issue)\s+(?:comment|review)\b/;
 const API_CALL = /\bgh\s+api\b/;
 const API_METHOD = /(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)/i;
 const API_FIELD = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/;
+const GRAPHQL_ENDPOINT = /\bgh\s+api\s+(?:\S+\s+)*?graphql(?:\s|$)/;
+const GRAPHQL_MUTATION = /\bmutation\b/;
 
 /** True for a command that creates a comment: a comment or review command, or a gh api call that sends a POST body. */
 function createsComment(command) {
   if (typeof command !== 'string') return false;
   if (CREATES_COMMENT.test(command)) return true;
   if (!API_CALL.test(command)) return false;
+  // GraphQL is sent as POST, reads included: only a mutation creates anything.
+  if (GRAPHQL_ENDPOINT.test(command)) return GRAPHQL_MUTATION.test(command);
   const method = API_METHOD.exec(command);
   if (method) return method[1].toUpperCase() === 'POST';
   return API_FIELD.test(command);
