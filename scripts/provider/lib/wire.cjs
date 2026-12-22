@@ -31,13 +31,21 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
+// A request block the translation has no field for. It is refused with 400 and named, never dropped.
+function unsupportedBlock(type) {
+  return new WireError(`request content block "${String(type)}" is not supported by this wireApi`);
+}
+
+// Claude Code's context-window suffix ("[1m]", "[200k]") is not part of a provider's model id: it is dropped before a
+// comparison and before the provider sees the id.
+const bareModelId = (id) => (typeof id === 'string' ? id.replace(/\[\d+[mk]\]$/i, '') : id);
 
 // wireApi of the tier whose id is the requested model (opus, sonnet, haiku order); anthropic when no tier matches.
 function wireApiFor(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
   for (const tier of TIERS) {
     const entry = models[tier];
-    if (isObject(entry) && entry.id === modelId) return entry.wireApi ?? 'anthropic';
+    if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === bareModelId(modelId)) return entry.wireApi ?? 'anthropic';
   }
   return 'anthropic';
 }
@@ -87,8 +95,11 @@ function systemText(system) {
   return system.filter((b) => isObject(b) && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n\n');
 }
 
+// The text of a tool result. A block that is neither text nor image cannot be carried, so it is refused.
 function resultText(content) {
-  return blocksOf(content).filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
+  const blocks = blocksOf(content);
+  for (const b of blocks) if (b.type !== 'text' && b.type !== 'image') throw unsupportedBlock(b.type);
+  return blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
 }
 
 function imageUrl(block) {
@@ -166,6 +177,8 @@ function chatMessages(messages, ids) {
         parts.push({ type: 'text', text: b.text });
       } else if (b.type === 'image') {
         parts.push({ type: 'image_url', image_url: { url: imageUrl(b) } });
+      } else if (b.type !== 'text') {
+        throw unsupportedBlock(b.type);
       }
     }
     if (parts.length === 0) continue;
@@ -179,7 +192,7 @@ function toChatRequest(body, ids) {
   const messages = chatMessages(body.messages ?? [], ids);
   const system = systemText(body.system);
   if (system !== '') messages.unshift({ role: 'system', content: system });
-  const out = { model: body.model, messages, stream: body.stream === true };
+  const out = { model: bareModelId(body.model), messages, stream: body.stream === true };
   if (body.max_tokens !== undefined) out.max_tokens = body.max_tokens;
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) out.stop = body.stop_sequences;
@@ -217,11 +230,13 @@ function toResponsesRequest(body, ids) {
         parts.push({ type: 'input_text', text: b.text });
       } else if (b.type === 'image') {
         parts.push({ type: 'input_image', image_url: imageUrl(b) });
+      } else if (b.type !== 'text') {
+        throw unsupportedBlock(b.type);
       }
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  const out = { model: bareModelId(body.model), input, stream: body.stream === true };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -305,9 +320,20 @@ function responsesToAnthropic(json, model, ids) {
   });
 }
 
+// An answer that reports its own failure (status failed, or an error object) becomes a WireError of the class the provider
+// error has: a context overflow is a 400 with the capability token, anything else a 502 with the provider's message.
+function answerFailure(json) {
+  if (json.status !== 'failed' && !isObject(json.error)) return null;
+  const error = isObject(json.error) ? json.error : { message: 'upstream answer failed' };
+  const failure = classifyUpstreamError(502, JSON.stringify({ error }));
+  return new WireError(failure.error.message, failure.status);
+}
+
 // The Anthropic message for a complete provider answer of the given wire format.
 function toAnthropicResponse(wireApi, json, model, ids) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
+  const failure = answerFailure(json);
+  if (failure) throw failure;
   if (wireApi === 'responses') return responsesToAnthropic(json, model, ids);
   return chatToAnthropic(json, model, ids);
 }
@@ -440,11 +466,18 @@ class AnthropicEvents {
     this.finished = true;
   }
 
+  // A failure the provider reported inside the stream. A context overflow keeps the capability token, as the HTTP answer does.
+  failUpstream(error) {
+    const detail = isObject(error) ? error : {};
+    const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }));
+    return this.fail(failure.error.message, failure.error.type);
+  }
+
   // Ends the answer with an error event. Returns the frames to send; once the answer has ended, nothing new is added.
-  fail(message) {
+  fail(message, type = 'api_error') {
     if (!this.finished) {
       this.closeAll();
-      this.emit('error', { error: { type: 'api_error', message } });
+      this.emit('error', { error: { type, message } });
       this.finished = true;
     }
     return this.take();
@@ -490,7 +523,7 @@ class ChatStream extends AnthropicEvents {
       return;
     }
     if (isObject(json.error)) {
-      this.fail(messageOf(json.error));
+      this.failUpstream(json.error);
       return;
     }
     if (isObject(json.usage)) {
@@ -577,7 +610,7 @@ class ResponsesStream extends AnthropicEvents {
       }
       case 'response.failed':
       case 'error':
-        this.fail(messageOf(json.response?.error ?? json.error ?? json));
+        this.failUpstream(json.response?.error ?? json.error ?? json);
         return;
       default:
         return;

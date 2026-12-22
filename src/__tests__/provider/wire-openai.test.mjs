@@ -269,6 +269,71 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     await brokenStream('resp-model', { type: 'response.output_text.delta', delta: 'a' });
   }, 15000);
 
+  it('a document block in a user turn is refused with 400 that names the block type; no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('document');
+    const port = await startProxy(c, fake.url);
+    try {
+      const document = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } };
+      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [document] }] });
+      expect(reply.status).toBe(400);
+      expect(reply.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'request content block "document" is not supported by this wireApi' } });
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a responses answer with status failed is an error in the Anthropic envelope, not an empty message', async () => {
+    let answer = { status: 'failed', error: { message: 'boom' }, output: [] };
+    const fake = await fakeProvider((rec, res) => json(res, 200, { id: 'resp_f', usage: { input_tokens: 1, output_tokens: 0 }, ...answer }));
+    const c = newCase('responses-failed');
+    const port = await startProxy(c, fake.url);
+    try {
+      const failed = await post(port, '/v1/messages', { ...chatUser, model: 'resp-model' });
+      expect(failed.status).toBe(502);
+      expect(failed.json()).toEqual({ type: 'error', error: { type: 'api_error', message: 'boom' } });
+      answer = { status: 'failed', error: { code: 'context_length_exceeded', message: 'too long' }, output: [] };
+      const overflow = await post(port, '/v1/messages', { ...chatUser, model: 'resp-model' });
+      expect(overflow.status).toBe(400);
+      expect(overflow.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'capability_rejected: prompt_too_long. too long' } });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a context overflow reported inside a responses stream is an overflow error event with the capability token', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { type: 'response.failed', response: { id: 'resp_s', status: 'failed', error: { code: 'context_length_exceeded', message: 'too long' } } });
+      res.end();
+    });
+    const c = newCase('stream-overflow');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, model: 'resp-model', stream: true });
+      const events = sseEvents(reply.text).filter((e) => e.event !== 'ping');
+      expect(events.at(-1)).toEqual({ event: 'error', data: { type: 'error', error: { type: 'invalid_request_error', message: 'capability_rejected: prompt_too_long. too long' } } });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a profile model with the one-million marker matches a request without it, and the provider gets the id without the marker', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const models = { opus: { id: 'chat-model[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'resp-model', wireApi: 'responses' }, haiku: { id: 'plain-model', wireApi: 'chat-completions' } };
+    const c = newCase('marker', { models });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(fake.requests[0].url).toBe('/chat/completions');
+      expect(JSON.parse(fake.requests[0].body).model).toBe('chat-model');
+    } finally {
+      await c.stop();
+    }
+  });
+
   it('chat-completions tools: split argument fragments join into the input; the tool id is mapped and maps back in tool_result', async () => {
     const fake = await fakeProvider((rec, res, n) => {
       if (n === 1) {
