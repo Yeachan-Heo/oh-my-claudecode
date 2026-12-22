@@ -251,8 +251,8 @@ export class DebugSession {
 
 let active: DebugSession | null = null;
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
-/** True from beginSessionStart until the started session is set active or the start is released. */
-let sessionStarting = false;
+/** The startup reservation from beginSessionStart, until setActiveSession takes it, releaseSessionStart returns it, or a shutdown revokes it. */
+let pendingStart: SessionStartReservation | null = null;
 let shuttingDown = false;
 /** Disposals that were started without an await, such as the idle check's, so shutdown can wait for them too. */
 const disposals = new Set<Promise<void>>();
@@ -299,7 +299,7 @@ export function requireSession(): DebugSession {
  * @throws Error when a live session is still open or a start is already in flight.
  */
 export function assertNoLiveSession(): void {
-  if (sessionStarting) throw new Error('A debug session is already starting. Wait for it to finish before launching another.');
+  if (pendingStart) throw new Error('A debug session is already starting. Wait for it to finish before launching another.');
   if (!active) return;
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
@@ -309,34 +309,42 @@ export function assertNoLiveSession(): void {
   clearCleanupTimer();
 }
 
-/** Reserve the one session slot across the asynchronous adapter startup. @throws Error as assertNoLiveSession does. */
-export function beginSessionStart(): void {
-  assertNoLiveSession();
-  sessionStarting = true;
-}
-
-/** Release a startup reservation when the adapter could not be opened. */
-export function releaseSessionStart(): void {
-  sessionStarting = false;
+/**
+ * The right to start the one session. Identity decides ownership: only the reservation that beginSessionStart returned
+ * can activate its session or release the slot, and a shutdown revokes it.
+ */
+export interface SessionStartReservation {
+  readonly slot: 'debug-session';
 }
 
 /**
- * Make `session` the current one and start the idle check.
- * @throws Error when another session is live. `session` is closed then, so a racing launch cannot leak its adapter.
+ * Reserve the one session slot across the asynchronous adapter startup. Pass the reservation to setActiveSession or releaseSessionStart.
+ * @throws Error when a shutdown is in progress, or as assertNoLiveSession does.
  */
-export function setActiveSession(session: DebugSession): void {
-  sessionStarting = false;
-  if (shuttingDown) {
+export function beginSessionStart(): SessionStartReservation {
+  if (shuttingDown) throw new Error('Debug sessions are shutting down. Launch is refused.');
+  assertNoLiveSession();
+  const reservation: SessionStartReservation = { slot: 'debug-session' };
+  pendingStart = reservation;
+  return reservation;
+}
+
+/** Give back a reservation whose session will not become active. A reservation that is no longer held does nothing. */
+export function releaseSessionStart(reservation: SessionStartReservation): void {
+  if (pendingStart === reservation) pendingStart = null;
+}
+
+/**
+ * Make `session` the current one, through the reservation its start began with, and start the idle check.
+ * @throws Error when the reservation was released or revoked by a shutdown. `session` is closed then, so a late start cannot leak its adapter.
+ */
+export function setActiveSession(reservation: SessionStartReservation, session: DebugSession): void {
+  if (pendingStart !== reservation) {
     retireSession(session);
-    throw new Error('Debug sessions are shutting down. Launch is refused.');
+    throw new Error('The debug session start is no longer reserved, so the session is closed. It was released or a shutdown revoked it.');
   }
-  if (active && active !== session) {
-    if (active.isLive) {
-      retireSession(session);
-      throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
-    }
-    retireSession(active);
-  }
+  // beginSessionStart saw no live session, and only the held reservation can set `active`, so `active` is null here.
+  pendingStart = null;
   active = session;
   if (!cleanupTimer) {
     cleanupTimer = setInterval(() => {
@@ -363,6 +371,8 @@ export async function endSession(session: DebugSession): Promise<void> {
  */
 export async function shutdownDebugSessions(): Promise<void> {
   shuttingDown = true;
+  // Revoked, not awaited: a start that is still opening may take as long as its adapter, and the session it opens is closed in setActiveSession.
+  pendingStart = null;
   try {
     for (;;) {
       if (active) await endSession(active);

@@ -21,6 +21,11 @@ let work: string;
 let spec: DapSpawnSpec;
 let fakePath: string;
 
+/** Activate `session` through a fresh start reservation, as a launch does. */
+function activate(session: DebugSession): void {
+  setActiveSession(beginSessionStart(), session);
+}
+
 /** Whether the process is alive; signal 0 checks existence without sending a signal. */
 function isRunning(pid: number): boolean {
   try {
@@ -50,7 +55,7 @@ afterAll(() => {
 describe('debug session', () => {
   it('opens against the adapter, and talks to it through its client', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     expect(session.adapter).toBe('fake');
     expect(session.isLive).toBe(true);
@@ -60,7 +65,7 @@ describe('debug session', () => {
 
   it('records a stop, then forgets it when the program continues', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
     expect(session.state).toBe('stopped');
@@ -75,7 +80,7 @@ describe('debug session', () => {
 
   it('keeps a stopped thread when a different thread continues', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
     session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: false } });
@@ -91,7 +96,7 @@ describe('debug session', () => {
 
   it('treats an omitted allThreadsContinued as all threads', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
     session.handleEvent({ event: 'continued', body: { threadId: 8 } });
@@ -102,7 +107,7 @@ describe('debug session', () => {
 
   it('clears the stop when all threads continued', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 9 } });
     session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: true } });
@@ -113,7 +118,7 @@ describe('debug session', () => {
 
   it('keeps the program output, and drops the oldest bytes past the cap', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'first\n' } });
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'second\n' } });
@@ -128,7 +133,7 @@ describe('debug session', () => {
 
   it('trims only the excess bytes from older chunks when a new event pushes past the cap', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     const older = 'a'.repeat(100 * 1024);
     const newer = 'b'.repeat(50 * 1024);
@@ -142,7 +147,7 @@ describe('debug session', () => {
 
   it('keeps the newest bytes across many small output events', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     const chunks = Array.from({ length: 140 }, (_, i) => String(i % 10).repeat(1024));
     for (const output of chunks) session.handleEvent({ event: 'output', body: { category: 'stdout', output } });
@@ -153,7 +158,7 @@ describe('debug session', () => {
 
   it('reads the retained output when many one-byte chunks fill the cap', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     for (let i = 0; i < 128 * 1024; i++) {
       session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'a' } });
@@ -164,7 +169,7 @@ describe('debug session', () => {
 
   it('keeps the exact tail when the consumed chunks are compacted', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     const chunks = Array.from({ length: 2_000 }, (_, i) => String(i % 10).repeat(1024));
     chunks.push('z'.repeat(500));
@@ -176,7 +181,7 @@ describe('debug session', () => {
 
   it('does not pin the discarded prefix of an oversized output event', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'a'.repeat(16 * 1024 * 1024) + 'tail' } });
 
@@ -189,7 +194,7 @@ describe('debug session', () => {
 
   it('drops older output when an oversized event is cut on a character boundary', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'old' } });
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: '😀' + 'a'.repeat(131_069) } });
@@ -200,7 +205,7 @@ describe('debug session', () => {
 
   it('trims one output event larger than the cap to its newest bytes', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: `head${'z'.repeat(200 * 1024)}tail` } });
 
@@ -219,7 +224,7 @@ describe('debug session', () => {
 
   it('disconnects a terminated adapter but keeps its captured output', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
     session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'kept\n' } });
     const request = vi.spyOn(session.client, 'request');
 
@@ -232,7 +237,7 @@ describe('debug session', () => {
 
   it('does not dispose on exited, so output that follows is still kept, and disposes on terminated', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
     const request = vi.spyOn(session.client, 'request');
 
     session.handleEvent({ event: 'exited', body: { exitCode: 0 } });
@@ -248,7 +253,7 @@ describe('debug session', () => {
 
   it('does not retain empty output chunks', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     for (let i = 0; i < 10_000; i++) {
       session.handleEvent({ event: 'output', body: { category: 'stdout', output: '' } });
@@ -298,9 +303,9 @@ describe('debug session', () => {
     15_000,
   );
 
-  it('refuses to activate a session while shutdown is in progress', async () => {
+  it('refuses to activate a session whose start began before shutdown, and closes it', async () => {
     const current = await DebugSession.open(spec);
-    setActiveSession(current);
+    activate(current);
 
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -311,11 +316,14 @@ describe('debug session', () => {
       return {};
     });
 
+    // Ending the terminated session starts its disconnect, which waits on the gate; the reservation is taken after that.
+    current.handleEvent({ event: 'terminated', body: {} });
+    const reservation = beginSessionStart();
     const shutdown = shutdownDebugSessions();
     await Promise.resolve();
     const late = await DebugSession.open(spec);
 
-    expect(() => setActiveSession(late)).toThrow('shutting down');
+    expect(() => setActiveSession(reservation, late)).toThrow('no longer reserved');
     await vi.waitFor(() => expect(late.client.isClosed).toBe(true));
 
     release();
@@ -325,7 +333,7 @@ describe('debug session', () => {
 
   it('keeps an earlier stopped thread when the latest stop resumes', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
     session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 8 } });
@@ -338,7 +346,7 @@ describe('debug session', () => {
 
   it('marks the session terminated when the client closes without a DAP event', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
 
     await session.client.dispose();
@@ -351,7 +359,7 @@ describe('debug session', () => {
 
   it('keeps the session stopped when an all-thread stop resumes one thread', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7, allThreadsStopped: true } });
     session.handleEvent({ event: 'continued', body: { threadId: 7, allThreadsContinued: false } });
@@ -362,7 +370,7 @@ describe('debug session', () => {
 
   it('clears cached frames when the tracked stop moves to another thread', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
     session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 8 } });
@@ -393,7 +401,7 @@ describe('debug session', () => {
 
   it('does not leave a rejected fire-and-forget disposal unhandled', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
     vi.spyOn(session.client, 'dispose').mockRejectedValue(new Error('cleanup failed'));
 
     session.handleEvent({ event: 'terminated', body: {} });
@@ -407,7 +415,7 @@ describe('debug session', () => {
   it('shutdown waits for a disposal that the idle check started', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -439,7 +447,7 @@ describe('debug session', () => {
   it('closes an idle session after IDLE_TIMEOUT_MS without a tool call', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     // The check runs every 30 s, and the session is closed by the first check after the limit.
     vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
@@ -455,7 +463,7 @@ describe('debug session', () => {
     expect(() => requireSession()).toThrow('No active debug session');
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     vi.advanceTimersByTime(IDLE_TIMEOUT_MS - 60_000);
     expect(requireSession()).toBe(session);
@@ -467,7 +475,7 @@ describe('debug session', () => {
 
   it('assertNoLiveSession refuses while the session is live, and forgets a dead one', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     expect(() => assertNoLiveSession()).toThrow('still active');
     expect(currentSession()).toBe(session);
@@ -479,58 +487,112 @@ describe('debug session', () => {
   });
 
   it('refuses a second start while the first one is still opening', () => {
-    beginSessionStart();
+    const first = beginSessionStart();
     try {
       expect(() => beginSessionStart()).toThrow('already starting');
       expect(() => assertNoLiveSession()).toThrow('already starting');
     } finally {
-      releaseSessionStart();
+      releaseSessionStart(first);
     }
 
-    expect(() => beginSessionStart()).not.toThrow();
-    releaseSessionStart();
+    releaseSessionStart(beginSessionStart());
   });
 
   it('refuses a start while a live session is open, and allows one after that session ends', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     expect(() => beginSessionStart()).toThrow('still active');
 
     session.handleEvent({ event: 'terminated', body: {} });
-    expect(() => beginSessionStart()).not.toThrow();
-    releaseSessionStart();
+    releaseSessionStart(beginSessionStart());
   });
 
-  it('setActiveSession releases the start reservation, so a live session blocks the next start', async () => {
-    beginSessionStart();
+  it('setActiveSession consumes the reservation, so a live session blocks the next start', async () => {
+    const reservation = beginSessionStart();
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    setActiveSession(reservation, session);
 
     expect(() => beginSessionStart()).toThrow('still active');
 
     session.handleEvent({ event: 'terminated', body: {} });
-    expect(() => beginSessionStart()).not.toThrow();
-    releaseSessionStart();
+    releaseSessionStart(beginSessionStart());
   });
 
-  it('a second session cannot replace a live active one, and is closed instead', async () => {
-    const first = await DebugSession.open(spec);
-    const second = await DebugSession.open(spec);
-    setActiveSession(first);
+  it('a session whose reservation was released is closed, and does not become current', async () => {
+    const reservation = beginSessionStart();
+    releaseSessionStart(reservation);
+    const session = await DebugSession.open(spec);
 
-    expect(() => setActiveSession(second)).toThrow('still active');
+    expect(() => setActiveSession(reservation, session)).toThrow('no longer reserved');
 
-    expect(currentSession()).toBe(first);
-    expect(first.isLive).toBe(true);
-    expect(second.isLive).toBe(false);
-    await vi.waitFor(() => expect(second.client.isClosed).toBe(true));
+    expect(currentSession()).toBeNull();
+    expect(session.isLive).toBe(false);
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
+  it('a stale release does not free a newer reservation', () => {
+    const first = beginSessionStart();
+    releaseSessionStart(first);
+    const second = beginSessionStart();
+
+    releaseSessionStart(first);
+
+    expect(() => beginSessionStart()).toThrow('already starting');
+    releaseSessionStart(second);
+  });
+
+  it('a refused second begin leaves the first reservation in place, and it still activates', async () => {
+    const first = beginSessionStart();
+    expect(() => beginSessionStart()).toThrow('already starting');
+
+    const session = await DebugSession.open(spec);
+    setActiveSession(first, session);
+
+    expect(currentSession()).toBe(session);
+    expect(session.isLive).toBe(true);
+  });
+
+  it('shutdown does not wait for a start that is still opening, and closes the session that start opens', async () => {
+    const reservation = beginSessionStart();
+    await shutdownDebugSessions();
+
+    const session = await DebugSession.open(spec);
+    expect(() => setActiveSession(reservation, session)).toThrow('no longer reserved');
+
+    expect(currentSession()).toBeNull();
+    expect(session.isLive).toBe(false);
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
+  it('after a shutdown during a start, a new start works, and the stale start cannot replace it', async () => {
+    const stale = beginSessionStart();
+    await shutdownDebugSessions();
+
+    const current = await DebugSession.open(spec);
+    setActiveSession(beginSessionStart(), current);
+
+    const late = await DebugSession.open(spec);
+    expect(() => setActiveSession(stale, late)).toThrow('no longer reserved');
+
+    expect(currentSession()).toBe(current);
+    expect(current.isLive).toBe(true);
+    await vi.waitFor(() => expect(late.client.isClosed).toBe(true));
+  });
+
+  it('refuses a start while a shutdown is in progress', async () => {
+    const session = await DebugSession.open(spec);
+    activate(session);
+
+    const shutdown = shutdownDebugSessions();
+    expect(() => beginSessionStart()).toThrow('shutting down');
+    await shutdown;
   });
 
   it('endSession closes a session that is not the current one, and leaves the current one', async () => {
     const current = await DebugSession.open(spec);
     const other = await DebugSession.open(spec);
-    setActiveSession(current);
+    activate(current);
 
     await endSession(other);
 
@@ -556,7 +618,7 @@ describe('debug session', () => {
 
   it('shutdown closes the adapter of the live session', async () => {
     const session = await DebugSession.open(spec);
-    setActiveSession(session);
+    activate(session);
 
     await shutdownDebugSessions();
 
