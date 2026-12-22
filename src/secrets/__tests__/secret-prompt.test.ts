@@ -78,6 +78,16 @@ describe('readHiddenValue with keys that are not text', () => {
   });
 });
 
+describe('readHiddenValue with a character split across data events', () => {
+  it('keeps multibyte characters whose bytes arrive one data event at a time', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    // 'ż' is two bytes and '€' is three; every byte arrives in its own data event.
+    for (const byte of Buffer.from('zż€\r', 'utf8')) tty.emit('data', Buffer.from([byte]));
+    await expect(pending).resolves.toBe('zż€');
+  });
+});
+
 describe('readHiddenValue when the terminal goes away', () => {
   it('rejects when the terminal ends before the line does, and restores the terminal mode', async () => {
     const tty = new FakeTty();

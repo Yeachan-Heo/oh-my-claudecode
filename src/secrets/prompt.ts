@@ -1,3 +1,5 @@
+import { StringDecoder } from 'node:string_decoder';
+
 /**
  * Reads one line typed on a terminal without echo. Raw mode is on before the label is written, so a typed character is never
  * shown. Rejects when stdin is not a terminal (the caller then asks for --value-file), on Ctrl-C, and when the terminal ends or
@@ -18,6 +20,8 @@ export function readHiddenValue(
     // Delete and the bracketed paste markers are dropped whole, also when one arrives split over two data events.
     let sequence: 'none' | 'esc' | 'csi' | 'ss3' = 'none';
     let done = false;
+    // A multibyte character can arrive split across two data events; the decoder keeps the partial bytes until the rest arrives.
+    const decoder = new StringDecoder('utf8');
     const finish = (error?: Error): void => {
       if (done) return;
       done = true;
@@ -38,7 +42,8 @@ export function readHiddenValue(
     const onEnd = (): void => finish(new Error('the terminal ended before the value was entered'));
     const onError = (error: Error): void => finish(error);
     const onData = (chunk: Buffer | string): void => {
-      for (const character of chunk.toString('utf8')) {
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      for (const character of text) {
         if (sequence === 'esc') {
           if (character === '[') {
             sequence = 'csi';
