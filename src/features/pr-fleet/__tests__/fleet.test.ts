@@ -468,6 +468,72 @@ describe('PR fleet record', () => {
     expect((fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
   });
 
+  it('does not take the previous stop for a new stop whose label add failed after a rearm', () => {
+    let at = Date.UTC(2026, 11, 18, 12, 0, 0);
+    const first = at;
+    const fake = fakeGh(() => at);
+    for (let round = 1; round <= 3; round++) record(fake.runner, round, 'failed', at);
+    at += 60_000;
+    rearmFleetPr(ctxWith(fake.runner, at), 'o/r', 12);
+    at += 60_000;
+    record(fake.runner, 4, 'failed', at);
+    record(fake.runner, 5, 'failed', at);
+    const failingAdd: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'HTTP 500: Server Error' }
+        : fake.runner(args);
+    expect(() => record(failingAdd, 6, 'failed', at)).toThrow(/gh pr edit failed/);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
+      needsHumanAt: new Date(at).toISOString(),
+      escalationApplied: false,
+      labelBaselineAt: new Date(first).toISOString(),
+    });
+
+    // The stop's label is still missing on GitHub: the retry must keep the stop and finish its escalation, not rearm it.
+    at += 60_000;
+    const entry = record(fake.runner, 7, 'progress', at);
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ escalationApplied: true, labelApplied: true });
+    expect((fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+  });
+
+  it('retries the escalation of an entry written before the label baseline instead of dropping its stop', () => {
+    const at = Date.UTC(2026, 11, 18, 12, 0, 0);
+    const stopAt = at - 2 * 3600_000;
+    const fake = fakeGh(() => at);
+    fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL]));
+    // An older stop's label event sits on GitHub's timeline; the entry carries no baseline to tell it apart.
+    fake.timeline.set(12, [{ event: 'labeled', label: { name: FLEET_NEEDS_HUMAN_LABEL }, created_at: new Date(stopAt - 1000).toISOString() }]);
+    fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(stopAt).toISOString() }]);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({
+      version: 1,
+      prs: {
+        'github.com/o/r#12': {
+          repo: 'github.com/o/r',
+          pr: 12,
+          rounds: 8,
+          lastRound: 8,
+          lastVerdict: 'progress',
+          consecutiveFailures: 0,
+          takeover: true,
+          armedAt: new Date(stopAt).toISOString(),
+          needsHumanAt: new Date(stopAt).toISOString(),
+          escalationApplied: false,
+          releasedAt: null,
+        },
+      },
+    }));
+
+    const entry = record(fake.runner, 9, 'progress', at);
+
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ escalationApplied: true });
+    expect((fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+  });
+
   it('recognises a rearm of a stop it imported from another root', () => {
     const fake = fakeGh();
     fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
@@ -2016,6 +2082,28 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO)).toEqual([]);
     expect(registry()).toMatchObject({ rearmPending: false, needsHumanAt: null });
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
+  it('does not finish a rearmed stop as a new stop when a sweep retries the label add of the new stop', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    rearmFleetPr(ctxAt(fake.runner, at), PR_REPO, 12);
+    at = T0 + 120_000;
+    recordFleetRound(ctxAt(fake.runner, at), { repo: PR_REPO, pr: 12, round: 4, verdict: 'failed' });
+    recordFleetRound(ctxAt(fake.runner, at), { repo: PR_REPO, pr: 12, round: 5, verdict: 'failed' });
+    expect(() =>
+      recordFleetRound(ctxAt(failWhere(withListing(fake), isAddNeeds), at), { repo: PR_REPO, pr: 12, round: 6, verdict: 'failed' }),
+    ).toThrow(/gh pr edit failed/);
+    expect(registry()).toMatchObject({ needsHumanAt: iso(at), escalationApplied: false, labelBaselineAt: iso(T0) });
+
+    at = T0 + 4 * DAY;
+    const outcomes = sweepFleetPrs(ctxAt(withListing(fake), at), PR_REPO);
+    expect(outcomes.filter((o) => o.action === 'released')).toEqual([]);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    expect(registry()).toMatchObject({ needsHumanAt: iso(T0 + 120_000), escalationApplied: true });
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
   });
 
   it('stops waiting for a busy PR during a pending rearm after a short limit', () => {

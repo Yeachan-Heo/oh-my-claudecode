@@ -119,6 +119,11 @@ export interface FleetEntry {
   notifiedAt?: string | null;
   /** True once this PR's escalation label was applied on GitHub, so a missing label means it was removed elsewhere. */
   labelApplied?: boolean;
+  /**
+   * GitHub's time of the last needs-human label event before this stop's first add (null when there was none). Stored
+   * before that add and kept by retries; absent on entries written before it existed. Only a label event after it dates this stop.
+   */
+  labelBaselineAt?: string | null | undefined;
   /** True while a release removed the takeover label and has not yet finished or restored it. */
   restoreTakeover?: boolean;
   releasedAt: string | null;
@@ -146,6 +151,7 @@ const fleetEntrySchema = z.object({
   rearmIntentAt: z.string().datetime().optional(),
   notifiedAt: z.string().datetime().nullable().optional(),
   labelApplied: z.boolean().optional(),
+  labelBaselineAt: z.string().datetime().nullable().optional(),
   restoreTakeover: z.boolean().optional(),
   releasedAt: z.string().datetime().nullable(),
 });
@@ -536,9 +542,22 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): RoundOutcome {
   return { entry, recorded: true };
 }
 
+/**
+ * Stores GitHub's time of the last needs-human label event before this stop's first add, ahead of that add. A retry keeps
+ * the stored time: an add that landed before a failed write must not move the baseline onto its own event.
+ */
+function recordLabelBaseline(ctx: FleetContext, key: string, entry: FleetEntry): FleetEntry {
+  if (entry.labelApplied === true || entry.labelBaselineAt !== undefined) return entry;
+  const previous = latestStopLabeledAt(ctx, entry.repo, entry.pr);
+  return updateFleetState(ctx, (state) => {
+    state.prs[key] = { ...(state.prs[key] ?? entry), labelBaselineAt: previous === null ? null : iso(previous) };
+    return state.prs[key];
+  });
+}
+
 /** Runs the escalation's GitHub calls, then records that they completed; a throw leaves the flag for the retry. */
 function applyEscalation(ctx: FleetContext, key: string, entry: FleetEntry, retry = false): FleetEntry {
-  const labelled = markLabelApplied(ctx, key, entry);
+  const labelled = markLabelApplied(ctx, key, recordLabelBaseline(ctx, key, entry));
   escalate(ctx, labelled, retry);
   return updateFleetState(ctx, (state) => {
     state.prs[key] = { ...(state.prs[key] ?? labelled), escalationApplied: true, labelApplied: true };
@@ -1004,15 +1023,21 @@ function followRemoteRearm(ctx: FleetContext, key: string, stored: FleetEntry, l
   if (stored.needsHumanAt === null || labels.has(FLEET_NEEDS_HUMAN_LABEL)) return false;
   // A label this root applied and that is now gone was removed by a rearm, notification or not.
   let rearmed = stored.labelApplied === true;
-  // Otherwise GitHub's own clock orders the stop: its label event, then the comment or the removal after it. The local
-  // clock is never compared with GitHub's, so a skewed clock cannot move the stop on the timeline.
-  const labeledAt = rearmed ? null : latestStopLabeledAt(ctx, stored.repo, stored.pr);
-  if (labeledAt !== null) {
-    // A comment dated before this stop's label belongs to an earlier stop and is not evidence. The registry write
-    // acknowledging the label add can fail after the label landed; GitHub's timeline then still records the add
-    // followed by the rearm's removal, which proves the stop was handled elsewhere.
-    rearmed = latestEscalationCommentAt(ctx, stored.repo, stored.pr, labeledAt) !== null
-      || labelWasRemovedSince(ctx, stored.repo, stored.pr, labeledAt);
+  // Otherwise GitHub's own clock orders the stop: a label event after the baseline stored before this stop's first add,
+  // then the comment or the removal after it. The local clock is never compared with GitHub's, so a skewed clock cannot
+  // move the stop on the timeline. An entry without a baseline predates it: nothing dates its stop, so the stop is kept
+  // and its escalation is retried.
+  if (!rearmed && stored.labelBaselineAt !== undefined) {
+    const labeledAt = latestStopLabeledAt(ctx, stored.repo, stored.pr);
+    // A null baseline means no label event existed before this stop, so any label event dates it.
+    const baseline = stored.labelBaselineAt === null ? Number.NEGATIVE_INFINITY : Date.parse(stored.labelBaselineAt);
+    if (labeledAt !== null && labeledAt > baseline) {
+      // A comment dated before this stop's label belongs to an earlier stop and is not evidence. The registry write
+      // acknowledging the label add can fail after the label landed; GitHub's timeline then still records the add
+      // followed by the rearm's removal, which proves the stop was handled elsewhere.
+      rearmed = latestEscalationCommentAt(ctx, stored.repo, stored.pr, labeledAt) !== null
+        || labelWasRemovedSince(ctx, stored.repo, stored.pr, labeledAt);
+    }
   }
   if (!rearmed) return false;
   // A rearm that only removed omc:needs-human leaves the PR without omc:takeover: list and sweep need it back.
@@ -1133,6 +1158,7 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
       rearmPending: false,
       notifiedAt: null,
       labelApplied: false,
+      labelBaselineAt: undefined,
       restoreTakeover: false,
       generation: randomUUID(),
       releasedAt: null,
