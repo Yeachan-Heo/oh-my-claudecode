@@ -108,6 +108,12 @@ function bodyText(index = 0): string {
 }
 
 describe("telegram_send_file registration", () => {
+  it("says which files it refuses and that other secret files are not refused", () => {
+    const description = telegramTool().description;
+    expect(description).toContain("Refuses .env*, *.pem, id_rsa*, .git, .omc, .claude and files over 50 MiB");
+    expect(description).toContain("other secret files are not refused");
+  });
+
   it("is not registered while the telegram group is off", () => {
     expect(buildAllTools({}).map((t) => t.name)).not.toContain("telegram_send_file");
   });
