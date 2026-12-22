@@ -49,6 +49,7 @@ let stagedRepo = '';
 let sandboxRepo = '';
 let tightenRepo = '';
 let hooksOffRepo = '';
+let sandboxOffRepo = '';
 let staleRepo = '';
 
 function git(cwd: string, ...args: string[]): void {
@@ -172,6 +173,8 @@ beforeAll(() => {
   );
   tightenRepo = makeRepo('tighten', { '.claude/settings.json': settingsText({ sandbox: { enabled: true }, disableAllHooks: false }) });
   hooksOffRepo = makeRepo('hooks-off', { '.claude/settings.json': settingsText({ disableAllHooks: true }) });
+  // The base has no sandbox key: only the sandbox.enabled false that the branch adds is a widening.
+  sandboxOffRepo = makeRepo('sandbox-off', { '.claude/settings.json': settingsText({ sandbox: { enabled: false } }) });
   // origin/feature is the branch before the widening commit: a push of the branch leaves it stale.
   staleRepo = makeRepo('stale', { 'src/a.ts': 'export const a = 1;\n' });
   git(staleRepo, 'update-ref', 'refs/remotes/origin/feature', 'HEAD');
@@ -368,10 +371,15 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash(`gh pr create --base main --body ${body}`, stackedRepo))).toBe('deny');
   });
 
-  it('allows a commit with a here-document or an unreadable message before gh pr create when no settings file changes', () => {
+  it('allows a commit with a here-document message before gh pr create when no settings file changes', () => {
     const command = `git commit -m "$(cat <<'EOF'\nfix: gate for gh pr create\nEOF\n)" && gh pr create --fill`;
     expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
-    expect(decisionOf(callBash(`git commit -m "$(printf 'gh pr create')"`, tidyRepo))).toBe('allow');
+  });
+
+  it('refuses a git step in an unreadable command whose text names gh pr create, since the step is not followed', () => {
+    const result = callBash(`git commit -m "$(printf 'gh pr create')"`, tidyRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('separate call');
   });
 
   it('reads a commit whose message is taken by a short option cluster such as -am, -qm or -sm', () => {
@@ -399,10 +407,15 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash(`gh pr create --fill $(cat <<'EOF'\n--base dev\nEOF\n)`, tidyRepo))).toBe('deny');
   });
 
-  it('refuses an unreadable gh pr create that names --base or --head, since the branches it compares are not read', () => {
-    const result = callBash('gh pr create --head feature --body "$(printf x)"', tidyRepo);
+  it('compares the --head branch that an unreadable gh pr create names, as written', () => {
+    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', headRepo))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', tidyRepo))).toBe('allow');
+  });
+
+  it('refuses sandbox.enabled false that the branch adds when the base has no sandbox key', () => {
+    const result = callBash('gh pr create --fill', sandboxOffRepo);
     expect(decisionOf(result)).toBe('deny');
-    expect(reasonOf(result)).toContain('--base or --head');
+    expect(reasonOf(result)).toContain('.claude/settings.json');
   });
 
   it('expands a leading ~ after cd, and refuses a quoted ~ that the shell does not expand', () => {
@@ -452,7 +465,7 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
   });
 
   it('lets an unreadable plain pull request through when the branch does not widen the settings', () => {
-    expect(decisionOf(callBash("gh pr create --fill --body \"$(cat <<'EOF'\nopis\nEOF\n)\"", tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --fill --body "$(printf opis)"', tidyRepo))).toBe('allow');
   });
 
   it('refuses a commit chained before an unreadable gh pr create, since its effect is not followed', () => {
@@ -491,7 +504,7 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(reasonOf(result)).toContain('cannot be read');
   });
 
-  it('refuses a branch that sets a command-running key', () => {
+  it('refuses a branch that sets a command-running key or turns the sandbox off', () => {
     expect(decisionOf(callBash('gh pr create --fill', keysRepo))).toBe('deny');
   });
 
@@ -499,5 +512,46 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     const result = callBash('gh pr create --fill', pkgRepo);
     expect(decisionOf(result)).toBe('deny');
     expect(reasonOf(result)).toContain('packages/x/.claude/settings.json');
+  });
+
+  it('reads a redirect that writes a settings file as a write, but not a .claude path in a git message', () => {
+    expect(decisionOf(callBash("echo '{}' > .claude/settings.json && git commit -a -m x && gh pr create --fill", tidyRepo))).toBe('deny');
+    expect(decisionOf(callBash('git commit -m "docs: update .claude/agents" && gh pr create --fill', tidyRepo))).toBe('allow');
+  });
+
+  // The commands named in the review. Each one is refused on a branch that widens the settings and allowed on a branch that does not.
+  const REVIEWED_CREATES = [
+    'GH_TOKEN=$(gh auth token) gh pr create --fill',
+    'GH_TOKEN="$(cat ~/.tok)" gh pr create --fill',
+    'url=`gh pr create`',
+    'time gh pr create --fill',
+    '! gh pr create --fill',
+    '{ gh pr create --fill; }',
+    'git ls-files | xargs gh pr create',
+    'gh -Rowner/repo pr create --fill',
+    "grep -B2 fix log\ncurl -H 'X: y'\ngh pr create --fill",
+    "eval \"$(cat <<'EOF'\ngh pr create --fill\nEOF\n)\"",
+    "bash -c \"$(cat <<'EOF'\ngh pr create --fill\nEOF\n)\"",
+    'git push -u origin x\ngh pr create --base main --fill',
+    "gh pr create --base main --title t --body-file - <<'EOF'\nopis\nEOF",
+    'gh pr create --fill --body "$(printf opis)"',
+    'gh pr create --head feature --fill',
+  ];
+
+  it.each(REVIEWED_CREATES)('refuses %j on a branch that widens the settings', (command) => {
+    const result = callBash(command, widenRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('.claude/settings.json');
+  });
+
+  it.each(REVIEWED_CREATES)('allows %j on a branch that does not widen the settings', (command) => {
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it.each([
+    'gh issue create --title x --body "gh pr create"',
+    'OMC_PR_AUTHORITY_ACK=1 gh pr create --fill --body "$(printf x)"',
+  ])('does not check %j on a branch that widens the settings', (command) => {
+    expect(decisionOf(callBash(command, widenRepo))).toBe('allow');
   });
 });
