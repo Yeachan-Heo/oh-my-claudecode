@@ -1532,7 +1532,9 @@ With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the 
 
 - Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
 - Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
-- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, and a file with no room left is named in a short line.
+- A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
 
 `media_frame` writes one frame of a video as a PNG under `.omc/artifacts/media` and returns its path. `at` is a frame number (`412`), a time (`1h5m42s`) or seconds (`12.5`).
 
@@ -1545,7 +1547,7 @@ With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the 
 | `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
 | `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
 | `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
-| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops |
+| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
 
 ---
 

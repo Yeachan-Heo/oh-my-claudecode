@@ -16,6 +16,8 @@ const FRAME_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 6000;
 const DEFAULT_DEADLINE_MS = 110_000;
+// The host ends the hook near 120 s (scripts/run.cjs) and then drops its output, so the step stays below 110 s.
+const MAX_DEADLINE_MS = 110_000;
 export interface MediaSettings {
   /** Largest audio file that is transcribed, in bytes. */
   maxBytes: number;
@@ -35,7 +37,7 @@ export function mediaSettings(env: Record<string, string | undefined> = process.
   return {
     maxBytes: positiveInteger(env.OMC_MEDIA_MAX_BYTES, DEFAULT_MAX_BYTES),
     maxChars: positiveInteger(env.OMC_MEDIA_MAX_CHARS, DEFAULT_MAX_CHARS),
-    deadlineMs: positiveInteger(env.OMC_MEDIA_DEADLINE_MS, DEFAULT_DEADLINE_MS),
+    deadlineMs: Math.min(positiveInteger(env.OMC_MEDIA_DEADLINE_MS, DEFAULT_DEADLINE_MS), MAX_DEADLINE_MS),
   };
 }
 
@@ -99,6 +101,8 @@ export async function writeContactSheet(
   const probe = await runFfmpeg(['-hide_banner', '-i', file], remainingMs(deadlineAt));
   const duration = durationFromBanner(probe.stderr);
   const interval = duration !== null && duration > SHEET_FRAMES ? Math.ceil(duration / SHEET_FRAMES) : 1;
+  // A sheet left by an earlier run at the same path must not pass for this run's output.
+  rmSync(outFile, { force: true });
   const sheet = await runFfmpeg(
     [
       '-hide_banner',
@@ -116,6 +120,10 @@ export async function writeContactSheet(
     remainingMs(deadlineAt),
   );
   if (sheet.code !== 0) throw new Error(`ffmpeg could not build the contact sheet (exit code ${sheet.code})`);
+  // ffmpeg exits 0 without writing a file when the video is too short for a frame at this interval.
+  if (!existsSync(outFile) || statSync(outFile).size === 0) {
+    throw new Error('ffmpeg wrote no contact sheet (the video may be too short)');
+  }
   return { duration };
 }
 
