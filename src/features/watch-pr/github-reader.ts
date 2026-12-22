@@ -16,6 +16,7 @@
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -80,29 +81,44 @@ function prefixBytes(text: string, limit: number): string {
   return kept;
 }
 
-function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
+function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
   if (process.platform === 'win32') {
-    if (child.pid === undefined) return;
-    try {
-      // taskkill /T walks the live tree; killing the root first would orphan descendants.
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      killer.on('error', () => {});
-      killer.unref();
-    } catch {
-      try { child.kill(signal); } catch { /* already exited */ }
-    }
-    return;
+    if (child.pid === undefined) return Promise.resolve();
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+      try {
+        // taskkill /T walks the live tree; killing the root first would orphan descendants.
+        // Wait for taskkill to exit so settlement never races a still-running killer or child.
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore', windowsHide: true, cwd: tmpdir(),
+        });
+        killer.once('error', () => {
+          try { child.kill(signal); } catch { /* already exited */ }
+          finish();
+        });
+        killer.once('close', finish);
+      } catch {
+        try { child.kill(signal); } catch { /* already exited */ }
+        finish();
+      }
+    });
   }
   if (child.pid !== undefined) {
     try {
       // POSIX children are spawned detached, so a negative PID reaches descendants.
       process.kill(-child.pid, signal);
-      return;
+      return Promise.resolve();
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return Promise.resolve();
     }
   }
   try { child.kill(signal); } catch { /* already exited */ }
+  return Promise.resolve();
 }
 
 /** The real transport: `gh` as a child process, no shell, bounded time and output. */
@@ -127,6 +143,7 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
+    let terminating = Promise.resolve();
     function settle(code: number, error?: unknown): void {
       if (settled) return;
       settled = true;
@@ -144,10 +161,11 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      terminateTree(child, 'SIGTERM');
+      terminating = terminateTree(child, 'SIGTERM');
       setTimeout(() => {
-        terminateTree(child, 'SIGKILL');
-        if (!settled) settle(EXIT_STOP[reason]);
+        const forced = terminateTree(child, 'SIGKILL');
+        terminating = Promise.all([terminating, forced]).then(() => undefined);
+        if (!settled) void terminating.then(() => settle(EXIT_STOP[reason]));
       }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
@@ -171,7 +189,11 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr.on('data', (chunk: string) => append(chunk, 'stderr'));
     child.on('error', (error) => settle(-1, error));
-    child.on('close', (code) => settle(stop ? EXIT_STOP[stop] : code ?? -1));
+    child.on('close', (code) => {
+      const reason = stop;
+      if (reason === undefined) settle(code ?? -1);
+      else void terminating.then(() => settle(EXIT_STOP[reason]));
+    });
   });
 }
 
