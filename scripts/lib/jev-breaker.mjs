@@ -2,9 +2,9 @@
 /**
  * Shared circuit breaker and per-minute request limit for Jev (opt-in).
  *
- * Hook scripts are one-shot processes, so the in-process circuit breaker and
- * request cap of the TS resolver start from zero on every hook call. This
- * module keeps both in files that every process of the machine shares, under
+ * Hook scripts are one-shot processes, so a breaker kept in process memory would start from zero on every
+ * hook call. This
+ * module keeps the breaker and the request cap in files that every process of the machine shares, under
  * ~/.omc/state/jev/breaker/<scope>/ (OMC_JEV_BREAKER_DIR replaces the parent
  * directory, for tests). <scope> is a hash of the endpoint and the API key, so
  * another endpoint or a new key starts with a closed breaker; the key itself
@@ -128,7 +128,7 @@ export function pointPriority(point) {
 /**
  * Requests per minute a point may still start when `limit` is the machine's
  * limit. Every priority keeps at least one request, so for a limit of 3 or
- * less the tiers overlap (1: 1/1/1, 2: 1/2/2, 3: 2/3/3; from 4 they differ).
+ * less the two tiers are equal; from 4 the medium tier is lower.
  */
 export function thresholdFor(limit, point) {
   const share = PRIORITY_SHARE[pointPriority(point)];

@@ -18,7 +18,7 @@ const WINDOWS_CUSHION_MS = 1500;
 // Hooks that wait for Jev, with the requests one process can send in a row. A point
 // that is named-only (delegation) is listed as if it were on, the worst case.
 const JEV_HOOKS = [
-  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'delegation'], extraMs: 0 },
+  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'delegation'] },
 ];
 
 function manifestTimeoutMs(event, script) {
@@ -31,12 +31,12 @@ function manifestTimeoutMs(event, script) {
   throw new Error(`${script} is not registered for ${event} in hooks/hooks.json`);
 }
 
-function worstCaseMs({ points, extraMs }) {
+function worstCaseMs({ points }) {
   return (
     points.reduce(
       (sum, point) => sum + resolveJevTimeoutMs({}, activeResolverBufferMs(point)),
       0,
-    ) + extraMs
+    )
   );
 }
 

@@ -37,8 +37,6 @@ const DOC_PATH = join(REPO_ROOT, 'docs', 'JEV.md');
 const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
 
-/** The table's names for the registry's variant keys, in display order. */
-
 /** The type labels of one question set, in set order. */
 function setTypes(set) {
   const labels = [];

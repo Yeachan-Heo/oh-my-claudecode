@@ -135,22 +135,20 @@ const CASES = [
 ];
 
 describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
-  it.each(CASES)('$hook logs the ids of its hook input with the $point line', async ({ hook, point, input, ids, setup, mode = 'active' }) => {
+  it.each(CASES)('$hook logs the ids of its hook input with the $point line', async ({ hook, point, input, ids }) => {
     const context = makeContext();
-    setup?.(context);
     await runHook(context, hook, input(context.cwd), point, { OMC_JEV_LOG_CONTEXT: '1' });
     const lines = await waitForPointLines(context, point);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ ...ids, cwd: context.cwd, request_id: expect.stringMatching(UUID), mode });
+    expect(lines[0]).toMatchObject({ ...ids, cwd: context.cwd, request_id: expect.stringMatching(UUID), mode: 'active' });
   }, 60_000);
 
-  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup, env }) => {
+  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input }) => {
     const ALL_OPTIONS = { OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_APPLIED_LOG: '1', OMC_JEV_LOG_MAX_MB: '50' };
     const outputs = [];
     for (const options of [{}, ALL_OPTIONS]) {
       const context = makeContext();
-      setup?.(context);
-      const stdout = await runHook(context, hook, input(context.cwd), point, { ...env, ...options });
+      const stdout = await runHook(context, hook, input(context.cwd), point, { ...options });
       outputs.push(stdout.split(context.root).join('<root>').split(JSON.stringify(context.root).slice(1, -1)).join('<root>'));
     }
     expect(outputs[1]).toBe(outputs[0]);

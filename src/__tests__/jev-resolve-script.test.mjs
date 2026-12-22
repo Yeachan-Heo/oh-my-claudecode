@@ -606,11 +606,11 @@ describe('resolveRequest', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date('2026-12-22T10:00:00.000Z'));
-      const fetchFn = async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': 'Tue, 22 Dec 2026 10:01:00 GMT' }), text: async () => '' });
+      const fetchFn = async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': 'Tue, 22 Dec 2026 10:03:00 GMT' }), text: async () => '' });
       const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV_LOG_DIR: dir, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: breakerDir }), fetchFn);
       expect(result.mode).toBe('degraded');
       const line = JSON.parse(readFileSync(join(dir, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
-      expect(line.error).toEqual({ status: 429, kind: 'http-429', retry_s: 60 });
+      expect(line.error).toEqual({ status: 429, kind: 'http-429', retry_s: 180 });
     } finally {
       vi.useRealTimers();
     }

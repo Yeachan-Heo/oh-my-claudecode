@@ -32,8 +32,8 @@
  * circuit-open and cap (the shared breaker or request limit held the call
  * back - caller falls back to its twin, as for degraded).
  * The calling script computes its own heuristic twin; this child never sees
- * the twin's code. The TS resolver's request cap and circuit breaker are
- * in-process runtime - meaningless for a one-shot child and omitted here.
+ * the twin's code. The request cap and circuit breaker of the in-process runtime are
+  * meaningless for a one-shot child and omitted here.
  * Their cross-process counterpart is opt-in: OMC_JEV_BREAKER=1 and
  * OMC_JEV_MAX_RPM=<n> share a breaker and a per-minute limit between all
  * processes through files (lib/jev-breaker.mjs); without them nothing changes.
@@ -75,7 +75,7 @@ function positiveInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
  * Per-point excerpt limit: OMC_JEV_EXCERPT_CHARS_<POINT>, with the point name
  * upper-cased and dashes turned into underscores (model-routing reads
  * OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING). Undefined when that variable is unset
- * or not a canonical positive integer. The limit is read per point the way parseJevConfig reads it.
+ * or not a canonical positive integer.
  */
 export function pointExcerptChars(point, env = process.env) {
   const name = "OMC_JEV_EXCERPT_CHARS_" + String(point).toUpperCase().replace(/-/g, "_");
@@ -241,13 +241,12 @@ export function jevProfilePoints(env = process.env) {
 
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
- * the tri-state decision the TS resolver makes for one point:
+ * the tri-state decision of pointState for one point:
  * off | shadow | active.
  *
  * permissionMode is the hook input's permission_mode. In Claude Code plan
  * mode, OMC_JEV_PLAN_MODE=shadow runs opted-in points in shadow and
  * OMC_JEV_PLAN_MODE=off turns them off; any other value changes nothing.
- * Script channel only: the TS resolver receives no permission mode.
  *
  * Points in NAMED_ONLY_POINTS run only when OMC_JEV names them; `all` and
  * `all:active` leave them off and never activate them.
@@ -492,7 +491,6 @@ const LOG_CONTEXT_MAX_CHARS = 1000;
  * request_id (set by the hook script for each request). Only non-empty
  * strings are kept, each cut to 1000 characters; anything else is left out.
  * A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is hidden before the cut.
- * The ids of one hook call for the Jev logs.
  */
 export function jevLogContextOf(source, env = process.env) {
   const context = {};
