@@ -45,8 +45,12 @@ vi.mock("../tmux.js", () => ({
 // The flush child is recorded, not started: the tests run the drain in this process.
 const spawned = vi.hoisted(() => ({ args: [] as string[][] }));
 
-// A test can run code at the moment a drain claims a queue file (before its utimes call).
-const fsHooks = vi.hoisted(() => ({ beforeUtimes: null as null | ((file: string) => void) }));
+// A test can run code at the moment a drain claims a queue file (before its utimes call),
+// and can make a read of a queue file fail (a hook that throws simulates a file that is gone).
+const fsHooks = vi.hoisted(() => ({
+  beforeUtimes: null as null | ((file: string) => void),
+  beforeRead: null as null | ((file: string) => void),
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -54,6 +58,10 @@ vi.mock("node:fs", async (importOriginal) => {
     utimesSync: (...args: Parameters<typeof actual.utimesSync>) => {
       fsHooks.beforeUtimes?.(String(args[0]));
       return actual.utimesSync(...args);
+    },
+    readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+      fsHooks.beforeRead?.(String(args[0]));
+      return actual.readFileSync(...args);
     },
   };
 });
@@ -277,6 +285,26 @@ describe("notification outbox", () => {
       fsHooks.beforeUtimes = null;
     }
     expect(receiver.received).toHaveLength(0);
+  });
+
+  it("sends a delivery another drain released just before this drain claimed it, instead of quarantining it", async () => {
+    enqueueDelivery("released-1", queuedInput(receiver.url));
+    receiver.status = 200;
+    const queued = join(outboxRoot(), "released-1.json");
+    // The first read misses the file, as it does for a file another drain held in sending/ at that moment.
+    fsHooks.beforeRead = (file) => {
+      if (file !== queued) return;
+      fsHooks.beforeRead = null;
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    };
+
+    try {
+      expect(await drainOutbox()).toMatchObject({ sent: 1, corrupt: 0 });
+    } finally {
+      fsHooks.beforeRead = null;
+    }
+    expect(receiver.received.map((item) => item.requestId)).toEqual(["released-1"]);
+    expect(existsSync(join(outboxRoot(), "corrupt"))).toBe(false);
   });
 
   it("does not treat a freshly claimed delivery queued long ago as an abandoned claim", async () => {

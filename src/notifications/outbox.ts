@@ -407,10 +407,18 @@ export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: num
       continue;
     }
     const claimed = claim(file);
-    if (claimed !== null) {
-      quarantine(claimed, "corrupt");
-      report.corrupt += 1;
+    if (claimed === null) continue;
+    // The read above can miss a file that another drain had claimed and released again
+    // before this claim. Read it once more after the claim: only a file that is still
+    // unreadable is quarantined.
+    const reread = readEntry(claimed);
+    if (reread !== null) {
+      release(claimed);
+      queued.push({ file, entry: reread });
+      continue;
     }
+    quarantine(claimed, "corrupt");
+    report.corrupt += 1;
   }
   queued.sort((a, b) => Date.parse(a.entry.queuedAt) - Date.parse(b.entry.queuedAt));
 
