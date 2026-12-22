@@ -551,10 +551,10 @@ Variables read by the server process:
 | `MSGRAPH_TENANT_ID`, `MSGRAPH_CLIENT_ID`, `MSGRAPH_CLIENT_SECRET` | unset | App registration of the `msgraph` source and of `omc msgraph`. A missing value is named in the error; no value is printed. |
 | `OMC_MSGRAPH_CLIENT_STATE`, `OMC_MSGRAPH_ACCEPTED_RESOURCES`, `OMC_MSGRAPH_PORT` | unset | Required by the `msgraph` channel source, which starts only when `OMC_CHANNEL_SOURCES` names `msgraph`; it refuses to start without them. |
 | `OMC_MSGRAPH_BIND`, `OMC_MSGRAPH_PATH`, `OMC_MSGRAPH_ALLOWED_CIDRS` | `127.0.0.1`, `/msgraph`, empty | The receiver's address. A bind that is not loopback needs `OMC_MSGRAPH_ALLOWED_CIDRS`, a comma list of `addr/prefix` entries. |
-| `OMC_MSGRAPH_STT_CMD` | unset | Speech-to-text command with `{wav}`, used for a meeting that has a recording but no transcript. Needs `ffmpeg`. |
-| `OMC_MSGRAPH_TRANSCRIPT_RETRY` | off | `1` retries a transcript job that failed on Graph or the network, after 30 s, 2 min and 10 min. Off: one attempt. |
-| `omc msgraph maintain` | n/a | Renews the subscriptions that expire within 24 hours, to 70 hours. OMC does not schedule it: run it from cron or a timer, or the subscription expires after three days. It exits 1 when a renewal fails. |
-| `OMC_TEAMS_DELIVERY_MODE`, `OMC_TEAMS_WEBHOOK_URL`, `OMC_TEAMS_CHAT_ID` | unset | Teams as the one fixed destination of `message_channel`: `incoming_webhook` (an https URL) or `graph` (a chat id). |
+| `OMC_MSGRAPH_TRANSCRIPT_RETRY` | off | `1` retries a transcript job that Graph refused with 429 or 5xx, that failed on the network, or whose transcript has no content yet, after 30 s, 2 min and 10 min. Off: one attempt. |
+| `omc msgraph subscribe --resource <resource> --url <public https URL>` | n/a | Creates a subscription to 70 hours. The URL gets change notifications and lifecycle notifications. |
+| `omc msgraph maintain` | n/a | Renews every subscription of the app that expires within 24 hours, to 70 hours. OMC does not schedule it: run it from cron or a timer, or the subscription expires after three days. It exits 1 when a renewal fails. |
+| `OMC_TEAMS_DELIVERY_MODE`, `OMC_TEAMS_WEBHOOK_URL` | unset | Teams as the one fixed destination of `message_channel`: `incoming_webhook` (an https URL). There is no Graph mode: Graph lets an application token post to a chat only in a migration import. |
 | `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. |
 | `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
 | `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |

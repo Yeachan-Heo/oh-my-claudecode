@@ -16,11 +16,8 @@ export const SUBSCRIPTION_LIFETIME_MS = 70 * HOUR_MS;
 export const RENEW_WITHIN_MS = 24 * HOUR_MS;
 /** A token is renewed this long before it expires. */
 const TOKEN_MARGIN_MS = 60_000;
-/** The timeout of one Graph call; the download of a recording gets the longer one. */
+/** The timeout of one Graph call. */
 const JSON_TIMEOUT_MS = 30_000;
-const RECORDING_TIMEOUT_MS = 10 * 60_000;
-/** A recording above this size is refused: the speech-to-text path reads the whole file into memory. */
-const MAX_RECORDING_BYTES = 1024 ** 3;
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -40,6 +37,8 @@ export interface GraphSubscription {
 export interface NewSubscription {
   resource: string;
   notificationUrl: string;
+  /** Graph sends lifecycle events here. Subscriptions longer than one hour on Teams resources require it. */
+  lifecycleNotificationUrl: string;
   clientState: string;
   expirationDateTime: string;
 }
@@ -49,12 +48,11 @@ export interface GraphClient {
   createSubscription(input: NewSubscription): Promise<GraphSubscription>;
   listSubscriptions(): Promise<GraphSubscription[]>;
   updateSubscriptionExpiration(id: string, expirationDateTime: string): Promise<GraphSubscription>;
-  /** The transcript as WebVTT, or null when Graph has no transcript for it. */
-  transcriptContent(meetingId: string, transcriptId: string): Promise<string | null>;
-  recordingIds(meetingId: string): Promise<string[]>;
-  recordingContent(meetingId: string, recordingId: string): Promise<Uint8Array>;
-  /** Posts a text message to a chat and returns the message id. */
-  postChatMessage(chatId: string, text: string): Promise<string>;
+  /**
+   * The transcript as WebVTT, or null when Graph has no content for it (yet). An application token reads a meeting only
+   * through the user who organized it, so the path names that user.
+   */
+  transcriptContent(userId: string, meetingId: string, transcriptId: string): Promise<string | null>;
 }
 
 export class GraphError extends Error {
@@ -117,7 +115,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     return token;
   }
 
-  async function request(method: string, url: string, body?: unknown, accept?: string, timeoutMs = JSON_TIMEOUT_MS): Promise<Response> {
+  async function request(method: string, url: string, body?: unknown, accept?: string): Promise<Response> {
     const { value } = await accessToken();
     const headers: Record<string, string> = { Authorization: `Bearer ${value}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -126,7 +124,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     });
   }
 
@@ -140,6 +138,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       const response = await request('POST', `${GRAPH_BASE_URL}/subscriptions`, {
         changeType: 'created',
         notificationUrl: input.notificationUrl,
+        lifecycleNotificationUrl: input.lifecycleNotificationUrl,
         resource: input.resource,
         expirationDateTime: input.expirationDateTime,
         clientState: input.clientState,
@@ -169,49 +168,16 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       return (await response.json()) as GraphSubscription;
     },
 
-    async transcriptContent(meetingId, transcriptId) {
+    async transcriptContent(userId, meetingId, transcriptId) {
       const response = await request(
         'GET',
-        `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`,
+        `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`,
         undefined,
         'text/vtt',
       );
       if (response.status === 404) return null;
       await expectOk(response, 'transcript content');
       return response.text();
-    },
-
-    async recordingIds(meetingId) {
-      const response = await request('GET', `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/recordings`);
-      if (response.status === 404) return [];
-      await expectOk(response, 'list recordings');
-      const page = (await response.json()) as { value?: { id?: unknown }[] };
-      return (page.value ?? []).flatMap((item) => (typeof item.id === 'string' ? [item.id] : []));
-    },
-
-    async recordingContent(meetingId, recordingId) {
-      const response = await request(
-        'GET',
-        `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/content`,
-        undefined,
-        undefined,
-        RECORDING_TIMEOUT_MS,
-      );
-      await expectOk(response, 'recording content');
-      if (Number(response.headers.get('content-length') ?? 0) > MAX_RECORDING_BYTES) throw recordingTooLarge();
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength > MAX_RECORDING_BYTES) throw recordingTooLarge();
-      return bytes;
-    },
-
-    async postChatMessage(chatId, text) {
-      const response = await request('POST', `${GRAPH_BASE_URL}/chats/${encodeURIComponent(chatId)}/messages`, {
-        body: { contentType: 'text', content: text },
-      });
-      await expectOk(response, 'post chat message');
-      const message = (await response.json()) as { id?: unknown };
-      if (typeof message.id !== 'string') throw new GraphError('post chat message: Graph returned no message id', response.status);
-      return message.id;
     },
   };
 }
@@ -223,21 +189,15 @@ export interface RenewalResult {
 }
 
 /**
- * Renews the subscriptions that expire within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from it. With
- * `acceptedResources`, only subscriptions on those resources are renewed (an entry ending in `*` matches by prefix).
- * Nothing is scheduled here: the caller runs it from cron or a timer.
+ * Renews every subscription of the app that expires within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from
+ * it. Nothing is scheduled here: the caller runs it from cron or a timer.
  */
-export async function renewDueSubscriptions(
-  client: GraphClient,
-  nowMs: number,
-  acceptedResources?: readonly string[],
-): Promise<RenewalResult> {
+export async function renewDueSubscriptions(client: GraphClient, nowMs: number): Promise<RenewalResult> {
   const newExpiry = new Date(nowMs + SUBSCRIPTION_LIFETIME_MS).toISOString();
   const result: RenewalResult = { renewed: [], failed: [] };
   for (const subscription of await client.listSubscriptions()) {
     const expires = Date.parse(subscription.expirationDateTime);
     if (!Number.isFinite(expires) || expires - nowMs > RENEW_WITHIN_MS) continue;
-    if (acceptedResources !== undefined && !matchesAny(subscription.resource, acceptedResources)) continue;
     try {
       result.renewed.push(await client.updateSubscriptionExpiration(subscription.id, newExpiry));
     } catch (error) {
@@ -245,15 +205,6 @@ export async function renewDueSubscriptions(
     }
   }
   return result;
-}
-
-function matchesAny(resource: string | undefined, accepted: readonly string[]): boolean {
-  if (resource === undefined) return false;
-  return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
-}
-
-function recordingTooLarge(): GraphError {
-  return new GraphError('recording is too large for speech-to-text (over 1 GiB)', 413);
 }
 
 /** Addresses that a Graph notification URL must not use: loopback, private, link-local, and unique-local ranges. */

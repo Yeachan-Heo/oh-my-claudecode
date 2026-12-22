@@ -10,8 +10,8 @@ import {
   type TranscriptEvent,
 } from '../transcript.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
-const OTHER_RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-2')";
+const RESOURCE = "users/user-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const OTHER_RESOURCE = "users/user-1/onlineMeetings('MEET-1')/transcripts('TR-2')";
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
 
 let omcRoot: string;
@@ -26,15 +26,11 @@ afterEach(() => {
 });
 
 function graphWith(transcriptContent: () => Promise<string | null>): GraphClient {
-  return {
-    transcriptContent: vi.fn(transcriptContent),
-    recordingIds: vi.fn(async () => []),
-    recordingContent: vi.fn(),
-  } as unknown as GraphClient;
+  return { transcriptContent: vi.fn(transcriptContent) } as unknown as GraphClient;
 }
 
 function depsFor(graph: GraphClient, emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true), extra = {}) {
-  return { omcRoot, graph, env: {}, emit, ...extra };
+  return { omcRoot, graph, emit, ...extra };
 }
 
 const outage = async (): Promise<string | null> => {
@@ -92,6 +88,27 @@ describe('transcript retries are opt-in and bounded', () => {
     expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
   });
 
+  it('retries a network error, a timeout and a 429, and delivers on the fourth attempt', async () => {
+    const outcomes: (() => Promise<string>)[] = [
+      async () => {
+        throw new TypeError('fetch failed');
+      },
+      async () => {
+        throw new DOMException('the request timed out', 'TimeoutError');
+      },
+      async () => {
+        throw new GraphError('Graph transcript: HTTP 429', 429);
+      },
+    ];
+    const graph = graphWith(async () => (outcomes.shift() ?? (async () => VTT))());
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true);
+    expect(await handleTranscriptNotification({ id: 'h-9', resource: RESOURCE }, depsFor(graph, emit, { retryDelaysMs: [0, 0, 0] }))).toBe(
+      'delivered',
+    );
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(4);
+    expect(emit.mock.calls.map((call) => call[0])).toEqual(['h-9']);
+  });
+
   it('does not retry a 403 from Graph, because a permission error does not heal by waiting', async () => {
     const graph = graphWith(async () => {
       throw new GraphError('Graph transcript: HTTP 403', 403);
@@ -102,7 +119,7 @@ describe('transcript retries are opt-in and bounded', () => {
     expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
   });
 
-  it('does not emit again when emit threw after it had delivered the event', async () => {
+  it('does not emit the transcript again when emit threw after it had delivered the event', async () => {
     const graph = graphWith(async () => VTT);
     const emit = vi.fn(async (_id: string, _event: TranscriptEvent): Promise<boolean> => {
       throw new Error('write failed after delivery');
@@ -110,7 +127,7 @@ describe('transcript retries are opt-in and bounded', () => {
     expect(await handleTranscriptNotification({ id: 'h-5', resource: RESOURCE }, depsFor(graph, emit, { retryDelaysMs: [0, 0] }))).toBe(
       'failed',
     );
-    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls.filter((call) => call[0] === 'h-5')).toHaveLength(1);
   });
 
   it('retries only the emit when the channel refuses it, and reuses the stored transcript', async () => {

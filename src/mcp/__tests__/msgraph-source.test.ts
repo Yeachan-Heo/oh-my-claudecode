@@ -3,24 +3,27 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { request as httpRequest } from 'node:http';
 import { connect, createServer, type AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGraphClient } from '../../integrations/msgraph/client.js';
+import { TRANSCRIPT_RETRY_DELAYS_MS } from '../../integrations/msgraph/transcript.js';
 import { createChannelServer } from '../channel-server.js';
 import { planChannelSources, startChannelSources, type ChannelRuntime } from '../channel-runtime.js';
-import '../sources/msgraph.js';
+import { retryDelaysFrom } from '../sources/msgraph.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const RESOURCE = "users/user-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
 const CLIENT_STATE = 'state-e2e';
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
+const TRANSCRIPT_URL = 'https://graph.microsoft.com/v1.0/users/user-1/onlineMeetings/MEET-1/transcripts/TR-1/content';
 const owner = { pid: 4242, now: () => 0, isAlive: () => true };
-const SAVED_ENV = ['OMC_CHANNEL_SOURCES', 'OMC_MSGRAPH_CLIENT_STATE', 'OMC_MSGRAPH_ACCEPTED_RESOURCES', 'OMC_MSGRAPH_PORT', 'OMC_MSGRAPH_PATH', 'MSGRAPH_TENANT_ID', 'MSGRAPH_CLIENT_ID', 'MSGRAPH_CLIENT_SECRET'];
+const SAVED_ENV = ['OMC_CHANNEL_SOURCES', 'OMC_MSGRAPH_CLIENT_STATE', 'OMC_MSGRAPH_ACCEPTED_RESOURCES', 'OMC_MSGRAPH_PORT', 'OMC_MSGRAPH_PATH', 'OMC_MSGRAPH_TRANSCRIPT_RETRY', 'MSGRAPH_TENANT_ID', 'MSGRAPH_CLIENT_ID', 'MSGRAPH_CLIENT_SECRET'];
 
 let dir: string;
 let runtime: ChannelRuntime | undefined;
 let savedEnv: Record<string, string | undefined>;
+let graphCalls: string[];
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -33,8 +36,8 @@ async function freePort(): Promise<number> {
   });
 }
 
-function postNotification(port: number, id: string): Promise<number> {
-  const body = JSON.stringify({ value: [{ id, subscriptionId: 'sub-e2e', changeType: 'created', resource: RESOURCE, clientState: CLIENT_STATE }] });
+/** Posts a batch to the receiver and resolves to the status. */
+function postBody(port: number, body: unknown): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(
       { host: '127.0.0.1', port, method: 'POST', path: '/msgraph', headers: { 'Content-Type': 'application/json' } },
@@ -44,8 +47,12 @@ function postNotification(port: number, id: string): Promise<number> {
       },
     );
     req.on('error', reject);
-    req.end(body);
+    req.end(JSON.stringify(body));
   });
+}
+
+function postNotification(port: number, id: string): Promise<number> {
+  return postBody(port, { value: [{ id, subscriptionId: 'sub-e2e', changeType: 'created', resource: RESOURCE, clientState: CLIENT_STATE }] });
 }
 
 /** The source starts its factory after the server connects, so the listener may bind a moment later. */
@@ -74,16 +81,59 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
   }
 }
 
+/**
+ * Graph on fakes. The subscription POST is refused without lifecycleNotificationUrl, as Graph refuses it for a transcript
+ * subscription longer than an hour; the transcript is served only on the organizer's path.
+ */
+function graphFake() {
+  return vi.fn(async (url: string, init?: RequestInit) => {
+    graphCalls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url.startsWith('https://login.microsoftonline.com/')) {
+      return new Response(JSON.stringify({ access_token: 'token-1', expires_in: 3599 }), { status: 200 });
+    }
+    if (url.endsWith('/subscriptions') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      if (typeof body.lifecycleNotificationUrl !== 'string') {
+        return new Response(JSON.stringify({ error: { code: 'BadRequest' } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ id: 'sub-e2e', expirationDateTime: '2026-12-21T08:00:00Z' }), { status: 201 });
+    }
+    if (url === TRANSCRIPT_URL || url === `${TRANSCRIPT_URL}?$format=text/vtt`) return new Response(VTT, { status: 200 });
+    if (init?.method === 'PATCH') return new Response(JSON.stringify({ id: 'sub-e2e' }), { status: 200 });
+    return new Response('', { status: 404 });
+  });
+}
+
+/** Starts the channel server with the msgraph source, as the channel launch command does, and connects a client to it. */
+async function startSource(): Promise<{ received: Notification[]; client: Client }> {
+  const plan = planChannelSources(['msgraph'], { omcRoot: dir, owner });
+  expect(plan.started.map((source) => source.name)).toEqual(['msgraph']);
+  const server = createChannelServer();
+  const client = new Client({ name: 'channel-test', version: '1.0.0' });
+  const received: Notification[] = [];
+  client.fallbackNotificationHandler = async (notification) => {
+    received.push(notification);
+  };
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
+  await waitForListener(Number(process.env.OMC_MSGRAPH_PORT));
+  return { received, client };
+}
+
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'omc-msgraph-e2e-'));
+  graphCalls = [];
   savedEnv = Object.fromEntries(SAVED_ENV.map((name) => [name, process.env[name]]));
   process.env.OMC_MSGRAPH_CLIENT_STATE = CLIENT_STATE;
-  process.env.OMC_MSGRAPH_ACCEPTED_RESOURCES = 'communications/onlineMeetings*';
+  process.env.OMC_MSGRAPH_ACCEPTED_RESOURCES = 'communications/onlineMeetings*,users/*';
   process.env.OMC_MSGRAPH_PORT = String(await freePort());
   process.env.OMC_MSGRAPH_PATH = '/msgraph';
   process.env.MSGRAPH_TENANT_ID = 'contoso.onmicrosoft.com';
   process.env.MSGRAPH_CLIENT_ID = 'app-client-id';
   process.env.MSGRAPH_CLIENT_SECRET = 'app-secret-value';
+  vi.stubGlobal('fetch', graphFake());
 });
 
 afterEach(() => {
@@ -100,48 +150,21 @@ afterEach(() => {
 
 describe('msgraph source, end to end on fakes', () => {
   it('runs a subscription, a notification with the right clientState, the transcript, the event, channel_ack and the duplicate', async () => {
-    const graphCalls: string[] = [];
-    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-      graphCalls.push(`${init?.method ?? 'GET'} ${url}`);
-      if (url.startsWith('https://login.microsoftonline.com/')) {
-        return new Response(JSON.stringify({ access_token: 'token-1', expires_in: 3599 }), { status: 200 });
-      }
-      if (url.endsWith('/subscriptions')) {
-        return new Response(JSON.stringify({ id: 'sub-e2e', expirationDateTime: '2026-12-21T08:00:00Z' }), { status: 201 });
-      }
-      if (url.includes('/transcripts/TR-1/content')) return new Response(VTT, { status: 200 });
-      return new Response('', { status: 404 });
-    });
-    vi.stubGlobal('fetch', fetch);
-
-    // The subscription, as the subscribe command creates it.
+    // The subscription, as the subscribe command creates it: the lifecycle URL is sent with it.
     const graph = createGraphClient({
       credentials: { tenantId: 'contoso.onmicrosoft.com', clientId: 'app-client-id', clientSecret: 'app-secret-value' },
     });
     const subscription = await graph.createSubscription({
       resource: 'communications/onlineMeetings/getAllTranscripts',
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       clientState: CLIENT_STATE,
       expirationDateTime: '2026-12-21T08:00:00.000Z',
     });
     expect(subscription.id).toBe('sub-e2e');
 
-    // The channel server with the msgraph source, as the channel launch command starts it.
-    const plan = planChannelSources(['msgraph'], { omcRoot: dir, owner });
-    expect(plan.started.map((source) => source.name)).toEqual(['msgraph']);
-    const server = createChannelServer();
-    const client = new Client({ name: 'channel-test', version: '1.0.0' });
-    const received: Notification[] = [];
-    client.fallbackNotificationHandler = async (notification) => {
-      received.push(notification);
-    };
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
-
+    const { received, client } = await startSource();
     const port = Number(process.env.OMC_MSGRAPH_PORT);
-    await waitForListener(port);
     expect(await postNotification(port, 'note-1')).toBe(202);
     await waitFor(() => received.length === 1);
 
@@ -157,13 +180,77 @@ describe('msgraph source, end to end on fakes', () => {
     expect(await postNotification(port, 'note-1')).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(received).toHaveLength(1);
-    expect(graphCalls.filter((call) => call.includes('/transcripts/TR-1/content'))).toHaveLength(1);
+    expect(graphCalls.filter((call) => call.startsWith(`GET ${TRANSCRIPT_URL}`))).toHaveLength(1);
 
     // The model acknowledges the event; the pending file no longer holds it.
     const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:note-1' } });
     expect(JSON.stringify(ack)).toContain('acknowledged');
     expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8').trim()).toBe('');
     expect(existsSync(join(dir, 'msgraph', 'MEET-1'))).toBe(true);
+  });
+
+  it('takes a notification without an id, once, under a key made from its own fields', async () => {
+    const { received } = await startSource();
+    const port = Number(process.env.OMC_MSGRAPH_PORT);
+    const body = {
+      value: [{ subscriptionId: 'sub-e2e', changeType: 'created', resource: "communications/onlineMeetings('MEET-1')/recordings('REC-1')", clientState: CLIENT_STATE }],
+    };
+    await waitForListener(port);
+    expect(await postBody(port, body)).toBe(202);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toContain('recordings');
+    expect(await postBody(port, body)).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(received).toHaveLength(1);
+  });
+
+  it('answers a lifecycle event with 202, renews the subscription on reauthorizationRequired and emits the event', async () => {
+    const { received } = await startSource();
+    const port = Number(process.env.OMC_MSGRAPH_PORT);
+    await waitForListener(port);
+    const status = await postBody(port, {
+      value: [
+        {
+          subscriptionId: 'sub-e2e',
+          subscriptionExpirationDateTime: '2026-12-21T08:00:00Z',
+          lifecycleEvent: 'reauthorizationRequired',
+          clientState: CLIENT_STATE,
+        },
+      ],
+    });
+    expect(status).toBe(202);
+    await waitFor(() => received.length === 1);
+    const params = received[0].params as { content: string; meta: Record<string, string> };
+    expect(params.meta.lifecycle_event).toBe('reauthorizationRequired');
+    expect(params.content).toContain('sub-e2e');
+    expect(graphCalls).toContain('PATCH https://graph.microsoft.com/v1.0/subscriptions/sub-e2e');
+  });
+
+  it('refuses a lifecycle event with another clientState: no renewal and no event', async () => {
+    const { received } = await startSource();
+    const port = Number(process.env.OMC_MSGRAPH_PORT);
+    await waitForListener(port);
+    const status = await postBody(port, {
+      value: [{ subscriptionId: 'sub-e2e', lifecycleEvent: 'subscriptionRemoved', clientState: 'someone-else' }],
+    });
+    expect(status).toBe(403);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(received).toHaveLength(0);
+    expect(graphCalls.some((call) => call.startsWith('PATCH '))).toBe(false);
+  });
+
+  it('runs again a transcript job that a restart left pending, and delivers its event', async () => {
+    mkdirSync(join(dir, 'msgraph'), { recursive: true });
+    writeFileSync(
+      join(dir, 'msgraph', 'jobs.json'),
+      JSON.stringify({ 'resume-1': { state: 'pending', resource: RESOURCE, meetingId: 'MEET-1', updatedAt: '2026-12-20T10:00:00.000Z' } }),
+    );
+    const { received } = await startSource();
+    await waitFor(() => received.length === 1);
+    const params = received[0].params as { content: string; meta: Record<string, string> };
+    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'msgraph:resume-1' });
+    expect(params.content).toContain('hello team');
+    await waitFor(() => readFileSync(join(dir, 'msgraph', 'jobs.json'), 'utf8').includes('"delivered"'));
   });
 
   it('does not start the source without a client state, and the session gets no event', async () => {
@@ -176,5 +263,14 @@ describe('msgraph source, end to end on fakes', () => {
     runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
     await waitFor(() => errors.mock.calls.some((args) => String(args[0]).includes('OMC_MSGRAPH_CLIENT_STATE')));
     expect(existsSync(join(dir, 'msgraph'))).toBe(false);
+    errors.mockRestore();
+  });
+});
+
+describe('transcript retry switch', () => {
+  it('uses the three default waits only with OMC_MSGRAPH_TRANSCRIPT_RETRY=1', () => {
+    expect(retryDelaysFrom({ OMC_MSGRAPH_TRANSCRIPT_RETRY: '1' })).toEqual(TRANSCRIPT_RETRY_DELAYS_MS);
+    expect(retryDelaysFrom({})).toEqual([]);
+    expect(retryDelaysFrom({ OMC_MSGRAPH_TRANSCRIPT_RETRY: 'yes' })).toEqual([]);
   });
 });
