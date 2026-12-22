@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   deliverSystemMessage,
@@ -277,6 +277,14 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(readlinkSync(`/proc/${pid}/cwd`)).toBe(realpathSync(leaseDir()));
   });
 
+  it('a relative CLAUDE_CONFIG_DIR gives the holder the absolute state directory, so it runs the inhibitor', async () => {
+    const fake = fakeInhibitor();
+    process.env.CLAUDE_CONFIG_DIR = relative(process.cwd(), configDir);
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    expect(readlinkSync(`/proc/${holderPid()}/cwd`)).toBe(realpathSync(leaseDir()));
+  });
+
   it('a missing inhibitor is reported once and starts no holder', () => {
     const empty = join(base, 'empty');
     mkdirSync(empty, { recursive: true });
@@ -425,22 +433,33 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     }
   });
 
-  it('the Stop hook shortens the lease to 90 s, but keeps the normal lease while the payload lists background work', () => {
+  it('the Stop hook shortens the lease to 300 s when the payload lists no background work', () => {
     fakeInhibitor();
     writeLease('stop-1', Date.now() + 900_000);
     expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-1', cwd: base }).status).toBe(0);
     const short = readUntil('stop-1') - Date.now();
-    expect(short).toBeGreaterThan(80_000);
-    expect(short).toBeLessThanOrEqual(90_000);
+    expect(short).toBeGreaterThan(290_000);
+    expect(short).toBeLessThanOrEqual(300_000);
+    writeLease('stop-empty', Date.now() + 900_000);
+    runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-empty', cwd: base, background_tasks: [], session_crons: 0 });
+    expect(readUntil('stop-empty') - Date.now()).toBeLessThanOrEqual(300_000);
+  });
+
+  it('the Stop hook keeps the normal lease while the payload lists background work', () => {
+    fakeInhibitor();
     for (const [i, background] of ([{ background_tasks: [{ id: 't1' }] }, { session_crons: 1 }, { background_tasks: { t1: {} } }] as Record<string, unknown>[]).entries()) {
       const sid = `stop-bg-${i}`;
       writeLease(sid, Date.now() + 900_000);
       expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: sid, cwd: base, ...background }).status).toBe(0);
       expect(readUntil(sid) - Date.now(), JSON.stringify(background)).toBeGreaterThan(889_000);
     }
-    writeLease('stop-empty', Date.now() + 900_000);
-    runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-empty', cwd: base, background_tasks: [], session_crons: 0 });
-    expect(readUntil('stop-empty') - Date.now()).toBeLessThanOrEqual(90_000);
+  });
+
+  it('the Stop hook extends a lease that is nearly out to the normal lease while the payload lists background work', () => {
+    fakeInhibitor();
+    writeLease('stop-bg-near-end', Date.now() + 10_000);
+    expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-bg-near-end', cwd: base, background_tasks: [{ id: 't1' }] }).status).toBe(0);
+    expect(readUntil('stop-bg-near-end') - Date.now()).toBeGreaterThan(889_000);
   });
 
   it('the hooks write no lease and start no holder when OMC_KEEP_AWAKE is unset', () => {

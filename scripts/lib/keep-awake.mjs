@@ -7,10 +7,10 @@
 import { spawn } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from 'fs';
-import { delimiter, dirname, join } from 'path';
+import { delimiter, dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
-import { getOmcConfigDir } from './config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir } from './config-dir.mjs';
 import { processStartIdentity, withStateFileLockSync } from './state-lock.mjs';
 
 const DIR_NAME = 'keep-awake';
@@ -27,9 +27,12 @@ const INHIBITOR_RETRY_MS = 10 * 60 * 1000;
 // A lease that ended this long ago is removed when the leases are checked; see hasLiveLease.
 const STALE_LEASE_MS = 60 * 60 * 1000;
 const HOLDER_SCRIPT = fileURLToPath(new URL('../keep-awake-holder.mjs', import.meta.url));
+// Lease left after a Stop that lists no background work (scripts/context-guard-stop.mjs). A Stop that another hook blocks keeps the
+// session running, and only a tool use or a prompt extends the lease, so the grace outlasts a long think before the next tool call.
+export const STOP_GRACE_SEC = 300;
 
 export function keepAwakeDir() {
-  return join(getOmcConfigDir(), DIR_NAME);
+  return resolve(getOmcConfigDir(), DIR_NAME);
 }
 
 export function holderPath() {
@@ -301,7 +304,10 @@ export function ensureHolder(env = process.env) {
   withStateFileLockSync(record, () => {
     if (holderAlive(record)) return;
     // The holder and its inhibitor keep the working directory they start in, so it is the state directory, not the hook's directory.
-    const child = spawn(process.execPath, [HOLDER_SCRIPT], { cwd: dir, detached: true, stdio: 'ignore', windowsHide: true, env });
+    // The holder resolves the state directory from CLAUDE_CONFIG_DIR in its own environment, and it starts in that directory, so a
+    // relative value would resolve against it. Pass the absolute one.
+    const holderEnv = { ...env, CLAUDE_CONFIG_DIR: resolve(getClaudeConfigDir()) };
+    const child = spawn(process.execPath, [HOLDER_SCRIPT], { cwd: dir, detached: true, stdio: 'ignore', windowsHide: true, env: holderEnv });
     child.on('error', () => {});
     child.unref();
     if (child.pid) {
