@@ -14,6 +14,21 @@ import {
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
 describe('detectWorkContext', () => {
+  it('counts a term stem once, however many of its inflections the prompt uses', () => {
+    const result = detectWorkContext({ prompt: 'test testy testów raport', files: [], state: 'auto' });
+    expect(result.context).toBe('dev');
+    expect(result.confidence).toBe('low');
+    expect(result.signals.dev_terms).toEqual(['test', 'testy', 'testów']);
+  });
+
+  it('handles a prompt with many repeated term matches without spreading them into a call', () => {
+    const prompt = 'api '.repeat(100000);
+    let result: ReturnType<typeof detectWorkContext> | undefined;
+    expect(() => { result = detectWorkContext({ prompt, files: [], state: 'dev' }); }).not.toThrow();
+    expect(result?.context).toBe('dev');
+    expect(result?.signals.dev_terms).toContain('api');
+  });
+
   it('reads a Polish knowledge prompt with document files as knowledge with high confidence', () => {
     const result = detectWorkContext({ prompt: REPORT_PROMPT, files: ['docs/a.md', 'docs/b.pdf'], state: 'auto' });
 
@@ -139,6 +154,26 @@ describe('scanProjectFiles', () => {
     const files = scanProjectFiles(tree(many));
     expect(files).toContain('package.json');
     expect(files).toHaveLength(500);
+  });
+
+  it('caps scheduled directories as well as directory reads', () => {
+    const root = tree({});
+    for (let index = 0; index < 260; index += 1) mkdirSync(join(root, `dir-${index}`));
+    const originalPush = Array.prototype.push;
+    let scheduled = 0;
+    // Count queue entries { dir, prefix, depth } pushed by the scan; the files array only receives strings.
+    Array.prototype.push = function push(this: unknown[], ...items: unknown[]): number {
+      for (const item of items) {
+        if (item && typeof item === 'object' && 'depth' in item && 'prefix' in item && 'dir' in item) scheduled += 1;
+      }
+      return originalPush.apply(this, items);
+    } as typeof Array.prototype.push;
+    try {
+      scanProjectFiles(root);
+    } finally {
+      Array.prototype.push = originalPush;
+    }
+    expect(scheduled).toBeLessThanOrEqual(199);
   });
 
   it('skips dot directories and node_modules, and goes two directory levels down', () => {
@@ -325,6 +360,25 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('reads a project with a package manifest as dev, even with markdown files', () => {
     const cwd = projectWith({ 'package.json': '{}', 'docs/a.md': '', 'docs/b.md': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-manifest', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans the project root when the hook runs in a subdirectory', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
+    expect(runKeywordHook(cwd, 'hello there', 'session-root-scan', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(join(cwd, 'docs'), 'hello there', 'session-subdir-scan', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans a document-only project in the standalone keyword-detector template when the prompt does not decide', () => {
+    const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
+    const root = mkdtempSync(join(tmpdir(), 'work-context-standalone-scan-'));
+    try {
+      mkdirSync(join(root, 'lib'), { recursive: true });
+      cpSync(join(ROOT, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+      copyFileSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), join(root, 'keyword-detector.mjs'));
+      expect(runDetectorHook(join(root, 'keyword-detector.mjs'), cwd, 'hello there', 'session-standalone-scan', ON)).toContain(NOTE_START);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('gives no note for a document project while the switch is off', () => {
