@@ -4324,7 +4324,7 @@ async function main() {
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
     // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
-    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath });
+    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: directory });
     let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},

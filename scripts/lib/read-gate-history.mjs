@@ -9,10 +9,11 @@
 import { Buffer } from 'node:buffer';
 import { performance } from 'node:perf_hooks';
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents } from './observation-store.mjs';
 
-export const HISTORY_ROWS = 15;
+// The timeline lists at most this many observations: mem_get reads at most POINTER_IDS ids in one call.
+export const HISTORY_ROWS = 10;
 export const HISTORY_BUDGET_MS = 300;
 // mem_get reads at most this many ids in one call.
 export const POINTER_IDS = 10;
@@ -35,8 +36,10 @@ export function readGateHistoryOn(env = process.env) {
  * The observations of one file, newest first, as `{ id, ts, type, title }`; `id` is the mem id that mem_get reads. Null when
  * the timeline is off, the store is missing or unusable, the lookup takes longer than HISTORY_BUDGET_MS, there is no
  * observation of the file, or the file changed after its newest observation (the timeline would be out of date).
+ * A row names the file when its `files` list has the path as the tool call gave it, its realpath, or a path relative to
+ * `projectRoot`.
  */
-export function fileObservationRows({ omcRoot, absolutePath, env = process.env }) {
+export function fileObservationRows({ omcRoot, absolutePath, projectRoot = '', env = process.env }) {
   if (!readGateHistoryOn(env)) return null;
   let file;
   let mtimeMs;
@@ -51,7 +54,7 @@ export function fileObservationRows({ omcRoot, absolutePath, env = process.env }
     db = openEvents(omcRoot, { create: false });
     if (!db) return null;
     const started = performance.now();
-    const rows = observationRowsForFile(db, file, HISTORY_ROWS);
+    const rows = observationRowsForFile(db, fileSpellings(absolutePath, file, projectRoot), HISTORY_ROWS);
     // better-sqlite3 runs synchronously and cannot be interrupted, so a late answer is discarded instead.
     if (performance.now() - started > HISTORY_BUDGET_MS) return null;
     if (rows.length === 0 || mtimeMs > rows[0].ts) return null;
@@ -89,6 +92,30 @@ export function timelineText(rows, maxBytes) {
   if (lines.length === 0) return null;
   const ids = rows.slice(0, lines.length).map((row) => `"${row.id}"`);
   return [HEADING, ...lines, `Read them whole with mem_get ids=[${ids.join(', ')}].`].join('\n');
+}
+
+// The spellings a row of the observer may carry for the file: the path as the tool call gave it, its realpath, and each of
+// those relative to the project (the project as given, and its realpath).
+function fileSpellings(absolutePath, file, projectRoot) {
+  const given = resolve(absolutePath);
+  const spellings = new Set([given, file]);
+  if (projectRoot) {
+    for (const root of new Set([resolve(projectRoot), realpathOrSelf(projectRoot)])) {
+      for (const target of [given, file]) {
+        const rel = relative(root, target);
+        if (rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..') spellings.add(rel);
+      }
+    }
+  }
+  return [...spellings];
+}
+
+function realpathOrSelf(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
 function shownKey(sessionId, file) {

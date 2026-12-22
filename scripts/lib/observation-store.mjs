@@ -250,15 +250,20 @@ export function observationRows(db, limit = 1000) {
 const FILE_CANDIDATE_ROWS = 500;
 
 /**
- * Observations whose `files` list has `file` as one entry (entries are split on commas and line breaks), newest first, at most
- * `limit`. `file` is compared as written, so the caller passes the realpath the observer stored.
+ * Observations whose `files` list has one of `files` as one entry (entries are split on commas and line breaks), newest first, at
+ * most `limit`. The observer stores `files` as the model wrote it, so the caller passes every spelling of the file to look for.
  */
-export function observationRowsForFile(db, file, limit = 15) {
-  return db.prepare(
+export function observationRowsForFile(db, files, limit) {
+  const select = db.prepare(
     'SELECT id, session, ts, type, title, files FROM observations WHERE instr(files, ?) > 0 ORDER BY ts DESC, id DESC LIMIT ?',
-  ).all(file, FILE_CANDIDATE_ROWS)
-    .filter((row) => row.files.split(/[,\n]/).some((entry) => entry.trim() === file))
-    .slice(0, limit);
+  );
+  const rows = new Map();
+  for (const file of files) {
+    for (const row of select.all(file, FILE_CANDIDATE_ROWS)) {
+      if (!rows.has(row.id) && row.files.split(/[,\n]/).some((entry) => entry.trim() === file)) rows.set(row.id, row);
+    }
+  }
+  return [...rows.values()].sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit);
 }
 
 /** Summaries, newest first. */

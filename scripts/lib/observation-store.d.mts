@@ -50,8 +50,8 @@ export function closeEvents(db: EventsDb | null): void;
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
-/** Observations whose `files` list has `file` as one entry, newest first. */
-export function observationRowsForFile(db: EventsDb, file: string, limit?: number): ObservationRow[];
+/** Observations whose `files` list has one of `files` as one entry, newest first, at most `limit`. */
+export function observationRowsForFile(db: EventsDb, files: string[], limit: number): ObservationRow[];
 
 /** Stores one observation and returns its id. */
 export function insertObservation(

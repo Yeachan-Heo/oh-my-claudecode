@@ -21,6 +21,7 @@ export function readGateHistoryOn(env?: NodeJS.ProcessEnv): boolean;
 export function fileObservationRows(args: {
   omcRoot: string;
   absolutePath: string;
+  projectRoot?: string;
   env?: NodeJS.ProcessEnv;
 }): HistoryRow[] | null;
 
