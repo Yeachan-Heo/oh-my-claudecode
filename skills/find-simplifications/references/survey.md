@@ -64,6 +64,7 @@ Append the entries to `$root/.omc/audit/ledger.md` before STOP, per SKILL.md:
 Remove the survey worktree and leave the checkout as you found it:
 
 ```bash
+root="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")" || exit 1
 rm -rf "$root/.omc/audit/survey" && git -C "$root" worktree prune
 ```
 
