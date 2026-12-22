@@ -177,7 +177,7 @@ function skillIdOf(location: string): string {
 
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
- * A symbolic link named like a skill is not followed; it is added to `skipped`, with the other entries the bundle cannot carry.
+ * A symbolic link named like a skill, or to a folder, is not followed; it is added to `skipped`, with the other entries the bundle cannot carry.
  */
 function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
   const found: Array<{ id: string; path: string; location: string }> = [];
@@ -195,7 +195,7 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
       for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isSymbolicLink()) {
-          if (entry.name.endsWith('.md')) skipped.push(`${path}: symbolic link`);
+          if (entry.name.endsWith('.md') || statSync(path, { throwIfNoEntry: false })?.isDirectory() === true) skipped.push(`${path}: symbolic link`);
         } else if (entry.isDirectory()) {
           walk(path, depth + 1);
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
@@ -293,15 +293,26 @@ export async function collectElements(projectRoot: string, options: CollectOptio
 }
 
 /**
- * The skills of an earlier bundle that sat under a skill folder left out now (a symbolic link). They stay in the bundle as they were, so the
- * write does not delete them from the folder; the import of the bundle still leaves them out with a warning.
+ * The skills of an earlier bundle that sit under a skill folder left out now: a skill folder or a folder inside one that is a symbolic link.
+ * They stay in the bundle as they were, so the write does not delete them from the folder; the import of the bundle still leaves them out
+ * with a warning.
  */
 function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | undefined): BundleElement[] {
-  const left = leftOutSkillRoots(projectRoot);
-  if (previous === undefined || left.length === 0) return [];
-  return elementsOf(previous).filter(
-    (element) => element.kind === 'skill' && left.some((rel) => String(element.meta.location).startsWith(`${rel}/`)),
-  );
+  if (previous === undefined) return [];
+  return elementsOf(previous).filter((element) => element.kind === 'skill' && isLeftOutLocation(projectRoot, String(element.meta.location)));
+}
+
+/** Whether a skill location runs through a symbolic link now: its skill folder, or a folder between that and the file. */
+function isLeftOutLocation(projectRoot: string, location: string): boolean {
+  const root = SKILL_ROOTS.find((candidate) => location.startsWith(`${candidate}/`));
+  if (root === undefined) return false;
+  let current = join(projectRoot, root);
+  if (lstatOrNull(current)?.isSymbolicLink()) return true;
+  for (const folder of location.slice(root.length + 1).split('/').slice(0, -1)) {
+    current = join(current, folder);
+    if (lstatOrNull(current)?.isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 /**

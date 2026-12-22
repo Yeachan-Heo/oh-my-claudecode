@@ -70,7 +70,8 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     if (existing.size > 0 && priorId === null) throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
     const bundleId = priorId ?? randomUUID();
     const skipped: string[] = [];
-    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped });
+    // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
+    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
     for (const item of skipped) console.error(`skipped, not carried into the bundle: ${item}`);
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });

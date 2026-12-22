@@ -422,6 +422,32 @@ describe('omc memory export, lint and import', () => {
     expect([...readBundleDir(bundle).keys()]).not.toContain('skills/omc--skills--linked.md');
   });
 
+  it.skipIf(process.platform === 'win32')('keeps the skills an earlier export wrote from a skill folder that is now a symbolic link, when the export goes to the same folder', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-reexport-link-');
+    rmSync(join(src, '.agents', 'skills'), { recursive: true });
+    symlinkSync(outside, join(src, '.agents', 'skills'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('skills: symbolic link');
+    expect(readBundleDir(bundle).get('skills/agents--skills--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the skills of a folder inside a skill folder that is now a symbolic link, and reports the folder as skipped', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'deploy', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-nested-link-');
+    rmSync(join(src, '.agents', 'skills', 'deploy'), { recursive: true });
+    symlinkSync(outside, join(src, '.agents', 'skills', 'deploy'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('deploy: symbolic link');
+    expect(readBundleDir(bundle).get('skills/agents--skills--deploy--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+  });
+
   it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {
     vi.stubEnv('OMC_STATE_DIR', join(target, 'central'));
     try {
