@@ -34,6 +34,9 @@ const ERROR_CODE_RE = /^[a-z_]{1,40}$/;
 const CURSOR_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]{8,16}Z$/;
 const TERMINAL_TEXT = 'Account session stopped on an API error. Continue after the account reset.';
 const RESUME_TEXT = 'OMC: account limit reached, continue with the command in the status line';
+// A rate limit benches the account of the session for the first rung of the worker bench ladder (provider-worker.cjs LIMIT_BENCH_MS): the next
+// pick then never returns that account, and a second limit on the next one benches it too.
+const NOTICE_BENCH_MS = 5 * 60_000;
 
 const nonEmpty = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
@@ -99,9 +102,18 @@ function failureRow(data, env, session, now) {
 
 // The command that resumes a session on an account: the launcher with the profile, the account and the session. It carries no secret.
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
-function resumeCommandOf(profile, account, session) {
+// The variables the start of the session set for itself (the profiles file and the state directory) travel with the command: a shell that runs it
+// later finds the same profile and the same pool state. Windows gets PowerShell syntax; the other shells get the POSIX form.
+const quotePowerShell = (text) => `'${String(text).replace(/'/g, "''")}'`;
+function resumeCommandOf(profile, account, session, env) {
   const launcher = join(HERE, 'provider', 'provider-accounts-launch.cjs');
-  return [`OMC_PROVIDER_PROFILE=${quote(profile)}`, quote(process.execPath), quote(launcher), '--resume-on', account, '--session', session].join(' ');
+  const variables = [['OMC_PROVIDER_PROFILE', profile], ['OMC_PROVIDER_PROFILES_FILE', nonEmpty(env.OMC_PROVIDER_PROFILES_FILE)], ['OMC_PROVIDER_STATE_DIR', nonEmpty(env.OMC_PROVIDER_STATE_DIR)]].filter(([, value]) => value !== null);
+  const launch = [process.execPath, launcher].map((path) => (process.platform === 'win32' ? quotePowerShell(path) : quote(path)));
+  const tail = ['--resume-on', account, '--session', session];
+  if (process.platform === 'win32') {
+    return [...variables.map(([name, value]) => `$env:${name} = ${quotePowerShell(value)}`), ['&', ...launch, ...tail].join(' ')].join('; ');
+  }
+  return [...variables.map(([name, value]) => `${name}=${quote(value)}`), ...launch, ...tail].join(' ');
 }
 
 // The notice of a rate limit in a session without the gateway: one row with the account of the session, the next free account of the pool
@@ -113,7 +125,10 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   let next = null;
   if (profileName) {
     try {
-      const pick = accounts.next(loadProfile(env, { name: profileName }).profile, env, { session, avoid: account === null ? [] : [account], now });
+      const profile = loadProfile(env, { name: profileName }).profile;
+      // The account that hit the limit is benched before the pick: no gateway benches it here, so the pick would return it.
+      if (account !== null) accounts.markFailure(profile, env, { session, account, reason: 'rate_limit', resetAt: now + NOTICE_BENCH_MS, now });
+      const pick = accounts.next(profile, env, { session, avoid: account === null ? [] : [account], now });
       if (pick.ok) next = pick.account;
     } catch {
       // no usable pool for this profile: the notice names no account
@@ -125,7 +140,7 @@ function writeNotice(accounts, accountsDir, env, session, now) {
     error: 'rate_limit',
     account,
     next,
-    command: next === null ? null : resumeCommandOf(profileName, next, session),
+    command: next === null ? null : resumeCommandOf(profileName, next, session, env),
   };
   accounts.withAccountsLock(accountsDir, () => {
     const dir = join(accountsDir, 'notices');
@@ -169,7 +184,8 @@ function main() {
   if (event === 'StopFailure') {
     const row = failureRow(data, env, session, now);
     let notice = null;
-    if (data.error === 'rate_limit' && !nonEmpty(env.OMC_ACCOUNT_POOL)) {
+    // A pool worker (OMC_ACCOUNTS_WORKER_ID) is resumed by its wrapper, which benches the account itself: a command from here would start a second run.
+    if (data.error === 'rate_limit' && !nonEmpty(env.OMC_ACCOUNT_POOL) && !nonEmpty(env.OMC_ACCOUNTS_WORKER_ID)) {
       try {
         notice = writeNotice(accounts, accountsDir, env, session, now);
       } catch {

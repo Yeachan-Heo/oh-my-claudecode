@@ -317,6 +317,14 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
     });
 
+    it('benches the account that hit the limit before the pick, so the notice never names it', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main');
+      expect(main.benched.length).toBeGreaterThan(0);
+    });
+
     it('writes no notice in a gateway session, where the gateway moves the requests', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
