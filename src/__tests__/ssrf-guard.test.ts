@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
+  isBlockedAddress,
   validateUrlForSSRF,
   validateAnthropicBaseUrl,
   validateServiceUrl,
@@ -217,6 +218,24 @@ describe('IPv6 non-public range coverage', () => {
 
   it('preserves a public IPv6 endpoint', () => {
     expect(validateUrlForSSRF('https://[2001:4860:4860::8888]/api').allowed).toBe(true);
+  });
+});
+
+describe('isBlockedAddress: the addresses a name may resolve to', () => {
+  it.each([
+    '::1', '::', 'fc00::1', 'fe80::1', '::ffff:7f00:1', '64:ff9b::7f00:1', '2002:7f00:1::', '2001::1',
+  ])('blocks %s', (address) => {
+    expect(isBlockedAddress(address)).toBe(true);
+  });
+
+  it('judges an IPv6 address that embeds an IPv4 address by that IPv4 address', () => {
+    expect(isBlockedAddress('64:ff9b::a00:5')).toBe(true); // NAT64 of 10.0.0.5
+    expect(isBlockedAddress('2002:a00:5::')).toBe(true); // 6to4 of 10.0.0.5
+    expect(isBlockedAddress('64:ff9b::5db8:d822')).toBe(false); // NAT64 of 93.184.216.34
+  });
+
+  it('lets a public IPv6 address through', () => {
+    expect(isBlockedAddress('2606:4700:4700::1111')).toBe(false);
   });
 });
 

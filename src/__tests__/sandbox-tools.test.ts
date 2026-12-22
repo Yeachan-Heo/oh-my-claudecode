@@ -9,9 +9,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { add, closeStore, openStore, search } from '../../scripts/lib/fts-store.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 // store_add's network: names resolve through `lookup`, and each connection goes through `request`, which takes the address the
@@ -59,6 +60,16 @@ const call = (name: string, args: Record<string, unknown>): Promise<Reply> =>
 const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
 
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
+
+// The time (ms) of the newest run output that holds `word`, read from the output index.
+const runCreated = (word: string): number | undefined => {
+  const store = openStore('output', { stateRoot: getOmcRoot(validateWorkingDirectory()), retentionDays: 7 });
+  try {
+    return search(store, word, { source: 'run:', limit: 1 })[0]?.created;
+  } finally {
+    closeStore(store);
+  }
+};
 
 describe('sandbox tools: registration', () => {
   it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
@@ -126,14 +137,29 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
   });
 
-  it('centres the excerpt on the words that bring the most different terms, not on "in" inside "info"', async () => {
-    // One line of about 4 KB: "in" is a whole word only at the end, "info" holds it as a substring at the start.
-    const code = "print('info ' + 'z' * 2000 + ' connection error ' + 'z' * 2000 + ' in the pool')";
-    const reply = await call('sandbox_run', { language: 'python', code, intent: 'connection error in pool' });
-    const text = replyText(reply);
-    expect(text).toMatch(SHA_IN_TEXT);
-    expect(text).toContain('connection error');
-    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  it('centres the excerpt of a hit on the words that bring the most different terms, not on "in" inside "info"', async () => {
+    // One line of about 950 bytes, one chunk, longer than the 400-byte excerpt of a hit. "info" holds "in" as a substring at its
+    // start, which is not a whole word; "connection error in the pool" holds the query's words at its end.
+    const command = "printf 'info %0900d connection error in the pool\\n' 0";
+    const reply = await call('sandbox_batch', { commands: [command], queries: ['connection error in pool'] });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('connection error in the pool');
+  });
+
+  it('shows the line of a hit when a query word is part of a longer word: "error" in TypeError, "fail" in FAILED', async () => {
+    const command = "printf 'pad %0800d\\nTypeError: bad value FAILED\\n' 0";
+    const reply = await call('sandbox_batch', { commands: [command], queries: ['error fail'] });
+    expect(replyText(reply)).toContain('TypeError: bad value FAILED');
+  });
+
+  it('dates a repeated run by its last run, so the index keeps it from that run', async () => {
+    const code = "print('redate ' + 'r' * 3500)";
+    await call('sandbox_run', { language: 'python', code });
+    const first = runCreated('redate');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await call('sandbox_run', { language: 'python', code });
+    expect(first).toBeDefined();
+    expect(runCreated('redate')).toBeGreaterThan(first as number);
   });
 
   it('keeps one copy of a repeated output: the same sha, and one hit in output_search', async () => {
@@ -249,6 +275,16 @@ describe('sandbox_batch: commands in order, their outputs in the index, hits for
   it('says no hit for a query that no output of the batch contains', async () => {
     const reply = await call('sandbox_batch', { commands: ['echo alpha'], queries: ['zzqnomatchword'] });
     expect(replyText(reply)).toContain('query "zzqnomatchword": no hit');
+  });
+
+  it('dates a repeated batch output by its last run, so the index keeps it from that run', async () => {
+    const commands = ['echo redatebatch'];
+    await call('sandbox_batch', { commands });
+    const first = runCreated('redatebatch');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await call('sandbox_batch', { commands });
+    expect(first).toBeDefined();
+    expect(runCreated('redatebatch')).toBeGreaterThan(first as number);
   });
 
   it('refuses more than 10 commands and more than 5 queries', async () => {
@@ -395,6 +431,40 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     const big = await call('store_add', { url: 'https://docs.example/big', label: 'big' });
     expect(big.isError).toBe(true);
     expect(replyText(big)).toContain('over 2097152 bytes');
+  });
+
+  it('refuses a name with an internal address among its public ones, before any request', async () => {
+    dns({ 'mixed.example': [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }] });
+    const reply = await call('store_add', { url: 'https://mixed.example/page', label: 'mixed' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(net.request).not.toHaveBeenCalled();
+  });
+
+  it('stores a URL reached by redirects under the URL given, so a later store_add replaces the old version', async () => {
+    dns({ ...PUBLIC, 'v1.example': [{ address: '93.184.216.35', family: 4 }], 'v2.example': [{ address: '93.184.216.36', family: 4 }] });
+    serve(
+      { status: 302, headers: { location: 'https://v1.example/current' } },
+      { status: 200, headers: { 'content-type': 'text/plain' }, body: 'the marmotfirst version' },
+      { status: 302, headers: { location: 'https://v2.example/current' } },
+      { status: 200, headers: { 'content-type': 'text/plain' }, body: 'the marmotsecond version' },
+    );
+    expect(replyText(await call('store_add', { url: 'https://docs.example/latest', label: 'moving' }))).toContain('1 document(s) under doc:moving; 0 already indexed');
+    expect(replyText(await call('store_add', { url: 'https://docs.example/latest', label: 'moving' }))).toContain('1 document(s) under doc:moving; 0 already indexed');
+    expect(replyText(await call('output_search', { query: 'marmotfirst', source: 'doc:' }))).not.toContain('doc:moving');
+    const second = replyText(await call('output_search', { query: 'marmotsecond', source: 'doc:' }));
+    expect(second).toContain('doc:moving');
+    expect(second).toContain('[https://v2.example/current]');
+  });
+
+  it('asks for an identity encoding, and refuses a compressed reply rather than indexing its bytes', async () => {
+    dns(PUBLIC);
+    const connected = serve({ status: 200, headers: { 'content-type': 'text/html', 'content-encoding': 'gzip' }, body: gzipSync('<p>compressed page</p>') });
+    const reply = await call('store_add', { url: 'https://docs.example/gzip', label: 'gz' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('content-encoding gzip is not supported');
+    expect(connected).toHaveLength(1);
+    expect(net.request.mock.calls[0][1]).toMatchObject({ headers: { 'accept-encoding': 'identity' } });
   });
 
   it('refuses both path and url, a label with a space, and a path outside the project', async () => {

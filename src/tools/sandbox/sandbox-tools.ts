@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { add, ftsStoreUnavailableReason, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
+import { ftsStoreUnavailableReason, replaceSource, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
 import { withOutputIndex } from '../output-tools.js';
 import { capToolText } from '../tool-output.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
@@ -85,7 +85,7 @@ function tailWithin(text: string, max: number): string {
   return text.slice(start);
 }
 
-// A word of a text: a run of letters, digits and underscores. Terms are matched as whole words, so "in" is not found in "info".
+// A word of a text: a run of letters, digits and underscores. The terms of a query or an intent are taken from these words.
 const WORD = /[\p{L}\p{N}_]+/gu;
 
 // The words of a query or an intent that a match is looked for: lower case, two characters or more.
@@ -115,13 +115,23 @@ function bestAnchor(found: Array<{ at: number; word: string }>, side: number): n
   return best.at;
 }
 
-// The part of `text` around the whole word of `terms` that brings the most different terms, at most `budget` bytes; the head
+// The matches of `terms` in `text`, in order of offset. A term of three characters or more matches inside a longer word
+// ("error" in "TypeError", "fail" in "FAILED"); a shorter one matches only a whole word ("in" is not found in "info").
+function termMatches(text: string, terms: Set<string>): Array<{ at: number; word: string }> {
+  const found: Array<{ at: number; word: string }> = [];
+  for (const term of terms) {
+    const escaped = term.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+    const pattern = term.length >= 3 ? escaped : `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`;
+    for (const match of text.matchAll(new RegExp(pattern, 'giu'))) found.push({ at: match.index ?? 0, word: term });
+  }
+  return found.sort((a, b) => a.at - b.at);
+}
+
+// The part of `text` around the match of `terms` that brings the most different terms, at most `budget` bytes; the head
 // when no term is in it.
 function excerpt(text: string, terms: Set<string>, budget: number): string {
   if (bytes(text) <= budget) return text;
-  const found = [...text.matchAll(WORD)]
-    .map((match) => ({ at: match.index ?? 0, word: match[0].toLowerCase() }))
-    .filter((word) => terms.has(word.word));
+  const found = termMatches(text, terms);
   if (found.length === 0) return capToolText(text, budget);
   // A character takes at most 4 bytes: an eighth of the budget on each side keeps the window within the budget.
   const side = Math.floor(budget / 8);
@@ -147,7 +157,7 @@ function headAndTail(text: string): string {
   return `${head}\n[... ${omitted} bytes omitted ...]\n${tail}`;
 }
 
-// A run is keyed by the sha256 of its text: the same output kept twice is one source, so a search finds one copy of it.
+// A run is keyed by the sha256 of its text: the same output kept twice is one source, dated by its last run, so a search finds one copy of it.
 const runSourceKey = (text: string) => `run:${createHash('sha256').update(text).digest('hex')}`;
 
 /** Runs one program and answers with its output: whole when it is short, else its best chunks and the sha of the stored output. */
@@ -171,7 +181,7 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   }
 
   return withOutputIndex((store) => {
-    const stored = add(store, { sourceKey: runSourceKey(text), kind: `run:${language}`, tool: 'sandbox_run', text });
+    const stored = replaceSource(store, { sourceKey: runSourceKey(text), kind: `run:${language}`, tool: 'sandbox_run', text });
     if (!stored) return reply('sandbox_run: the output index did not keep the output', true);
     const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
     const budget = REPLY_MAX_BYTES - bytes(header) - 1;
@@ -215,7 +225,7 @@ async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
       const status = `${run.timedOut ? `timed out after ${RUN_TIMEOUT_MS / 1000} s` : `exit ${run.exitCode ?? 'signal'}`}${run.cut ? ' cut at 4 MB' : ''}`;
       const text = fullText(run);
       const body = `[${status}]\n${text}`;
-      const stored = add(store, { sourceKey: runSourceKey(body), kind: 'run:bash', tool: 'sandbox_batch', text: body });
+      const stored = replaceSource(store, { sourceKey: runSourceKey(body), kind: 'run:bash', tool: 'sandbox_batch', text: body });
       if (!stored) return reply('sandbox_batch: the output index did not keep an output', true, BATCH_REPLY_MAX_BYTES);
       shas.push(stored.sha);
       lines.push(`[${index + 1}] ${status} sha=${stored.sha} bytes=${bytes(text)}\n${headWithin(text, COMMAND_HEAD_BYTES)}`);

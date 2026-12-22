@@ -33,7 +33,7 @@ const storeAddSchema = {
 };
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
-type Doc = { rel: string; text: string };
+type Doc = { rel: string; where: string; text: string };
 type Gathered = { docs: Doc[]; skipped: number; notRead: number };
 
 const errorReply = (message: string): Reply => ({ content: [{ type: 'text', text: capToolText(message, 3000) }], isError: true });
@@ -73,7 +73,7 @@ function readProjectPath(path: string): Gathered {
       gathered.skipped += 1;
       continue;
     }
-    gathered.docs.push({ rel: relative(root, file), text: buffer.toString('utf8') });
+    gathered.docs.push({ rel: relative(root, file), where: relative(root, file), text: buffer.toString('utf8') });
   }
   return gathered;
 }
@@ -84,6 +84,7 @@ function getPinned(url: URL, address: string, family: 4 | 6, signal: AbortSignal
   return new Promise((resolve, reject) => {
     const options: RequestOptions = {
       method: 'GET',
+      headers: { 'accept-encoding': 'identity' },
       signal,
       lookup: (_hostname, lookupOptions, callback) => {
         if (lookupOptions.all) callback(null, [{ address, family }]);
@@ -112,7 +113,8 @@ async function readBounded(response: IncomingMessage): Promise<Buffer> {
 }
 
 // Fetches a URL. Each hop is resolved, checked and connected to its checked address before the next one, redirects included;
-// a non-text reply or one over the bound is refused.
+// a reply that is not text, is compressed or is over the bound is refused. The document is named by the URL given; its text
+// starts with the address it finally came from.
 async function readUrl(url: string): Promise<Gathered> {
   let current = url;
   for (let hop = 0; hop <= REDIRECTS_MAX; hop += 1) {
@@ -131,6 +133,12 @@ async function readUrl(url: string): Promise<Gathered> {
       response.resume();
       throw new Error(`store_add: HTTP ${status}`);
     }
+    // The request asks for identity, so a compressed reply is refused rather than indexed as the bytes of its compression.
+    const encoding = response.headers['content-encoding'] ?? '';
+    if (encoding !== '' && encoding.trim().toLowerCase() !== 'identity') {
+      response.resume();
+      throw new Error(`store_add: content-encoding ${encoding} is not supported; the request asks for identity`);
+    }
     const type = response.headers['content-type'] ?? '';
     if (!TEXT_TYPE.test(type)) {
       response.resume();
@@ -142,7 +150,7 @@ async function readUrl(url: string): Promise<Gathered> {
       throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
     }
     const buffer = await readBounded(response);
-    return { docs: [{ rel: current, text: buffer.toString('utf8') }], skipped: 0, notRead: 0 };
+    return { docs: [{ rel: url, where: current, text: buffer.toString('utf8') }], skipped: 0, notRead: 0 };
   }
   throw new Error(`store_add: more than ${REDIRECTS_MAX} redirects`);
 }
@@ -163,7 +171,7 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
     let already = 0;
     for (const doc of gathered.docs) {
       // One source per label and document: a changed document replaces its old version in the index.
-      const stored = replaceSource(store, { sourceKey: `doc:${label}:${doc.rel}`, kind: `doc:${label}`, tool: 'store_add', text: `[${doc.rel}]\n${doc.text}` });
+      const stored = replaceSource(store, { sourceKey: `doc:${label}:${doc.rel}`, kind: `doc:${label}`, tool: 'store_add', text: `[${doc.where}]\n${doc.text}` });
       if (!stored) return errorReply('store_add: the output index did not keep a document');
       if (!stored.added) already += 1;
       lines.push(`sha=${stored.sha} ${doc.rel} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
