@@ -61,7 +61,7 @@ describe('memory utility observations', () => {
     expect(isUtilityObservation(row({ evidence: 'guess' as never }))).toBe(false);
     expect(isUtilityObservation(row({ memory_ids: ['wiki:a', 'wiki:b'] }))).toBe(false);
     expect(isUtilityObservation(row({ scope: 'set', memory_ids: [] }))).toBe(false);
-    expect(isUtilityObservation(row({ scope: 'none', memory_ids: [] }))).toBe(false);
+    expect(isUtilityObservation(row({ scope: 'none' as never, memory_ids: [] }))).toBe(false);
     expect(isUtilityObservation(row({ evidence: 'insufficient' as never }))).toBe(false);
     expect(isUtilityObservation(row({ evidence: 'controlled_replay' as never }))).toBe(false);
     expect(isUtilityObservation(null)).toBe(false);
