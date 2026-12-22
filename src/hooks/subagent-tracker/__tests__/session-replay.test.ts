@@ -44,6 +44,12 @@ describe('session-replay', () => {
       const path = getReplayFilePath(testDir, 'test/../session');
       expect(path).not.toContain('..');
     });
+
+    it('anchors the replay file at the git root when the directory is a git subdirectory', () => {
+      const subdir = join(testDir, 'docs');
+      mkdirSync(subdir);
+      expect(getReplayFilePath(subdir, 'sess-sub')).toBe(join(testDir, '.omc', 'state', 'agent-replay-sess-sub.jsonl'));
+    });
   });
 
   describe('appendReplayEvent', () => {
