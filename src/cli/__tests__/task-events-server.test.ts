@@ -270,4 +270,18 @@ describe('omc tasks events serve', () => {
       spy.mockRestore();
     }
   }, 10_000);
+
+  it('caps the heartbeat interval below the largest timer delay', async () => {
+    const from = L.journalHead(env());
+    const capped = await startTaskEventsServer({ env: env({ OMC_TASK_EVENTS_HEARTBEAT_MS: '3000000000' }), port: 0 });
+    try {
+      const reader = await open(capped.port, `/v0/tasks/events:watch?since=${from}`);
+      expect(reader.status).toBe(200);
+      await sleep(300);
+      expect(reader.text()).not.toContain(': heartbeat');
+      reader.close();
+    } finally {
+      await capped.close();
+    }
+  });
 });

@@ -39,9 +39,13 @@ function numberIn(text: string | null, min: number, max: number): number | null 
   return n >= min && n <= max ? n : null;
 }
 
-/** The heartbeat interval: OMC_TASK_EVENTS_HEARTBEAT_MS (the tests shorten it), 20 s by default. */
+/** The largest delay a timer takes: a longer one fires at once, and then every millisecond. */
+const TIMER_MS_MAX = 2_147_483_647;
+
+/** The heartbeat interval: OMC_TASK_EVENTS_HEARTBEAT_MS (the tests shorten it), 20 s by default, capped at the largest timer delay. */
 function heartbeatOf(env: NodeJS.ProcessEnv): number {
-  return numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER) ?? HEARTBEAT_MS_DEFAULT;
+  const ms = numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER);
+  return ms === null ? HEARTBEAT_MS_DEFAULT : Math.min(ms, TIMER_MS_MAX);
 }
 
 /**
