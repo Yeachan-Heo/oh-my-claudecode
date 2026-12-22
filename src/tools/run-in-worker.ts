@@ -1,8 +1,8 @@
 /**
- * Runs a tool task with a time limit, in a worker thread (runInWorker) or in a child process (runInChildProcess). The MCP
- * server runs every handler on one thread, so a task that does not end would block the server: the limit stops it.
- * A worker thread cannot be stopped while it runs native code, so a task that runs inside native code (SQLite) uses a
- * child process, which is killed at the limit.
+ * Runs a tool task with a time limit, in a worker thread (runInWorker, runInEvalWorker) or in a child process
+ * (runInChildProcess). The MCP server runs every handler on one thread, so a task that does not end would block the
+ * server: the limit stops it. A worker thread cannot be stopped while it runs native code, so a task that runs inside
+ * native code (SQLite) uses a child process, which is killed at the limit.
  */
 
 import { spawn } from 'child_process';
@@ -60,6 +60,14 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promis
 export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
   const script = toolWorkerScriptPath();
   return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
+}
+
+/**
+ * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
+ * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
+ */
+export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
+  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
 }
 
 /**
@@ -124,12 +132,4 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
       else reject(new Error(message.error));
     });
   });
-}
-
-/**
- * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
- * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
- */
-export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
-  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
 }
