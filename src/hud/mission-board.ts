@@ -578,7 +578,10 @@ function collectTeamMissions(directory: string, config: Required<MissionBoardCon
     for (const entry of readdirSync(teamsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const mission = collectTeamMission(join(teamsRoot, entry.name), entry.name, config);
-      if (mission && !missions.has(mission.id)) missions.set(mission.id, mission);
+      if (!mission) continue;
+      // The same team name at the root and in a subdirectory: the entry updated more recently wins.
+      const seen = missions.get(mission.id);
+      if (!seen || parseTime(mission.updatedAt) > parseTime(seen.updatedAt)) missions.set(mission.id, mission);
     }
   }
   return [...missions.values()];

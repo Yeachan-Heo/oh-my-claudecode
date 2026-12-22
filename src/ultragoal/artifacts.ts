@@ -975,12 +975,18 @@ export async function recordUserBlocker(cwd: string, options: RecordUserBlockerO
   return { plan, goal };
 }
 
-export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
-  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan);
-  return buildPerStoryClaudeGoalInstruction(goal, plan);
+/** The plan file as the model reads it from cwd: relative to cwd, and the same text at the git root. */
+function planPathFromCwd(cwd: string, path: string): string {
+  return repoRelative(cwd, join(resolveSessionStateAnchor(cwd), path));
 }
 
-function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
+/** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
+export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string = process.cwd()): string {
+  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan, cwd);
+  return buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+}
+
+function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string): string {
   const createPayload = {
     condition: goal.objective,
     ...(goal.tokenBudget ? { token_budget: goal.tokenBudget } : {}),
@@ -988,8 +994,8 @@ function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoal
   const finalStory = isFinalRunCompletionCandidate(plan, goal);
   return [
     'Ultragoal active-goal handoff',
-    `Plan: ${plan.goalsPath}`,
-    `Ledger: ${plan.ledgerPath}`,
+    `Plan: ${planPathFromCwd(cwd, plan.goalsPath)}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.ledgerPath)}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',
@@ -1027,7 +1033,7 @@ function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoal
   ].filter((line): line is string => line !== null).join('\n');
 }
 
-function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
+function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string): string {
   const objective = plan.claudeObjective ?? aggregateClaudeObjective(plan.goals, plan.planId);
   const finalStory = isFinalRunCompletionCandidate(plan, goal);
   const statusOutputProof = plan.claudeObjectiveProof === 'status-output';
@@ -1036,8 +1042,8 @@ function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoa
   const checkpointStatus = finalStory && !statusOutputProof ? 'complete' : 'active';
   return [
     'Ultragoal aggregate-goal handoff',
-    `Plan: ${plan.goalsPath}`,
-    `Ledger: ${plan.ledgerPath}`,
+    `Plan: ${planPathFromCwd(cwd, plan.goalsPath)}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.ledgerPath)}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',

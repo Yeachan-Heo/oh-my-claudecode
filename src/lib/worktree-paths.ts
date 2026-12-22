@@ -1693,7 +1693,7 @@ export function resolveSessionStatePaths(
   if (opts?.omcRoot !== undefined && opts.omcRoot.trim() === '') {
     throw new Error('Invalid omcRoot: must be a non-empty path');
   }
-  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
+  const anchor = opts?.omcRoot === undefined && worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
   const resolveFor = (relativePath: string): string => {
     if (opts?.omcRoot === undefined) return resolveOmcPath(relativePath, anchor);
     const root = resolve(opts.omcRoot);

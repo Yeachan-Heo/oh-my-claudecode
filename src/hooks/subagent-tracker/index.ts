@@ -265,7 +265,7 @@ function syncSleep(ms: number): void {
  * optional session ID. This is the canonical path used for all I/O.
  */
 function resolveWritePath(directory: string, sessionId?: string): string {
-  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
+  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
   return paths.effectiveWrite as string;
 }
 
@@ -274,7 +274,7 @@ function resolveWritePath(directory: string, sessionId?: string): string {
  * optional session ID (probes session-scoped first, then legacy fallback).
  */
 function resolveReadPath(directory: string, sessionId?: string): string {
-  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
+  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
   return paths.effectiveRead as string;
 }
 
@@ -401,7 +401,7 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
     // Legacy fallback would leak agents/counters from the pre-session file into a
     // fresh session on its first read — see executeFlush which calls this before
     // merging a delta into disk state.
-    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
+    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
     return readFile(paths.sessionScoped) ?? empty();
   }
 
@@ -817,7 +817,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       let overlayContext = "";
       if (isModelOverlayEnabled() && sessionId) {
         try {
-          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(input.cwd)).sessionScoped);
+          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, input.cwd).sessionScoped);
           const overlay = subagentOverlay({ sessionDir, agentType: input.agent_type, now: Date.now() });
           if (overlay) overlayContext = `\n\n${overlay.full}`;
         } catch { /* advisory: the start context stays as it is */ }
@@ -1086,7 +1086,7 @@ export function processSubagentStop(
   let needRecorded = false;
   if (need && sessionId && input.agent_id) {
     try {
-      const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, resolveSessionStateAnchor(input.cwd));
+      const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, input.cwd);
       needRecorded = recordSubagentNeed(dirname(effectiveWrite), input.agent_id, need);
     } catch {
       needRecorded = false;

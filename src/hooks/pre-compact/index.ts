@@ -21,7 +21,7 @@ import {
   statSync,
 } from "fs";
 import { createHash } from "crypto";
-import { join } from "path";
+import { join, relative } from "path";
 import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
 import type { AutopilotState } from '../autopilot/types.js';
@@ -279,7 +279,9 @@ async function activeUltragoalMode(
   const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
   // goals.json is project data: control characters become spaces, so the restore line stays one line.
   const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
-  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(plan.goalsPath) };
+  // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads).
+  const artifact = relative(directory, join(resolveSessionStateAnchor(directory), plan.goalsPath)).split("\\").join("/");
+  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(artifact) };
 }
 
 /**
