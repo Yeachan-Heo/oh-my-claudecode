@@ -31,7 +31,7 @@ import { buildHudWrapper } from '../lib/hud-wrapper-template.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
-import { atomicReplaceUserFileSync, atomicWriteFileSync, userFileWriteTarget, type UserFileSnapshot } from '../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, atomicWriteFileSync, userFileWriteTarget, type UserFileReplaceOptions, type UserFileSnapshot } from '../lib/atomic-write.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
 import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
@@ -2525,21 +2525,30 @@ function readUserFileSync(filePath: string): UserFileRead | null {
 }
 
 /** Replace a user file read by readUserFileSync, or create it when it did not exist. */
-function replaceUserFileSync(filePath: string, text: string, base: UserFileRead | null): void {
+function replaceUserFileSync(filePath: string, text: string, base: UserFileRead | null, options?: UserFileReplaceOptions): void {
   if (base === null) {
     atomicWriteFileSync(userFileWriteTarget(filePath), text);
   } else {
-    atomicReplaceUserFileSync(filePath, text, base.snapshot);
+    atomicReplaceUserFileSync(filePath, text, base.snapshot, undefined, options);
   }
 }
 
-/** Write settings.json, keeping the bytes it had before in settings.json.bak when they change. */
+/**
+ * Write settings.json, keeping the bytes it had before in settings.json.bak when they change.
+ * A backup that cannot be created is a warning: the settings are still written, in place when
+ * settings.json is a single file mounted into a container or sits in a directory without write permission.
+ */
 function writeSettingsFileSync(settings: Record<string, unknown>, base: UserFileRead | null): void {
   const text = JSON.stringify(settings, null, 2);
   if (base !== null && base.text !== text) {
-    atomicWriteFileSync(`${SETTINGS_FILE}.bak`, base.text);
+    try {
+      atomicWriteFileSync(`${SETTINGS_FILE}.bak`, base.text);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`  Warning: Could not back up settings.json to settings.json.bak: ${message}`);
+    }
   }
-  replaceUserFileSync(SETTINGS_FILE, text, base);
+  replaceUserFileSync(SETTINGS_FILE, text, base, { allowInPlace: true });
 }
 
 /** True when a user file changed between its read and its replace; reading again can resolve that. */
