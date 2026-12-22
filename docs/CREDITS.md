@@ -57,6 +57,9 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
+| `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
+| `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
 | `standup` skill | text | [claude-mem](https://github.com/thedotmack/claude-mem) standup (Apache-2.0) | ported `standup.mjs` shared-file room, locking, worktree and PR listing; room location, lock takeover and watch removal differ from the source |
 | `video-pipeline` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/creative/kanban-video-orchestrator` (MIT, Copyright (c) 2025 Nous Research) | role library, intake questions and monitoring text adapted; the tracker, profiles and tool names replaced with `omc team`, its task API and Claude Code tools |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
@@ -66,6 +69,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `scripts/provider/lib/batch-engine.cjs` | mechanism | qwen-code `docs/design/2026-09-23-batch-api-design.md` (Apache-2.0) | ledger states, submit-unknown reconciliation, no-overwrite delivery, digest-pinned submission; no text or code copied |
 | `actions-audit` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/critique/SKILL.md`, Apache-2.0 | 18-point checklist wording carried over; scope and approval contract are OMC's |
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
+| `healthcheck` skill | text | openclaw `skills/healthcheck/SKILL.md`, MIT | audit sections and hardening menu wording; OMC check commands replace the original ones |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |

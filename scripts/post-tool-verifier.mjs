@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -513,7 +513,7 @@ function tddBashOutcome(rawResponse, fallbackText) {
   // Read tool output may prefix every line with its line number and an arrow; strip it only for failure matching.
   const failureText = text.replace(/^\s*\d+→/gm, '');
   if (!object) {
-    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText), text, authoritativeExit: false };
+    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText) || hasTestFailureSummary(failureText), text, authoritativeExit: false };
   }
   if (object.interrupted === true || object.is_interrupt === true) {
     return { interrupted: true, failed: false, text, authoritativeExit: false };
@@ -527,30 +527,37 @@ function tddBashOutcome(rawResponse, fallbackText) {
       || object.isError === true
       || isNonZeroExitWithOutput(failureText)
       || CLAUDE_FAILED_EXIT_LINE.test(failureText)
+      || hasTestFailureSummary(failureText)
       || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
   return { interrupted: false, failed, text, authoritativeExit };
 }
 
-// A Read of a background output file is only a completion when the content carries a terminal test result:
-// a failure marker or a test-runner completion summary. A progress/header read keeps the mapping for a later read.
-const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
-  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i,
+// A failed test run, by its runner summary: Jest, Vitest, pytest, Go, TAP, Cargo, dotnet (`Failed!`) and Gradle or Maven (`BUILD FAILED`).
+// The foreground result (tddBashOutcome) and the output file of a background run (tddBackgroundReadOutcome) share this list.
+const TEST_FAILURE_SUMMARY_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*[1-9]\d*\s+failed\b/i,
   /\b[1-9]\d*\s+failed\b[^\n]*\bin\s+\d/i,
   /\b[1-9]\d*\s+errors?\b[^\n]*\bin\s+\d/i,
   /^\s*(?:FAIL|FAILED)\b/m,
   /^\s*not ok\b/m,
   /#\s+fail\s+[1-9]\d*\b/i,
   /\btest result:\s*failed\b/i,
+  /\bFailed!(?=\s)/,
+  /\bBUILD FAILED\b/,
   /^\s*test\s+.+\s+FAILED\s*$/m,
   /^--- FAIL:/m,
 ];
+
+function hasTestFailureSummary(text) {
+  return TEST_FAILURE_SUMMARY_PATTERNS.some((pattern) => pattern.test(text));
+}
 const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
   /\b\d+\s+passing\b/i,
   /\bAll tests passed\b/i,
-  /\bBUILD SUCCESS\b/,
-  /\bPassed!\b/,
+  /\bBUILD SUCCESS(?:FUL)?\b/,
+  /\bPassed!(?=\s)/,
   /^(?:Error: )?Exit code:?\s*0\s*$/m,
 ];
 // A Go `ok <package> <duration>` line is only a per-package summary; multi-package invocations may print it
@@ -591,6 +598,8 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
   if (outcome.authoritativeExit) return { ...outcome, terminal: true };
   const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
+  // No test ran (missing script, no test files): the output file is final, but the run is neither red nor green.
+  if (tddTestNotRun(failureText)) return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
   const jsonEvents = goJsonPackageEvents(failureText);
   if (jsonEvents.length > 0) {
     // `-json` is the only format present: decide from its events, never from text embedded in an Output field.
@@ -601,7 +610,7 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
     }
     return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
   }
-  if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
+  if (outcome.failed || hasTestFailureSummary(failureText)) {
     return { ...outcome, failed: true, terminal: true };
   }
   if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
@@ -1714,21 +1723,21 @@ async function main() {
         let backgroundRead = null;
         if (isBashTool) {
           const command = typeof toolInput.command === 'string' ? toolInput.command : '';
-          if (isBackgroundToolInvocation(toolInput)) {
+          if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
             const outputPath = tddBackgroundOutputPathOfLaunch(launchText);
-            const taskId = tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
+            const taskId = tddBackgroundTaskIdOfLaunch(rawResponse) || tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
             if (taskId && isTestCommand(command)) {
               backgroundLaunch = { taskId, command, outputPath };
             }
           } else {
             const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
-            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed });
+            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {
           const taskId = tddTaskOutputTaskId(toolInput, toolOutput);
           const status = tddTaskOutputStatus(toolOutput);
-          if (taskId && tddTaskOutputTerminal(status)) {
+          if (taskId && tddTaskOutputTerminal(status) && !tddTestNotRun(toolOutput)) {
             const failed = tddTaskOutputFailed(toolOutput, status) || isNonZeroExitWithOutput(toolOutput) || CLAUDE_FAILED_EXIT_LINE.test(toolOutput);
             backgroundResult = { taskId, failed };
           }
