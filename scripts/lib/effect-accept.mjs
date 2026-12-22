@@ -114,10 +114,21 @@ export function isEffectRulesWrite(toolName, toolInput) {
   if (SHELL_TOOLS.has(toolName)) {
     if (typeof input.command !== 'string') return false;
     if (input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE)) return true;
-    // Moving or removing the whole policy directory would leave the file absent, which the guard reads as no policy.
-    return DESTRUCTIVE_COMMAND.test(input.command) && POLICY_DIRECTORY.test(input.command);
+    return removesPolicyDirectory(toolName, toolInput);
   }
   return false;
+}
+
+/**
+ * Whether a destructive shell command moves or removes the whole policy directory `.omc`: the rules file would then be absent,
+ * which the guard reads as no policy.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {boolean}
+ */
+export function removesPolicyDirectory(toolName, toolInput) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  return SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && DESTRUCTIVE_COMMAND.test(input.command) && POLICY_DIRECTORY.test(input.command);
 }
 
 const DESTRUCTIVE_COMMAND = /\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.rename)\b/i;

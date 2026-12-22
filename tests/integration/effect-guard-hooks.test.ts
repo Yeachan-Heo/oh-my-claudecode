@@ -84,6 +84,14 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
+    for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
   it('allows a whole-tree git clean when no effect state exists', () => {
     expect(runHook(BASH('git clean -fdx')).denied).toBe(false);
   });

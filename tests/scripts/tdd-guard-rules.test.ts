@@ -448,6 +448,15 @@ describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the 
     expect(run.reason).toContain(HARDEN_TEXT);
   });
 
+  it('with the effect rules file present, the TDD state text is the one given for a removal of the state directory', () => {
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    writeFileSync(join(ws, '.omc', 'effect-accept.json'), '[]');
+    const run = PRE_BASH('rm -rf .omc/state', HARDEN);
+    expect(run.denied, `the removal is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+    expect(run.reason).not.toContain('[EFFECT GUARD]');
+  });
+
   it.each([
     ['a copy into the project root', 'cp /tmp/notes.txt .'],
     ['an rsync into the project root', 'rsync -a tmpl/ ./'],

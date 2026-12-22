@@ -5,7 +5,7 @@
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
+import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules, removesPolicyDirectory } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -73,14 +73,17 @@ function isDirectoryWideCleanup(command) {
   return force && (directories || ignored) && !namedPath;
 }
 
-/** Whether a destructive command names the journal directory, one of its ancestors, or a record/permission below it. */
-function mentionsJournal(command, effectsDir, baseDir) {
+/**
+ * Whether a destructive command names a record or permission below the journal directory. While effect state exists (`enabled`),
+ * it also names the journal directory, one of its ancestors or the state directory that holds it: removing those removes the journal.
+ */
+function mentionsJournal(command, effectsDir, baseDir, enabled) {
   const effects = resolve(effectsDir);
   const stateDir = dirname(effects);
   const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
   for (const token of shellTokens(command)) {
     const target = resolve(baseDir, token);
-    if (roots.has(target) || isWithin(effects, target)) return true;
+    if ((enabled && roots.has(target)) || isWithin(effects, target)) return true;
   }
   return false;
 }
@@ -118,17 +121,18 @@ function mutationTargets(toolName, input, baseDir) {
  * @param {unknown} toolInput
  * @param {string} effectsDir
  * @param {string} baseDir
+ * @param {boolean} enabled whether effect state exists; the directory and its ancestors are refused only then
  * @returns {string | undefined}
  */
-function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
+function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const targets = mutationTargets(toolName, input, baseDir);
   if (targets.length > 0) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
     for (const value of targets) {
       const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
-      const atRoot = target === effectsReal && affectsJson(toolName, input);
-      const ancestor = isDirectoryAncestor(target, effectsReal) && affectsJson(toolName, input);
+      const atRoot = enabled && target === effectsReal && affectsJson(toolName, input);
+      const ancestor = enabled && isDirectoryAncestor(target, effectsReal) && affectsJson(toolName, input);
       if (isWithin(effectsReal, target) || atRoot || ancestor) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
@@ -136,7 +140,7 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    if (mentionsJournal(input.command, effectsDir, baseDir) && WRITE_OR_REMOVE.test(input.command)) {
+    if (mentionsJournal(input.command, effectsDir, baseDir, enabled) && WRITE_OR_REMOVE.test(input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
   }
@@ -177,6 +181,9 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 /**
  * The denial for a call the rules file covers, or undefined when the call may run. A guarded call while the rules file
  * cannot be read is denied: a policy that cannot be read must not be mistaken for a policy that does not exist.
+ * The guard is on while effect state exists (the rules file or the journal). Then it also refuses a removal of the state and a
+ * whole-tree cleanup. Without that state it refuses neither, so a removal of an unrelated .omc or its state passes. The writes to the
+ * journal and to the rules file are refused in every case: a first record or rules file must not be forged.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @param {string} omcRoot the .omc root, where the rules file and state live
@@ -186,22 +193,25 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
+  const effectsDir = join(omcRoot, 'state', 'effects');
+  const enabled = existsSync(rulesPath) || existsSync(effectsDir);
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
-  if (isEffectRulesWrite(toolName, toolInput)) {
+  // A write of the rules file is refused in every case. A removal of the .omc directory alone is refused only while effect state exists.
+  if (isEffectRulesWrite(toolName, toolInput) && (enabled || !removesPolicyDirectory(toolName, toolInput))) {
     return {
       reason:
         `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
         'only the owner edits it, so the model cannot remove the guard it applies.',
     };
   }
-  const journalWrite = journalWriteReason(toolName, toolInput, join(omcRoot, 'state', 'effects'), baseDir);
+  const journalWrite = journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled);
   if (journalWrite) return { reason: journalWrite };
   if (
+    enabled &&
     SHELL_TOOLS.has(toolName) &&
     typeof input.command === 'string' &&
-    isDirectoryWideCleanup(input.command) &&
-    (existsSync(rulesPath) || existsSync(join(omcRoot, 'state', 'effects')))
+    isDirectoryWideCleanup(input.command)
   ) {
     return {
       reason:
