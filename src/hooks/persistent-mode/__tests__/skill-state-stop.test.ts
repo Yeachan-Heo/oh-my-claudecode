@@ -43,8 +43,11 @@ function writeSkillState(
 function writeSubagentTrackingState(
   tempDir: string,
   agents: Array<Record<string, unknown>>,
+  sessionId?: string,
 ): void {
-  const stateDir = join(tempDir, '.omc', 'state');
+  const stateDir = sessionId
+    ? join(tempDir, '.omc', 'state', 'sessions', sessionId)
+    : join(tempDir, '.omc', 'state');
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(
     join(stateDir, 'subagent-tracking-state.json'),
@@ -105,7 +108,7 @@ describe('persistent-mode skill-state stop integration (issue #1033)', () => {
           parent_mode: 'none',
           status: 'running',
         },
-      ]);
+      ], sessionId);
 
       const result = await checkPersistentModes(sessionId, tempDir);
       expect(result.shouldBlock).toBe(false);

@@ -30,6 +30,8 @@ import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { formatterContextFor } from './post-tool-formatter.mjs';
+import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 import { historyHasContext, isContextDedupEnabled } from './lib/hook-context-dedup.mjs';
 import { formatterContextFor } from './post-tool-formatter.mjs';
 import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
@@ -233,8 +235,8 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
     if (readDedupEnabled()) {
       try {
-        recordReadDedup({
-          stateDir: join(await resolveOmcStateRoot(cwd), 'state'),
+        await recordReadDedup({
+          directory: cwd,
           sessionId: typeof data.session_id === 'string' ? data.session_id : '',
           agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
           toolName,
@@ -246,18 +248,17 @@ async function main() {
       }
     }
 
-    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint is counted first and
-    // comes first; the formatter note takes the budget that the hint left, the rules get the budget after it, and the
-    // directory context gets what the others left.
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note
+    // take their room from the budget first; the rules come next, and the directory context gets what the others left.
     const hintText = conflictHintFor(args, toolInput.offset, rawPath);
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
-    const formatterBudget = hintBudget - (formatterText ? formatterText.length + PART_SEPARATOR.length : 0);
-    const rules = await rulesContextFor(args, formatterBudget).catch(() => null);
+    const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
+    const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = formatterBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hintText, formatterText, rulesText, directoryText].filter(Boolean);
+    const texts = [hintText, formatterText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

@@ -199,7 +199,7 @@ describe('the exits of the call sites of the request admission', () => {
       'const admission = {};',
       `\n  ${refusal}`,
       true,
-      [['const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};', `\n  ${waitPast('deadline + 20')}`, false]],
+      [['const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));', `\n  ${waitPast('deadline + 20')}`, false]],
     );
     const run = await compactOnce(session(), { env, mod, usage: high });
     expect(run.calls.fetch).toHaveLength(0);

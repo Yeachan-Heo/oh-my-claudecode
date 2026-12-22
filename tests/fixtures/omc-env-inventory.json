@@ -110,6 +110,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -310,6 +314,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DOWNLOAD",
+      "class": "public"
+    },
+    {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
       "class": "public"
     },
@@ -351,6 +375,10 @@
     },
     {
       "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WHEN",
       "class": "public"
     },
     {
@@ -499,6 +527,10 @@
     },
     {
       "name": "OMC_JEV_SESSION_STARTER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STRICT",
       "class": "public"
     },
     {
@@ -806,6 +838,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLY_CARRY_CURSORS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
       "class": "internal"
     },
@@ -930,6 +966,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
@@ -1046,6 +1086,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
@@ -1083,6 +1127,10 @@
     },
     {
       "name": "OMC_TELEGRAM_NOTIFIER_UID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
@@ -1178,10 +1226,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEMP_CLEANUP",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1218,6 +1262,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
       "class": "internal"
     },
@@ -1238,11 +1286,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
     {
       "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
       "class": "public"
     },
     {

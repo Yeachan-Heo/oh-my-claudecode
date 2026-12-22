@@ -28,6 +28,15 @@ describe('sanitizeCrashText', () => {
     expect(result.text).toContain('***');
   });
 
+  it('masks the credential of an Authorization: Bot header, which the crash report and the relay both carry', () => {
+    // A bot token has dots and is shorter than the residue scan's long-run rule, so only the Jev header mask removes it.
+    const result = sanitizeCrashText('message: Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrStUvWx', { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).toBe('message: Authorization: ***');
+    expect(result.text).not.toContain('NTA1MjM4NTkz');
+  });
+
   it('refuses when a Windows absolute path survives because the path rule is off', () => {
     const result = sanitizeCrashText('stack at C:\\Users\\jan\\x.js:3', { env: {}, rules: WITHOUT_PATH_RULE });
     expect(result.refused).toBe(true);

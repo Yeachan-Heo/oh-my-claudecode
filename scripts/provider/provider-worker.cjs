@@ -42,6 +42,9 @@ const { failureClass } = require('./lib/failure-class.cjs');
 const { baselineFile, compareDigest, gitDigest, markBaselineChecked, sweepBaselines, writeBaseline } = require('./lib/git-integrity.cjs');
 const { addNeed } = require('./lib/hook-need.cjs');
 const { addRescue } = require('./lib/hook-rescue.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 const { FAILURE_CLASSES, TASK_TEAM_RE, WORKER_EVENT_RESULTS: RESULT } = require('./lib/vocab.cjs');
 
 const POINT = 'team-worker';
@@ -208,6 +211,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
   const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
+  if (onProvider && env.OMC_TEAM_PR_FLOW === '1') {
+    record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: 'OMC_TEAM_PR_FLOW=1 is not supported for provider workers: the provider bash guard blocks git push' });
+    fail(2, 'PR flow is not supported for provider workers: the provider bash guard blocks git push; worker start aborted');
+  }
   // Project settings of the worker directory, read before the key and the quota gate: what restricts
   // only is carried into the settings copy (addProjectRestrictions below); the host itself loads no
   // project settings (--setting-sources user in workerArgs). A file that cannot be read, is not JSON

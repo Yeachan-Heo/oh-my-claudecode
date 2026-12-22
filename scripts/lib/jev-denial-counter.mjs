@@ -44,6 +44,7 @@ const PACKAGE_GAP_MS = 2000;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 // Guards whose refusal names the identical repeat as its way out (see read-dedup.mjs): their escalation texts do not say not to repeat.
 const REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
+const TRANSCRIPT_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 const DEGREE_REMINDER = 1;
 const DEGREE_BLOCK = 2;
 const MAX_ROW_CHARS = 2000;
@@ -93,34 +94,40 @@ export function denialKey(guard, reason) {
     .replace(/(?<![0-9a-zA-Z_])[0-9a-f]{12,}(?![0-9a-zA-Z])/gi, '<hash>');
 }
 
-/** The id of the last assistant message near the end of the transcript (bounded read of the last 256 KiB). */
+/**
+ * The id of the last assistant message near the end of the transcript.
+ * The read starts with the last 256 KiB and widens (up to TRANSCRIPT_SCAN_MAX_BYTES)
+ * while no complete assistant record was found, so a record longer than the first window is still read.
+ * A newest assistant record longer than 4,000,000 characters gives null: an older id would key this denial to an older response.
+ */
 export function lastAssistantMessageId(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return null;
   try {
     const st = statSync(transcriptPath);
     if (!st.isFile() || st.size === 0) return null;
-    const length = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
+    const limit = Math.min(st.size, TRANSCRIPT_SCAN_MAX_BYTES);
     const fd = openRegularFile(transcriptPath);
-    let text = '';
     try {
-      const buffer = Buffer.alloc(length);
-      readSync(fd, buffer, 0, length, st.size - length);
-      text = buffer.toString('utf8');
+      for (let length = Math.min(limit, TRANSCRIPT_TAIL_BYTES); ; length = Math.min(limit, length * 2)) {
+        const buffer = Buffer.alloc(length);
+        readSync(fd, buffer, 0, length, st.size - length);
+        const lines = buffer.toString('utf8').split('\n');
+        // A partial first line of the window is skipped unless the whole file was read.
+        const first = length < st.size ? 1 : 0;
+        for (let i = lines.length - 1; i >= first; i--) {
+          const line = lines[i].replace(/\r$/, '');
+          if (!line.includes('"type":"assistant"')) continue;
+          if (line.length > 4_000_000) return null; // the newest assistant record is too long to read: no older record is used for it
+          let parsed = null;
+          try { parsed = JSON.parse(line); } catch { continue; }
+          const id = parsed?.message?.id;
+          if (typeof id === 'string' && id) return id;
+        }
+        if (length >= limit) return null;
+      }
     } finally {
       closeSync(fd);
     }
-    const lines = text.split('\n');
-    // A partial first line of the tail is skipped unless the whole file was read.
-    const first = st.size > TRANSCRIPT_TAIL_BYTES ? 1 : 0;
-    for (let i = lines.length - 1; i >= first; i--) {
-      const line = lines[i].replace(/\r$/, '');
-      if (!line.includes('"type":"assistant"') || line.length > 4_000_000) continue;
-      let parsed = null;
-      try { parsed = JSON.parse(line); } catch { continue; }
-      const id = parsed?.message?.id;
-      if (typeof id === 'string' && id) return id;
-    }
-    return null;
   } catch {
     return null;
   }

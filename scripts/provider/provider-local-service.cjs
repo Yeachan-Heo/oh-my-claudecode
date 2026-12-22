@@ -5,9 +5,12 @@
 // on demand; the other commands show or end the service.
 // Usage: provider-local-service.cjs status | stop | logs
 // Exit codes: 0 done, 2 bad configuration or usage.
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 const { ProfileError, loadProfile } = require('./lib/profile.cjs');
 const service = require('./lib/local-service.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 hardenWindowsExeSearch();
 
