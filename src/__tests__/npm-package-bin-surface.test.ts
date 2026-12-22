@@ -223,6 +223,7 @@ describe("npm package bin surface regression", () => {
     }
     expect(packedFiles.has("bridge/gyoshu_bridge.py")).toBe(true);
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
+    expect(packedFiles.has("scripts/research_runner.py")).toBe(true);
   });
 
   it("packs no compiled tests, source maps, or statechart test corpus", () => {

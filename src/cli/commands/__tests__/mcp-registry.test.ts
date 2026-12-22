@@ -450,6 +450,7 @@ describe('omc mcp add', () => {
   });
 
   it('is registered on the CLI with its --scope, --input and --limit options', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1'); // the CLI index parses process.argv on import
     const { buildProgram } = await import('../../index.js');
     const mcp = buildProgram().commands.find((command) => command.name() === 'mcp');
     const add = mcp?.commands.find((command) => command.name() === 'add');
@@ -460,6 +461,7 @@ describe('omc mcp add', () => {
   });
 
   it('parses repeated --input flags into one input set and runs the add', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1'); // the CLI index parses process.argv on import
     const { buildProgram } = await import('../../index.js');
     const previousExitCode = process.exitCode;
     try {
@@ -479,6 +481,7 @@ describe('omc mcp add', () => {
   });
 
   it('rejects a bad --scope value and a --limit of 0 at the command line', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1'); // the CLI index parses process.argv on import
     const { buildProgram } = await import('../../index.js');
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
       throw new Error('process.exit');

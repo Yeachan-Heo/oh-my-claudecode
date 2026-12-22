@@ -23,6 +23,10 @@ describe('maskSplitValues: the value of a name on the line before', () => {
     expect(maskSplitValues(`password:\n\n${VALUE}`)).toBe('password:\n\n***');
   });
 
+  it('reads the value after a lone backslash at the end of a name line, which is no value', () => {
+    expect(maskSplitValues(`API_TOKEN=\\\n${VALUE}`)).toBe('API_TOKEN=\\\n***');
+  });
+
   it('reads the value after a serialized line break (a JSON-escaped text)', () => {
     expect(maskSplitValues(`token:\\n${VALUE}`)).toBe('token:\\n***');
   });
