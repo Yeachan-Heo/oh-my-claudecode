@@ -23,7 +23,7 @@ omc session-coordinator status                           # the registry as JSON
 | Setting | Default | Effect |
 |---|---|---|
 | `OMC_COORDINATOR_MCP_MUTATIONS=1` | off | Change tools run and are listed. Without it only the read tools are listed and a change call returns `mutations_disabled`. |
-| `OMC_COORDINATOR_MCP_ROOTS` | empty | Paths separated like `PATH`. A session may start only in a directory under one of them; with none set, every start is refused (`root_not_allowed`). |
+| `OMC_COORDINATOR_MCP_ROOTS` | empty | Paths separated like `PATH`. A session may start, be registered with `register_session`, or be sent a prompt with `send_prompt` only in a directory under one of them; with none set, all of these are refused (`root_not_allowed`). |
 | `OMC_COORDINATOR_MCP_WEBHOOK_URL` | unset | Each new event row is POSTed (3 s limit, no retry), once across all coordinator processes on the state directory. The position per address and session is kept in `webhook-cursors.json` there, so a restart posts the rows written while no server ran. Delivery is at least once: a crash between the post and the position write posts the last row again, so skip a repeat by the `event_id` in the body. Only `https`, or `http` to the loopback address. |
 | `coordinator.enabled` in `.omc-config.json` | off | Needed for `register_session`, and for the Stop and session-end hooks to write turns and session events for a registered session. |
 | `OMC_JEV_SESSION_STARTER` | `claude` | The claude command the coordinator runs. |

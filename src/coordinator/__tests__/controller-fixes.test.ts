@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callCoordinatorTool } from '../tools.js';
-import { updateRegistry, type RegistryEntry } from '../registry.js';
+import { findEntry, readRegistry, updateRegistry, type RegistryEntry } from '../registry.js';
 import { coordinatorStateDir } from '../paths.js';
 import { runSetup } from '../setup.js';
 import { readAllEvents } from '../events.js';
@@ -25,8 +25,11 @@ const fs = require('node:fs');
 const argv = process.argv.slice(2);
 fs.appendFileSync(process.env.ARGV_LOG, JSON.stringify(argv) + '\\n');
 if (argv[0] === 'agents') {
+  // FAKE_AGENTS_FAIL names a flag file: a resume writes it, and from then on the host list read fails.
+  if (process.env.FAKE_AGENTS_FAIL && fs.existsSync(process.env.FAKE_AGENTS_FAIL)) process.exit(1);
   process.stdout.write(fs.readFileSync(process.env.FAKE_AGENTS, 'utf8'));
 } else if (argv.includes('--bg')) {
+  if (argv.includes('--resume') && process.env.FAKE_AGENTS_FAIL) fs.writeFileSync(process.env.FAKE_AGENTS_FAIL, '');
   const id = argv.includes('--resume') ? argv[argv.indexOf('--resume') + 1].slice(0, 8) : '7c5dcf5d';
   process.stdout.write('backgrounded \\u00b7 ' + id + '\\n');
 }
@@ -130,6 +133,23 @@ describe('send_prompt', () => {
     expect(runs().at(-1)).toEqual(expect.arrayContaining(['--resume', SESSION_ID]));
   });
 
+  it('keeps the send when the host list cannot be read after a fork: the prompt goes once, the registry takes the new id, and the copy has no full id yet', async () => {
+    const failFlag = join(root, 'agents-fail-after-resume');
+    const sessionId = '22222222-bbbb-cccc-dddd-000000000002';
+    rmSync(failFlag, { force: true });
+    writeAgents([{ id: '11111111', sessionId, state: 'done', cwd: project }]);
+    addEntry({ key: 'ctl-send-fork', id: '11111111', sessionId });
+    setEnv({ FAKE_AGENTS_FAIL: failFlag });
+    try {
+      const result = await callCoordinatorTool('send_prompt', { session: 'ctl-send-fork', prompt: 'continue' }, CALL);
+      expect(result).toMatchObject({ ok: true, data: { key: 'ctl-send-fork', id: '22222222', forked: true } });
+      expect(runs().filter((argv) => argv.includes('--resume'))).toHaveLength(1);
+      expect(findEntry(readRegistry(), 'ctl-send-fork')).toMatchObject({ id: '22222222', sessionId: null, forked: true });
+    } finally {
+      delete process.env.FAKE_AGENTS_FAIL;
+    }
+  });
+
   it('refuses a session whose directory is outside OMC_COORDINATOR_MCP_ROOTS, with no resume', async () => {
     writeAgents([{ id: '22222222', sessionId: 'sess-out-send', state: 'done', cwd: outside }]);
     addEntry({ key: 'ctl-outside', id: '22222222', sessionId: 'sess-out-send', cwd: outside });
@@ -197,12 +217,13 @@ describe('setup', () => {
 
 describe('submit_answer with masked text', () => {
   it('accepts the masked question and label the controller reads, and stores the original ones', async () => {
-    const question = 'Which key: ctrl+k or ctrl+p?';
+    // 'key: abc123' is changed by the mask (to 'key: ***'), so the label the controller sends is the masked one.
+    const question = 'Which key: ctrl+k, ctrl+p or key: abc123?';
     const id = 'ctl-question-1';
-    writeCoordinatorFile(coordinatorGatePath(id), { id, key: 'ctl-gate-key', type: 'question', questions: [{ question, options: [{ label: 'ctrl+k' }, { label: 'ctrl+p' }] }] });
-    const result = await callCoordinatorTool('submit_answer', { question_id: id, answers: { [maskSecrets(question)]: maskSecrets('ctrl+p') } }, CALL);
+    writeCoordinatorFile(coordinatorGatePath(id), { id, key: 'ctl-gate-key', type: 'question', questions: [{ question, options: [{ label: 'ctrl+k' }, { label: 'ctrl+p' }, { label: 'key: abc123' }] }] });
+    const result = await callCoordinatorTool('submit_answer', { question_id: id, answers: { [maskSecrets(question)]: maskSecrets('key: abc123') } }, CALL);
     expect(result).toMatchObject({ ok: true });
-    expect(JSON.parse(readFileSync(coordinatorAnswerPath(id), 'utf8')).answers).toEqual({ [question]: 'ctrl+p' });
+    expect(JSON.parse(readFileSync(coordinatorAnswerPath(id), 'utf8')).answers).toEqual({ [question]: 'key: abc123' });
   });
 });
 

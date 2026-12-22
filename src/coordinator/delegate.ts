@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { startSession, type StartedSession } from './start.js';
+import { assertUnderRoots, startSession, type StartedSession } from './start.js';
 import { CoordinatorError } from './envelope.js';
 import { resolveArtifactFile } from './artifacts.js';
 import { getOmcRoot, getWorktreeRoot } from '../lib/worktree-paths.js';
@@ -29,6 +29,8 @@ export function delegatePlan(args: Record<string, unknown>, env: NodeJS.ProcessE
 export async function delegateExecute(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
   const planPath = requireText(args.plan_path, 'plan_path_required', 'plan_path is required');
   const cwd = resolve(requireText(args.cwd, 'cwd_required', 'cwd is required'));
+  // The roots are checked before the plan file is read: a cwd outside them is root_not_allowed, not a missing file.
+  assertUnderRoots(cwd, env);
   // plan_path is relative to the artifacts or plans directory of the session's OMC root. The prompt names the file itself, so the
   // session does not have to find it, and a missing file is refused before the start.
   const plan = resolveArtifactFile(getOmcRoot(getWorktreeRoot(cwd) ?? cwd), planPath);

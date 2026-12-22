@@ -304,13 +304,14 @@ export function applyTools(projectDir, tools) {
 
 /**
  * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay.
- * Returns { ok, removed }, or { ok: false, message } at the first directory that cannot be restored.
+ * Returns { ok, removed }, or { ok: false, message, removed } at the first directory that cannot be restored: removed holds the
+ * rules taken out of the directories before it, and the message names that directory.
  */
 export function restoreTools(projectDirs) {
   const removed = [];
   for (const projectDir of projectDirs) {
     const result = restoreToolsIn(projectDir);
-    if (!result.ok) return result;
+    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
     removed.push(...result.removed);
   }
   return { ok: true, removed };

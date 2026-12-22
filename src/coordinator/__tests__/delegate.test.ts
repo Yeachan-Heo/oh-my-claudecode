@@ -95,6 +95,16 @@ describe('delegate_plan and delegate_execute', () => {
     expect(startRuns()).toHaveLength(0);
   });
 
+  it('delegate_execute refuses a cwd outside the roots as root_not_allowed, before it looks for the plan file', async () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), 'coordinator-delegate-outside-'));
+    try {
+      expect(await callCoordinatorTool('delegate_execute', { cwd: outsideDir, plan_path: 'plans/none.md' }, CALL)).toMatchObject({ error: { code: 'root_not_allowed' } });
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+    expect(startRuns()).toHaveLength(0);
+  });
+
   it('a delegation with no task or plan is refused before any start', async () => {
     expect(await callCoordinatorTool('delegate_plan', { cwd: project, task: '' }, CALL)).toMatchObject({ error: { code: 'task_required' } });
     expect(await callCoordinatorTool('delegate_execute', { cwd: project }, CALL)).toMatchObject({ error: { code: 'plan_path_required' } });

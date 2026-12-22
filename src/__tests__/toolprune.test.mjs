@@ -458,6 +458,17 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('restore keeps the rules it already removed when a later directory refuses, and names that directory', () => {
+    withTempDir((first) => withTempDir((second) => {
+      applyTools(first, ['NotebookEdit']);
+      applyTools(second, [LSP_RENAME]);
+      writeFileSync(join(second, '.claude', 'settings.local.json'), '{ "permissions": ');
+      const result = restoreTools([first, second]);
+      expect(result).toMatchObject({ ok: false, removed: ['NotebookEdit'] });
+      expect(result.message).toContain(second);
+    }));
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
