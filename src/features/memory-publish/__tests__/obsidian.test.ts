@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryPublishObsidianCommand } from '../../../cli/commands/memory-publish.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { publishObsidianPages } from '../obsidian.js';
+import { projectSegment } from '../queue.js';
 
 let root: string;
 let vault: string;
@@ -101,7 +102,8 @@ describe('memoryPublishObsidianCommand', () => {
     storeWikiPage();
     const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project });
     expect(code).toBe(0);
-    expect(existsSync(join(vault, 'OMC', 'laptop', 'auth.md'))).toBe(true);
+    expect(existsSync(join(vault, 'OMC', 'laptop', projectSegment(project), 'auth.md'))).toBe(true);
+    expect(existsSync(join(vault, 'OMC', 'laptop', 'auth.md'))).toBe(false);
   });
 
   it('exits 1 and writes nothing when the vault has no .obsidian directory', async () => {
