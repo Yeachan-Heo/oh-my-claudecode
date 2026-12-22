@@ -19,8 +19,10 @@ export interface InboundMessage {
   sender: string;
   messageId: string;
   text: string;
-  /** The message replies to a message the bot sent; in a conversation this counts as a mention */
+  /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
+  /** The message names this bot account (a Telegram @username mention or text mention); this counts as a mention */
+  mentionsBot?: boolean;
   /** When the platform says the message was sent, in epoch milliseconds */
   sentAt?: number;
 }
@@ -265,7 +267,7 @@ export class InboundBatcher {
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
 
 function isMention(message: InboundMessage, route: ReplyRoute): boolean {
-  return message.replyToBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+  return message.replyToBot === true || message.mentionsBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
 }
 
 /** The longest prefix of text whose encoded form fits maxChars. */
