@@ -1,6 +1,5 @@
 /**
- * Relay connector HTTP surface: one-time enrollment, bearer auth, capabilities, send with idempotency, the 25 MB upload
- * limit checked before anything is sent, and the inbound buffer read. The platform senders are test stand-ins; the
+ * Relay connector HTTP surface: one-time enrollment, bearer auth, capabilities, send with idempotency, a target that must be the connector's own chat, and the inbound buffer read. The platform senders are test stand-ins; the
  * connector is the only place that holds the platform tokens.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { createRelayConnector, RELAY_UPLOAD_MAX_BYTES, type ConnectorSenders, type RelayConnector } from "../connector.js";
+import { createRelayConnector, type ConnectorSenders, type RelayConnector } from "../connector.js";
 
 const TELEGRAM = { enabled: true, botToken: "111:secret-token", chatId: "42" };
 
@@ -32,19 +31,12 @@ function fakeSenders() {
     messageId: "77",
     echo: input.text,
   }));
-  const telegramDocument = vi.fn(async (_config: unknown, input: { filePath: string; fileName: string }) => ({
-    platform: "telegram",
-    success: true,
-    messageId: "78",
-    echo: input.fileName,
-  }));
   const senders = {
     telegram,
-    telegramDocument,
     discord: vi.fn(async () => ({ platform: "discord-bot", success: true, messageId: "5" })),
     slack: vi.fn(async () => ({ platform: "slack-bot", success: true, messageId: "6" })),
   } as unknown as ConnectorSenders;
-  return { senders, telegram, telegramDocument };
+  return { senders, telegram };
 }
 
 async function start(options: { enrollToken?: string; senders?: ConnectorSenders } = {}) {
@@ -133,12 +125,12 @@ describe("bearer auth", () => {
 });
 
 describe("capabilities and send", () => {
-  it("advertises send, buttons and upload for a configured Telegram platform", async () => {
+  it("advertises send and buttons for a configured Telegram platform", async () => {
     const { base } = await start({ enrollToken: "tok" });
     const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
     const response = await fetch(`${base}/relay/capabilities`, { headers: { Authorization: `Bearer ${secret}` } });
     const body = (await response.json()) as { supported_ops: string[] };
-    expect(body.supported_ops).toEqual(["send", "buttons", "upload"]);
+    expect(body.supported_ops).toEqual(["send", "buttons"]);
   });
 
   it("sends through the platform sender with its own token, passes buttons, and answers a repeat from the first result", async () => {
@@ -173,39 +165,23 @@ describe("capabilities and send", () => {
   });
 });
 
-describe("upload", () => {
-  it("refuses a 26 MB file before sending it anywhere", async () => {
-    const { senders, telegramDocument } = fakeSenders();
+describe("reply target", () => {
+  it("sends to the connector's own chat and refuses another chat before any send", async () => {
+    const { senders, telegram } = fakeSenders();
     const { base } = await start({ enrollToken: "tok", senders });
     const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
-    const big = Buffer.alloc(26 * 1024 * 1024);
-    const response = await fetch(`${base}/relay/upload?platform=telegram&name=big.bin`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${secret}` },
-      body: big,
-    });
-    expect(response.status).toBe(413);
-    expect(telegramDocument).not.toHaveBeenCalled();
-    expect(RELAY_UPLOAD_MAX_BYTES).toBe(25 * 1024 * 1024);
-  });
-
-  it("streams a small file to the Telegram document sender", async () => {
-    const { senders, telegramDocument } = fakeSenders();
-    const { base } = await start({ enrollToken: "tok", senders });
-    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
-    const file = join(dir, "source.txt");
-    writeFileSync(file, "hello");
-    const response = await fetch(`${base}/relay/upload?platform=telegram&name=note.txt&caption=hi`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${secret}` },
-      body: readFileSync(file),
-    });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ success: true, message_id: "78" });
-    expect(telegramDocument).toHaveBeenCalledTimes(1);
-    const [, input] = telegramDocument.mock.calls[0] as unknown as [unknown, { filePath: string; fileName: string; caption?: string }];
-    expect(input.fileName).toBe("note.txt");
-    expect(input.caption).toBe("hi");
+    const send = (target: string, key: string) =>
+      fetch(`${base}/relay/send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${secret}`, "content-type": "application/json" },
+        body: JSON.stringify({ platform: "telegram", target, text: "hi", idempotency_key: key }),
+      });
+    const other = await send("999", "key-other");
+    expect(other.status).toBe(400);
+    expect(telegram).not.toHaveBeenCalled();
+    const own = await send("42", "key-own");
+    expect(own.status).toBe(200);
+    expect(telegram).toHaveBeenCalledTimes(1);
   });
 });
 

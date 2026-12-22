@@ -6,15 +6,14 @@
  *   GET  /relay/capabilities                       supported operations
  *   POST /relay/enroll         {token}             one-time: returns {secret}; refused once a secret exists
  *   POST /relay/send           {platform, target, text, idempotency_key, buttons?}
- *   POST /relay/upload?platform=&target=&name=&caption=   raw file body, at most 25 MB
  *   GET  /relay/inbound?after=<seq>&wait=<s>       buffered replies after a sequence number, with the buffer id
  */
 
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createWriteStream, mkdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
-import { sendDiscordBot, sendSlackBot, sendTelegram, sendTelegramDocument, type TelegramDocumentInput } from "../notifications/dispatcher.js";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { sendDiscordBot, sendSlackBot, sendTelegram } from "../notifications/dispatcher.js";
 import type {
   DiscordBotNotificationConfig,
   NotificationPayload,
@@ -26,11 +25,9 @@ import { createInboundBuffer, type InboundBuffer } from "./inbound-buffer.js";
 import { readRelaySecret, writeRelaySecret } from "./secret-file.js";
 import { runPlatformSources, type WebSocketLike } from "./sources.js";
 
-export const RELAY_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const SECRET_FILE = "connector-secret.json";
 const BUFFER_FILE = "inbound.jsonl";
 const SOURCE_CURSOR_FILE = "source-cursors.json";
-const UPLOAD_DIR = "uploads";
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_WAIT_SECONDS = 25;
 const MAX_RECORDS_PER_READ = 100;
@@ -56,14 +53,13 @@ export interface ConnectorMessage {
 /** The platform senders. The defaults call the notification dispatcher with the connector's own tokens. */
 export interface ConnectorSenders {
   telegram(config: TelegramNotificationConfig, message: ConnectorMessage): Promise<NotificationResult>;
-  telegramDocument(config: TelegramNotificationConfig, input: TelegramDocumentInput): Promise<NotificationResult>;
   discord(config: DiscordBotNotificationConfig, message: ConnectorMessage): Promise<NotificationResult>;
   slack(config: SlackBotNotificationConfig, message: ConnectorMessage): Promise<NotificationResult>;
 }
 
 export interface RelayConnectorOptions {
   platforms: ConnectorPlatforms;
-  /** Holds the connector secret, the inbound buffer and the upload spool; the files are created 0600. */
+  /** Holds the connector secret and the inbound buffer; the files are created 0600. */
   stateDir: string;
   /** One-time token for the first enrollment; the agent gets the secret for it once. */
   enrollToken?: string;
@@ -90,7 +86,6 @@ function telegramMarkup(buttons: ConnectorButton[] | undefined): { inline_keyboa
 export const defaultConnectorSenders: ConnectorSenders = {
   telegram: (config, message) =>
     sendTelegram(config, notice(message.text), { replyMarkup: telegramMarkup(message.buttons) }),
-  telegramDocument: (config, input) => sendTelegramDocument(config, input),
   discord: (config, message) => sendDiscordBot(config, notice(message.text)),
   slack: (config, message) => sendSlackBot(config, notice(message.text)),
 };
@@ -146,7 +141,6 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
   const { platforms, stateDir } = options;
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const secretFile = join(stateDir, SECRET_FILE);
-  const uploadDir = join(stateDir, UPLOAD_DIR);
   const buffer = createInboundBuffer(join(stateDir, BUFFER_FILE));
   const sent = new Map<string, NotificationResult>();
   // A blank token is no token: enrollment stays closed rather than matching an empty presented token.
@@ -159,13 +153,13 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
     return header.startsWith("Bearer ") && safeEqual(header.slice("Bearer ".length), secret);
   };
 
-  const supportedOps = (): string[] => (platforms.telegram?.enabled ? ["send", "buttons", "upload"] : ["send"]);
+  const supportedOps = (): string[] => (platforms.telegram?.enabled ? ["send", "buttons"] : ["send"]);
 
-  /** The configured target, or the connector's own default when the agent names none. */
-  const telegramConfig = (target: string): TelegramNotificationConfig => {
-    const base = platforms.telegram;
-    if (!base) throw new HttpError(400, "platform telegram is not configured on this connector");
-    return target === "" ? base : { ...base, chatId: target };
+  /** A target is the connector's own chat or empty: a reply sent to any other chat would never be read back, so it is refused. */
+  const ownChat = (platform: string, chat: string, target: string): void => {
+    if (target !== "" && target !== chat) {
+      throw new HttpError(400, `target ${target} is not the ${platform} chat of this connector; replies there would not be read`);
+    }
   };
 
   const dispatch = async (body: Record<string, unknown>): Promise<NotificationResult> => {
@@ -175,14 +169,20 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
       text: String(body.text ?? ""),
       buttons: Array.isArray(body.buttons) ? (body.buttons as ConnectorButton[]) : undefined,
     };
-    if (platform === "telegram") return senders.telegram(telegramConfig(target), message);
+    if (platform === "telegram") {
+      if (!platforms.telegram) throw new HttpError(400, "platform telegram is not configured on this connector");
+      ownChat("telegram", platforms.telegram.chatId, target);
+      return senders.telegram(platforms.telegram, message);
+    }
     if (platform === "discord") {
       if (!platforms.discord) throw new HttpError(400, "platform discord is not configured on this connector");
-      return senders.discord(target === "" ? platforms.discord : { ...platforms.discord, channelId: target }, message);
+      ownChat("discord", platforms.discord.channelId, target);
+      return senders.discord(platforms.discord, message);
     }
     if (platform === "slack") {
       if (!platforms.slack) throw new HttpError(400, "platform slack is not configured on this connector");
-      return senders.slack(target === "" ? platforms.slack : { ...platforms.slack, channelId: target }, message);
+      ownChat("slack", platforms.slack.channelId, target);
+      return senders.slack(platforms.slack, message);
     }
     throw new HttpError(400, "unknown platform");
   };
@@ -198,46 +198,6 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
     sent.set(key, result);
     if (sent.size > IDEMPOTENCY_LIMIT) sent.delete(sent.keys().next().value as string);
     return sendJson(res, 200, { success: true, message_id: result.messageId });
-  };
-
-  const handleUpload = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
-    const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > RELAY_UPLOAD_MAX_BYTES) {
-      req.resume();
-      throw new HttpError(413, "file is larger than 25 MB");
-    }
-    const platform = url.searchParams.get("platform") ?? "";
-    if (platform !== "telegram") throw new HttpError(400, "upload is supported for telegram only");
-    const target = url.searchParams.get("target") ?? "";
-    const name = basename(url.searchParams.get("name") ?? "");
-    if (name === "" || name === "." || name === "..") throw new HttpError(400, "name is required");
-    const caption = url.searchParams.get("caption") ?? undefined;
-
-    mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
-    const spool = join(uploadDir, randomUUID());
-    let size = 0;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const out = createWriteStream(spool, { mode: 0o600 });
-        req.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > RELAY_UPLOAD_MAX_BYTES) {
-            req.destroy();
-            out.destroy();
-            reject(new HttpError(413, "file is larger than 25 MB"));
-          }
-        });
-        out.on("error", reject);
-        out.on("finish", () => resolve());
-        req.on("error", reject);
-        req.pipe(out);
-      });
-      const result = await senders.telegramDocument(telegramConfig(target), { filePath: spool, fileName: name, caption });
-      if (!result.success) return sendJson(res, 502, { success: false, error: result.error ?? "upload failed" });
-      return sendJson(res, 200, { success: true, message_id: result.messageId });
-    } finally {
-      rmSync(spool, { force: true });
-    }
   };
 
   const handleInbound = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
@@ -272,7 +232,6 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
       return sendJson(res, 200, { supported_ops: supportedOps() });
     }
     if (req.method === "POST" && url.pathname === "/relay/send") return handleSend(req, res);
-    if (req.method === "POST" && url.pathname === "/relay/upload") return handleUpload(req, res, url);
     if (req.method === "GET" && url.pathname === "/relay/inbound") return handleInbound(req, res, url);
     return sendJson(res, 404, { error: "not found" });
   };

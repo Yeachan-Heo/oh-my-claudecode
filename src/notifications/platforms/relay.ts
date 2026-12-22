@@ -4,7 +4,7 @@
  * adapters.relay in the notification config and must be https, or plain http to a loopback literal. The bearer secret
  * comes from the 0600 file that `omc relay enroll` writes.
  *
- * The connector API (all under /relay, bearer auth): GET capabilities, POST send, POST upload, GET inbound?after=&wait=.
+ * The connector API (all under /relay, bearer auth): GET capabilities, POST send, GET inbound?after=&wait=.
  * A failed send is queued in the delivery outbox when OMC_NOTIFY_OUTBOX=1.
  */
 
@@ -79,7 +79,7 @@ function authorization(secret: string): Record<string, string> {
   return { Authorization: `Bearer ${secret}` };
 }
 
-/** The connector's capabilities: send, buttons, upload. Empty when the connector cannot be asked. */
+/** The connector's capabilities: send and buttons. Empty when the connector cannot be asked. */
 export async function relayCapabilities(config: RelayAdapterConfig, secret: string, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   try {
     const response = await fetchImpl(`${baseUrl(config)}/relay/capabilities`, {
