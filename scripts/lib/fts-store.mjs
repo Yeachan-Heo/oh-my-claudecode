@@ -155,12 +155,27 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
+const WAL_SWITCH_ATTEMPTS = 20;
+const WAL_SWITCH_RETRY_MS = 10;
+
+// Concurrent first-time setup can make the switch to WAL return SQLITE_BUSY without running the busy handler (state-lock.mjs
+// documents the same case), so the switch is retried while attempts remain.
+function switchToWal(db, attemptsLeft = WAL_SWITCH_ATTEMPTS) {
+  try {
+    db.pragma('journal_mode = WAL');
+  } catch (error) {
+    if (error?.code !== 'SQLITE_BUSY' || attemptsLeft <= 1) throw error;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_SWITCH_RETRY_MS);
+    switchToWal(db, attemptsLeft - 1);
+  }
+}
+
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
     db.pragma('busy_timeout = 5000');
-    db.pragma('journal_mode = WAL');
+    switchToWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
     return db;
