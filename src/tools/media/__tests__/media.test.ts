@@ -760,6 +760,41 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     expect(readJob(getOmcRoot(projectRoot), job_id)?.delivered).toBe(true);
   });
 
+  it('status shows the message and cancelError of each attempt, and the oversized output', async () => {
+    useConfig({});
+    const omc = getOmcRoot(projectRoot);
+    const job = createJob(omc, { kind: 'video', prompt: 'big', candidates: ['fal'] }, 1_000);
+    updateJob(omc, job.id, {
+      status: 'failed',
+      error: 'too_large',
+      finishedAt: 1_000,
+      attempts: [
+        {
+          provider: 'fal',
+          status: 'failed',
+          startedAt: 1_000,
+          error: 'timeout',
+          message: 'The provider did not finish within the timeout.',
+          cancelError: 'fal request failed (500)',
+        },
+      ],
+      oversized: { location: 'https://v3.fal.media/out.mp4', limitBytes: 16 * 1024 * 1024 },
+    });
+
+    const status = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'status', job_id: job.id })));
+
+    expect(status.attempts).toEqual([
+      {
+        provider: 'fal',
+        status: 'failed',
+        error: 'timeout',
+        message: 'The provider did not finish within the timeout.',
+        cancelError: 'fal request failed (500)',
+      },
+    ]);
+    expect(status.oversized).toEqual({ location: 'https://v3.fal.media/out.mp4', limitBytes: 16 * 1024 * 1024 });
+  });
+
   it('status marks a queued job that no worker has updated within its budget as failed with worker_lost', async () => {
     useConfig({});
     const job = createJob(getOmcRoot(projectRoot), { kind: 'video', prompt: 'stale', candidates: ['fal'] }, 1_000);
