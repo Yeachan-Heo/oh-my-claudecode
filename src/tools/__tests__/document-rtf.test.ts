@@ -8,6 +8,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pageOf } from '../document/paginate.js';
+import { partLoader } from '../document/package.js';
 import { readRtf } from '../document/rtf.js';
 import { addSheet, newDocument, renderUnits } from '../document/units.js';
 import { documentTools } from '../document-tools.js';
@@ -64,6 +65,22 @@ describe('pageOf with a table header larger than a page', () => {
     const page = pageOf(doc, 1, undefined);
     expect(page.text).toContain('wartosc-wiersza');
     expect(page.to).toBe(2);
+  });
+});
+
+describe('partLoader total limit', () => {
+  it('refuses the part that takes the parts of one document past 64 MB', async () => {
+    // Each part declares 15 MB, so the fifth one takes the total past the 64 MB limit before it is read.
+    const declared = 15 * 1024 * 1024;
+    const entries = new Map(
+      Array.from({ length: 5 }, (_, index) => [
+        `word/part${index}.xml`,
+        { size: declared, read: async () => Buffer.from('<part/>') },
+      ] as const),
+    );
+    const load = partLoader({ entries } as unknown as Parameters<typeof partLoader>[0]);
+    for (let index = 0; index < 4; index++) await load(`word/part${index}.xml`);
+    await expect(load('word/part4.xml')).rejects.toThrow('document too large');
   });
 });
 
