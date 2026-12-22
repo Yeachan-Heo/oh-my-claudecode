@@ -29,6 +29,8 @@ export interface A2aCoreInput {
   peer: string;
   /** True when a run already started for this context, so the core resumes its claude session instead of creating it. */
   resume: boolean;
+  /** The directory the run starts in: the one the server had when it accepted the task, where the claude session lives. */
+  cwd: string;
 }
 
 /** Answers one message. `inputRequired` means the core needs an owner decision before it goes on. */
@@ -155,7 +157,7 @@ async function answerTask(input: {
   if (!task) throw new Error(`no task ${taskId}`);
   const resume = tasks.sessionStartedFor(task.contextId);
   // The session is recorded before the run starts, so a run that is cancelled or withheld later still leaves it on disk.
-  tasks.update(taskId, { state: 'running', sessionStarted: true });
+  tasks.update(taskId, { state: 'running', note: undefined, reply: undefined, sessionStarted: true });
   let answer: { text: string; inputRequired?: boolean };
   try {
     answer = await input.core({
@@ -163,6 +165,7 @@ async function answerTask(input: {
       contextId: task.contextId,
       peer: input.peer,
       resume,
+      cwd: task.cwd,
     });
   } catch {
     tasks.update(taskId, { state: 'failed', note: 'the core failed to answer this message' });
@@ -177,13 +180,16 @@ async function answerTask(input: {
   }
   tasks.update(
     taskId,
-    answer.inputRequired ? { state: 'input-required', reply: answer.text } : { state: 'done', reply: answer.text },
+    answer.inputRequired
+      ? { state: 'input-required', reply: answer.text, message: undefined }
+      : { state: 'done', reply: answer.text, message: undefined },
   );
 }
 
 /**
- * The owner's decision on a held message: approve runs the core on the kept text, reject cancels the task. The task is read from
- * the store, so the server and the owner's command act on the same file.
+ * The owner's decision on a held message: approve runs the core on the kept text, reject cancels the task and drops the text. The
+ * text stays with the task until a run of it succeeds, so a run that failed can be approved again. The task is read from the store,
+ * so the server and the owner's command act on the same file.
  */
 export async function decideHeldTask(options: {
   stateDir: string;
@@ -194,8 +200,10 @@ export async function decideHeldTask(options: {
 }): Promise<TaskRecord> {
   const tasks = new TaskStore(tasksFileOf(options.stateDir));
   const held = tasks.get(options.taskId);
-  if (!held || held.state !== 'held' || held.message === undefined) throw new Error(`no held task ${options.taskId}`);
-  if (!options.approve) return tasks.update(held.taskId, { state: 'cancelled' });
+  if (!held || (held.state !== 'held' && held.state !== 'failed') || held.message === undefined) {
+    throw new Error(`no held task ${options.taskId}`);
+  }
+  if (!options.approve) return tasks.update(held.taskId, { state: 'cancelled', message: undefined, note: undefined });
   // The guard held this message, so its reply is checked whatever the owner's shell says about OMC_A2A_GUARD.
   await answerTask({
     tasks,
@@ -217,6 +225,7 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
   if (!identity) throw new Error(NO_IDENTITY);
   const tasks = new TaskStore(tasksFileOf(options.stateDir));
   const guard = guardEnabled(options.env);
+  const cwd = process.cwd();
   const ownChannel = guard ? readChannel(options.stateDir) : undefined;
   if (guard && !ownChannel) {
     throw new Error('the protected channel has no keys: run omc a2a id with OMC_A2A_GUARD=1 first');
@@ -278,6 +287,7 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
       opened = tasks.open({
         peer: peer.name,
         messageId: message.messageId,
+        cwd,
         ...(typeof message.contextId === 'string' ? { contextId: message.contextId } : {}),
       });
     } catch (error) {
@@ -308,7 +318,7 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
     const task = typeof params.id === 'string' ? tasks.get(params.id) : undefined;
     if (!task || task.peer !== peer.name) return rpcError(id, ERR_TASK, 'no such task');
     if (task.state !== 'input-required' && task.state !== 'held') return rpcError(id, ERR_TASK, 'the task is not cancelable');
-    return rpcResult(id, taskView(tasks.update(task.taskId, { state: 'cancelled' }), peer));
+    return rpcResult(id, taskView(tasks.update(task.taskId, { state: 'cancelled', message: undefined }), peer));
   }
 
   return async (request: A2aRequest): Promise<A2aHttpReply> => {

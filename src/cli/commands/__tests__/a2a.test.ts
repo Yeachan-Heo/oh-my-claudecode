@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { a2aCommand } from '../a2a.js';
 import { TaskStore, tasksFileOf } from '../../../a2a/tasks.js';
+import { sessionClaude } from '../../../a2a/__tests__/support.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
 describe('omc a2a command tree', () => {
@@ -87,13 +88,43 @@ describe('omc a2a serve, knock and tasks through the command tree', () => {
     expect(errors.join('\n')).toContain('OMC_A2A=1');
   });
 
+  it('tasks approve exits 1 when the run fails and keeps the held text, and a second approve runs it', async () => {
+    const claude = sessionClaude();
+    claude.setVerdict(JSON.stringify({ result: JSON.stringify({ verdict: 'allow' }) }));
+    claude.setAnswer('not json');
+    setEnv({ OMC_A2A: '1', PATH: `${claude.bin}:${process.env.PATH ?? ''}` });
+    const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
+    const before = existsSync(file) ? readFileSync(file) : undefined;
+    try {
+      const store = new TaskStore(file);
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
+      store.update(task.taskId, { state: 'held', message: 'held text for the owner' });
+
+      await a2aCommand().parseAsync(['tasks', 'approve', task.taskId], { from: 'user' });
+      expect(process.exitCode).toBe(1);
+      expect(logs.join('\n')).toContain(`task ${task.taskId} is failed`);
+      expect(errors.join('\n')).toContain('the run failed');
+      expect(store.get(task.taskId)).toMatchObject({ state: 'failed', message: 'held text for the owner' });
+
+      process.exitCode = 0;
+      claude.setAnswer(JSON.stringify({ result: '42', is_error: false, permission_denials: [] }));
+      await a2aCommand().parseAsync(['tasks', 'approve', task.taskId], { from: 'user' });
+      expect(process.exitCode).toBeFalsy();
+      expect(logs.join('\n')).toContain(`task ${task.taskId} is done`);
+      expect(store.get(task.taskId)).toMatchObject({ state: 'done', reply: '42' });
+    } finally {
+      if (before === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, before);
+    }
+  });
+
   it('tasks list prints the text of a held message under its task', async () => {
     setEnv({ OMC_A2A: '1' });
     const file = tasksFileOf(getGlobalOmcStatePath('a2a'));
     const before = existsSync(file) ? readFileSync(file) : undefined;
     try {
       const store = new TaskStore(file);
-      const { task } = store.open({ peer: 'alpha', messageId: randomUUID() });
+      const { task } = store.open({ peer: 'alpha', messageId: randomUUID(), cwd: process.cwd() });
       store.update(task.taskId, { message: 'first held line\nsecond held line' });
 
       await a2aCommand().parseAsync(['tasks', 'list'], { from: 'user' });

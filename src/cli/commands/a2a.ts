@@ -183,6 +183,10 @@ Examples:
             approve: decision === 'approve',
           });
           ctx.out(`task ${task.taskId} is ${task.state}`);
+          if (task.state === 'failed') {
+            ctx.err(`the run failed: ${task.note ?? 'no reason recorded'}; the held message stays, so approve can run it again`);
+            process.exitCode = 1;
+          }
         } catch (error) {
           ctx.err(`${decision} failed: ${error instanceof Error ? error.message : String(error)}`);
           process.exitCode = 1;

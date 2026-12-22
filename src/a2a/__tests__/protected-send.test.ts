@@ -185,6 +185,7 @@ describe('protected A2A channel', () => {
     await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
     const decided = await decideHeldTask({ stateDir: bravo.dir, core: core as A2aCore, env, taskId: sent.json.result.id, approve: false });
     expect(decided.state).toBe('cancelled');
+    expect(decided.message).toBeUndefined();
     const after = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
     expect(after.json.result.status.state).toBe('canceled');
     expect(core).not.toHaveBeenCalled();
@@ -251,6 +252,24 @@ describe('protected A2A channel', () => {
     expect(decided.reply).toBeUndefined();
     expect(decided.note).toContain('blocked-by-guard');
     expect(JSON.stringify(decided)).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
+  it('keeps the held text of an approved run that failed, so the owner can approve it again, and drops it once a run succeeds', async () => {
+    const sealed = seal(AWS_TEXT, bravo.channelKey);
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'held-retry' }, sealed }, bravo.publicKey);
+    await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    const taskId = sent.json.result.id;
+    core.mockRejectedValueOnce(new Error('the core is down'));
+    const failed = await decideHeldTask({ stateDir: bravo.dir, core: core as A2aCore, env, taskId, approve: true });
+    expect(failed.state).toBe('failed');
+    expect(failed.note).toBe('the core failed to answer this message');
+    expect(failed.message).toBe(AWS_TEXT);
+    core.mockResolvedValueOnce({ text: '42' });
+    const done = await decideHeldTask({ stateDir: bravo.dir, core: core as A2aCore, env, taskId, approve: true });
+    expect(done.state).toBe('done');
+    expect(done.reply).toBe('42');
+    expect(done.message).toBeUndefined();
+    expect(core).toHaveBeenLastCalledWith(expect.objectContaining({ text: AWS_TEXT, cwd: process.cwd() }));
   });
 
   it('prints the same fingerprint on both sides when a peer is accepted', async () => {

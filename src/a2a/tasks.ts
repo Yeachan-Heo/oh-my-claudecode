@@ -57,6 +57,8 @@ export interface TaskRecord {
   contextId: string;
   messageId: string;
   peer: string;
+  /** The working directory of the server that accepted the task. Every claude run of the task runs there, so --resume finds its session. */
+  cwd: string;
   state: LocalTaskState;
   reply?: string;
   /** The text of a held message, kept until the owner decides on it. */
@@ -94,7 +96,7 @@ export class TaskStore {
    * The task of this messageId, created when it is new. A messageId used by another peer is refused, and so is a contextId
    * that another peer created.
    */
-  open(input: { peer: string; messageId: string; contextId?: string }): { task: TaskRecord; created: boolean } {
+  open(input: { peer: string; messageId: string; contextId?: string; cwd: string }): { task: TaskRecord; created: boolean } {
     const tasks = this.load();
     const same = tasks.find((task) => task.messageId === input.messageId);
     if (same) {
@@ -110,6 +112,7 @@ export class TaskStore {
       contextId: input.contextId ?? randomUUID(),
       messageId: input.messageId,
       peer: input.peer,
+      cwd: input.cwd,
       state: 'queued',
       updatedAt: new Date().toISOString(),
     };

@@ -43,12 +43,13 @@ export function sessionIdFor(peer: string, contextId: string): string {
 
 /** Runs `claude -p` for one turn with the message on stdin and returns its reply. A failed run throws. */
 export function claudeCore(env: NodeJS.ProcessEnv = process.env): A2aCore {
-  return async ({ text, contextId, peer, resume }) => {
+  return async ({ text, contextId, peer, resume, cwd }) => {
     const session = sessionIdFor(peer, contextId);
     const sessionArgs = resume ? ['--resume', session] : ['--session-id', session];
     const { code, stdout } = await runClaude({
       args: [...CLAUDE_ARGS, ...sessionArgs],
       env,
+      cwd,
       input: text,
       timeoutMs: CORE_TIMEOUT_MS,
     });

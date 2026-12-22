@@ -280,7 +280,7 @@ describe('claudeCore run', () => {
     );
     chmodSync(join(bin, 'claude'), 0o755);
     const ask = claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` });
-    const answer = await ask({ text: 'ile to 6*7?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: false });
+    const answer = await ask({ text: 'ile to 6*7?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: false, cwd: bin });
     expect(answer).toEqual({ text: 'ok', inputRequired: false });
     expect(readFileSync(join(bin, 'stdin.txt'), 'utf8')).toBe('ile to 6*7?');
     const first = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
@@ -288,7 +288,7 @@ describe('claudeCore run', () => {
       expect.arrayContaining(['--session-id', sessionIdFor('alpha', 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718'), '--setting-sources', '--strict-mcp-config', '--disable-slash-commands']),
     );
     expect(first).not.toContain('--resume');
-    await ask({ text: 'and 7*6?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: true });
+    await ask({ text: 'and 7*6?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: true, cwd: bin });
     const second = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
     expect(second).toEqual(expect.arrayContaining(['--resume', sessionIdFor('alpha', 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718')]));
     expect(second).not.toContain('--session-id');

@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +13,7 @@ function fakeClaude(reply: string, exitCode = 0): NodeJS.ProcessEnv {
   return { PATH: `${bin}:${process.env.PATH ?? ''}` };
 }
 
-const turn = { text: 'ile to 6*7?', contextId: 'ctx-1', peer: 'alpha', resume: false };
+const turn = { text: 'ile to 6*7?', contextId: 'ctx-1', peer: 'alpha', resume: false, cwd: tmpdir() };
 
 describe('claudeCore outcomes', () => {
   it('refuses a run that exits with an error code', async () => {
@@ -36,6 +36,17 @@ describe('claudeCore outcomes', () => {
   it('marks the turn input-required when claude was denied a tool', async () => {
     const env = fakeClaude('{"result":"may I read it?","is_error":false,"permission_denials":[{"tool_name":"Bash"}]}');
     expect(await claudeCore(env)(turn)).toEqual({ text: 'may I read it?', inputRequired: true });
+  });
+});
+
+describe('claudeCore working directory', () => {
+  it('runs the turn in the directory the task was accepted in, not in the caller directory', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'a2a-core-cwd-bin-'));
+    const work = mkdtempSync(join(tmpdir(), 'a2a-core-cwd-work-'));
+    writeFileSync(join(bin, 'claude'), `#!/bin/sh\ncat > /dev/null\npwd -P > "${bin}/cwd.txt"\nprintf '%s' '{"result":"ok","is_error":false}'\n`);
+    chmodSync(join(bin, 'claude'), 0o755);
+    await claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` })({ ...turn, cwd: work });
+    expect(readFileSync(join(bin, 'cwd.txt'), 'utf8').trim()).toBe(realpathSync(work));
   });
 });
 
