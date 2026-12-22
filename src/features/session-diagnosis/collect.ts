@@ -25,8 +25,8 @@ const SESSION_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
 // A private key block (PEM, PGP or SSH2 style), recognised by its header and footer lines.
 const KEY_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 -]*PRIVATE KEY/;
 const KEY_END_LINE = /-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY/;
-// A line of a key block's body: base64 text (a last line may be short and padded), a PEM header line, or an empty line.
-const KEY_BODY_LINE = /^(?:|[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]+={1,2}|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset): .*)$/;
+// Stands in for the log lines after a key block that has no END line: they may be key material, so they are not shown.
+const KEY_TAIL_HIDDEN = '[log tail hidden: a key block has no END line]';
 
 export interface SessionRunnerResult {
   status: number | null;
@@ -227,10 +227,25 @@ function cutKeyBodyBeforeBegin(lines: string[]): string[] {
   return ['***', ...lines.slice(end)];
 }
 
+/** A line that opens a key block: it has a BEGIN line and no END after that BEGIN on the same line. */
+function opensKeyBlock(line: string): boolean {
+  const begin = line.search(KEY_BEGIN_LINE);
+  if (begin < 0) return false;
+  const end = line.search(KEY_END_LINE);
+  return end < 0 || end > begin;
+}
+
+/** The text before a BEGIN line is masked, the header is kept, and nothing after the header is kept. */
+function keyBeginHeader(line: string): string {
+  const match = KEY_BEGIN_LINE.exec(line);
+  if (!match) return '***';
+  return `${maskSecrets(line.slice(0, match.index))}${match[0]} ***`;
+}
+
 /**
- * Masks the window by parts. A BEGIN line whose body is not followed by its END line has no block to mask: its header and
- * body lines are removed, and the lines after them are masked as text. maskSecrets alone would mask from such a header to the
- * end of the window, so the lines that follow it would be lost.
+ * Masks the window by parts. A key block runs from its BEGIN line to the first END line, and no other BEGIN line may come
+ * before that END. Its lines are masked whole, whatever they contain. A BEGIN line with no such END hides the rest of the
+ * window, since the lines after it may be key material; the last line says so.
  */
 function maskWindow(lines: string[]): string[] {
   const masked: string[] = [];
@@ -241,21 +256,22 @@ function maskWindow(lines: string[]): string[] {
   };
   let index = 0;
   while (index < lines.length) {
-    if (!KEY_BEGIN_LINE.test(lines[index]) || KEY_END_LINE.test(lines[index])) {
+    if (!opensKeyBlock(lines[index])) {
       text.push(lines[index]);
       index += 1;
       continue;
     }
-    let next = index + 1;
-    while (next < lines.length && KEY_BODY_LINE.test(lines[next].trim())) next += 1;
-    if (next < lines.length && KEY_END_LINE.test(lines[next])) {
+    let end = index + 1;
+    while (end < lines.length && !KEY_BEGIN_LINE.test(lines[end]) && !KEY_END_LINE.test(lines[end])) end += 1;
+    if (end < lines.length && KEY_END_LINE.test(lines[end]) && !KEY_BEGIN_LINE.test(lines[end])) {
       // A closed block: maskSecrets masks from its BEGIN to its END and nothing else.
-      text.push(...lines.slice(index, next + 1));
-    } else {
-      flush();
-      masked.push(...maskSecrets(lines.slice(index, next).join('\n')).split('\n'));
+      text.push(...lines.slice(index, end + 1));
+      index = end + 1;
+      continue;
     }
-    index = next + (next < lines.length && KEY_END_LINE.test(lines[next]) ? 1 : 0);
+    flush();
+    masked.push(keyBeginHeader(lines[index]), KEY_TAIL_HIDDEN);
+    return masked;
   }
   flush();
   return masked;

@@ -126,6 +126,28 @@ describe('omc gui install', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('different entry in the Claude MCP config'));
   });
 
+  it('accepts the driver in the Claude config when it carries "type": "stdio" next to its command', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    writeFileSync(registryPath, JSON.stringify({ 'qwen-cua-driver': DRIVER_ENTRY }));
+    writeFileSync(claudeConfigPath, JSON.stringify({ mcpServers: { 'qwen-cua-driver': { type: 'stdio', ...DRIVER_ENTRY } } }));
+
+    expect(runGuiInstall()).toBe(0);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Claude config entry with "type": "stdio" when its command differs, and writes nothing', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    const custom = { type: 'stdio', command: '/opt/cua/qwen-cua-driver', args: ['mcp'] };
+    writeFileSync(claudeConfigPath, JSON.stringify({ mcpServers: { 'qwen-cua-driver': custom } }));
+
+    const code = runGuiInstall();
+
+    expect(code).toBe(1);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(readJson(claudeConfigPath)).toEqual({ mcpServers: { 'qwen-cua-driver': custom } });
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('different entry in the Claude MCP config'));
+  });
+
   it('refuses when the Codex config holds a different entry under the driver name, and writes nothing', () => {
     vi.stubEnv('OMC_COMPUTER', '1');
     mkdirSync(join(root, '.codex'), { recursive: true });
