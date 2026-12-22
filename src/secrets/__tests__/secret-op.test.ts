@@ -5,8 +5,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
-import { rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
+import { rewriteSecretCommand, secretStoreDenial } from '../../../scripts/lib/secret-substitute.mjs';
+import { opTokenFile } from '../onepassword.js';
 import { secretCommand } from '../../cli/commands/secret.js';
+
+describe('the 1Password service token', () => {
+  it('lies in the secrets directory, so the agent cannot read, search, edit or run a command on it', () => {
+    const token = opTokenFile();
+    expect(token).toBe(join(dir, 'op-token'));
+    expect(secretStoreDenial('Read', { file_path: token }, { dir })).not.toBeNull();
+    expect(secretStoreDenial('Grep', { pattern: 'ops_', path: token }, { dir })).not.toBeNull();
+    expect(secretStoreDenial('Edit', { file_path: token, old_string: 'a', new_string: 'b' }, { dir })).not.toBeNull();
+    expect(secretStoreDenial('Bash', { command: `cat ${token}` }, { dir })).not.toBeNull();
+  });
+});
 
 // 1Password items in the secrets store: no value on disk, a policy per item, a time-limited grant and an audit table.
 const T0 = Date.parse('2026-12-19T10:00:00Z');
