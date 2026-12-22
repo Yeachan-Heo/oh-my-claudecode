@@ -620,6 +620,9 @@ describe('whats-new consent', () => {
         USERPROFILE: root,
         CLAUDE_CONFIG_DIR: join(root, '.claude'),
         OMC_HOME: join(root, 'omc'),
+        // The only manifest entry left, OMC_REPLY_ENABLED, is offered only once a Telegram token is present.
+        OMC_TELEGRAM_BOT_TOKEN: '123:abc',
+        OMC_TELEGRAM_CHAT_ID: '42',
       };
       delete env.NODE_PATH;
       const result = spawnSync(
