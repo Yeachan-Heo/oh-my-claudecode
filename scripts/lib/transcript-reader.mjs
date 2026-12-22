@@ -97,7 +97,8 @@ export async function readTranscript(file, { agent = null } = {}) {
 }
 
 // A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
-// transcript. The subagent's file is used when it can be read; otherwise the main transcript is used, as before.
+// transcript. A subagent never reads the main transcript: when its own file cannot be read, the history is '' (no transcript).
+// Without an agent id the main transcript is the history.
 export function historyPathOf(transcriptPath, sessionId, agentId) {
   if (!agentId) return transcriptPath;
   const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
@@ -105,7 +106,7 @@ export function historyPathOf(transcriptPath, sessionId, agentId) {
     accessSync(file, fsConstants.R_OK);
     return file;
   } catch {
-    return transcriptPath;
+    return '';
   }
 }
 

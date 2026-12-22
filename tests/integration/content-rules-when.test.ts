@@ -239,6 +239,29 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT)).not.toContain('Only with a readable transcript.');
   });
 
+  it('a subagent without its own transcript does not read the main transcript for intent', async () => {
+    writeRule('.omc/rules/subagent-missing.md', ['on: tool-output', 'when: { intent: "login" }'].join('\n'), 'Subagent login rule.');
+    const main = writeTranscript('subagent-missing-main.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: main, agent_id: 'no-file-agent' })).not.toContain('Subagent login rule.');
+  });
+
+  it('a subagent reads the intent from its own transcript', async () => {
+    writeRule('.omc/rules/subagent-own.md', ['on: tool-output', 'when: { intent: "login" }'].join('\n'), 'Subagent own rule.');
+    const main = writeTranscript('subagent-own-main.jsonl', [userText('Refactor the parser'), assistantBash('a', 'ls')]);
+    const own = join(tmp, SESSION, 'subagents', 'agent-own-agent.jsonl');
+    mkdirSync(dirname(own), { recursive: true });
+    writeFileSync(own, [userText('Please fix the login bug'), assistantBash('b', 'ls')].map((line) => JSON.stringify(line)).join('\n') + '\n');
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: main, agent_id: 'own-agent' })).toContain('Subagent own rule.');
+  });
+
+  it('a transcript tail cut before any user message or tool call leaves recent_calls unsatisfied', async () => {
+    writeRule('.omc/rules/cut-tail.md', ['on: tool-output', 'when: { recent_calls: { count: "0", match: "npm test" } }'].join('\n'), 'Cut tail rule.');
+    const path = join(tmp, 'cut-tail.jsonl');
+    const line = JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(1000) }] } });
+    writeFileSync(path, `${line}\n`.repeat(4000));
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: path })).not.toContain('Cut tail rule.');
+  });
+
   it('checks the tool, command and bytes keys of a Bash call', async () => {
     writeRule('.omc/rules/by-command.md', ['on: tool-output', 'when: { tool: "Bash", command: "^npm (test|run)", bytes: ">20" }'].join('\n'), 'Command matched.');
     expect(await postAdditionalContext('npm run build', CLEAN_OUTPUT)).toContain('Command matched.');
