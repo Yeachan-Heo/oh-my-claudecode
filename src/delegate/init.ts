@@ -6,7 +6,10 @@
 import { mkdirSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { compile, type PermissionRules } from './compile.js';
-import { DELEGATE_CONFIG_RELATIVE_PATH, parseDelegateConfig } from './schema.js';
+import { DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfigPath, parseDelegateConfig } from './schema.js';
+
+// Claude Code skips an allow rule whose pattern is not anchored to a literal server prefix.
+const MCP_PREFIX = /^mcp__[^*]+__/;
 
 export interface DelegateInitOptions {
   cwd: string;
@@ -37,6 +40,14 @@ export function initDelegateFile(options: DelegateInitOptions): DelegateInitResu
   };
   const parsed = parseDelegateConfig(JSON.stringify(document));
   if (parsed.config === null) throw new Error(parsed.findings.join('; '));
+  for (const [klass, patterns] of Object.entries(document.tools)) {
+    const unanchored = patterns.find((pattern) => !MCP_PREFIX.test(pattern));
+    if (unanchored !== undefined) {
+      throw new Error(`tools.${klass} pattern "${unanchored}" must start with the literal prefix mcp__<server>__`);
+    }
+  }
+  const governing = findDelegateConfigPath(options.cwd);
+  if (governing !== null) throw new Error(`${governing} already governs this directory; change it outside the session`);
 
   const path = join(options.cwd, DELEGATE_CONFIG_RELATIVE_PATH);
   mkdirSync(dirname(path), { recursive: true });

@@ -34,6 +34,13 @@ function evidence() {
   return { claudeConfigDir: join(root, 'claude'), managedRoot: join(root, 'managed'), claudeJsonPath: join(root, '.claude.json') };
 }
 
+// The level 3 conditions the environment supplies: the guard switch and the sandbox setting of the Claude settings.
+function enableSandboxAndGuard(): void {
+  process.env.OMC_DELEGATE = '1';
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  writeFileSync(join(root, '.claude', 'settings.local.json'), JSON.stringify({ sandbox: { enabled: true } }));
+}
+
 const LEVEL3 = {
   level: 3,
   tools: { read: ['mcp__gmail__search*'], draft: [], send: ['mcp__gmail__send*'], admin: ['mcp__gmail__settings*'] },
@@ -67,9 +74,48 @@ describe('omc delegate init (sub-step 1)', () => {
   });
 });
 
+describe('omc delegate init and the command group (review)', () => {
+  it('refuses a tool pattern that is not anchored to a literal server prefix', () => {
+    expect(delegateInitCommand({ cwd: root, level: 3, send: ['mcp__*__send*'] })).toBe(2);
+    expect(existsSync(join(root, '.omc', 'delegate.jsonc'))).toBe(false);
+    expect(logged.join('\n')).toContain('literal prefix mcp__<server>__');
+  });
+
+  it('refuses to write where a delegate file of the working tree already governs the directory', () => {
+    mkdirSync(join(root, '.git'));
+    writeConfig({ level: 1 });
+    const sub = join(root, 'src');
+    mkdirSync(sub);
+    expect(delegateInitCommand({ cwd: sub, level: 3 })).toBe(2);
+    expect(existsSync(join(sub, '.omc', 'delegate.jsonc'))).toBe(false);
+  });
+
+  it('parses the init options through the command group', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(root);
+    await buildDelegateCommand().parseAsync(['init', '--level', '2', '--send', 'mcp__gmail__send*', '--hard-block', 'mcp__gmail__export*'], { from: 'user' });
+    const exitCode = process.exitCode;
+    process.exitCode = undefined;
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(join(root, '.omc', 'delegate.jsonc'), 'utf8'))).toMatchObject({
+      level: 2,
+      tools: { send: ['mcp__gmail__send*'] },
+      hardBlocks: ['mcp__gmail__export*'],
+    });
+  });
+
+  it('is registered on the top-level program', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../../index.js');
+    const names = buildProgram().commands.map((command) => command.name());
+    vi.unstubAllEnvs();
+    expect(names).toContain('delegate');
+  });
+});
+
 describe('omc delegate check (sub-step 4)', () => {
   it('exits 1 with hardBlocks missing at level 3 when the list is absent', () => {
     writeConfig(LEVEL3);
+    enableSandboxAndGuard();
     writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
     expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: false, missing: ['hardBlocks'] });
@@ -77,6 +123,7 @@ describe('omc delegate check (sub-step 4)', () => {
 
   it('exits 0 at level 3 when hardBlocks, audit and standing orders are present and no policy file exists', () => {
     writeConfig({ ...LEVEL3, hardBlocks: ['mcp__gmail__export*'] });
+    enableSandboxAndGuard();
     writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
     expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], policy: 'not-checked' });
@@ -84,15 +131,16 @@ describe('omc delegate check (sub-step 4)', () => {
 
   it('lists audit and standing-orders when they are missing or off', () => {
     writeConfig({ ...LEVEL3, hardBlocks: ['x'], audit: false });
+    enableSandboxAndGuard();
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
     expect(JSON.parse(logged.join('\n')).missing).toEqual(['audit', 'standing-orders']);
   });
 
-  it('counts a sandbox finding of the policy file as missing at level 3', () => {
+  it('counts a policy finding as missing at level 3', () => {
     writeConfig({ ...LEVEL3, hardBlocks: ['x'] });
     writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
-    mkdirSync(join(root, '.omc'), { recursive: true });
-    writeFileSync(join(root, '.omc', 'policy.jsonc'), JSON.stringify({ sandbox: { requireEnabled: true } }));
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'policy.jsonc'), JSON.stringify({ sandbox: { requireStrictAllowlist: true } }));
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
     expect(JSON.parse(logged.join('\n'))).toMatchObject({ missing: ['policy'], policy: 'checked' });
   });
@@ -112,5 +160,22 @@ describe('omc delegate check (sub-step 4)', () => {
 
   it('exits 2 when there is no delegate file', () => {
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(2);
+  });
+
+  it('lists sandbox and guard as missing at level 3 when both are off', () => {
+    writeConfig({ ...LEVEL3, hardBlocks: ['x'] });
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
+    expect(JSON.parse(logged.join('\n')).missing).toEqual(['sandbox', 'guard']);
+  });
+
+  it('prints the permission rules of the file as it stands', () => {
+    writeConfig({ level: 2, tools: { read: ['mcp__gmail__search*'], send: ['mcp__gmail__send*'] }, hardBlocks: ['mcp__gmail__export*'] });
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n')).permissions).toEqual({
+      allow: ['mcp__gmail__search*'],
+      ask: ['mcp__gmail__send*'],
+      deny: ['mcp__gmail__export*'],
+    });
   });
 });

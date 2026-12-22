@@ -32,8 +32,9 @@ describe('delegate permission compile (sub-step 1)', () => {
     expect(rules.deny).toEqual(['mcp__gmail__settings*', 'mcp__gmail__export*']);
   });
 
-  it('allows read and draft tools at every level', () => {
+  it('allows read and draft tools at every level, and send only at level 3', () => {
     expect(compile(BASE).allow).toEqual(['mcp__gmail__search*', 'mcp__gmail__draft*']);
+    expect(compile({ ...BASE, level: 3 }).allow).toEqual(['mcp__gmail__search*', 'mcp__gmail__draft*', 'mcp__gmail__send*']);
   });
 });
 

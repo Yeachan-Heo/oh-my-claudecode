@@ -5,13 +5,14 @@
 
 import {
   DELEGATE_CONFIG_RELATIVE_PATH,
+  findDelegateConfigPath,
   parseDelegateConfig,
   readDelegateConfig,
   type DelegateConfigRead,
   type DelegateFileConfig,
 } from '../../scripts/lib/delegate-config.mjs';
 
-export { DELEGATE_CONFIG_RELATIVE_PATH, parseDelegateConfig };
+export { DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfigPath, parseDelegateConfig };
 export type DelegateConfig = DelegateFileConfig;
 export type DelegateLevel = DelegateFileConfig['level'];
 
