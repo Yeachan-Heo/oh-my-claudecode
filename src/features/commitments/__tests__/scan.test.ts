@@ -153,7 +153,7 @@ describe("claude invocation", () => {
   it("starts claude directly off Windows with no tools, no settings and no MCP servers", () => {
     expect(claudeInvocation("linux", "cmd.exe")).toEqual({
       command: "claude",
-      args: ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"],
+      args: ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"],
       verbatim: false,
     });
   });
@@ -161,7 +161,7 @@ describe("claude invocation", () => {
   it("starts claude through cmd.exe on Windows, where the npm install is claude.cmd, quoting the empty arguments", () => {
     expect(claudeInvocation("win32", "C:\\Windows\\system32\\cmd.exe")).toEqual({
       command: "C:\\Windows\\system32\\cmd.exe",
-      args: ["/d", "/s", "/c", 'claude -p --tools "" --setting-sources "" --strict-mcp-config'],
+      args: ["/d", "/s", "/c", 'claude -p --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence'],
       verbatim: true,
     });
   });
@@ -212,7 +212,7 @@ describe.skipIf(process.platform === "win32")("runClaude", () => {
 
     await runClaude("x");
 
-    expect(readFileSync(captured, "utf8")).toBe("-p|--tools||--setting-sources||--strict-mcp-config|1");
+    expect(readFileSync(captured, "utf8")).toBe("-p|--tools||--setting-sources||--strict-mcp-config|--no-session-persistence|1");
   });
 
   it("rejects when claude does not answer in time and stops it", async () => {

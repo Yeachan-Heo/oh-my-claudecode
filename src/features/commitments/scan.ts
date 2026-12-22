@@ -143,8 +143,11 @@ function findCommitmentsObject(output: string): { commitments: unknown[] } | nul
   return null;
 }
 
-/** Arguments of the one-shot call: no built-in tools, no MCP servers, no user or project settings. */
-const CLAUDE_ARGS = ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"];
+/**
+ * Arguments of the one-shot call: no built-in tools, no MCP servers, no user or project settings, and no saved session,
+ * so the other people's messages are not left in the transcript store.
+ */
+const CLAUDE_ARGS = ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"];
 
 /**
  * The program and arguments that start `claude` on a platform. The npm install on Windows is a `claude.cmd` shim that
