@@ -25,6 +25,8 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
+- [IP Lookup](#ip-lookup) — City, region and country of IP addresses from a local database (opt-in with `OMC_ENABLE_TOOLS=geoip`)
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
@@ -128,6 +130,7 @@ state_migrate_non_git(session_id="abc123", workingDirectory="/path/to/project")
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_STATE_DIR` | (unset) | Centralized state directory. When set, state persists even if the worktree is deleted. |
+| `OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS` | (unset) | Set to `1` to make `state_migrate_non_git` refuse a migration root reached through a symlink between the home directory and the root, for example a `$HOME/.omc` that links to another disk. Unset, only a symlinked root itself is refused, as before. |
 
 When `OMC_STATE_DIR` is set, state is stored at `$OMC_STATE_DIR/{project-id}/`.
 
@@ -832,6 +835,16 @@ wiki_graph(op="traverse", from="alice", hops=2)
 
 Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
 
+### Graph mode (`OMC_WIKI_GRAPH=1`)
+
+Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations between wiki pages. The graph works only for a wiki whose `.omc/wiki/SCHEMA.md` has a `## Relations` section: a table with `Relation`, `From (tag)`, `To (tag)` and `Notes` columns. Relation names are uppercase; `RELATED_TO` is rejected.
+
+`wiki_ingest` then takes a `relations` argument. Each relation needs a `rel` from the table, a `to` page, and an `evidence` quote that appears in the content. A relation that fails a check is not stored, and the page is saved without it. Without the switch the tool has no `relations` argument, and an extra argument is dropped without a notice. With the switch on and no Relations section in the schema, relations are ignored and the result says `graph mode off`.
+
+```
+wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
+```
+
 #### `wiki_merge`
 
 `op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
@@ -1043,6 +1056,33 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Path Tools (opt-in)
+
+Registered only when `OMC_ENABLE_TOOLS` names the `path` group (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+#### `oc_path`
+
+Reads or edits one value in a `.json`, `.jsonc`, `.jsonl`, `.yaml`, `.yml` or `.md` file by its `oc://` address. The file kind comes from the extension. A file that is not valid UTF-8 is refused and left unchanged. The tool works only inside the project root when tool paths are restricted.
+
+Addresses are `oc://FILE/section/item/field`:
+
+- JSON, JSONC and YAML: `section` and `item` are keys or array indexes; `$first` and `$last` select the first and last entry.
+- JSONL: `section` is the line, `L3` for line 3. A predicate such as `[event=tool_call]` selects lines. `oc://FILE/+` appends a line.
+- Markdown: `oc://FILE/[frontmatter]/key` is a frontmatter key. `oc://FILE/section/item/field` is a list item `key: value` field under a `##` heading, where `section` and `item` are heading and item slugs. When two sections (or two items in one section) share a slug, or a slug is empty, the address uses `#N`, the zero-based position, and `find` reports that form.
+
+Actions:
+
+- `resolve`: the value at the address.
+- `find`: every match of a pattern. Patterns accept `*`, `**`, `{a,b}`, `[key=value]` predicates and `$first`/`$last`. The output is capped at 4000 bytes; the rest is counted. A key that contains the marker `***` is listed as it is; only `set` refuses the marker. `resolve` shows a stored `***` as `[REDACTED]`, also in a value that holds `***` without being masked.
+- `set`: replaces the value. The new value is coerced to the type of the existing value. With `valueJson: true` the value is parsed as a JSON value instead, which is how a JSON, JSONC or JSONL leaf that is `null`, an object or an array is replaced: without it, a `null` leaf accepts only the text `null`, and an object or array leaf cannot be replaced. A value that carries the masking marker `***` is refused, and so is a key that carries it. An integer beyond 2^53 is refused in JSON, JSONC and JSONL, as in YAML. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments, trailing commas, the BOM and line endings outside the edited value are kept. In YAML, a scalar value is replaced in its own source text and the rest of the file is kept; a collection value, multi-line text, or a scalar edit that does not re-parse to the same document rewrites the whole file with the `yaml` library's default formatting. A `+` insertion into YAML also rewrites the whole file that way. A YAML value is read as JSON when it parses, so `1.10` is written as `1.1` and a quoted `"1.10"` keeps its text; a number that YAML cannot hold exactly, at any depth of the value, is refused. The output of `resolve` and the dry-run diff is capped at 16000 bytes; the rest is counted. In JSON and JSONC, an inserted member or element is formatted on its own; the bytes around it are kept, and a line comment that ends the previous member's line stays on that member. An element inserted at index 0 of a multi-line array starts a line of its own, with the indentation of the first element.
+- `validate`: the file parses (JSON, JSONC, YAML) with nothing after a JSON or JSONC root value, every JSONL line is exactly one JSON value, or the Markdown file is read.
+
+```
+oc_path(action="set", address="oc://config.jsonc/plugins/github/enabled", value="true", dryRun=true)
+oc_path(action="find", address="oc://session.jsonl/[event=tool_call]/name")
+oc_path(action="set", address="oc://note.md/[frontmatter]/title", value="Plan")
+```
+
 ## Hindsight
 
 Memory tools over a Hindsight memory server. They are registered only when the `hindsight` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). They need `OMC_HINDSIGHT_URL`: without it, each call returns an error that names the variable.
@@ -1176,6 +1216,19 @@ Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 char
 ## Repository Map
 
 Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
+
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
+
+### Tool
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+
 ---
 
 ## SQLite
@@ -1194,18 +1247,6 @@ sqlite_read(path="data/app.db", query="SELECT name FROM users")
 ```
 
 The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
-
----
-
-## Telegram
-
-Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
-
-### Tool
-
-#### `telegram_send_file`
-
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
@@ -1288,6 +1329,34 @@ artifact_delete(id="demo")
 
 ---
 
+## IP Lookup
+
+Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
+
+### Tool
+
+#### `ip_lookup`
+
+Looks up up to 200 IP addresses. For each address it returns `found` with `city`, `region`, `country` and `countryCode` when the database has them, `not-found` (with `reason: "private"` for private, loopback, link-local, shared, multicast and reserved addresses), or `error` for a value that is not an IP address. Every answer carries the `attribution` text and link of the database.
+
+```
+ip_lookup(ips=["203.0.113.7", "198.51.100.1"])
+```
+
+### Database
+
+With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never downloaded or refreshed. Without it, the first lookup downloads the monthly DB-IP City Lite release to the `geoip` directory of the OMC config root. The URL template in `OMC_GEOIP_DB_URL` is tried for the current UTC month, then the previous one. A copy older than 30 days is refreshed on a lookup; when the refresh fails, the cached copy keeps answering. A download that is not an MMDB file is rejected and the cached copy stays. The database reader is released a minute after the last lookup and reopened on the next one. A lookup returns `isError` with `unavailable` when no database can be used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GEOIP_DB` | (unset) | Path to an MMDB database you provide. Used as it is: no download, no refresh. |
+| `OMC_GEOIP_DB_URL` | `https://download.db-ip.com/free/dbip-city-lite-{yyyy}-{mm}.mmdb.gz` | Download URL template; `{yyyy}` and `{mm}` are the UTC year and month. Gzip and plain files are both accepted. |
+| `OMC_GEOIP_DOWNLOAD` | (unset) | Set to `0` to turn downloads off. |
+| `OMC_GEOIP_ATTRIBUTION_TEXT` | `IP Geolocation by DB-IP` | Attribution text returned with every answer. |
+| `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
+
+The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
+
 ## Conflict
 
 Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
@@ -1336,6 +1405,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_ledger` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `path` | `oc_path` |
+| `geoip` | `ip_lookup` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
@@ -1421,6 +1492,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |

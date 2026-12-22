@@ -264,7 +264,7 @@ function detectStructuralContradictions(pages: WikiPage[], issues: WikiLintIssue
   // Group by slug prefix (first segment before first hyphen-separated word boundary)
   const slugGroups = new Map<string, WikiPage[]>();
   for (const page of pages) {
-    const prefix = page.filename.split('-').slice(0, 2).join('-');
+    const prefix = page.filename.replace(/\.md$/, '').split('-').slice(0, 2).join('-');
     if (!slugGroups.has(prefix)) slugGroups.set(prefix, []);
     slugGroups.get(prefix)!.push(page);
   }

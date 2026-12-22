@@ -3,10 +3,11 @@
 /**
  * PostToolUse Hook: Rules and directory context (issue #2577 bug 2, issue #4006 finding 1)
  *
- * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects two kinds of context:
+ * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects three kinds of context:
  * - rule files (.claude/rules, .github/instructions, .cursor/rules, ~/.claude/rules) that apply to the accessed file;
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
- *   (post-tool-directory-context-injector.mjs, loaded as a module).
+ *   (post-tool-directory-context-injector.mjs, loaded as a module);
+ * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
  * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
@@ -29,6 +30,8 @@ import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { formatterContextFor } from './post-tool-formatter.mjs';
+import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -181,15 +184,33 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint is counted first and
-    // comes first; the rules get the budget that the hint left, and the directory context gets what the rules left.
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
+    if (readDedupEnabled()) {
+      try {
+        await recordReadDedup({
+          directory: cwd,
+          sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+          agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+          toolName,
+          toolInput,
+          filePath,
+        });
+      } catch {
+        // Fail open: the record is best effort.
+      }
+    }
+
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note take
+    // their room from the budget first; rules come next, and the directory context gets what the others left.
     const hintText = conflictHintFor(args, toolInput.offset, rawPath);
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
-    const rules = await rulesContextFor(args, hintBudget).catch(() => null);
+    const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
+    const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
+    const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = hintBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = hintBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hintText, rulesText, directoryText].filter(Boolean);
+    const texts = [hintText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

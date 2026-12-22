@@ -116,11 +116,12 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
-    // an addition, not an alias retirement.
-    // Raised 112 -> 115 canonical when session-audit, design-lineage and issues
-    // shipped as real skill directories; additions, not alias retirements.
-    // Raised 115 -> 116 canonical when memory-review shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
+    // guard shipped as real skill directories; additions, not alias retirements.
+    // Raised 117 -> 116 canonical when session-audit shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 115 -> 117 canonical when memory-review shipped as real skill
+    // directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(118);
     const canonical = all.filter((s) => !s.aliasOf);
