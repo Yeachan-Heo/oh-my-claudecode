@@ -21,6 +21,7 @@ import {
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
+import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
 export interface SessionEndInput {
@@ -1044,6 +1045,7 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
 
 export async function processSessionEnd(input: SessionEndInput): Promise<HookOutput> {
   return withProjectIdentifierScope(async () => {
+    recordSkillCuratorSessionEnd(input.session_id, Date.now());
     const directory = resolveToWorktreeRoot(input.cwd);
 
     // Stale-unfinished-PRD warning (#3669): surface the divergence at session end
