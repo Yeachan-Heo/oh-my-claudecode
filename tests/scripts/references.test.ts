@@ -190,7 +190,14 @@ describe('project references: session block and @alias mentions', () => {
       encoding: 'utf8',
       timeout: 30000,
       input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'refs-bg', cwd: project }),
-      env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
+      env: {
+        ...process.env,
+        HOME: root,
+        USERPROFILE: root,
+        CLAUDE_CONFIG_DIR: join(root, 'claude'),
+        // A closed port: the update checks of SessionStart fail at once and never reach the npm registry.
+        OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      },
     });
     runSessionStart();
     for (let i = 0; i < 300 && !existsSync(join(cache, 'README')); i += 1) {
