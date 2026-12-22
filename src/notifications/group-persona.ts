@@ -6,11 +6,11 @@
  * The runs go through a TurnRunner; production runs `claude --print` per chat with headlessTurnRunner.
  *
  * Switches: OMC_CHANNEL_GROUP_PERSONA=1 turns the layer on; OMC_CHANNEL_GROUP_ADMINS lists the logins that may
- * clear the session and manage the schedules.
+ * clear the session, manage the schedules and send files.
  */
 
-import { mkdirSync } from "fs";
-import { join } from "path";
+import { mkdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { isAbsolute, join, relative, resolve, sep } from "path";
 import {
   appendAudit,
   appendChannelMemory,
@@ -28,7 +28,7 @@ import { runHeadlessTurn } from "./headless-runner.js";
 import type { InboundMessage } from "./inbound-router.js";
 import { redactTokens } from "./redact.js";
 import { addChatJob, listChatJobs, removeChatJob, type ChatJob } from "./channel-cron.js";
-import type { ChatAdapter } from "./platforms/registry.js";
+import type { ChatAdapter, ChatMedia } from "./platforms/registry.js";
 import type { NotificationResult } from "./types.js";
 
 /** Turns one chat may run per local day, unless the owner sets otherwise. */
@@ -39,6 +39,10 @@ const CLEAR_CONFIRM_REQUEST = "send /clear confirm";
 const SESSIONS_FILE = "sessions.json";
 /** The directory the runs of one chat start in, inside its state directory. */
 const WORK_DIR = "workdir";
+/** The kinds `/send` takes as its first word. Each kind has its own size limit in the adapter. */
+const SEND_KINDS = ["image", "video", "voice", "file"];
+/** Largest file `/send` reads from the work directory; the adapter then applies the limit of the kind. */
+const MAX_SEND_FILE_BYTES = 20 * 1024 * 1024;
 
 export function groupPersonaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_CHANNEL_GROUP_PERSONA === "1";
@@ -69,7 +73,7 @@ export type TurnRunner = (input: TurnInput) => Promise<string>;
 export interface PersonaOptions {
   stateRoot: string;
   adapter: ChatAdapter;
-  /** Logins that may run admin commands (`/clear confirm`, `/schedule`, `/unschedule`). */
+  /** Logins that may run admin commands (`/clear confirm`, `/schedule`, `/unschedule`, `/send`). */
   admins: readonly string[];
   maxRunsPerDay: number;
   runTurn: TurnRunner;
@@ -95,9 +99,9 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     writeChatState(dir, state);
   }
   const reply = async (body: string): Promise<"delivered" | "dropped"> =>
-    (await sendReply(options, message.chat, body)).success ? "delivered" : "dropped";
+    (await sendReply(options, message, body)).success ? "delivered" : "dropped";
   const refuse = async (body: string): Promise<"dropped"> => {
-    await sendReply(options, message.chat, body);
+    await sendReply(options, message, body);
     return "dropped";
   };
 
@@ -163,6 +167,13 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     appendAudit(dir, { sender: who, kind: "schedule", outcome: "added", detail: job.cron }, now);
     return reply(`scheduled ${job.id}, next run ${job.nextRun}`);
   }
+  if (text === "/send" || text.startsWith("/send ")) {
+    if (!admin) {
+      appendAudit(dir, { sender: who, kind: "send", outcome: "refused", detail: "not an admin" }, now);
+      return refuse("not allowed: /send needs an admin login");
+    }
+    return sendMediaCommand(message, dir, who, now, options, text.slice("/send".length).trim());
+  }
   if (text === "/audit") {
     const lines = readAudit(dir, AUDIT_SHOWN).map((entry) => {
       const detail = entry.detail === "" ? "" : ` ${entry.detail}`;
@@ -184,7 +195,7 @@ async function runChatTurn(
 ): Promise<"delivered" | "dropped"> {
   if (!consumeRun(dir, now, options.maxRunsPerDay)) {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "budget-exceeded", detail: `limit ${options.maxRunsPerDay} per day` }, now);
-    await sendReply(options, message.chat, "daily run limit for this chat is reached");
+    await sendReply(options, message, "daily run limit for this chat is reached");
     return "dropped";
   }
 
@@ -201,14 +212,14 @@ async function runChatTurn(
   } catch (error) {
     const detail = redactTokens(error instanceof Error ? error.message : String(error));
     appendAudit(dir, { sender: who, kind: "turn", outcome: "error", detail }, now);
-    await sendReply(options, message.chat, "OMC could not answer this message. The chat audit has the failure.");
+    await sendReply(options, message, "OMC could not answer this message. The chat audit has the failure.");
     return "dropped";
   }
   if (answer.trim() === "") {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "empty", detail: "" }, now);
     return "dropped";
   }
-  const sent = await sendReply(options, message.chat, answer);
+  const sent = await sendReply(options, message, answer);
   if (!sent.success) {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "send-failed", detail: redactTokens(sent.error ?? "send failed") }, now);
     return "dropped";
@@ -267,13 +278,83 @@ export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
   };
 }
 
-/** Sends a reply to the chat. A refused send is logged with its redacted error, never with the text of the reply. */
-async function sendReply(options: PersonaOptions, chat: string, body: string): Promise<NotificationResult> {
-  const result = await options.adapter.sendToChat(chat, body);
+/**
+ * Sends a reply to the message's chat, as a passive reply to that message. A refused send is logged with its redacted
+ * error, never with the text of the reply.
+ */
+async function sendReply(options: PersonaOptions, message: InboundMessage, body: string): Promise<NotificationResult> {
+  const result = await options.adapter.sendToChat(message.chat, body, { messageId: message.messageId });
   if (!result.success) {
     options.log(`WARN: ${options.adapter.id} reply not sent: ${redactTokens(result.error ?? "send failed")}`);
   }
   return result;
+}
+
+/**
+ * `/send <kind> <https URL or file name>`, an admin command: one media file goes to the chat as a passive reply to the
+ * command. A file name is read from the chat's work directory only.
+ */
+async function sendMediaCommand(
+  message: InboundMessage,
+  dir: string,
+  who: string,
+  now: Date,
+  options: PersonaOptions,
+  args: string,
+): Promise<"delivered" | "dropped"> {
+  const refuse = async (body: string): Promise<"dropped"> => {
+    appendAudit(dir, { sender: who, kind: "send", outcome: "refused", detail: body }, now);
+    await sendReply(options, message, body);
+    return "dropped";
+  };
+  const match = /^(\S+)\s+(\S[\s\S]*)$/.exec(args);
+  if (match === null || !SEND_KINDS.includes(match[1])) {
+    return refuse(`usage: /send <${SEND_KINDS.join("|")}> <https URL or file name>`);
+  }
+  const kind = match[1];
+  const source = match[2].trim();
+  let media: ChatMedia;
+  if (source.startsWith("https://")) {
+    media = { kind, url: source };
+  } else {
+    const bytes = chatFileBytes(join(dir, WORK_DIR), source);
+    if (typeof bytes === "string") return refuse(bytes);
+    media = { kind, bytes };
+  }
+  if (options.adapter.sendMediaToChat === undefined) return refuse("this chat cannot receive files");
+  const result = await options.adapter.sendMediaToChat(message.chat, media, { messageId: message.messageId });
+  if (!result.success) {
+    const error = redactTokens(result.error ?? "send failed");
+    appendAudit(dir, { sender: who, kind: "send", outcome: "send-failed", detail: error }, now);
+    await sendReply(options, message, `file not sent: ${error}`);
+    return "dropped";
+  }
+  appendAudit(dir, { sender: who, kind: "send", outcome: "sent", detail: `${kind} ${"url" in media ? "url" : "file"}` }, now);
+  return "delivered";
+}
+
+/**
+ * The bytes of a file in the chat's work directory, or the reason it cannot be read. The real path must stay inside the
+ * directory, so neither `..` nor a link leads out of it.
+ */
+function chatFileBytes(workDir: string, name: string): Buffer | string {
+  if (isAbsolute(name)) return "file must be inside the chat work directory";
+  let root: string;
+  let file: string;
+  try {
+    root = realpathSync(workDir);
+    file = realpathSync(resolve(workDir, name));
+  } catch {
+    return "file not found in the chat work directory";
+  }
+  const inside = relative(root, file);
+  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+    return "file must be inside the chat work directory";
+  }
+  const info = statSync(file);
+  if (!info.isFile()) return "not a regular file";
+  if (info.size > MAX_SEND_FILE_BYTES) return `file is too large (limit ${MAX_SEND_FILE_BYTES} bytes)`;
+  return readFileSync(file);
 }
 
 /** Splits `<cron> <prompt>`: the first five fields are the cron expression, the rest is the prompt. Null when either is missing. */

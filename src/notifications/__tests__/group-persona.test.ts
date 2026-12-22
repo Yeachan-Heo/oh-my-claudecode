@@ -1,12 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { chatDirName } from "../chat-state.js";
+import { chatDir, chatDirName } from "../chat-state.js";
 import { routeSessionId } from "../headless-runner.js";
 import { groupAdmins, groupPersonaEnabled, handleChatMessage, headlessTurnRunner, type PersonaOptions, type TurnInput } from "../group-persona.js";
 import type { InboundMessage } from "../inbound-router.js";
-import type { ChatAdapter } from "../platforms/registry.js";
+import type { ChatAdapter, ChatMedia } from "../platforms/registry.js";
+import { qqBotAdapter } from "../platforms/qqbot.js";
+import { runDueChannelJobs } from "../channel-cron.js";
 
 let dir: string;
 let sent: Array<{ chat: string; text: string }>;
@@ -74,6 +76,115 @@ function message(senderId: string, name: string, text: string, group = true): In
 function lastSent(): string {
   return sent[sent.length - 1].text;
 }
+
+const PNG_FILE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]);
+
+/** An adapter that records each media file it is asked to send, with the reply target. */
+function mediaAdapter(calls: Array<{ chat: string; media: ChatMedia; replyTo?: { messageId: string } }>): ChatAdapter {
+  return {
+    id: "dummy",
+    send: async () => ({ platform: "dummy", success: true }),
+    sendToChat: async (chat, text) => {
+      sent.push({ chat, text });
+      return { platform: "dummy", success: true };
+    },
+    sendMediaToChat: async (chat, media, replyTo) => {
+      calls.push({ chat, media, replyTo });
+      return { platform: "dummy", success: true };
+    },
+  };
+}
+
+describe("group persona: /send", () => {
+  it("sends an https file for an admin, as a reply to the command", async () => {
+    const calls: Parameters<typeof mediaAdapter>[0] = [];
+    options = { ...options, adapter: mediaAdapter(calls) };
+
+    await handleChatMessage(message("u-admin", "Admin", "/send image https://files.test/a.png"), options);
+
+    expect(calls).toEqual([{ chat: "room-1", media: { kind: "image", url: "https://files.test/a.png" }, replyTo: { messageId: "m1" } }]);
+  });
+
+  it("refuses /send from a sender who is not an admin, before any file is sent", async () => {
+    const calls: Parameters<typeof mediaAdapter>[0] = [];
+    options = { ...options, adapter: mediaAdapter(calls) };
+
+    await handleChatMessage(message("u-ala", "Ala", "/send image https://files.test/a.png"), options);
+
+    expect(calls).toHaveLength(0);
+    expect(lastSent()).toMatch(/needs an admin login/);
+  });
+
+  it("sends a file of the chat work directory, and refuses a path that leads out of it", async () => {
+    const chat = chatDir(dir, "dummy", "room-1");
+    mkdirSync(join(chat, "workdir"), { recursive: true });
+    writeFileSync(join(chat, "workdir", "a.png"), PNG_FILE);
+    writeFileSync(join(chat, "secret.png"), PNG_FILE);
+    const calls: Parameters<typeof mediaAdapter>[0] = [];
+    options = { ...options, adapter: mediaAdapter(calls) };
+
+    await handleChatMessage(message("u-admin", "Admin", "/send image a.png"), options);
+    await handleChatMessage(message("u-admin", "Admin", "/send image ../secret.png"), options);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].media).toEqual({ kind: "image", bytes: PNG_FILE });
+    expect(lastSent()).toMatch(/inside the chat work directory/);
+  });
+});
+
+describe("group persona: the real qqbot adapter", () => {
+  it("runs /schedule, an admin /send and the scheduled run through qqbot, with passive replies", async () => {
+    const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url === "https://token.test/app/getAppAccessToken") {
+        return new Response(JSON.stringify({ access_token: "t-1", expires_in: 7200 }), { status: 200 });
+      }
+      if (url === "https://media.test/file") return new Response(new Uint8Array(PNG_FILE), { status: 200 });
+      posts.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      const body = url.endsWith("/files") ? { file_info: "fi-1" } : { id: "x" };
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch;
+    vi.stubEnv("OMC_CHANNEL_MEDIA", "1");
+    vi.stubEnv("OMC_QQBOT_APP_ID", "app-1");
+    vi.stubEnv("OMC_QQBOT_CLIENT_SECRET", "secret-1");
+    vi.stubEnv("OMC_QQBOT_TOKEN_URL", "https://token.test/app/getAppAccessToken");
+    vi.stubEnv("OMC_QQBOT_API_BASE", "https://api.test");
+    vi.stubGlobal("fetch", fakeFetch);
+    try {
+      options = { ...options, adapter: qqBotAdapter as ChatAdapter };
+      const group = (messageId: string, senderId: string, text: string): InboundMessage => ({
+        platform: "qqbot",
+        chat: "group:g1",
+        senderId,
+        sender: senderId,
+        messageId,
+        text,
+        group: true,
+      });
+
+      await handleChatMessage(group("m-sched", "u-admin", "/schedule 0 9 * * * daily report"), options);
+      await handleChatMessage(group("m-ala", "u-ala", "/send image https://media.test/file"), options);
+      await handleChatMessage(group("m-send", "u-admin", "/send image https://media.test/file"), options);
+      clock.now = new Date(2026, 11, 20, 9, 1);
+      answer = "daily report";
+      await runDueChannelJobs(options);
+
+      expect(posts.filter((post) => post.url.endsWith("/files")).map((post) => post.body)).toEqual([
+        { file_type: 1, url: "https://media.test/file", srv_send_msg: false },
+      ]);
+      expect(posts.filter((post) => post.url.endsWith("/messages")).map((post) => post.body)).toEqual([
+        { content: expect.stringMatching(/^scheduled /), msg_type: 0, msg_id: "m-sched", msg_seq: 1 },
+        { content: expect.stringMatching(/^not allowed: \/send/), msg_type: 0, msg_id: "m-ala", msg_seq: 1 },
+        { msg_type: 7, media: { file_info: "fi-1" }, msg_id: "m-send", msg_seq: 1 },
+        { content: "daily report", msg_type: 0 },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("group persona: switch and admins", () => {
   it("is on only for OMC_CHANNEL_GROUP_PERSONA=1 and reads the admin logins as a comma list", () => {
