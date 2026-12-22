@@ -58,7 +58,6 @@ import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
-import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, tddStateTarget, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
