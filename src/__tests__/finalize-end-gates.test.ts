@@ -9,7 +9,7 @@ import { evaluateEndGates, requireFinalize } from '../../scripts/lib/end-gates.m
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { claimsCompletion } from '../../scripts/lib/completion-claim.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -65,9 +65,27 @@ describe('completion claim', () => {
     expect(claimsCompletion('still working on the parser')).toBe(false);
   });
 
-  it('does not count a negated English claim', () => {
-    expect(claimsCompletion('The parser is not done yet.')).toBe(false);
-    expect(claimsCompletion('It is not fixed.')).toBe(false);
+  it('does not count a negated or deferred English claim in the finalize gate', () => {
+    expect(claimsCompletion('The parser is not done yet.', { finalize: true })).toBe(false);
+    expect(claimsCompletion('It is not fixed.', { finalize: true })).toBe(false);
+    expect(claimsCompletion("It wasn't really fixed.", { finalize: true })).toBe(false);
+    expect(claimsCompletion('Fixed in the follow-up.', { finalize: true })).toBe(false);
+  });
+
+  it('counts the claims the finalize exclusions used to drop', () => {
+    for (const message of [
+      'Fixed in next.config.js.',
+      'Fixed in the next commit (abc1234).',
+      'I have not only fixed the bug but also added tests.',
+      "The tests that weren't passing are fixed.",
+    ]) {
+      expect(claimsCompletion(message, { finalize: true })).toBe(true);
+    }
+  });
+
+  it('keeps the drift guard behaviour as on dev: negated and deferred words are still claims', () => {
+    expect(claimsCompletion('It is not fixed.')).toBe(true);
+    expect(claimsCompletion('Fixed in the follow-up.')).toBe(true);
   });
 });
 
@@ -119,14 +137,24 @@ describe('finalize end gate', () => {
     expect(changed.systemMessage).toBeTruthy();
   });
 
-  it('a malformed project config releases the stop and says that the file cannot be read', () => {
+  it('a malformed project config blocks within the block limit and says that the file cannot be read', () => {
     const { repo, omcRoot } = makeProject();
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
     requireFinalize(omcRoot, 's9');
     const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
-    expect(out).toMatchObject({ continue: true, suppressOutput: true });
-    expect(out.systemMessage).toContain('cannot be read');
-    expect(out.systemMessage).not.toContain('no finalize commands are configured');
+    expect(out).toMatchObject({ decision: 'block' });
+    expect(out.reason).toContain('cannot be read');
+    expect(out.reason).not.toContain('no finalize commands are configured');
+    out.count();
+    expect(JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's9', 'finalize-gate.json'), 'utf8')).blocks).toBe(1);
+    for (let i = 0; i < 2; i++) {
+      const again = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
+      expect(again).toMatchObject({ decision: 'block' });
+      again.count();
+    }
+    const released = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
+    expect(released).toMatchObject({ continue: true, suppressOutput: true });
+    expect(released.systemMessage).toContain('3 blocks for this commit');
   });
 
   it('a session in a subdirectory is checked against the section at the repository top-level', () => {
@@ -139,18 +167,32 @@ describe('finalize end gate', () => {
     expect(out.reason).toContain('unit');
   });
 
-  it('an ultragoal stop in a session without a session directory blocks and creates the gate file', () => {
+  it('an ultragoal stop in a session without a session directory blocks; the block is counted only when the caller counts it', () => {
     const { repo, omcRoot } = makeProject();
+    const gateFile = join(omcRoot, 'state', 'sessions', 'ultragoal-only', 'finalize-gate.json');
     const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 'ultragoal-only', data: CLAIM, reentry: false, ultragoalActive: true });
     expect(out).toMatchObject({ decision: 'block' });
-    expect(existsSync(join(omcRoot, 'state', 'sessions', 'ultragoal-only', 'finalize-gate.json'))).toBe(true);
+    expect(existsSync(gateFile)).toBe(false);
+    out.count();
+    expect(existsSync(gateFile)).toBe(true);
   });
 
-  it('a completion claim phrased as a question does not block', () => {
+  it('a question alone does not block, and a claim before a question still blocks', () => {
     const { repo, omcRoot } = makeProject();
     requireFinalize(omcRoot, 's10');
-    const data = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
-    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data, reentry: false })).toBeNull();
+    const question = { last_assistant_message: 'Should I continue with the lexer?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
+    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?', 'Which tasks are completed?', 'How many tests are fixed?', 'Which one is done?', 'Who marked it done?', "What if it's already fixed?", 'How should we mark it done, is there a flag?']) {
+      expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: { last_assistant_message: text }, reentry: false }), text).toBeNull();
+    }
+    const doneWantPush = { last_assistant_message: 'Done, want me to push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: doneWantPush, reentry: false })).toMatchObject({ decision: 'block' });
+    const whenDone = { last_assistant_message: 'When all tests passed I marked it done, shall I push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: whenDone, reentry: false })).toMatchObject({ decision: 'block' });
+    const whenWant = { last_assistant_message: 'When I finished the refactor I marked it done, want me to push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: whenWant, reentry: false })).toMatchObject({ decision: 'block' });
+    const claim = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: claim, reentry: false })).toMatchObject({ decision: 'block' });
   });
 
   it('a negated claim does not block', () => {
@@ -171,7 +213,9 @@ describe('finalize end gate', () => {
     const { repo, omcRoot } = makeProject();
     requireFinalize(omcRoot, 's6');
     for (let i = 0; i < 3; i++) {
-      expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false }).decision).toBe('block');
+      const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false });
+      expect(out.decision).toBe('block');
+      out.count();
     }
     const released = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's6', data: CLAIM, reentry: false });
     expect(released.decision).toBeUndefined();
@@ -186,13 +230,33 @@ describe('finalize end gate', () => {
     await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd: repo, omcRoot });
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's7', data: CLAIM, reentry: false })).toBeNull();
   });
+
+  it('an owner-confirmation review releases the stop with its reason, so the owner sees the decision', async () => {
+    const { repo, omcRoot } = makeProject();
+    requireFinalize(omcRoot, 's13');
+    await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd: repo, omcRoot });
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    recordReview(repoState(repo, omcRoot).dir, { head, verdict: 'OWNER_CONFIRMATION_REQUIRED', evidence: 'policy call', source: 'test' });
+    const result = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's13', data: CLAIM, reentry: false });
+    expect(result.decision).toBeUndefined();
+    expect(result.systemMessage).toMatch(/the review asks for an owner decision/);
+    expect(result.systemMessage).toMatch(/until the owner decides/);
+  });
 });
 
 describe('omc finalize require', () => {
+  it('with --json prints the armed session as one JSON line', () => {
+    const { repo } = makeProject();
+    const lines: string[] = [];
+    expect(finalizeRequire({ cwd: repo, session: 's14', json: true, out: (line: string) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual([JSON.stringify({ session: 's14', armed: true })]);
+  });
+
   it('writes the session marker and needs a session id', () => {
     const { repo, omcRoot } = makeProject();
     const lines: string[] = [];
     expect(finalizeRequire({ cwd: repo, session: 's8', out: (line: string) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual(['Finalize gate armed for session s8.']);
     const marker = join(omcRoot, 'state', 'sessions', 's8', 'finalize-required.json');
     expect(existsSync(marker)).toBe(true);
     expect(JSON.parse(readFileSync(marker, 'utf8')).session_id).toBe('s8');
