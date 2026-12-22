@@ -898,6 +898,47 @@ describe('team config revision transaction', () => {
     expect(after?.stateRevision).toBe(1);
   });
 
+  it('applies the active_scale_up ownership check to the plain saveTeamConfig writer', async () => {
+    const now = new Date().toISOString();
+    writeConfig({
+      ...initialConfig(),
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-A', phase: 'effects' as const, pid: 111, process_started_at: 'linux:owner-A',
+        state_revision: 1, created_at: now, updated_at: now,
+      },
+    });
+    const foreign = {
+      ...initialConfig(),
+      state_revision: 1,
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-B', phase: 'effects' as const, pid: 222, process_started_at: 'linux:owner-B',
+        state_revision: 1, created_at: now, updated_at: now,
+      },
+    };
+    await expect(saveTeamConfig(foreign, cwd, 1)).rejects.toThrow('invalid_persisted_state');
+    const cleared = { ...initialConfig(), state_revision: 1, active_recovery: undefined, active_scale_up: undefined };
+    await expect(saveTeamConfig(cleared, cwd, 1)).rejects.toThrow('invalid_persisted_state');
+    const afterRejects = await readRevisionedTeamConfig(teamName, cwd);
+    expect(afterRejects?.config.active_scale_up?.operation_id).toBe('owner-A');
+    expect(afterRejects?.stateRevision).toBe(1);
+
+    const advanced = {
+      ...initialConfig(),
+      state_revision: 1,
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-A', phase: 'committed' as const, pid: 111, process_started_at: 'linux:owner-A',
+        state_revision: 1, created_at: now, updated_at: now,
+      },
+    };
+    await expect(saveTeamConfig(advanced, cwd, 1)).resolves.toBeUndefined();
+    const afterAdvance = await readRevisionedTeamConfig(teamName, cwd);
+    expect(afterAdvance?.config.active_scale_up?.phase).toBe('committed');
+    expect(afterAdvance?.stateRevision).toBe(2);
+  });
+
   it('accepts same-owner scale-up phase transition with revision rebase', async () => {
     const now = new Date().toISOString();
     writeConfig({
@@ -1002,6 +1043,105 @@ describe('team config revision transaction', () => {
     const after = await readRevisionedTeamConfig(teamName, cwd);
     expect(after?.config.active_scale_down?.operation_id).toBe('sd-A');
     expect(after?.config.active_scale_down?.workers).toEqual([{ name: 'worker-2' }]);
+  });
+
+  it.each(['active_scale_down', 'active_recovery', 'shutdown_attempt', 'all_dead_recovery'] as const)(
+    'applies the %s ownership check to the plain saveTeamConfig writer for foreign and cleared fences',
+    async family => {
+      const now = new Date().toISOString();
+      const current: Record<typeof family, unknown> = {
+        active_scale_down: {
+          operation_id: 'sd-A', phase: 'failed', pid: 111, process_started_at: 'linux:A',
+          workers: [{ name: 'worker-2' }], state_revision: 1, failure_reason: 'pane_cleanup_failed',
+          created_at: now, updated_at: now,
+        },
+        active_recovery: initialConfig().active_recovery,
+        shutdown_attempt: { nonce: 'shutdown-a', pid: 111, process_started_at: 'linux:A', state_revision: 1, created_at: now },
+        all_dead_recovery: { detected_at: now, deadline_at: '2026-12-20T18:00:00.000Z', state_revision: 1 },
+      };
+      const foreign: Record<typeof family, unknown> = {
+        active_scale_down: {
+          operation_id: 'sd-B', phase: 'draining', pid: 222, process_started_at: 'linux:B',
+          workers: [{ name: 'worker-1' }], state_revision: 1, created_at: now, updated_at: now,
+        },
+        active_recovery: {
+          ...initialConfig().active_recovery!,
+          recovery_id: 'foreign-recovery', request_id: 'foreign-request', owner_epoch: 99, owner_nonce: 'foreign-nonce',
+        },
+        shutdown_attempt: { nonce: 'shutdown-b', pid: 222, process_started_at: 'linux:B', state_revision: 1, created_at: now },
+        all_dead_recovery: { detected_at: now, deadline_at: '2026-12-20T19:00:00.000Z', state_revision: 1 },
+      };
+      const withFence = (fence: unknown) => ({
+        ...initialConfig(),
+        state_revision: 1,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] },
+          { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] },
+        ],
+        active_recovery: undefined,
+        [family]: fence,
+      });
+      writeConfig(withFence(current[family]));
+
+      await expect(saveTeamConfig(withFence(foreign[family]), cwd, 1)).rejects.toThrow('invalid_persisted_state');
+      await expect(saveTeamConfig(withFence(undefined), cwd, 1)).rejects.toThrow('invalid_persisted_state');
+      const after = await readRevisionedTeamConfig(teamName, cwd);
+      expect(after?.config[family]).toMatchObject(current[family] as Record<string, unknown>);
+      expect(after?.stateRevision).toBe(1);
+    },
+  );
+
+  it('rejects same-owner active_scale_up regression from committed through saveTeamConfig', async () => {
+    const now = new Date().toISOString();
+    writeConfig({
+      ...initialConfig(),
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-A', phase: 'committed' as const, pid: 111, process_started_at: 'linux:owner-A',
+        state_revision: 1, created_at: now, updated_at: now,
+      },
+    });
+    const regressed = {
+      ...initialConfig(),
+      state_revision: 1,
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-A', phase: 'effects' as const, pid: 111, process_started_at: 'linux:owner-A',
+        state_revision: 1, created_at: now, updated_at: now,
+      },
+    };
+    await expect(saveTeamConfig(regressed, cwd, 1)).rejects.toThrow('invalid_persisted_state');
+    const after = await readRevisionedTeamConfig(teamName, cwd);
+    expect(after?.config.active_scale_up?.phase).toBe('committed');
+    expect(after?.stateRevision).toBe(1);
+  });
+
+  it('saves a fenced config through the plain writer when the current file is absent or unrevisioned', async () => {
+    const now = new Date().toISOString();
+    const fenced = {
+      ...initialConfig(),
+      state_revision: 0,
+      active_recovery: undefined,
+      active_scale_up: {
+        operation_id: 'owner-A', phase: 'reserved' as const, pid: 111, process_started_at: 'linux:owner-A',
+        state_revision: 0, created_at: now, updated_at: now,
+      },
+    };
+    unlinkSync(absPath(cwd, TeamPaths.config(teamName)));
+    await expect(saveTeamConfig(fenced, cwd)).resolves.toBeUndefined();
+    await expect(readRevisionedTeamConfig(teamName, cwd)).resolves.toMatchObject({
+      stateRevision: 0, config: { active_scale_up: { operation_id: 'owner-A' } },
+    });
+
+    const legacy = initialConfig();
+    delete legacy.state_revision;
+    delete legacy.active_recovery;
+    writeConfig(legacy);
+    await expect(saveTeamConfig(fenced, cwd)).resolves.toBeUndefined();
+    await expect(readRevisionedTeamConfig(teamName, cwd)).resolves.toMatchObject({
+      stateRevision: 0, config: { active_scale_up: { operation_id: 'owner-A' } },
+    });
   });
 
   it('rejects stale expected revision even for same-owner transition', async () => {

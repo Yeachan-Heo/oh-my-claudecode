@@ -984,6 +984,12 @@ export async function commitInitialTeamConfigUnderLock(
   });
 }
 
+/**
+ * Plain config writer for saves that keep active fences as they are or advance a
+ * same-owner fence. It runs the fence ownership check with default options, so it
+ * cannot clear, reclaim or replace a fence owned by another operation. Fence release
+ * and reclaim go through saveTeamConfigAtRevision with explicit options.
+ */
 export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void> {
   const inputIsRevisioned = Object.hasOwn(config, 'state_revision');
   if (!(inputIsRevisioned ? validateRevisionedTeamConfig(config, config.name) : validateLegacyTeamConfig(config, config.name))) {
@@ -999,6 +1005,7 @@ export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRe
     if (current) {
       assertTeamInstanceConfigImmutable(current, config);
       assertLeaderSessionIdImmutable(current, config);
+      assertActiveFenceOwnershipTransition(current, config);
     }
     if (!current && config.tmux_server_identity !== undefined) {
       throw new Error('tmux_server_identity_immutable');
