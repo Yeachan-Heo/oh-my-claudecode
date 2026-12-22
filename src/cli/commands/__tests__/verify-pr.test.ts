@@ -1,11 +1,12 @@
 import { Command } from 'commander';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { watchStateDir } from '../../../features/verify-pr/prepare.js';
 import { completeHead, loadWatchState, pollWatchGate, registerRound } from '../../../features/verify-pr/watch.js';
-import { installFakeTools, prependPath, readDockerCalls, readGhCalls, setGhRules } from '../../../features/verify-pr/__tests__/fakes.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, readGhCalls, setGhRules } from '../../../features/verify-pr/__tests__/fakes.js';
+import { readLedger } from '../../../features/verification-ledger/ledger.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { VERIFY_PR_ENABLE_VARIABLE, verifyPrCommand } from '../verify-pr.js';
 
@@ -82,7 +83,7 @@ describe('omc verify-pr switch', () => {
     ['check', ['check', dir, '--context', context, '--context-sha256', 'a'.repeat(64)]],
     ['prepare', ['prepare', '7', '--repo', 'octo/repo', '--execution', 'host', '--trust-pr-head', '--context-out', context]],
     ['start', ['start', '--context', context]],
-    ['exec', ['exec', dir, 'node', '-e', 'process.exit(0)']],
+    ['exec', ['exec', dir, '--', 'node', '-e', 'process.exit(0)']],
     ['stop', ['stop', dir]],
     ['scan', ['scan', dir]],
     ['publish', ['publish', dir, '--context', context, '--digest', 'a'.repeat(64)]],
@@ -155,5 +156,57 @@ describe('omc verify-pr watch-gate flags', () => {
     expect(await run(['watch-gate', '7', '--repo', 'octo/repo', '--once'])).toBe(0);
     expect(logs).toEqual([`resync ${A}`]);
     expect(loadWatchState(stateDir, 7)).toMatchObject({ inFlightHeads: [A] });
+  });
+});
+
+describe('omc verify-pr round through the command tree (container, fake docker and gh)', () => {
+  it('prepares, starts, runs the commands, checks, publishes and records the ledger row', async () => {
+    const origin = makeOrigin(root);
+    // prepare clones https://github.com/octo/repo.git; a git URL rewrite in the fake HOME points that URL at the local origin,
+    // and HOME moves the repository cache under the test root too.
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, '.gitconfig'), `[url "${origin.url}"]\n\tinsteadOf = https://github.com/octo/repo.git\n`);
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      setGhRules(binDir, [
+        { match: 'pr view', stdout: prViewJson(origin) },
+        { match: 'issues/7/comments', stdout: '11\n' },
+        { match: 'pr comment', stdout: '' },
+      ]);
+      const contextPath = join(root, 'context.json');
+      const ledgerPath = join(root, 'ledger.tsv');
+      const printed = (prefix: string): string => logs.find((line) => line.startsWith(prefix))?.slice(prefix.length) ?? '';
+
+      expect(await run(['prepare', '7', '--repo', 'octo/repo', '--execution', 'container', '--context-out', contextPath])).toBe(0);
+      const roundDir = printed('round: ');
+      const digest = printed('digest: ');
+      expect(roundDir).not.toBe('');
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+
+      expect(await run(['start', '--context', contextPath])).toBe(0);
+      expect(await run(['exec', roundDir, '--', 'node', '-e', 'process.exit(1)'])).toBe(1);
+      expect(logs).toContain('log: logs/exec-1.log exit 1');
+      // --timeout reaches the container command: a 5 s sleep under a 1 s limit ends with 124.
+      expect(await run(['exec', roundDir, '--timeout', '1', '--', 'node', '-e', 'setTimeout(() => {}, 5000)'])).toBe(124);
+      expect(readFileSync(join(roundDir, 'logs', 'exec-2.log'), 'utf8')).toContain('exit 124');
+
+      writeFileSync(join(roundDir, 'verdict.txt'), 'merge-ready\n');
+      writeFileSync(
+        join(roundDir, 'report.md'),
+        `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${origin.headSha}\`\n`,
+      );
+      writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1 }));
+      expect(await run(['check', roundDir, '--context', contextPath, '--context-sha256', digest])).toBe(0);
+      expect(logs.join('\n')).toContain('check: ok');
+
+      expect(await run(['publish', roundDir, '--context', contextPath, '--digest', digest, '--ledger', ledgerPath])).toBe(0);
+      expect(logs.join('\n')).toContain('published: merge-ready');
+      expect(await readLedger(ledgerPath)).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });
