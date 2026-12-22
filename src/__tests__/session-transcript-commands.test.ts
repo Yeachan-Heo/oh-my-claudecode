@@ -487,6 +487,40 @@ function exportRows(sessionId = SESSION): Row[] {
   ];
 }
 
+describe('omc session turns and timeline rows', () => {
+  it('a background task notification is not a prompt: it opens no turn', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'start'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [toolUse('t1', 'Bash', { command: 'ls' })]),
+      resultRow(SESSION, '2026-03-09T10:00:02.000Z', 't1', 'a.ts'),
+      {
+        type: 'user', sessionId: SESSION, cwd: repoRoot, timestamp: '2026-03-09T10:00:03.000Z',
+        origin: { kind: 'task-notification' }, message: { role: 'user', content: '<task-notification>agent finished</task-notification>' },
+      },
+      assistant(SESSION, '2026-03-09T10:00:04.000Z', 'm2', [toolUse('t2', 'Read', { file_path: 'a.ts' })]),
+    ]);
+    const logger = newLogger();
+    expect(await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot }, logger)).toBe(0);
+    const out = String(logger.log.mock.calls[0][0]);
+    expect(out).toContain('Turn 1: 2 tool calls');
+    expect(out).not.toContain('Turn 2');
+  });
+
+  it('keeps one line per tool event: a multi-line command and control characters in its target are flattened', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'write it'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [toolUse('t1', 'Bash', { command: "cat <<'EOF' > a.txt\nline one\n\u001b[2Jline two\nEOF" })]),
+    ]);
+    const logger = newLogger();
+    expect(await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot }, logger)).toBe(0);
+    const out = String(logger.log.mock.calls[0][0]);
+    expect(out).not.toContain('\u001b');
+    const toolLines = out.split('\n').filter((line) => line.includes('[tool]'));
+    expect(toolLines).toHaveLength(1);
+    expect(toolLines[0]).toContain('line two');
+  });
+});
+
 describe('omc session export', () => {
   it('writes markdown with one heading per turn, no thinking text and tool results cut at 2000 characters', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());

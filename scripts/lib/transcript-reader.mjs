@@ -5,7 +5,8 @@
 // Each record gives one entry per content block:
 //   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
-// such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
+// such as command caveats and injected context, a task notification (origin kind task-notification), or isCompactSummary,
+// the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
@@ -52,7 +53,9 @@ export function entriesOf(record, agent = null) {
   const model = typeof message.model === 'string' ? message.model : null;
   const messageId = typeof message.id === 'string' ? message.id : null;
   const usage = isObject(message.usage) ? message.usage : null;
-  const meta = record.isMeta === true || record.isCompactSummary === true;
+  // A background task notification is a user-role record that nobody typed: it is meta, like the other injected text.
+  const notification = isObject(record.origin) && record.origin.kind === 'task-notification';
+  const meta = record.isMeta === true || record.isCompactSummary === true || notification;
   const blocks = typeof message.content === 'string'
     ? [{ type: 'text', text: message.content }]
     : (Array.isArray(message.content) ? message.content : []);
