@@ -4,7 +4,14 @@ import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
-import { codeOf, git, initRepo, withFixedCommitClock } from './local-worktree-fixtures.js';
+import {
+  codeOf,
+  git,
+  initRepo,
+  withFixedCommitClock,
+  withLocalSubmodule,
+  withNestedUnpushedSubmodule,
+} from './local-worktree-fixtures.js';
 
 describe('local_worktree sandbox provider', () => {
   let repo: string;
@@ -459,17 +466,66 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
-  it('refuses to destroy a branch that holds an inner snapshot', () => {
+  it('destroys a branch whose submodule was deinitialized after the snapshot', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      git(branch.location, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      expect(existsSync(branch.location)).toBe(false);
+    });
+  });
+
+  it('destroys a branch whose .git was removed by an interrupted removal, and drops its worktree registration', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const branch = provider.fork(snapshot.snapshot_id);
-    const inner = createLocalWorktreeProvider(branch.location);
+    rmSync(join(branch.location, '.git'), { force: true });
+
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    expect(existsSync(branch.location)).toBe(false);
+    expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(`worktree ${branch.location}`);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(false);
+  });
+
+  it.each(['emb', 'lib (x86)'])('refuses to destroy a branch that holds a snapshot in %s, a gitlink with no .gitmodules', (path) => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const nested = join(branch.location, path);
+    mkdirSync(nested);
+    git(nested, ['init', '-q']);
+    git(nested, ['config', 'user.email', 'owner@example.invalid']);
+    git(nested, ['config', 'user.name', 'owner']);
+    writeFileSync(join(nested, 'n.txt'), 'nested\n');
+    git(nested, ['add', 'n.txt']);
+    git(nested, ['commit', '-q', '-m', 'init']);
+    // Only the branch's index names the repository: there is no .gitmodules declaring it.
+    git(branch.location, ['update-index', '--add', '--cacheinfo', `160000,${git(nested, ['rev-parse', 'HEAD'])},${path}`]);
+    const inner = createLocalWorktreeProvider(nested);
     const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
 
     expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
 
     expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it('refuses to destroy a branch whose nested submodule holds a snapshot', () => {
+    withNestedUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const inner = createLocalWorktreeProvider(join(branch.location, 'modsub', 'nested'));
+      const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+
+      expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    });
   });
 
   it('keys the registry of a branch the way the provider inside it does', () => {

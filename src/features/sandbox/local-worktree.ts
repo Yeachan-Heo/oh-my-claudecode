@@ -594,15 +594,29 @@ function nestedSnapshotRegistries(location: string): string[] {
   return occupied;
 }
 
-/** The toplevel of the branch root and of each submodule checked out in it, nested ones included. */
+/**
+ * The toplevel of the branch root and of each submodule checked out in it, nested ones included. A directory without its
+ * own `.git` is no repository: git would answer for the enclosing one, so it is read by its own path and its submodules
+ * are not asked about. An interrupted removal leaves such a directory behind.
+ */
 function branchCheckouts(location: string): string[] {
+  if (!existsSync(join(location, '.git'))) return [canonicalPath(location)];
   const checkouts = [repoToplevel(location)];
-  // `git()` trims its output, so the state character of the first line is gone; "-" marks a submodule not checked out.
-  for (const line of git(location, ['submodule', 'status', '--recursive']).split('\n')) {
-    const match = /^([ +U-]?)\S+ (.+?)(?: \(.*\))?$/.exec(line);
-    if (match && match[1] !== '-') checkouts.push(repoToplevel(join(location, match[2]!)));
-  }
+  for (const path of checkedOutSubmodules(location)) checkouts.push(...branchCheckouts(join(location, path)));
   return checkouts;
+}
+
+/**
+ * The paths of the gitlinks in a checkout's index that are checked out. The index lists them whether or not `.gitmodules`
+ * declares them, and `git submodule status` would miss the undeclared ones and any path it cannot parse. A deinitialized
+ * submodule has no `.git` left, so it is skipped.
+ */
+function checkedOutSubmodules(location: string): string[] {
+  return git(location, ['ls-files', '-s', '-z'])
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => entry.slice(entry.indexOf('\t') + 1))
+    .filter((path) => existsSync(join(location, path, '.git')));
 }
 
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
