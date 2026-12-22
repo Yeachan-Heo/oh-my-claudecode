@@ -17,6 +17,10 @@ import {
   isModeActiveInAnySession,
   getActiveSessionsForMode,
   clearStaleSessionDirs,
+  isAnyModeActive,
+  getActiveExclusiveMode,
+  forceRemoveMarker,
+  clearAllModeStates,
 } from '../index.js';
 
 import {
@@ -451,6 +455,40 @@ describe('Session-Scoped State Isolation', () => {
       const activeSessions = getActiveSessionsForMode('team', tempDir);
       expect(activeSessions).toContain('session-A');
       expect(activeSessions).toContain('session-B');
+    });
+  });
+
+  describe('No-sessionId checks see session-scoped modes (review finding #94-2)', () => {
+    it('isAnyModeActive sees a mode active only in a session', () => {
+      createSessionState('session-A', 'autopilot', { active: true, session_id: 'session-A' });
+      expect(isAnyModeActive(tempDir)).toBe(true);
+    });
+
+    it('getActiveExclusiveMode returns an exclusive mode active only in a session', () => {
+      createSessionState('session-A', 'autopilot', { active: true, session_id: 'session-A' });
+      expect(getActiveExclusiveMode(tempDir)).toBe('autopilot');
+    });
+  });
+
+  describe('Force removal of corrupt JSON state (review finding #94-5)', () => {
+    it('forceRemoveMarker deletes a corrupt marker file', () => {
+      const stateDir = join(tempDir, '.omc', 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const markerPath = join(stateDir, 'ralph-verification.json');
+      writeFileSync(markerPath, '{corrupt json');
+
+      expect(forceRemoveMarker('ralph', tempDir)).toBe(true);
+      expect(existsSync(markerPath)).toBe(false);
+    });
+
+    it('clearAllModeStates deletes a corrupt skill-active-state file', () => {
+      const stateDir = join(tempDir, '.omc', 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const skillStatePath = join(stateDir, 'skill-active-state.json');
+      writeFileSync(skillStatePath, '{corrupt json');
+
+      expect(clearAllModeStates(tempDir)).toBe(true);
+      expect(existsSync(skillStatePath)).toBe(false);
     });
   });
 });
