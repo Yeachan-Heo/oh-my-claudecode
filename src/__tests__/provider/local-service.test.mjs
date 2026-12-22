@@ -4,7 +4,7 @@
 // launcher exit codes (2 configuration, 6 service not ready).
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,21 @@ function writeRecord(file, record) {
   const tmp = `${file}.test.tmp`;
   writeFileSync(tmp, JSON.stringify(record));
   renameSync(tmp, file);
+}
+
+// Resolves on the first fs.watch event that names `name` in dir; the watch is set up before the event can happen, so a file that exists
+// only for an instant (the slot lock) is not missed the way a poll could miss it. Fails after 10 s.
+function nextEvent(dir, name) {
+  let watcher = null;
+  let timer = null;
+  const event = new Promise((done, fail) => {
+    timer = setTimeout(() => fail(new Error(`no ${name} event in ${dir} within 10 s`)), 10_000);
+    watcher = watch(dir, (_kind, file) => { if (file === name) done(); });
+  });
+  return event.finally(() => {
+    clearTimeout(timer);
+    watcher.close();
+  });
 }
 
 // Polls until the condition holds (a wait on an event, not a delay); fails after 10 s.
@@ -66,6 +81,19 @@ function startScript(dir, stub, port, spawnLog, mode, silent = false) {
   writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'${redirect}\n`, { mode: 0o755 });
   return file;
 }
+
+// A stand-in for a supervisor that a start has replaced: it handles SIGTERM by writing the record of its successor (pid argv[2]), then exits.
+const FAKE_SUPERVISOR = [
+  "const { renameSync, writeFileSync } = require('node:fs');",
+  'const [pidFile, successor, ready] = process.argv.slice(1);',
+  "process.on('SIGTERM', () => {",
+  '  writeFileSync(`${pidFile}.fake.tmp`, JSON.stringify({ runner: { pid: Number(successor) }, server: null, ready: false, ts: Date.now() }));',
+  '  renameSync(`${pidFile}.fake.tmp`, pidFile);',
+  '  process.exit(0);',
+  '});',
+  "writeFileSync(ready, '');",
+  'setInterval(() => {}, 1000);',
+].join('\n');
 
 function stubServer(dir) {
   const file = join(dir, 'stub-llm.mjs');
@@ -370,18 +398,42 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
     writeRecord(pidFile, { ...record, stopping: true });
     rmSync(join(f.home, 'fake.argv'), { force: true });
-    const leases = join(dirname(pidFile), 'leases');
-    const before = new Set(readdirSync(leases));
+    // The launcher takes the slot lock of this directory only after it has read the mark, and only when the server's answer is not taken as
+    // ready (see acquire). The lock file lives for an instant, so the event is watched from before the launch. The mark is cleared on that
+    // event, not after a delay, and the child must not start while the mark stands.
+    const lockEvent = nextEvent(dirname(pidFile), '.lock');
     const pending = launch(f);
-    // The launcher writes its lease before it reads the record, so a new lease is the event that it is inside its start. The mark is
-    // cleared on that event, not after a delay, and the child must not start while the mark stands.
-    await waitUntil(() => readdirSync(leases).some((name) => !before.has(name)));
+    await lockEvent;
     expect(existsSync(join(f.home, 'fake.argv'))).toBe(false);
     writeRecord(pidFile, record);
     const r = await pending;
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
     expect(starts(f)).toHaveLength(1);
+  }, 30000);
+
+  // stop() removes the record only while it still names the supervisor it ended. The fake supervisor stands for one that a start replaced:
+  // when it is signalled it writes the record of its successor, so the record that stop reads after the terminate names another pid.
+  it('(12c) stop keeps a record that names another supervisor than the one it ended', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
+    expect((await launch(f)).status).toBe(0);
+    await waitReady(f);
+    const pidFile = findFile(f.dir, 'service.pid');
+    expect(pidFile).not.toBeNull();
+    cli(f, 'stop');
+    expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+    const ready = join(f.dir, 'fake-supervisor-ready');
+    const successor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const fake = spawn(process.execPath, ['-e', FAKE_SUPERVISOR, pidFile, String(successor.pid), ready], { detached: true, stdio: 'ignore' });
+    try {
+      await waitUntil(() => existsSync(ready));
+      writeRecord(pidFile, { runner: { pid: fake.pid }, server: null, ready: false, ts: Date.now() });
+      cli(f, 'stop');
+      expect(JSON.parse(readFileSync(pidFile, 'utf8')).runner.pid).toBe(successor.pid);
+    } finally {
+      successor.kill();
+      fake.kill();
+    }
   }, 30000);
 
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {

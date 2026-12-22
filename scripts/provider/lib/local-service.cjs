@@ -436,13 +436,21 @@ function supervise(profile, env) {
   poll();
 }
 
-// Ends the service: the supervisor first (it stops its server), then whatever of the record is still alive.
+// Ends the service: the supervisor first (it stops its server), then whatever of the record is still alive. The record is removed under the
+// slot lock, and only while it still names the pid that was ended: a start that ran after the terminate may have put a new supervisor's
+// record in its place, and that record is not this stop's to remove. A busy lock leaves the record: a start judges a record whose
+// supervisor is dead as stale and replaces it under the lock.
 function stop(profile, env) {
   const dir = dirOf(profile, env);
   const record = readJson(pidFileOf(dir));
   terminate(record?.runner);
   terminate(record?.server);
-  try { unlinkSync(pidFileOf(dir)); } catch { /* none */ }
+  if (existsSync(pidFileOf(dir))) {
+    underSlotLock(dir, () => {
+      if (readJson(pidFileOf(dir))?.runner?.pid !== record?.runner?.pid) return;
+      try { unlinkSync(pidFileOf(dir)); } catch { /* none */ }
+    });
+  }
   return { stopped: true };
 }
 
