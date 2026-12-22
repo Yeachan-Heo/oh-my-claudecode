@@ -235,13 +235,47 @@ export function parseTomlTableHeader(line) {
   return parseTomlDottedKey(trimmed.slice(1, closingBracket));
 }
 
-// The delimiter of a multiline string that the line leaves open (`key = """` or `key = '''`), or undefined.
+// The delimiter of a multiline string that the line leaves open (`key = """`, `[ '''` or `, """`), or undefined.
+// Only a delimiter in value position (after `=`, `[` or `,`) opens a string. The scan skips single-line strings and
+// stops at a comment, so a delimiter inside either one does not open a string.
 function openMultilineDelimiter(line) {
-  const match = /=\s*("""|''')/.exec(line);
-  if (!match) {
-    return undefined;
+  let quote;
+  let previous = '';
+  for (let index = 0; index < line.length;) {
+    const character = line[index];
+    if (quote !== undefined) {
+      if (quote === '"' && character === '\\') {
+        index += 2;
+        continue;
+      }
+      if (character === quote) {
+        quote = undefined;
+        previous = character;
+      }
+      index++;
+      continue;
+    }
+    if (character === '#') {
+      return undefined;
+    }
+    const delimiter = line.slice(index, index + 3);
+    if ((delimiter === '"""' || delimiter === "'''") && ['=', '[', ','].includes(previous)) {
+      const close = line.indexOf(delimiter, index + 3);
+      if (close < 0) {
+        return delimiter;
+      }
+      index = close + 3;
+      previous = delimiter[2];
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character !== ' ' && character !== '\t') {
+      previous = character;
+    }
+    index++;
   }
-  return line.slice(match.index + match[0].length).includes(match[1]) ? undefined : match[1];
+  return undefined;
 }
 
 /**

@@ -26,29 +26,30 @@ fi
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 
-# Status word (enabled or disabled) of the server $1 in the list file $2: the line whose first field is the name.
+# Status word of the server $1 in the list file $2: the word at the character position of the Status header on the
+# server's row. The other columns, Args included, are never read, so a word such as disabled inside Args does not count.
 server_status() {
-  awk -v name="$1" '$1 == name { for (i = 2; i <= NF; i++) if ($i == "enabled" || $i == "disabled") { print $i; exit } }' "$2"
+  awk -v name="$1" '
+    !pos && $1 == "Name" { pos = index($0, "Status"); next }
+    pos && $1 == name { word = substr($0, pos); split(word, field, " "); print field[1]; exit }
+  ' "$2"
 }
 
-codex --version > "$out/codex-version.txt" 2>&1 || echo "codex --version failed" >> "$out/codex-version.txt"
 codex mcp list > "$out/mcp-list-base.txt" 2>&1
 codex -c "mcp_servers.$name.enabled=false" mcp list > "$out/mcp-list.txt" 2>&1
 status=$?
+base_status="$(server_status "$name" "$out/mcp-list-base.txt")"
+keyed_status="$(server_status "$name" "$out/mcp-list.txt")"
 
 echo "server: $name"
-echo "codex: $(cat "$out/codex-version.txt")"
-echo "exit: $status"
-echo "without the key:"
-cat "$out/mcp-list-base.txt"
-echo "with the key:"
-cat "$out/mcp-list.txt"
+echo "without the key: ${base_status:-none}"
+echo "with the key: ${keyed_status:-none}"
 
 if [ "$status" -ne 0 ]; then
   echo "verdict: not narrowed (codex refused the key)"
-elif [ "$(server_status "$name" "$out/mcp-list-base.txt")" != "enabled" ]; then
+elif [ "$base_status" != "enabled" ]; then
   echo "verdict: not narrowed (no baseline: server not listed as enabled without the key)"
-elif [ "$(server_status "$name" "$out/mcp-list.txt")" = "disabled" ]; then
+elif [ "$keyed_status" = "disabled" ]; then
   echo "verdict: narrowed"
 else
   echo "verdict: not narrowed (server not listed as disabled with the key)"
