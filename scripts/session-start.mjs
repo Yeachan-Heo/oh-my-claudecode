@@ -2213,6 +2213,20 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    if (process.env.OMC_CRASH_LOG === '1') {
+      try {
+        // One line for the user when a signature has no issue, at most once a day.
+        const crashNudge = createRequire(import.meta.url)('./lib/crash-log.cjs').crashNudgeMessage();
+        if (crashNudge) userMessages.push(crashNudge);
+      } catch { /* best-effort */ }
+      try {
+        // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+        startCrashRelayInBackground();
+      } catch { /* best-effort */ }
+    }
+
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
     // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
     let starReminderLine = null;
