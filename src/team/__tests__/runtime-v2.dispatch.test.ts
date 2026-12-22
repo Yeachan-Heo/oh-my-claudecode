@@ -1911,8 +1911,8 @@ describe('runtime v2 startup inbox dispatch', () => {
         teamName: 'dispatch-team',
         workerCount: 1,
         agentTypes: ['claude'],
-        // The text names the architect, but the task has no role field, so the permission profile is the guarded one.
-        tasks: [{ subject: 'Review the design', description: 'Read only review by the architect.' }],
+        // The text names a read-only review, but the task has no role field, so the permission profile is the guarded one.
+        tasks: [{ subject: 'Review the change', description: 'Read only review of the patch.' }],
         cwd,
       });
       const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
