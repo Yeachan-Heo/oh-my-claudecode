@@ -9,10 +9,11 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { toolLaunch } from '../../scripts/beads-prime.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO_ROOT, 'scripts', 'beads-prime.mjs');
@@ -52,11 +53,11 @@ const { join } = require('node:path');
 const args = process.argv.slice(2);
 if (args[0] === 'version') process.exit(0);
 if (args[0] === 'env') {
-  process.stdout.write((process.env.GOBIN || '') + '\n' + (process.env.GOPATH || '') + '\n');
+  process.stdout.write((process.env.GOBIN || '') + '\\n' + (process.env.GOPATH || '') + '\\n');
   process.exit(0);
 }
-appendFileSync(process.env.CALLS, 'go ' + args.join(' ') + ' CGO_ENABLED=' + process.env.CGO_ENABLED + ' GOFLAGS=' + process.env.GOFLAGS + '\n');
-appendFileSync(process.env.CWD_LOG, process.cwd() + '\n');
+appendFileSync(process.env.CALLS, 'go ' + args.join(' ') + ' CGO_ENABLED=' + process.env.CGO_ENABLED + ' GOFLAGS=' + process.env.GOFLAGS + '\\n');
+appendFileSync(process.env.CWD_LOG, process.cwd() + '\\n');
 const bin = join(process.env.GOPATH, 'bin');
 mkdirSync(bin, { recursive: true });
 const bd = join(bin, 'bd');
@@ -309,5 +310,68 @@ posixDescribe('beads-prime SessionStart hook: install in a remote web session', 
       await waitFor(() => installFinished(ctx));
       expect(callLines(ctx)).toContain('npm install -g @beads/bd');
     }, 120_000);
+  });
+});
+
+// toolLaunch takes the platform and PATH as arguments, so the Windows search runs on every host.
+describe('beads-prime toolLaunch: Windows search', () => {
+  const sameDrive = !isAbsolute(relative(process.cwd(), tmpdir()));
+  const tempDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-beads-launch-'));
+    created.push(dir);
+    return dir;
+  };
+  const touch = (dir, file) => writeFileSync(join(dir, file), '');
+
+  it.each(['linux', 'darwin'])('keeps the bare name on %s', (platform) => {
+    expect(toolLaunch('bd', { platform, env: {} })).toEqual({ file: 'bd', shell: false });
+  });
+
+  it('launches an .exe found in the first PATH entry that holds the tool', () => {
+    const first = tempDir();
+    const second = tempDir();
+    touch(first, 'bd.exe');
+    touch(second, 'bd.exe');
+    expect(toolLaunch('bd', { platform: 'win32', env: { PATH: `${first};${second}` } }))
+      .toEqual({ file: join(first, 'bd.exe'), shell: false });
+  });
+
+  it('prefers .exe over .cmd within one PATH entry', () => {
+    const dir = tempDir();
+    touch(dir, 'bd.cmd');
+    touch(dir, 'bd.exe');
+    expect(toolLaunch('bd', { platform: 'win32', env: { PATH: dir } })).toEqual({ file: join(dir, 'bd.exe'), shell: false });
+  });
+
+  it('runs a .cmd launcher through the shell, with its path quoted', () => {
+    const dir = tempDir();
+    touch(dir, 'npm.cmd');
+    expect(toolLaunch('npm', { platform: 'win32', env: { PATH: dir } }))
+      .toEqual({ file: `"${join(dir, 'npm.cmd')}"`, shell: true });
+  });
+
+  it('takes the earlier PATH entry even when it holds only a .cmd launcher', () => {
+    const cmdDir = tempDir();
+    const exeDir = tempDir();
+    touch(cmdDir, 'go.cmd');
+    touch(exeDir, 'go.exe');
+    expect(toolLaunch('go', { platform: 'win32', env: { PATH: `${cmdDir};${exeDir}` } }))
+      .toEqual({ file: `"${join(cmdDir, 'go.cmd')}"`, shell: true });
+  });
+
+  it('returns null when no PATH entry holds the tool, so a project file is never launched', () => {
+    const project = tempDir();
+    const empty = tempDir();
+    touch(project, 'bd.exe');
+    expect(toolLaunch('bd', { platform: 'win32', env: { PATH: empty } })).toBeNull();
+    expect(toolLaunch('bd', { platform: 'win32', env: {} })).toBeNull();
+  });
+
+  it.skipIf(!sameDrive)('skips empty and relative PATH entries', () => {
+    const dir = tempDir();
+    touch(dir, 'bd.exe');
+    const relativeDir = relative(process.cwd(), dir);
+    expect(toolLaunch('bd', { platform: 'win32', env: { PATH: `;${relativeDir}` } })).toBeNull();
+    expect(toolLaunch('bd', { platform: 'win32', env: { PATH: `;${dir}` } })).toEqual({ file: join(dir, 'bd.exe'), shell: false });
   });
 });

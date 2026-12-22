@@ -13,9 +13,9 @@
  * The output is capped at 9500 characters. Every failure exits 0 without output.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
@@ -59,20 +59,28 @@ function userRunsBdPrime(settingsPaths) {
   });
 }
 
-// npm installs bd and npm itself on Windows as an extensionless shim and a .cmd launcher, and go is go.exe. As in resolveCliBinaryPath
-// (src/team/model-contract.ts), the launchable PATHEXT candidate of the tool is chosen. A .cmd launcher runs through the shell; the
-// arguments of every call are constants.
-function toolLaunch(name) {
-  if (process.platform !== 'win32') return { file: name, shell: false };
-  const found = spawnSync('where', [`$PATH:${name}`], { encoding: 'utf8', timeout: 5000, windowsHide: true });
-  const path = (found.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => /\.(cmd|exe)$/i.test(line));
-  if (!path) return { file: name, shell: false };
-  return /\.cmd$/i.test(path) ? { file: `"${path}"`, shell: true } : { file: path, shell: false };
+// npm installs bd and npm itself on Windows as an extensionless shim and a .cmd launcher, and go is go.exe. On Windows the tool is
+// searched in the absolute PATH entries, in order; in each entry .exe comes before .cmd, as in the default PATHEXT. A .cmd launcher
+// runs through the shell; the arguments of every call are constants. When no entry holds the tool, the result is null and nothing is
+// launched, so a bare name never runs a file of the project directory.
+export function toolLaunch(name, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') return { file: name, shell: false };
+  for (const dir of (env.PATH ?? '').split(';')) {
+    if (!dir || !isAbsolute(dir)) continue;
+    for (const extension of ['.exe', '.cmd']) {
+      const candidate = join(dir, `${name}${extension}`);
+      if (!existsSync(candidate)) continue;
+      return extension === '.cmd' ? { file: `"${candidate}"`, shell: true } : { file: candidate, shell: false };
+    }
+  }
+  return null;
 }
 
-// The one spawn of npm, go and bd: each is launched as toolLaunch resolves it.
+// The one spawn of npm, go and bd: each is launched as toolLaunch resolves it. A tool that toolLaunch does not find fails with
+// ENOENT, as a spawn of a missing command does.
 function spawnTool(name, args, options) {
   const launch = toolLaunch(name);
+  if (!launch) return { status: null, error: Object.assign(new Error(`${name} is not on PATH`), { code: 'ENOENT' }) };
   return spawnSync(launch.file, args, { ...options, shell: launch.shell, windowsHide: true });
 }
 
@@ -256,8 +264,19 @@ async function main() {
   }));
 }
 
-if (process.argv[2] === INSTALL_FLAG) {
-  installBeads(process.argv[3], process.argv[4]);
-} else {
-  main().catch(() => {});
+// The tests import toolLaunch, so the hook runs only as the entry point of its own file (scripts/wiki-session-start.mjs does the same).
+function isEntryPoint() {
+  try {
+    return realpathSync(process.argv[1]) === SELF;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  if (process.argv[2] === INSTALL_FLAG) {
+    installBeads(process.argv[3], process.argv[4]);
+  } else {
+    main().catch(() => {});
+  }
 }
