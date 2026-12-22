@@ -54,9 +54,10 @@ describe('the notice of a breaker opened by no-response failures, with OMC_JEV_B
 
   it('is shown once an outage of no-response failures has lasted more than ten minutes', () => {
     const settings = settingsWith(true);
-    // Openings less than 15 minutes apart are one outage: the bursts keep the start of the first one.
-    for (const minutes of [0, 5, 10, 11]) noResponseBurst(settings, T0 + minutes * MINUTE);
-    const now = T0 + 11 * MINUTE + 2000;
+    // Bursts five minutes apart: each one opens after the previous breaker has closed, and openings less than 15 minutes apart
+    // are one outage, so the bursts keep the start of the first one. (Closer bursts would also count the failures of the one before.)
+    for (const minutes of [0, 5, 10]) noResponseBurst(settings, T0 + minutes * MINUTE);
+    const now = T0 + 10 * MINUTE + 2000;
     const breaker = readBreaker(settings, now);
     expect(breaker).toMatchObject({ reason: 'no-response', since: T0 + 2000, until: now + MINUTE });
     expect(claimOutageNotice(settings, 'session-b', breaker, now)).toBe(outageMessage(breaker));
