@@ -783,6 +783,39 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
   }, 60_000);
 
+  it('run refuses a managed profile whose data dir is a symlink to a personal Chrome profile, before Chrome starts', () => {
+    const sb = makeSandbox({ chrome: true });
+    const personal = join(sb.home, '.config', 'google-chrome', 'Default');
+    mkdirSync(personal, { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(personal, join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['run']);
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/refusing personal browser profile/);
+    expect(existsSync(join(sb.root, 'chrome-starts.log'))).toBe(false);
+  });
+
+  it('doctor reports a personal profile reached through a symlink as a failure', () => {
+    const sb = makeSandbox({ chrome: true });
+    const personal = join(sb.home, '.config', 'google-chrome', 'Default');
+    mkdirSync(personal, { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(personal, join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['doctor']);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(/fail profile: refusing personal browser profile/);
+  });
+
+  it('doctor accepts a data dir that only shares a name prefix with a personal profile', () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(join(sb.home, '.config', 'google-chrome-old'), { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(join(sb.home, '.config', 'google-chrome-old'), join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['doctor']);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toMatch(/ok profile/);
+  });
+
   it('refuses an attach profile declared in the project file, which a cloned repository controls', () => {
     const sb = makeSandbox({ chrome: true });
     writeProjectConfig(sb, { browser: { profiles: { remote: { mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' } } } });

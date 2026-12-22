@@ -10,7 +10,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { detectBrowser } from '../../scripts/lib/browser-detect.mjs';
-import { personalBrowserDirs, refusePersonalProfile } from '../../scripts/lib/browser-profiles.mjs';
+import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
 const ORDER = 'Chrome, Brave, Edge, Chromium, Chrome Canary';
 
@@ -71,12 +71,23 @@ describe('detectBrowser on Linux', () => {
       .toBe(browser);
   });
 
-  it('resolves a relative PLAYWRIGHT_BROWSERS_PATH against INIT_CWD', () => {
+  it('uses the chrome-linux64 layout of the Playwright cache', () => {
     const fsRoot = sandbox();
-    const init = join(fsRoot, 'w');
-    const browser = touch(join(init, 'rel', 'chromium-1100', 'chrome-linux', 'chrome'));
-    const env = { PLAYWRIGHT_BROWSERS_PATH: 'rel', INIT_CWD: init };
-    expect(detectBrowser({ fsRoot, env, platform: 'linux', home: join(fsRoot, 'home') }).path).toBe(browser);
+    const home = join(fsRoot, 'home');
+    const browser = touch(join(home, '.cache', 'ms-playwright', 'chromium-1248', 'chrome-linux64', 'chrome'));
+    expect(detectBrowser({ fsRoot, env: {}, platform: 'linux', home }).path).toBe(browser);
+  });
+
+  it('rejects a relative PLAYWRIGHT_BROWSERS_PATH instead of searching the project folder', () => {
+    const fsRoot = sandbox();
+    const env = { PLAYWRIGHT_BROWSERS_PATH: 'rel' };
+    expect(() => detectBrowser({ fsRoot, env, platform: 'linux', home: join(fsRoot, 'home') })).toThrow(/must be an absolute path/);
+  });
+
+  it('rejects PLAYWRIGHT_BROWSERS_PATH=0 for the same reason', () => {
+    const fsRoot = sandbox();
+    expect(() => detectBrowser({ fsRoot, env: { PLAYWRIGHT_BROWSERS_PATH: '0' }, platform: 'linux', home: join(fsRoot, 'home') }))
+      .toThrow(/must be an absolute path/);
   });
 
   it('names the five browsers in order when nothing is installed', () => {
@@ -154,6 +165,58 @@ describe('detectBrowser on macOS, system folders and PATH', () => {
     const bin = join(fsRoot, 'bin');
     const exe = touch(join(bin, 'google-chrome'));
     expect(detectBrowser({ fsRoot, env: { PATH: bin }, platform: 'darwin', home: join(fsRoot, 'home') })).toEqual({ name: 'Chrome', path: exe });
+  });
+});
+
+describe('Playwright cache outside Linux', () => {
+  it('does not read the default cache folder on macOS', () => {
+    const fsRoot = sandbox();
+    const home = join(fsRoot, 'home');
+    touch(join(home, 'Library', 'Caches', 'ms-playwright', 'chromium-1100', 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+    touch(join(home, '.cache', 'ms-playwright', 'chromium-1100', 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+    expect(() => detectBrowser({ fsRoot, env: {}, platform: 'darwin', home })).toThrow(/no browser found/);
+  });
+
+  it('does not read the default cache folder on Windows', () => {
+    const fsRoot = sandbox();
+    const home = join(fsRoot, 'home');
+    touch(join(home, '.cache', 'ms-playwright', 'chromium-1100', 'chrome-win', 'chrome.exe'));
+    expect(() => detectBrowser({ fsRoot, env: {}, platform: 'win32', home })).toThrow(/no browser found/);
+  });
+
+  it('uses PLAYWRIGHT_BROWSERS_PATH on macOS and Windows', () => {
+    const fsRoot = sandbox();
+    const browsers = join(fsRoot, 'pw');
+    const mac = touch(join(browsers, 'chromium-1100', 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+    const env = { PLAYWRIGHT_BROWSERS_PATH: browsers };
+    expect(detectBrowser({ fsRoot, env, platform: 'darwin', home: join(fsRoot, 'home') }).path).toBe(mac);
+    const win = touch(join(browsers, 'chromium-1100', 'chrome-win', 'chrome.exe'));
+    expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') }).path).toBe(win);
+  });
+});
+
+describe('resolveNpx', () => {
+  it('finds npx on PATH on Linux', () => {
+    const fsRoot = sandbox();
+    const npx = touch(join(fsRoot, 'bin', 'npx'));
+    expect(resolveNpx({ env: { PATH: join(fsRoot, 'bin') }, platform: 'linux' })).toEqual({ command: npx, prefix: [] });
+  });
+
+  it('returns null on Linux when npx is not on PATH', () => {
+    const fsRoot = sandbox();
+    expect(resolveNpx({ env: { PATH: join(fsRoot, 'bin') }, platform: 'linux' })).toBeNull();
+  });
+
+  it('runs npm npx-cli.js under the node of the launcher on Windows', () => {
+    const fsRoot = sandbox();
+    const execPath = join(fsRoot, 'nodejs', 'node.exe');
+    const cli = join(fsRoot, 'nodejs', 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    expect(resolveNpx({ env: {}, platform: 'win32', execPath, exists: (path: string) => path === cli }))
+      .toEqual({ command: execPath, prefix: [cli] });
+  });
+
+  it('returns null on Windows when npx-cli.js is not next to node', () => {
+    expect(resolveNpx({ env: {}, platform: 'win32', execPath: join(sandbox(), 'node.exe'), exists: () => false })).toBeNull();
   });
 });
 
