@@ -328,7 +328,6 @@ export class LspClient {
     this.openDocuments.clear();
     this.openTexts.clear();
     this.persistentDocuments.clear();
-    this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
     this.activeDocumentOperations.clear();
@@ -458,7 +457,6 @@ export class LspClient {
     this.openDocuments.clear();
     this.openTexts.clear();
     this.persistentDocuments.clear();
-    this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
     this.activeDocumentOperations.clear();
@@ -515,7 +513,6 @@ export class LspClient {
         this.openDocuments.clear();
         this.openTexts.clear();
         this.persistentDocuments.clear();
-        this.openTexts.clear();
         this.openVersions.clear();
         this.pendingOpenTexts.clear();
         this.activeDocumentOperations.clear();
@@ -562,7 +559,6 @@ export class LspClient {
     this.openDocuments.clear();
     this.openTexts.clear();
     this.persistentDocuments.clear();
-    this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
     this.activeDocumentOperations.clear();

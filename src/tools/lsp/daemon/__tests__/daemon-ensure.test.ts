@@ -49,7 +49,11 @@ describe('LSP daemon ensure', () => {
 
   it('a stale socket file of a dead daemon is removed before starting a new one', async () => {
     const paths = pathsIn('stale');
-    fs.writeFileSync(paths.socketPath, 'not a socket');
+    // Closing the listener unlinks only the path it was bound to, so the hard link stays as a socket nobody answers on.
+    const boundPath = path.join(paths.dir, 'dead.sock');
+    const stop = await listenWith(boundPath, () => undefined);
+    fs.linkSync(boundPath, paths.socketPath);
+    await stop();
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 999999999, startTime: 1, protocol: 1 }));
     let spawns = 0;
     const entryPath = fileURLToPath(import.meta.url);
