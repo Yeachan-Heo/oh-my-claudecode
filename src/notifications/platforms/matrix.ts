@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
@@ -23,6 +23,8 @@ const SYNC_TIMEOUT_MS = 30000;
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Statuses after which the loop stops: the token is rejected or lacks access. */
 const STOP_STATUSES = new Set([401, 403]);
+/** Time limit of one publication, in milliseconds. */
+const SEND_TIMEOUT_MS = 10000;
 const REACTION_DECISIONS = new Map<string, "approve" | "deny">([
   ["👍", "approve"],
   ["👎", "deny"],
@@ -100,6 +102,7 @@ export async function sendMatrix(
       method: "PUT",
       headers: { ...requestHeaders(settings), "Content-Type": "application/json" },
       body: JSON.stringify({ msgtype: "m.text", body: payload.message }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!response.ok) {
       return { platform: "matrix", success: false, error: `matrix publish failed: HTTP ${response.status}` };
@@ -119,9 +122,18 @@ export function matrixSyncStorePath(): string {
   return getGlobalOmcStatePath("notify", "matrix-sync.json");
 }
 
+/** The stored sync position, with the homeserver and the account it was read from: another pair starts a new baseline. */
+export interface MatrixSyncPosition {
+  homeserverUrl: string;
+  userId: string;
+  since: string;
+}
+
 export interface MatrixSyncStore {
-  load(): string | undefined;
-  save(since: string): void;
+  load(): MatrixSyncPosition | undefined;
+  save(position: MatrixSyncPosition): void;
+  /** Forgets the stored position, so the next sync is a new baseline. */
+  clear(): void;
 }
 
 export function fileSyncStore(path: string = matrixSyncStorePath()): MatrixSyncStore {
@@ -129,14 +141,20 @@ export function fileSyncStore(path: string = matrixSyncStorePath()): MatrixSyncS
     load() {
       if (!existsSync(path)) return undefined;
       try {
-        const since = (JSON.parse(readFileSync(path, "utf-8")) as { since?: unknown }).since;
-        return typeof since === "string" && since !== "" ? since : undefined;
+        const value = JSON.parse(readFileSync(path, "utf-8")) as Partial<Record<keyof MatrixSyncPosition, unknown>>;
+        const { homeserverUrl, userId, since } = value;
+        return typeof homeserverUrl === "string" && typeof userId === "string" && typeof since === "string" && since !== ""
+          ? { homeserverUrl, userId, since }
+          : undefined;
       } catch {
         return undefined;
       }
     },
-    save(since) {
-      writeSecureJson(path, { since });
+    save(position) {
+      writeSecureJson(path, position);
+    },
+    clear() {
+      rmSync(path, { force: true });
     },
   };
 }
@@ -225,10 +243,29 @@ async function readDirectRooms(
   }
 }
 
-/** True when the body names the user id as a whole token: not as the start of a longer id or of a longer domain. */
-function bodyNamesId(body: string, selfId: string): boolean {
+/** A regular expression source for the user id as a whole token: not the start of a longer id or of a longer domain. */
+function userIdPattern(selfId: string): string {
   const escaped = selfId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]|:[A-Za-z0-9])`).test(body);
+  return `${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]|:[A-Za-z0-9])`;
+}
+
+function bodyNamesId(body: string, selfId: string): boolean {
+  return new RegExp(userIdPattern(selfId)).test(body);
+}
+
+/** The reply fallback that clients put before a quoted reply: the lines starting with ">" and the blank line after them. */
+function withoutReplyFallback(body: string): string {
+  const lines = body.split("\n");
+  let start = 0;
+  while (start < lines.length && lines[start].startsWith(">")) start++;
+  if (start === 0) return body;
+  if (lines[start] === "") start++;
+  return lines.slice(start).join("\n");
+}
+
+/** The text without a leading mention of the bot: "@omc:server approve" and "@omc:server: approve" are both "approve". */
+function withoutLeadingMention(text: string, selfId: string): string {
+  return text.replace(new RegExp(`^\\s*${userIdPattern(selfId)}:?\\s*`), "");
 }
 
 function mentions(body: string, content: MatrixContent, selfId: string): boolean {
@@ -260,9 +297,16 @@ function inboundOf(
   if (event.type !== "m.room.message") return undefined;
   if (content.msgtype !== "m.text" || typeof content.body !== "string") return undefined;
   if (relates?.rel_type === "m.replace") return undefined;
-  if (!direct && !mentions(content.body, content, selfId)) return undefined;
   const replyTo = relates?.["m.in_reply_to"]?.event_id;
-  return { ...base, text: content.body, ...(typeof replyTo === "string" ? { replyTo } : {}) };
+  const body = typeof replyTo === "string" ? withoutReplyFallback(content.body) : content.body;
+  if (!direct && !mentions(body, content, selfId)) return undefined;
+  // Every message taken here is addressed to the bot: a direct message or one that names it.
+  return {
+    ...base,
+    text: withoutLeadingMention(body, selfId),
+    replyToBot: true,
+    ...(typeof replyTo === "string" ? { replyTo } : {}),
+  };
 }
 
 export interface MatrixInboundOptions {
@@ -300,7 +344,7 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
 
   let selfId: string | undefined;
   let directRooms = new Set<string>();
-  let since = syncStore.load();
+  let since: string | undefined;
   while (!signal.aborted) {
     let response: Response;
     try {
@@ -320,6 +364,12 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
     if (STOP_STATUSES.has(response.status)) {
       log(`ERROR: matrix stopped: HTTP ${response.status}`);
       return;
+    }
+    if (response.status === 400 && since !== undefined) {
+      log("WARN: matrix rejected the stored sync position; starting a new baseline");
+      syncStore.clear();
+      since = undefined;
+      continue;
     }
     if (!response.ok) {
       log(`WARN: matrix request returned HTTP ${response.status}`);
@@ -344,6 +394,12 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
       }
       selfId = userId;
       directRooms = direct;
+      const stored = syncStore.load();
+      const matches = stored !== undefined && stored.homeserverUrl === settings.homeserverUrl && stored.userId === userId;
+      if (stored !== undefined && !matches) {
+        log("WARN: matrix sync position belongs to another homeserver or account; starting a new baseline");
+      }
+      since = matches ? stored.since : undefined;
       continue;
     }
     const sync = (body ?? {}) as SyncBody;
@@ -364,7 +420,7 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
       }
     }
     since = sync.next_batch;
-    syncStore.save(since);
+    syncStore.save({ homeserverUrl: settings.homeserverUrl, userId: selfId, since });
   }
 }
 

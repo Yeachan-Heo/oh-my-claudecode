@@ -1,15 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  fileSyncStore,
+  matrixAdapter,
   matrixEncryptionCheck,
   matrixSettings,
   reactionDecision,
   runMatrixInbound,
   sendMatrix,
   type MatrixSettings,
+  type MatrixSyncPosition,
   type MatrixSyncStore,
 } from "../../platforms/matrix.js";
+import { registerMessage } from "../../session-registry.js";
 import { parseApprovalReply } from "../../reply-listener.js";
-import type { InboundMessage } from "../../inbound-router.js";
+import { ChatActivation, parseReplyRoutes, type InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
 const HOMESERVER = "https://matrix.example";
@@ -49,17 +56,30 @@ function asFetch(fake: ReturnType<typeof fakeFetch>): typeof fetch {
   return fake as unknown as typeof fetch;
 }
 
-function memoryStore(initial?: string): MatrixSyncStore & { saved: string[] } {
-  let since = initial;
+/** A store holding one position for the test homeserver and bot; `initial` is its since token. */
+function memoryStore(initial?: string) {
+  let position: MatrixSyncPosition | undefined =
+    initial === undefined ? undefined : { homeserverUrl: HOMESERVER, userId: BOT, since: initial };
   const saved: string[] = [];
   return {
-    load: () => since,
-    save(token) {
-      since = token;
-      saved.push(token);
+    load: (): MatrixSyncPosition | undefined => position,
+    save(next: MatrixSyncPosition) {
+      position = next;
+      saved.push(next.since);
     },
+    clear: vi.fn(() => {
+      position = undefined;
+    }),
     saved,
   };
+}
+
+/** The since parameter of each /sync request in order; null when the request has none. */
+function syncSinces(fetchImpl: ReturnType<typeof fakeFetch>): (string | null)[] {
+  return fetchImpl.mock.calls
+    .map((call) => new URL(String(call[0])))
+    .filter((url) => url.pathname === "/_matrix/client/v3/sync")
+    .map((url) => url.searchParams.get("since"));
 }
 
 function roomMessage(eventId: string, sender: string, body: string, content: Record<string, unknown> = {}) {
@@ -158,6 +178,26 @@ describe("matrix publish", () => {
     expect(result.error).toContain("HTTP 403");
   });
 
+  it("gives a publication a 10 second time limit and reports a request that hits it as a failure", async () => {
+    const timeout = new AbortController();
+    const spy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+    try {
+      const fetchImpl = fakeFetch(
+        (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            if (!init.signal) return reject(new Error("no time limit"));
+            init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            timeout.abort();
+          }),
+      );
+      const result = await sendMatrix(payload, env, asFetch(fetchImpl));
+      expect(spy).toHaveBeenCalledWith(10000);
+      expect(result).toEqual({ platform: "matrix", success: false, error: "matrix publish failed: Error: aborted" });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("refuses to send in plaintext when E2EE is required", async () => {
     const fetchImpl = fakeFetch(() => jsonResponse({ event_id: "$ev" }));
     const result = await sendMatrix(payload, { ...env, OMC_MATRIX_E2EE_MODE: "required" }, asFetch(fetchImpl));
@@ -210,7 +250,7 @@ describe("matrix inbound", () => {
     const second = syncBody("s2", { [ROOM]: [roomMessage("$m2", ALICE, `${BOT} continue`)] });
     const { received, fetchImpl } = await drive([first, second], store);
     expect(received).toEqual([
-      expect.objectContaining({ platform: "matrix", chat: ROOM, senderId: ALICE, messageId: "$m2", text: `${BOT} continue` }),
+      expect.objectContaining({ platform: "matrix", chat: ROOM, senderId: ALICE, messageId: "$m2", text: "continue" }),
     ]);
     expect(store.saved).toEqual(["s1", "s2"]);
     const syncUrls = fetchImpl.mock.calls.map((call) => String(call[0])).filter((url) => url.includes("/sync"));
@@ -311,6 +351,95 @@ describe("matrix inbound", () => {
     );
     const { received } = await drive([body], store);
     expect(received).toEqual([expect.objectContaining({ messageId: "$q", replyTo: "$notice" })]);
+  });
+
+  it("keeps the reply text without the reply fallback, so a decision in a quoted reply still counts", async () => {
+    const reply = { "m.relates_to": { "m.in_reply_to": { event_id: "$notice" } } };
+    const body = syncBody(
+      "s1",
+      {
+        [DM]: [
+          roomMessage("$approve", ALICE, "> <@omc:matrix.example> build finished\n> second line\n\napprove", reply),
+          roomMessage("$answer", ALICE, "> <@omc:matrix.example> build finished\n\nplease continue", reply),
+        ],
+      },
+      { [ALICE]: [DM] },
+    );
+    const { received } = await drive([body], memoryStore("s0"));
+    expect(received.map((message) => ({ messageId: message.messageId, text: message.text, replyTo: message.replyTo }))).toEqual([
+      { messageId: "$approve", text: "approve", replyTo: "$notice" },
+      { messageId: "$answer", text: "please continue", replyTo: "$notice" },
+    ]);
+    expect(parseApprovalReply(received[0].text)).toBe("approved");
+  });
+
+  it("removes the leading mention of the bot from the text, and drops a longer domain that only starts with it", async () => {
+    const events = [
+      roomMessage("$spaced", ALICE, `${BOT} approve`),
+      roomMessage("$colon", ALICE, `${BOT}: deny`),
+      roomMessage("$longer", ALICE, `${BOT}.evil.org approve`),
+    ];
+    const { received } = await drive([syncBody("s1", { [ROOM]: events })], memoryStore("s0"));
+    expect(received.map((message) => ({ messageId: message.messageId, text: message.text, replyToBot: message.replyToBot }))).toEqual([
+      { messageId: "$spaced", text: "approve", replyToBot: true },
+      { messageId: "$colon", text: "deny", replyToBot: true },
+    ]);
+  });
+
+  it("marks a direct message as addressed to the bot, so the mention activation of a route injects it", async () => {
+    const { received } = await drive([syncBody("s1", { [DM]: [roomMessage("$d", ALICE, "hello")] }, { [ALICE]: [DM] })], memoryStore("s0"));
+    expect(received).toEqual([expect.objectContaining({ messageId: "$d", text: "hello", replyToBot: true })]);
+    const [route] = parseReplyRoutes([{ platform: "telegram", chat: "123", target: { pane: "%1" }, allowFrom: [ALICE], activation: "mention" }]);
+    const injected = new ChatActivation().consider({ route, key: "k", paneId: "%1" }, received);
+    expect(injected).toEqual([expect.stringContaining("hello")]);
+  });
+
+  it("ignores a stored sync position of another homeserver and starts a new baseline", async () => {
+    const store = {
+      load: (): MatrixSyncPosition => ({ homeserverUrl: "https://old.example", userId: BOT, since: "old" }),
+      save: vi.fn(),
+      clear: vi.fn(),
+    };
+    const { received, fetchImpl } = await drive(
+      [
+        syncBody("s1", { [ROOM]: [roomMessage("$baseline", ALICE, `${BOT} before`)] }),
+        syncBody("s2", { [ROOM]: [roomMessage("$after", ALICE, `${BOT} now`)] }),
+      ],
+      store,
+    );
+    expect(received.map((message) => message.messageId)).toEqual(["$after"]);
+    expect(syncSinces(fetchImpl)).toEqual([null, "s1"]);
+  });
+
+  it("drops a stored position the server rejects with 400, and starts a new baseline", async () => {
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    const store = memoryStore("gone");
+    let syncCalls = 0;
+    const fetchImpl = fakeFetch((url) => {
+      if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+      if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+        return jsonResponse({ errcode: "M_NOT_FOUND" }, 404);
+      }
+      syncCalls++;
+      if (syncCalls === 1) return jsonResponse({ errcode: "M_INVALID_PARAM" }, 400);
+      controller.abort();
+      return jsonResponse(syncBody("s1", { [ROOM]: [roomMessage("$baseline", ALICE, `${BOT} old`)] }));
+    });
+    await runMatrixInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: asFetch(fetchImpl),
+      sleep: async () => {},
+      syncStore: store,
+      isApprovalTarget: () => false,
+      onMessage: (message) => received.push(message),
+    });
+    expect(received).toEqual([]);
+    expect(store.clear).toHaveBeenCalledTimes(1);
+    expect(store.saved).toEqual(["s1"]);
+    expect(syncSinces(fetchImpl)).toEqual(["gone", null]);
   });
 
   it("drops own messages, edits and non-text messages", async () => {
@@ -433,5 +562,80 @@ describe("matrix inbound", () => {
     );
     expect(logs.filter((line) => line.includes("unencrypted"))).toHaveLength(1);
     expect(received.map((message) => message.messageId)).toEqual(["$ok"]);
+  });
+});
+
+describe("matrix adapter as the daemon starts it", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(homedir(), ".omc-matrix-test-"));
+    vi.stubEnv("OMC_HOME", root);
+    vi.stubEnv("OMC_TEST_REGISTRY_DIR", root);
+    vi.stubEnv("OMC_MATRIX_HOMESERVER_URL", HOMESERVER);
+    vi.stubEnv("OMC_MATRIX_TOKEN", "mt_x");
+    vi.stubEnv("OMC_MATRIX_ROOM_ID", ROOM);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** Serves the sync bodies through the global fetch and aborts after the last one. Returns the /sync URLs. */
+  function stubHomeserver(syncs: object[], controller: AbortController): URL[] {
+    const syncUrls: URL[] = [];
+    let syncIndex = 0;
+    vi.stubGlobal(
+      "fetch",
+      asFetch(
+        fakeFetch((url) => {
+          if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+          if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+            return jsonResponse({ errcode: "M_NOT_FOUND" }, 404);
+          }
+          if (url.pathname === "/_matrix/client/v3/sync") {
+            syncUrls.push(url);
+            const body = syncs[syncIndex];
+            syncIndex++;
+            if (syncIndex === syncs.length) controller.abort();
+            return jsonResponse(body);
+          }
+          throw new Error(`unexpected request ${url.pathname}`);
+        }),
+      ),
+    );
+    return syncUrls;
+  }
+
+  it("passes a thumbs up on a registered approval message to the gate, and a restart resumes from the stored position", async () => {
+    expect(
+      registerMessage({
+        platform: "matrix",
+        messageId: "$approval",
+        sessionId: "s1",
+        tmuxPaneId: "",
+        tmuxSessionName: "",
+        event: "approval",
+        createdAt: new Date().toISOString(),
+        approvalRef: { runsRoot: "runs", runId: "run-1", activationId: "act-1" },
+      }),
+    ).toBe(true);
+    expect(matrixAdapter.startInbound).toBeDefined();
+
+    const first = new AbortController();
+    const received: InboundMessage[] = [];
+    stubHomeserver([syncBody("s1"), syncBody("s2", { [ROOM]: [reaction("$rx", ALICE, "$approval", "👍")] })], first);
+    await matrixAdapter.startInbound?.((message) => received.push(message), first.signal, () => {});
+    expect(received).toEqual([
+      { platform: "matrix", chat: ROOM, senderId: ALICE, sender: ALICE, messageId: "$rx", text: "approve", replyTo: "$approval" },
+    ]);
+    expect(fileSyncStore().load()).toEqual({ homeserverUrl: HOMESERVER, userId: BOT, since: "s2" });
+
+    const restart = new AbortController();
+    const syncUrls = stubHomeserver([syncBody("s3")], restart);
+    await matrixAdapter.startInbound?.(() => {}, restart.signal, () => {});
+    expect(syncUrls.map((url) => url.searchParams.get("since"))).toEqual(["s2"]);
   });
 });
