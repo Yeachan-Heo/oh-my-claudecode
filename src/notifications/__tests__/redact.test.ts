@@ -329,6 +329,24 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
       it('does not let a backslash escape a line break', () => {
         expect(redactTokens(['PASSWORD="abc\\', 'TOKEN="canary"'].join('\n'))).toBe('PASSWORD="****\nTOKEN="****"');
       });
+
+      it('masks the value after an operator with a blank before it (:=, =>, ==, ===)', () => {
+        expect(redactTokens('PASSWORD := abc')).toBe('PASSWORD := ****');
+        expect(redactTokens('PASSWORD => abc')).toBe('PASSWORD => ****');
+        expect(redactTokens('PASSWORD == abc')).toBe('PASSWORD == ****');
+        expect(redactTokens('PASSWORD === abc')).toBe('PASSWORD === ****');
+        expect(redactTokens('PASSWORD=> "abc def"')).toBe('PASSWORD=> "****"');
+      });
+
+      it('masks a value written as \\"value\\" inside a JSON string; an empty one stays as it is', () => {
+        expect(redactTokens('x {\\"password\\":\\"hunter2\\"} y')).toBe('x {\\"password\\":\\"****\\"} y');
+        expect(redactTokens('x {\\"password\\":\\"\\"} y')).toBe('x {\\"password\\":\\"\\"} y');
+      });
+
+      it('masks a value nested in two JSON strings (\\\\"value\\\\"); an empty one stays as it is', () => {
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"hunter2\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"****\\\\"} y');
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"\\\\"} y');
+      });
     });
 
     // A value can end at a quote that really opens the next value, so that the next assignment's name is
@@ -780,5 +798,31 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
       const tLarge = median(() => redactTokens(large));
       expect(tLarge).toBeLessThanOrEqual(tSmall * 2.5 + 5);
     });
+  });
+});
+
+describe('redactTokens keyShapes option', () => {
+  const SWITCH = 'OMC_REDACT_KEY_SHAPES';
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[SWITCH];
+    delete process.env[SWITCH];
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[SWITCH];
+    else process.env[SWITCH] = saved;
+  });
+
+  it('masks a key shape when keyShapes is set, without the environment switch', () => {
+    const key = 'sk-' + 'Q7vLm2Xp9Rt4Wz8Yc3Bn';
+    const result = redactTokens(`api key ${key} in use`, { keyShapes: true });
+    expect(result).toBe('api key sk-**** in use');
+  });
+
+  it('keeps a key shape unmasked without the option and without the switch', () => {
+    const text = 'api key sk-Q7vLm2Xp9Rt4Wz8Yc3Bn in use';
+    expect(redactTokens(text)).toBe(text);
   });
 });

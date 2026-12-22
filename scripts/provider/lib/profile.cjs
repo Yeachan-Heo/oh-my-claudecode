@@ -6,7 +6,8 @@
 
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -18,8 +19,9 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch', 'provider-local-service']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -79,6 +81,8 @@ const PROFILE_DEFAULTS = Object.freeze({
     stopGraceMs: 2000,
     logMaxBytes: 8 * 1024 * 1024,
   }),
+  // Managed local model service (see lib/local-service.cjs). null: no service; the health URL defaults to baseUrl + /models.
+  localService: null,
   guard: Object.freeze({
     blockedCommands: Object.freeze([...GUARD_BLOCKED]),
     allowedCommands: Object.freeze(['provider-advisor']),
@@ -95,6 +99,29 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  accountPool: Object.freeze({
+    enabled: false,
+    transport: 'gateway',
+    quotaRetryAfterSeconds: 60,
+    quotaBodyPatterns: Object.freeze([]),
+    throttleBenchAfter: 3,
+    maxConcurrencyPerAccount: 16,
+    sessionTtlDays: 14,
+    journalMaxBytes: 8 * 1024 * 1024,
+    sharedDir: null,
+    fallbackProfile: null,
+  }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
+});
+
+// Defaults of a localService section; the health URL has no fixed default (see localServiceOf).
+const LOCAL_SERVICE_DEFAULTS = Object.freeze({
+  args: Object.freeze([]),
+  cwd: null,
+  env: Object.freeze({}),
+  readyTimeoutMs: 120000,
+  idleStopMs: 0,
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -118,6 +145,25 @@ const rule = {
     // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
     if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
     return v;
+  },
+  // An absolute path: a relative command would depend on the working directory of the launcher.
+  absPath: (v, p) => {
+    if (typeof v !== 'string' || !isAbsolute(v)) fail(p, 'an absolute path');
+    return v;
+  },
+  // A loopback URL (any scheme): the local service and its health check never leave this host.
+  loopbackUrl: (v, p) => {
+    if (typeof v !== 'string') fail(p, 'a loopback URL string');
+    let parsed;
+    try { parsed = new URL(v); } catch { fail(p, 'a loopback URL string'); }
+    if (!LOOPBACK_HOSTS.includes(parsed.hostname)) fail(p, 'a URL of a loopback host (127.0.0.1, localhost or [::1])');
+    return v;
+  },
+  envMap: (v, p) => {
+    if (!isPlain(v) || Object.entries(v).some(([name, value]) => !ENV_NAME.test(name) || typeof value !== 'string')) {
+      fail(p, 'an object of environment variable names to string values');
+    }
+    return { ...v };
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
     if (!Number.isInteger(v) || v < min || v > max) fail(p, `an integer from ${min} to ${max}`);
@@ -158,7 +204,42 @@ const rule = {
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
+  account: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, maxUsedPercent, roles');
+    for (const key of Object.keys(v)) {
+      if (!ACCOUNT_FIELDS.includes(key)) fail(`${p}.${key}`, `a known account field (${ACCOUNT_FIELDS.join(', ')})`);
+    }
+    for (const key of ['id', 'label', 'type', 'key']) {
+      if (v[key] === undefined) fail(`${p}.${key}`, 'a required account field');
+    }
+    if (typeof v.id !== 'string' || !ACCOUNT_ID.test(v.id)) fail(`${p}.id`, 'an id of 1 to 64 letters, digits, _ or -');
+    const entry = {
+      id: v.id,
+      label: rule.str(v.label, `${p}.label`),
+      type: rule.oneOf(...ACCOUNT_TYPES)(v.type, `${p}.type`),
+      key: rule.apiKey(v.key, `${p}.key`),
+    };
+    if (v.priority !== undefined) entry.priority = rule.int(0)(v.priority, `${p}.priority`);
+    if (v.maxUsedPercent !== undefined) entry.maxUsedPercent = rule.num(0, 100)(v.maxUsedPercent, `${p}.maxUsedPercent`);
+    if (v.roles !== undefined) entry.roles = rule.strs(v.roles, `${p}.roles`);
+    return entry;
+  },
+  accounts: (v, p) => {
+    if (!Array.isArray(v) || v.length === 0) fail(p, 'a non-empty array of accounts');
+    const seen = new Set();
+    return v.map((entry, i) => {
+      const here = `${p}.${i}`;
+      const checked = rule.account(entry, here);
+      if (seen.has(checked.id)) fail(`${here}.id`, 'an id not used by another account');
+      seen.add(checked.id);
+      return checked;
+    });
+  },
 };
+
+const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
+const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
+const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 const TIER = {
   id: rule.str,
@@ -170,6 +251,7 @@ const TIER = {
 const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
+  accounts: rule.accounts,
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
@@ -278,6 +360,34 @@ const SCHEMA = {
     threshold: rule.int(0),
     advisorLimit: rule.int(0),
   },
+  localService: {
+    command: rule.absPath,
+    args: rule.strs,
+    cwd: rule.nullableStr,
+    env: rule.envMap,
+    healthUrl: rule.loopbackUrl,
+    readyTimeoutMs: rule.int(1),
+    idleStopMs: rule.int(0),
+  },
+  accountPool: {
+    enabled: rule.bool,
+    transport: rule.oneOf('gateway'),
+    quotaRetryAfterSeconds: rule.int(0),
+    quotaBodyPatterns: rule.regexes,
+    throttleBenchAfter: rule.int(1),
+    maxConcurrencyPerAccount: rule.int(1),
+    sessionTtlDays: rule.int(1),
+    journalMaxBytes: rule.int(1, 2 ** 40),
+    sharedDir: rule.nullableStr,
+    fallbackProfile: rule.nullableStr,
+  },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
+  },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -395,11 +505,31 @@ function requireFields(profile, name) {
     if (!ok) throw new ProfileError('bad_field', `provider profile "${name}" lacks ${what}`);
   };
   need(typeof profile.baseUrl === 'string', 'required field baseUrl');
-  need(isPlain(profile.apiKey), 'required field apiKey (one of file, env, command)');
+  need(Array.isArray(profile.accounts) && profile.accounts.length > 0, 'required field accounts (one or more accounts, or the single key source apiKey)');
   need(isPlain(profile.models) && isPlain(profile.models.opus) && typeof profile.models.opus.id === 'string', 'required field models.opus.id');
   need(isPlain(profile.models) && isPlain(profile.models.sonnet) && typeof profile.models.sonnet.id === 'string', 'required field models.sonnet.id');
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
+  }
+}
+
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+function checkFallback(profile, name, profiles) {
+  const fallback = profile.accountPool.fallbackProfile;
+  if (fallback === null) return;
+  const field = `profiles.${name}.accountPool.fallbackProfile`;
+  if (!profile.accountPool.enabled) throw new ProfileError('bad_field', `provider profile field ${field}: needs accountPool.enabled true`);
+  if (fallback === name || !Object.keys(profiles).includes(fallback)) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: expected the name of another defined profile`);
+  }
+  const target = profiles[fallback];
+  if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
+  }
+  const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
+  if (other !== undefined && other !== null) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
   }
 }
 
@@ -418,9 +548,25 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
   if (!isPlain(doc.profiles[chosen])) throw new ProfileError('bad_field', `provider profile "${chosen}" must be an object`);
 
+  const input = doc.profiles[chosen];
+  if (input.apiKey !== undefined && input.accounts !== undefined) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" sets both accounts and apiKey; keep the accounts list only`);
+  }
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
-  const profile = applyShape(SCHEMA, doc.profiles[chosen], base, `profiles.${chosen}`, warnings);
+  const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
+  // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
+  if (profile.apiKey !== undefined) {
+    profile.accounts = [singleAccount(profile.apiKey)];
+    delete profile.apiKey;
+  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -429,18 +575,45 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);
-  if (keyFile) profile.apiKey = { file: keyFile };
+  if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
+  checkFallback(profile, chosen, doc.profiles);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
   profile.claudeBinary = expandHome(profile.claudeBinary);
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
-  if (profile.apiKey.file) profile.apiKey = { file: resolve(expandHome(profile.apiKey.file)) };
+  profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
   return { name: chosen, file: path, profile, fromFile: true };
+}
+
+// The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
+function singleAccount(key) {
+  return { id: 'default', label: 'default', type: 'api-key', key };
+}
+
+// The localService section with its defaults. The health URL defaults to the base URL with /models; either one must be a loopback URL.
+function localServiceOf(input, baseUrl, name) {
+  if (input.command === undefined) throw new ProfileError('bad_field', `provider profile "${name}" lacks required field localService.command`);
+  const service = { ...LOCAL_SERVICE_DEFAULTS, ...input };
+  service.healthUrl = rule.loopbackUrl(service.healthUrl ?? `${baseUrl.replace(/\/+$/, '')}/models`, 'localService.healthUrl');
+  service.cwd = service.cwd ? resolve(expandHome(service.cwd)) : null;
+  return service;
+}
+
+// The accounts of a loaded profile. Callers read the pool through here.
+function accountsOf(profile) {
+  return profile.accounts;
+}
+
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -491,6 +664,8 @@ module.exports = {
   WORKER_TOOLS,
   GUARD_BLOCKED,
   loadProfile,
+  accountsOf,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

@@ -4,15 +4,20 @@ import type { FileHandle } from 'fs/promises';
 
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   linkSync,
+  openSync,
   mkdtempSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
@@ -20,9 +25,43 @@ import { randomUUID } from 'crypto';
 import { pathToFileURL } from 'node:url';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
-import { acquireStateFileLockAtPathSync, getStateFileLockFailureKind, releaseStateFileLockSync, withStateFileLockAtPathSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
+import { acquireStateFileLockAtPathSync, getStateFileLockDiagnostic, getStateFileLockFailureKind, getStateFileLockFailureMessage, releaseStateFileLockSync, withStateFileLockAtPathSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
 
 import { tmpdir } from 'os';
+
+const fsSyncControl = vi.hoisted(() => ({
+  accessDenied: false,
+  // Refuse renames of temporary files, as Windows does for a file another process holds open.
+  renameBusy: false,
+  // Fail the next positional or sequential write once.
+  failNextWrite: false,
+}));
+
+vi.mock('fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    accessSync: (...args: Parameters<typeof actual.accessSync>) => {
+      if (fsSyncControl.accessDenied) {
+        throw Object.assign(new Error(`EACCES: permission denied, access '${String(args[0])}'`), { code: 'EACCES' });
+      }
+      return actual.accessSync(...args);
+    },
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (fsSyncControl.renameBusy && String(args[0]).includes('.tmp.')) {
+        throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${String(args[0])}'`), { code: 'EBUSY' });
+      }
+      return actual.renameSync(...args);
+    },
+    writeSync: (...args: Parameters<typeof actual.writeSync>) => {
+      if (fsSyncControl.failNextWrite) {
+        fsSyncControl.failNextWrite = false;
+        throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+      }
+      return actual.writeSync(...args);
+    },
+  };
+});
 
 const fsPromisesControl = vi.hoisted(() => ({
   renameHook: undefined as undefined | ((from: string | URL, to: string | URL) => Promise<void>),
@@ -52,6 +91,7 @@ vi.mock('fs/promises', async importOriginal => {
 });
 
 import {
+  atomicReplaceUserFileSync,
   atomicWriteBatchSync,
   atomicWriteFileSync,
   atomicWriteJson,
@@ -802,6 +842,207 @@ describe('atomicWriteJson', () => {
   });
 });
 
+function userFileSnapshot(filePath: string) {
+  const fd = openSync(filePath, 'r');
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+describe('atomicReplaceUserFileSync', () => {
+  const directories: string[] = [];
+
+  afterEach(() => {
+    fsSyncControl.accessDenied = false;
+    fsSyncControl.renameBusy = false;
+    fsSyncControl.failNextWrite = false;
+    for (const directory of directories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  const makeDirectory = (name: string): string => {
+    const directory = mkdtempSync(join(tmpdir(), `atomic-replace-${name}-`));
+    directories.push(directory);
+    return directory;
+  };
+
+  const leftovers = (directory: string): string[] =>
+    readdirSync(directory).filter(name => name.includes('.tmp.') || name.includes('.rollback.'));
+
+  it('keeps the mode of the replaced file and writes the new content', () => {
+    const directory = makeDirectory('mode');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    chmodSync(filePath, 0o644);
+    const expected = userFileSnapshot(filePath);
+
+    atomicReplaceUserFileSync(filePath, 'new\n', expected);
+
+    expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+    expect(statSync(filePath).mode & 0o777).toBe(0o644);
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target with other hard links and leaves both names unchanged', () => {
+    const directory = makeDirectory('nlink');
+    const filePath = join(directory, 'a.ts');
+    const other = join(directory, 'b.ts');
+    writeFileSync(filePath, 'old\n');
+    linkSync(filePath, other);
+    const expected = userFileSnapshot(filePath);
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow(/hard links/);
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(readFileSync(other, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target replaced after it was read, before anything is written', () => {
+    const directory = makeDirectory('replaced');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    // Keep the old inode alive so the replacement cannot reuse its number.
+    const keep = openSync(filePath, 'r');
+    try {
+      unlinkSync(filePath);
+      writeFileSync(filePath, 'foreign\n');
+      expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target was replaced');
+    } finally {
+      closeSync(keep);
+    }
+
+    expect(readFileSync(filePath, 'utf8')).toBe('foreign\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target replaced after the checks, at the rename boundary', () => {
+    const directory = makeDirectory('recheck');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+
+    expect(() =>
+      atomicReplaceUserFileSync(filePath, 'new\n', expected, {
+        beforeTargetRecheck: () => {
+          unlinkSync(filePath);
+          writeFileSync(filePath, 'foreign\n');
+        },
+      }),
+    ).toThrow('target was replaced');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('foreign\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target whose content changed after it was read', () => {
+    const directory = makeDirectory('modified');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    writeFileSync(filePath, 'changed by another writer\n');
+    // Force a different mtime so the check cannot pass by timing luck.
+    const later = new Date(Date.now() + 5000);
+    utimesSync(filePath, later, later);
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('modified after it was read');
+    expect(readFileSync(filePath, 'utf8')).toBe('changed by another writer\n');
+  });
+
+  it('refuses a target without write access, even when the process may write anyway', () => {
+    const directory = makeDirectory('access');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.accessDenied = true;
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target is not writable');
+
+    fsSyncControl.accessDenied = false;
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  const withPlatform = <T>(platform: string, run: () => T): T => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+    try {
+      return run();
+    } finally {
+      Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform });
+    }
+  };
+
+  it('writes in place on Windows when the rename is refused, and reports the fallback', () => {
+    const directory = makeDirectory('fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    const result = withPlatform('win32', () => atomicReplaceUserFileSync(filePath, 'new\n', expected));
+
+    expect(result).toEqual({ fallback: true });
+    expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('restores the previous content when the in-place write fails on Windows', () => {
+    const directory = makeDirectory('restore');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() =>
+      withPlatform('win32', () =>
+        atomicReplaceUserFileSync(filePath, 'new\n', expected, {
+          // Runs after the temporary file is written, so the next write is the in-place one.
+          beforeTargetRecheck: () => {
+            fsSyncControl.failNextWrite = true;
+          },
+        }),
+      ),
+    ).toThrow('EIO');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('does not fall back outside Windows: a refused rename throws and leaves the file unchanged', () => {
+    const directory = makeDirectory('no-fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('EBUSY');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a read-only file in a writable directory', () => {
+    const directory = makeDirectory('readonly');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    chmodSync(filePath, 0o444);
+    const expected = userFileSnapshot(filePath);
+
+    try {
+      expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target is not writable');
+      expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    } finally {
+      chmodSync(filePath, 0o644);
+    }
+  });
+});
+
 describe('sameFileIdentity (BigInt file ids)', () => {
   // Real NTFS file ids observed on one volume: sequence 75, MFT index 0x...06 and
   // 0x...08. Both round to the same Number, so a Number comparison merges them.
@@ -834,5 +1075,132 @@ describe('sameFileIdentity (BigInt file ids)', () => {
     } finally {
       Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform });
     }
+  });
+});
+
+describe('state mutation lock review fixes (SQLite backend)', () => {
+  const directories: string[] = [];
+
+  afterEach(() => {
+    for (const directory of directories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  function stateDirectoryFor(name: string): string {
+    const directory = mkdtempSync(join(tmpdir(), `atomic-write-lock-${name}-`));
+    directories.push(directory);
+    const stateDirectory = join(directory, 'state');
+    mkdirSync(stateDirectory);
+    return stateDirectory;
+  }
+
+  // Holds a SQLite write transaction in a child process for holdMs, then rolls it back.
+  function holdWriteTransaction(databasePath: string, holdMs: number): { ready: Promise<void>; exited: Promise<void> } {
+    const script = `
+      import Database from 'better-sqlite3';
+      const database = new Database(process.argv[1]);
+      database.pragma('journal_mode = WAL');
+      database.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
+      database.exec('BEGIN IMMEDIATE');
+      process.stdout.write('locked\\n');
+      setTimeout(() => { database.exec('ROLLBACK'); database.close(); }, Number(process.argv[2]));
+    `;
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', script, databasePath, String(holdMs)], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const ready = new Promise<void>((resolve, reject) => {
+      holder.stdout?.on('data', chunk => {
+        if (String(chunk).includes('locked')) resolve();
+      });
+      holder.stderr?.on('data', chunk => reject(new Error(String(chunk))));
+      holder.once('error', reject);
+      holder.once('exit', code => reject(new Error(`SQLite lock holder exited before locking (${code})`)));
+    });
+    const exited = new Promise<void>(resolve => holder.once('exit', () => resolve()));
+    return { ready, exited };
+  }
+
+  it('drops this process row when the owner file is removed during the callback', () => {
+    const stateDirectory = stateDirectoryFor('release-absent');
+    const lockPath = join(stateDirectory, 'last-tool-error.json.lock');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const result = withStateFileLockAtPathSync(lockPath, () => {
+        unlinkSync(lockPath);
+        return 'ran';
+      });
+
+      expect(result).toEqual({ acquired: false, value: undefined, callbackRan: true });
+      expect(getStateFileLockFailureKind()).toBe('unverifiable');
+      expect(getStateFileLockFailureMessage()).toContain('owner metadata changed or disappeared');
+      const next = acquireStateFileLockAtPathSync(lockPath, 2, true, false, 100, 500, 500);
+      expect(next).not.toBeNull();
+      expect(releaseStateFileLockSync(next)).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('refreshes the budgets of a retained SQLite lock so its recovery release waits for the caller budget', async () => {
+    const stateDirectory = stateDirectoryFor('retained-budget');
+    const lockPath = join(stateDirectory, 'retained.json.lock');
+    const databasePath = join(stateDirectory, '.state-mutation-locks.db');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const held = acquireStateFileLockAtPathSync(lockPath, 1, true, false, 1000, 3000, 50);
+      expect(held).not.toBeNull();
+      const longHolder = holdWriteTransaction(databasePath, 600);
+      await longHolder.ready;
+      expect(releaseStateFileLockSync(held)).toBe(false);
+      await longHolder.exited;
+
+      // Outlasts the 50 ms budget of the first acquisition: a release that kept that budget gets busy_timeout = 0 and fails.
+      const secondHolder = holdWriteTransaction(databasePath, 300);
+      await secondHolder.ready;
+      const recovered = acquireStateFileLockAtPathSync(lockPath, 1, true, false, 1000, 3000, Infinity);
+      expect(recovered).toBe(held);
+      expect(releaseStateFileLockSync(recovered)).toBe(true);
+      await secondHolder.exited;
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('refuses a SQLite database path that is a symlink instead of writing through it', () => {
+    const stateDirectory = stateDirectoryFor('symlink-db');
+    const lockPath = join(stateDirectory, 'last-tool-error.json.lock');
+    const victimPath = join(stateDirectory, '..', 'victim.txt');
+    writeFileSync(victimPath, '');
+    symlinkSync(victimPath, join(stateDirectory, '.state-mutation-locks.db'));
+
+    const lock = acquireStateFileLockAtPathSync(lockPath, 1, true, false, 200);
+
+    expect(lock).toBeNull();
+    expect(getStateFileLockFailureKind()).toBe('unverifiable');
+    // A sidecar refusal records no backend error, so it is not the poisoned-backend path.
+    expect(getStateFileLockDiagnostic()).toBeNull();
+    expect(readFileSync(victimPath).length).toBe(0);
+  });
+
+  it('limits a non-binding database open error to the acquisition that hit it', () => {
+    const poisonedStateDirectory = stateDirectoryFor('poison-open');
+    const healthyStateDirectory = stateDirectoryFor('poison-healthy');
+    writeFileSync(join(poisonedStateDirectory, '.state-mutation-locks.db'), 'not a sqlite db');
+
+    // The acquisition that hits the open error falls back to the file lock.
+    const poisoned = acquireStateFileLockAtPathSync(join(poisonedStateDirectory, 'a.lock'), 1, true, false, 200);
+    expect(poisoned).not.toBeNull();
+    expect(getStateFileLockDiagnostic()).toContain('SQLite backend initialization failed');
+    expect(releaseStateFileLockSync(poisoned)).toBe(true);
+
+    // A later acquisition in this process uses SQLite again: the error is not process-wide.
+    const healthy = acquireStateFileLockAtPathSync(join(healthyStateDirectory, 'b.lock'), 1, true, false, 200);
+    expect(healthy).not.toBeNull();
+    expect(getStateFileLockDiagnostic()).toBeNull();
+    expect(existsSync(join(healthyStateDirectory, '.state-mutation-locks.db'))).toBe(true);
+    expect(releaseStateFileLockSync(healthy)).toBe(true);
   });
 });

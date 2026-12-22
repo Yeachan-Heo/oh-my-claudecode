@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, realpathSync } from 'fs';
 import { execFileSync, execSync, spawnSync } from 'child_process';
 import { dirname, join, basename, resolve } from 'path';
@@ -12,6 +13,7 @@ import {
   getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
+  getProjectOmcDir,
   clearWorktreeCache,
   getProcessSessionId,
   resetProcessSessionId,
@@ -179,7 +181,8 @@ describe('worktree-paths', () => {
 
     it('getWorktreeProjectMemoryPath returns correct path', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'project-memory.json'));
+      expect(dirname(result)).toBe(join(TEST_DIR, '.omc', 'project-memory'));
+      expect(basename(result)).toMatch(/^worktree-paths-test-\w+-[0-9a-f]{16}\.json$/);
     });
 
     it('getOmcRoot returns correct path', () => {
@@ -571,6 +574,26 @@ describe('worktree-paths', () => {
     });
   });
 
+  describe('getProjectOmcDir', () => {
+    it('returns <dir>/.omc for a non-git directory, not the home fallback', () => {
+      delete process.env.OMC_STATE_DIR;
+      const project = join(TEST_DIR, 'project');
+      mkdirSync(project, { recursive: true });
+      expect(getProjectOmcDir(project)).toBe(join(project, '.omc'));
+    });
+
+    it('ignores OMC_STATE_DIR', () => {
+      const stateDir = mkdtempSync(join(tmpdir(), 'omc-state-dir-'));
+      try {
+        process.env.OMC_STATE_DIR = stateDir;
+        const project = join(TEST_DIR, 'project');
+        expect(getProjectOmcDir(project)).toBe(join(project, '.omc'));
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe('getOmcRoot with OMC_STATE_DIR (Issue #1014)', () => {
     it('should return default .omc path when OMC_STATE_DIR is not set', () => {
       delete process.env.OMC_STATE_DIR;
@@ -695,7 +718,7 @@ describe('worktree-paths', () => {
     it('getWorktreeProjectMemoryPath should resolve under centralized dir', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'project-memory.json'));
+      expect(dirname(result)).toBe(join(stateDir, projectId, 'project-memory'));
     });
 
     it('ensureOmcDir should create dir under centralized path', () => {
@@ -1114,6 +1137,20 @@ describe('worktree-paths', () => {
 
     it('throws for invalid sessionId containing path traversal', () => {
       expect(() => resolveSessionStatePaths('ralph', '../x', workDir)).toThrow();
+    });
+
+    it('uses an explicit omcRoot for cwd-independent session state', () => {
+      const root = join(workDir, 'global-omc');
+      const paths = resolveSessionStatePaths('guard', 'sess-1', workDir, { omcRoot: root });
+      expect(paths.legacy).toBe(join(root, 'state', 'guard-state.json'));
+      expect(paths.effectiveWrite).toBe(join(root, 'state', 'sessions', 'sess-1', 'guard-state.json'));
+    });
+
+    it('hashes an invalid sessionId when hashInvalidSessionId is set', () => {
+      const root = join(workDir, 'global-omc');
+      const hash = createHash('sha256').update('../x').digest('hex');
+      const paths = resolveSessionStatePaths('guard', '../x', workDir, { omcRoot: root, hashInvalidSessionId: true });
+      expect(paths.effectiveWrite).toBe(join(root, 'state', 'sessions', hash, 'guard-state.json'));
     });
   });
 

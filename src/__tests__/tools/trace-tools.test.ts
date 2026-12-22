@@ -169,6 +169,20 @@ describe('trace-tools', () => {
       expect(text).toContain('preserve before reset/cleanup');
     });
 
+    it('lists the token total of each agent stop and flags the agent over OMC_SUBAGENT_TOKEN_LIMIT', async () => {
+      appendReplayEvent(testDir, 'tok-sum', {
+        agent: 'ab12345', event: 'agent_stop', agent_type: 'executor', success: true,
+        tokens: { input_tokens: 600, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_tokens: 600 },
+        token_limit_exceeded: true,
+      });
+
+      const result = await traceSummaryTool.handler({ sessionId: 'tok-sum', workingDirectory: testDir });
+      const text = result.content[0].text;
+
+      expect(text).toContain('executor ab12345: 600 tokens');
+      expect(text).toContain('over OMC_SUBAGENT_TOKEN_LIMIT');
+    });
+
     it('should show flow trace statistics', async () => {
       appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'hook_fire', hook: 'test' });
       appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'keyword_detected', keyword: 'ultrawork' });

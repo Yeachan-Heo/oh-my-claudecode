@@ -531,10 +531,10 @@ async function inspectTeamState(binding: TeamInstanceBinding): Promise<TeamState
   }
 
   if (identities.length === 0) fail('team_instance_state_unknown', 'team_state_identity_missing');
+  if (new Set(identities).size !== 1) fail('team_instance_state_corrupt', 'team_state_identity_conflict');
   if (identities.some(identity => identity !== binding.instance_id.toLowerCase())) {
     fail('team_instance_newer_instance', 'team_instance_identity_mismatch');
   }
-  if (new Set(identities).size !== 1) fail('team_instance_state_corrupt', 'team_state_identity_conflict');
   return { observed_state: 'bound', instance_id: identities[0] };
 }
 

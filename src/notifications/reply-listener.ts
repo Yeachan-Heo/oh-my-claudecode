@@ -1,7 +1,7 @@
 /**
  * Reply Listener Daemon
  *
- * Background daemon that polls Discord and Telegram for replies to notification messages,
+ * Background daemon that polls Discord, Telegram and Feishu/Lark for replies to notification messages,
  * listens for Slack messages via Socket Mode, sanitizes input, verifies the target pane,
  * and injects reply text via sendToPane().
  *
@@ -68,6 +68,15 @@ import {
   terminateOwnedProcessTree,
 } from "../platform/index.js";
 import {
+  FeishuApiError,
+  getTenantToken,
+  invalidateTenantToken,
+  listMessages,
+  sendText as sendFeishuText,
+  type FeishuDomain,
+  type FeishuMessage,
+} from "./feishu.js";
+import {
   validateSlackMessage,
   SlackConnectionStateTracker,
   type SlackValidationResult,
@@ -112,6 +121,7 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
   "NODE_EXTRA_CA_CERTS",
@@ -141,6 +151,10 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
+  feishuLastCreateTimeMs?: number | null;
+  /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
+  feishuLastMessageIds?: string[];
   messagesInjected: number;
   errors: number;
   lastError?: string;
@@ -169,6 +183,13 @@ export interface ReplyListenerDaemonConfig extends ReplyConfig {
   slackSigningSecret?: string;
   /** Authorized Slack user IDs for reply injection (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Feishu / Lark app credentials and group chat (OMC_FEISHU=1 only) */
+  feishuAppId?: string;
+  feishuAppSecret?: string;
+  feishuChatId?: string;
+  feishuDomain?: FeishuDomain;
+  /** Open IDs (ou_...) allowed to inject replies from Feishu/Lark; empty rejects all */
+  authorizedFeishuOpenIds?: string[];
 }
 
 /** Response from daemon operations */
@@ -752,7 +773,9 @@ export function sendReplyInjectionSteps(
   try {
     for (const step of steps) {
       if (step.kind === "literal") {
-        tmuxExec(["send-keys", "-t", paneId, "-l", step.value], {
+        // `--` is added only for a reply that begins with a hyphen, which tmux would read as an option.
+        const endOfOptions = step.value.startsWith("-") ? ["--"] : [];
+        tmuxExec(["send-keys", "-t", paneId, "-l", ...endOfOptions, step.value], {
           stripTmux: true,
           timeout: 2000,
         });
@@ -1325,8 +1348,259 @@ async function pollTelegram(
 // Main Daemon Loop
 // ============================================================================
 
+// ============================================================================
+// Feishu / Lark Polling
+// ============================================================================
+
+/** Feishu app and group chat that one poll reads */
+interface FeishuTarget {
+  appId: string;
+  appSecret: string;
+  chatId: string;
+  domain: FeishuDomain;
+}
+
+/**
+ * Poll the Feishu or Lark group for replies and inject them.
+ *
+ * A reply is taken only from an authorized open_id, only when it mentions the bot, and only when it replies
+ * to a message the session registry maps to a pane (platform "feishu"). The first run sets the cursor to now
+ * and injects nothing from history.
+ *
+ * @internal Exported for testing only.
+ */
+export async function pollFeishu(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<void> {
+  const { feishuAppId, feishuAppSecret, feishuChatId } = config;
+  if (!feishuAppId || !feishuAppSecret || !feishuChatId) {
+    return;
+  }
+
+  // Fail-closed: with no authorized sender nothing is read
+  if ((config.authorizedFeishuOpenIds ?? []).length === 0) {
+    return;
+  }
+
+  const target: FeishuTarget = {
+    appId: feishuAppId,
+    appSecret: feishuAppSecret,
+    chatId: feishuChatId,
+    domain: config.feishuDomain ?? "feishu",
+  };
+
+  try {
+    const cursorMs = state.feishuLastCreateTimeMs;
+    if (cursorMs == null) {
+      state.feishuLastCreateTimeMs = Date.now();
+      state.feishuLastMessageIds = [];
+      writeDaemonState(state);
+      return;
+    }
+
+    const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000));
+
+    let cursor = cursorMs;
+    let seenIds = state.feishuLastMessageIds ?? [];
+    for (const msg of messages) {
+      const createMs = Number(msg.create_time);
+      if (!Number.isFinite(createMs)) continue;
+      if (createMs < cursor || (createMs === cursor && seenIds.includes(msg.message_id))) continue;
+
+      // AT-MOST-ONCE: the cursor is saved before the message is acted on
+      if (createMs > cursor) {
+        cursor = createMs;
+        seenIds = [msg.message_id];
+      } else {
+        seenIds = [...seenIds, msg.message_id];
+      }
+      state.feishuLastCreateTimeMs = cursor;
+      state.feishuLastMessageIds = seenIds;
+      writeDaemonState(state);
+
+      await handleFeishuMessage(msg, config, target, state, rateLimiter);
+    }
+  } catch (error) {
+    state.errors++;
+    state.lastError = redactTokens(
+      error instanceof Error ? error.message : String(error),
+    );
+    log(`Feishu polling error: ${state.lastError}`);
+  }
+}
+
+/**
+ * Read the chat history from startTimeSec (seconds), oldest first, following the pages. When Feishu rejects the
+ * token the token is fetched again and the read is repeated once; a second rejection is an error.
+ */
+async function fetchFeishuMessages(
+  target: FeishuTarget,
+  startTimeSec: number,
+): Promise<FeishuMessage[]> {
+  const readAll = async (): Promise<FeishuMessage[]> => {
+    const token = await getTenantToken({
+      fetch,
+      appId: target.appId,
+      appSecret: target.appSecret,
+      domain: target.domain,
+      now: Date.now(),
+    });
+    const messages: FeishuMessage[] = [];
+    let pageToken: string | undefined;
+    do {
+      const page = await listMessages({
+        domain: target.domain,
+        chatId: target.chatId,
+        startTimeSec,
+        pageToken,
+        token,
+      });
+      messages.push(...page.items);
+      pageToken = page.hasMore ? page.pageToken : undefined;
+    } while (pageToken);
+    return messages;
+  };
+
+  try {
+    return await readAll();
+  } catch (error) {
+    if (!(error instanceof FeishuApiError) || !error.invalidToken) throw error;
+    invalidateTenantToken(target.appId, target.domain);
+    return readAll();
+  }
+}
+
+/** Confirmation text sent to the Feishu chat after a reply was injected */
+const FEISHU_INJECTED_CONFIRMATION = "Injected into Claude Code session.";
+
+/** The text of a Feishu text message without the `@_user_N` placeholders of mentions; null when it is not text. */
+function parseFeishuText(content: string | undefined): string | null {
+  if (!content) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  const text = (parsed as { text?: unknown } | null)?.text;
+  if (typeof text !== "string") return null;
+  return text.replace(/@_user_\d+/g, "").trim();
+}
+
+async function handleFeishuMessage(
+  msg: FeishuMessage,
+  config: ReplyListenerDaemonConfig,
+  target: FeishuTarget,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<void> {
+  const senderId = msg.sender?.id;
+  if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
+    return;
+  }
+
+  // Only messages that mention the bot are taken (see pollFeishu)
+  if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {
+    return;
+  }
+
+  // Filter: a reply to a message the registry maps to a pane
+  if (msg.msg_type !== "text" || !msg.parent_id) {
+    return;
+  }
+  const mapping = lookupByMessageId("feishu", msg.parent_id);
+  if (!mapping) {
+    return;
+  }
+
+  const text = parseFeishuText(msg.body?.content);
+  if (!text) {
+    return;
+  }
+
+  // Approval-gate replies resolve the gate instead of injecting a pane
+  if (mapping.approvalRef) {
+    const decision = handleApprovalReply(mapping.approvalRef, text, "feishu");
+    if (decision === null) {
+      log(`Feishu reply on approval message ${msg.parent_id} was not a decision; ignored`);
+    }
+    return;
+  }
+
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Feishu message ${msg.message_id}`);
+    state.errors++;
+    return;
+  }
+
+  // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
+  const sentAt = new Date(Number(msg.create_time)).toISOString();
+  const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${text}`;
+  const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
+  if (!success) {
+    state.errors++;
+    return;
+  }
+  state.messagesInjected++;
+
+  // Confirmation (non-critical, one attempt)
+  try {
+    const token = await getTenantToken({
+      fetch,
+      appId: target.appId,
+      appSecret: target.appSecret,
+      domain: target.domain,
+      now: Date.now(),
+    });
+    await sendFeishuText({
+      domain: target.domain,
+      chatId: target.chatId,
+      text: FEISHU_INJECTED_CONFIRMATION,
+      token,
+    });
+  } catch (e) {
+    if (e instanceof FeishuApiError && e.invalidToken) {
+      invalidateTenantToken(target.appId, target.domain);
+    }
+    log(
+      `WARN: Failed to send Feishu confirmation: ${redactTokens(e instanceof Error ? e.message : String(e))}`,
+    );
+  }
+}
+
 /** Prune stale registry entries every hour */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+/**
+ * Record this daemon's own start identity in its state and PID record. The parent
+ * records it asynchronously and may exit first, and the poll loop rewrites the state
+ * from its own copy on every tick, which would drop an identity written later.
+ * @internal Exported for testing only.
+ */
+export async function recordDaemonStartIdentity(
+  state: ReplyListenerState,
+): Promise<void> {
+  const record = readPidRecord();
+  // Bounded, so a slow process lookup cannot hold up the poll loop; a null identity records nothing.
+  const identity = await getProcessStartIdentity(process.pid, Date.now() + 2000);
+  if (
+    !identity ||
+    record?.pid !== process.pid ||
+    !record.generation ||
+    (state.generation && record.generation !== state.generation)
+  )
+    return;
+  state.generation = record.generation;
+  state.processStartIdentity = identity;
+  writePidFile({
+    pid: process.pid,
+    generation: record.generation,
+    processStartIdentity: identity,
+  });
+  writeDaemonState(state);
+}
 
 /**
  * Main daemon polling loop
@@ -1353,6 +1627,7 @@ async function pollLoop(): Promise<void> {
 
   state.isRunning = true;
   state.pid = process.pid;
+  await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
@@ -1517,6 +1792,7 @@ async function pollLoop(): Promise<void> {
       // Poll platforms sequentially (shared state, avoid race conditions)
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
+      await pollFeishu(config, state, rateLimiter);
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
@@ -1620,13 +1896,19 @@ export function startReplyListener(
       const generation = randomUUID();
       writePidFile({ pid, generation });
 
+      // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
+      // replays the backlog of an older state, so the default keeps the reset.
+      const carried =
+        process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
       const state: ReplyListenerState = {
         isRunning: true,
         pid,
         startedAt: new Date().toISOString(),
         lastPollAt: null,
-        telegramLastUpdateId: null,
-        discordLastMessageId: null,
+        telegramLastUpdateId: carried?.telegramLastUpdateId ?? null,
+        discordLastMessageId: carried?.discordLastMessageId ?? null,
+        feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
+        feishuLastMessageIds: carried?.feishuLastMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
@@ -1858,22 +2140,14 @@ export async function processSlackSocketMessage(
     };
   }
 
-  // 3. Rate limiting
-  if (!rateLimiter.canProceed()) {
-    log("WARN: Rate limit exceeded, dropping Slack message");
-    state.errors++;
-    return {
-      injected: false,
-      validation: { valid: false, reason: "Rate limit exceeded" },
-    };
-  }
-
-  // 4. Extract text from the validated message
+  // 3. Extract text and sender from the validated message
   let text: string;
+  let sender: string | undefined;
   try {
     const parsed = JSON.parse(rawMessage);
     const payload = parsed.payload;
     text = payload?.event?.text || payload?.text || "";
+    sender = payload?.event?.user;
   } catch {
     log(
       "REJECTED Slack message: failed to extract text from validated message",
@@ -1882,6 +2156,39 @@ export async function processSlackSocketMessage(
     return {
       injected: false,
       validation: { valid: false, reason: "Failed to extract message text" },
+    };
+  }
+
+  // Authorization: fail-closed, the same rule as the Slack callback in pollLoop
+  if (
+    !config.authorizedSlackUserIds ||
+    config.authorizedSlackUserIds.length === 0
+  ) {
+    log(
+      "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
+    );
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "No authorized Slack user IDs" },
+    };
+  }
+  if (!sender || !config.authorizedSlackUserIds.includes(sender)) {
+    log(`REJECTED Slack message from unauthorized user ${sender ?? "unknown"}`);
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Unauthorized Slack user" },
+    };
+  }
+
+  // 4. Rate limiting, after authorization so a rejected sender does not use up a token
+  if (!rateLimiter.canProceed()) {
+    log("WARN: Rate limit exceeded, dropping Slack message");
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Rate limit exceeded" },
     };
   }
 

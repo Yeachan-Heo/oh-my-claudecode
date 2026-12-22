@@ -834,6 +834,54 @@ syncBuiltinESMExports();
     }
   });
 
+  it('reports no_checkpoints, not malformed, when only another session has a valid checkpoint', async () => {
+    writeCheckpoint(tempDir, new Date().toISOString(), { session_id: 'session-a' });
+
+    const other = await findLatestCheckpointForRestore(tempDir, 'session-b');
+    expect(other).toEqual({ ok: false, reason: 'no_checkpoints' });
+  });
+
+  it('reports malformed for the unparseable file when another session has a valid checkpoint', async () => {
+    const checkpointDir = join(getOmcRootForTest(tempDir), 'state', 'checkpoints');
+    mkdirSync(checkpointDir, { recursive: true });
+    const broken = join(checkpointDir, 'checkpoint-bad.json');
+    writeFileSync(broken, '{not json', 'utf-8');
+    const older = new Date(Date.now() - 60_000);
+    utimesSync(broken, older, older);
+    writeCheckpoint(tempDir, new Date().toISOString(), { session_id: 'session-a' });
+
+    const candidate = await findLatestCheckpointForRestore(tempDir, 'session-b');
+    expect(candidate.ok).toBe(false);
+    if (!candidate.ok) {
+      expect(candidate.reason).toBe('malformed');
+      expect(basename(candidate.path ?? '')).toBe('checkpoint-bad.json');
+    }
+  });
+
+  it('reports malformed when the only checkpoint of the requested session fails the re-read', async () => {
+    const file = writeCheckpoint(tempDir, new Date().toISOString(), { session_id: 'session-b' });
+    const fileName = basename(file);
+    let opens = 0;
+    const originalOpenSync = nodeFs.openSync;
+    const openSpy = vi.spyOn(nodeFs, 'openSync').mockImplementation((path, flags, mode) => {
+      if (String(path).endsWith(fileName) && ++opens === 2) {
+        throw Object.assign(new Error('simulated read failure'), { code: 'EIO' });
+      }
+      return originalOpenSync(path, flags, mode);
+    });
+    try {
+      const candidate = await findLatestCheckpointForRestore(tempDir, 'session-b');
+      expect(opens).toBe(2);
+      expect(candidate.ok).toBe(false);
+      if (!candidate.ok) {
+        expect(candidate.reason).toBe('malformed');
+        expect(basename(candidate.path ?? '')).toBe(fileName);
+      }
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
   it('does not fall back to an older checkpoint after the newest was consumed', async () => {
     const t1 = new Date(Date.now() - 30_000).toISOString();
     const t2 = new Date(Date.now() - 1_000).toISOString();

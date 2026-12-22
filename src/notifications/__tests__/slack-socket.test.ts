@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { SlackSocketClient, validateSlackEnvelope } from "../slack-socket.js";
+import { createHmac } from "crypto";
+import {
+  SlackSocketClient,
+  isTimestampValid,
+  validateSlackEnvelope,
+  verifySlackSignature,
+} from "../slack-socket.js";
 
 describe("SlackSocketClient", () => {
   const config = {
@@ -401,6 +407,37 @@ describe("SlackSocketClient", () => {
       expect(mockLog).toHaveBeenCalledWith(
         expect.stringContaining("handler error"),
       );
+    });
+  });
+
+  describe("signed timestamp parsing", () => {
+    const secret = "test-secret";
+    const signFor = (timestamp: string, body: string) =>
+      "v0=" +
+      createHmac("sha256", secret)
+        .update(`v0:${timestamp}:${body}`)
+        .digest("hex");
+
+    it("accepts a plain numeric timestamp", () => {
+      const now = String(Math.floor(Date.now() / 1000));
+      expect(isTimestampValid(now)).toBe(true);
+    });
+
+    it("rejects a timestamp with trailing text", () => {
+      const now = String(Math.floor(Date.now() / 1000));
+      expect(isTimestampValid(`${now}garbage`)).toBe(false);
+    });
+
+    it("rejects a timestamp with extra colon segments", () => {
+      const now = String(Math.floor(Date.now() / 1000));
+      expect(isTimestampValid(`${now}:extra:colons`)).toBe(false);
+    });
+
+    it("does not verify a body shifted behind a signed timestamp", () => {
+      const now = String(Math.floor(Date.now() / 1000));
+      const signature = signFor(now, "prefix:forgedBody");
+      expect(verifySlackSignature(secret, signature, now, "prefix:forgedBody")).toBe(true);
+      expect(verifySlackSignature(secret, signature, `${now}:prefix`, "forgedBody")).toBe(false);
     });
   });
 

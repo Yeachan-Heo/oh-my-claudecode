@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { loadContextText } from './context-text-loader.mjs';
 
 // Keep module loading and synchronous state reads off the SessionStart event loop.
 process.once('message', async ({ step, options, deadline }) => {
@@ -12,6 +13,12 @@ process.once('message', async ({ step, options, deadline }) => {
     } else if (step === 'wiki') {
       const { wikiIndexContext } = await import('../wiki-session-start.mjs');
       result = await wikiIndexContext(options.data);
+    } else if (step === 'tree') {
+      const { buildWorkspaceTree } = await import('./workspace-tree.mjs');
+      result = buildWorkspaceTree(options.directory, { deadlineMs: options.deadlineMs, skipPaths: options.skipPaths });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {

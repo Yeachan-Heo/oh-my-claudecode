@@ -7,8 +7,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { evaluateAgentHeavyPreflight } from '../../scripts/lib/pre-tool-enforcer-preflight.mjs';
+import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -51,7 +50,6 @@ function runPreToolEnforcerWithEnv(
       OMC_QUIET: '',
       // Reset Bedrock/routing env vars so tests are isolated from the host environment.
       // Tests that exercise Bedrock model-routing behaviour set these explicitly via `env`.
-      OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '',
       // Read budget (issue #4054): reset so a host-exported off switch or
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
@@ -595,7 +593,10 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
   });
 
   it('keeps team skill guidance on the Claude Code 2.1.x implicit team contract', () => {
-    const skillSource = readFileSync(join(process.cwd(), 'skills', 'team', 'SKILL.md'), 'utf-8');
+    const skillSource = [
+      readFileSync(join(process.cwd(), 'skills', 'team', 'SKILL.md'), 'utf-8'),
+      readFileSync(join(process.cwd(), 'skills', 'team', 'reference.md'), 'utf-8'),
+    ].join('\n');
 
     expect(skillSource).toContain('implicit Claude Code team');
     expect(skillSource).toContain('Agent/Task');
@@ -1214,56 +1215,52 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     }
   });
 
-  it('blocks agent-heavy Task preflight when transcript context budget is exhausted', () => {
+  it('does not block a Task spawn when the transcript reports a high context window', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-    });
-
-    expect(output?.decision).toBe('block');
-    expect(String(output?.reason)).toContain('Preflight context guard');
-    expect(String(output?.reason)).toContain('Safe recovery');
-  });
-
-  it('falls back to the default preflight threshold when the env value is invalid', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    for (const threshold of ['abc', '95abc', '0', '101']) {
-      const output = evaluateAgentHeavyPreflight({
-        toolName: 'Task',
-        transcriptPath,
-        env: {
-          ...process.env,
-          OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: threshold,
-        },
-      });
-
-      expect(output?.decision).toBe('block');
-      expect(String(output?.reason)).toContain('threshold: 72%');
-    }
-  });
-
-  it('preserves a valid preflight threshold env value', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-      env: {
-        ...process.env,
-        OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '85',
+    const output = runPreToolEnforcer({
+      tool_name: 'Task',
+      toolInput: {
+        subagent_type: 'oh-my-claudecode:executor',
+        description: 'Implement feature',
+        prompt: 'Add a small helper.',
       },
+      cwd: tempDir,
+      transcript_path: transcriptPath,
+      session_id: 'session-a2-task-context',
     });
 
-    expect(output).toBeNull();
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
   });
 
-  it('allows non-agent-heavy tools even when transcript context is high', () => {
+  it('ignores OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD after the preflight gate removal', () => {
+    const transcriptPath = join(tempDir, 'transcript.jsonl');
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
+
+    const output = runPreToolEnforcerWithEnv(
+      {
+        tool_name: 'Task',
+        toolInput: {
+          subagent_type: 'oh-my-claudecode:executor',
+          description: 'Implement feature',
+          prompt: 'Add a small helper.',
+        },
+        cwd: tempDir,
+        transcript_path: transcriptPath,
+        session_id: 'session-retired-preflight-env',
+      },
+      { OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '10' },
+    );
+
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
+  });
+
+  it('allows a Read when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
@@ -3412,5 +3409,83 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(String(hookOutputOf(readFullFile(over, 'session-rb-default')).additionalContext)).toContain(
       'budget 1500',
     );
+  });
+});
+
+describe('pre-tool-enforcer task list status prefix', () => {
+  const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  let tempDir: string;
+  let logDir: string;
+
+  beforeEach(() => {
+    tempDir = makeGitTemp('pte-task-list-');
+    logDir = join(tempDir, 'task-list-logs');
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const switchOn = () => ({ OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+  const saveList = (sid: string, items: Array<{ content: string; status: string }>, agentId?: string) =>
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, ...(agentId ? { agent_id: agentId } : {}) },
+      switchOn(),
+    );
+  const bashInput = (sid: string, extra: Record<string, unknown> = {}) => ({
+    session_id: sid,
+    cwd: tempDir,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command: 'ls' },
+    ...extra,
+  });
+  const advisoryOf = (output: Record<string, unknown>) =>
+    String((output.hookSpecificOutput as Record<string, unknown> | undefined)?.additionalContext ?? '');
+
+  it('starts the advisory with the counts of the main list when the switch is on', () => {
+    const sid = 'pte-task-list-main';
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), switchOn());
+
+    expect(advisoryOf(output).startsWith('[1 active, 1 pending] ')).toBe(true);
+  });
+
+  it('counts the list of the subagent that made the call, not the main list', () => {
+    const sid = 'pte-task-list-agent';
+    saveList(sid, [
+      { content: 'Alpha', status: 'in_progress' },
+      { content: 'Beta', status: 'pending' },
+    ]);
+    saveList(sid, [{ content: 'Sub', status: 'pending' }], 'a1');
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid, { agent_id: 'a1' }), switchOn());
+
+    // The subagent list call auto-starts its first pending task, so it has one active task.
+    expect(advisoryOf(output).startsWith('[1 active, 0 pending] ')).toBe(true);
+  });
+
+  it('adds no counts without the switch, even when a list exists', () => {
+    const sid = 'pte-task-list-off';
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { OMC_TASK_LIST: '' });
+
+    expect(advisoryOf(output)).toContain('Use parallel execution for independent tasks');
+    expect(advisoryOf(output)).not.toMatch(/\[\d+ active, \d+ pending\] /);
+  });
+
+  it('stays silent for Bash under OMC_QUIET=1, as before', () => {
+    const sid = 'pte-task-list-quiet';
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { ...switchOn(), OMC_QUIET: '1' });
+
+    expect(advisoryOf(output)).toBe('');
   });
 });

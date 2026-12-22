@@ -61,7 +61,7 @@ export const flatCode = (code: string): string =>
   code.split('\n').filter((line) => !/^\s*\/\//.test(line)).map((line) => line.trim()).filter(Boolean).join(' ');
 
 // The shell blocks of the skill (the fenced bash blocks), as written.
-export const bashBlocks = (text: string = skillText): string[] => [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+export const bashBlocks = (text: string = skillAndGuide): string[] => [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
 
 // The line every block that runs the script starts with: it sources locate.sh, which sets S.
 // The candidate roots a block tries for a helper, in order: the skill's own directory (the host substitutes it), the plugin root,
@@ -77,7 +77,7 @@ export const configDirLine = sourcing('config-dir.sh');
 export const configDirLineOf = (block: string): string =>
   block.split('\n').find((line) => line.startsWith(`for H in ${CANDIDATES};`) && line.includes('/config-dir.sh')) ?? '';
 // Every shell block that reads the configuration directory.
-export const configDirBlocks = (text: string = skillText): string[] => bashBlocks(text).filter((block) => configDirLineOf(block) !== '');
+export const configDirBlocks = (text: string = skillAndGuide): string[] => bashBlocks(text).filter((block) => configDirLineOf(block) !== '');
 
 // Runs a command of the doctor script in a synthetic environment. Preload scripts (--require) change the process the
 // command runs in, e.g. to report another platform. `script` runs a copy of the script instead of this checkout's.

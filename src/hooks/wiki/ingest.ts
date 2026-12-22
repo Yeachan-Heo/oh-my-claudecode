@@ -21,6 +21,7 @@ import {
   resolvePageFilename,
   extractWikiLinkNames,
 } from './storage.js';
+import { addRelations, checkRelations, readGraphSchema } from './relations.js';
 
 /**
  * Ingest knowledge into the wiki.
@@ -42,17 +43,14 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const links = extractWikiLinks(root, input.content);
     const existing = readPage(root, slug);
 
-    if (existing) {
-      // Merge into existing page
-      const merged = mergePage(existing, input, links, now);
-      writePageUnsafe(root, merged);
-      result.updated.push(slug);
-    } else {
-      // Create new page
-      const page = createPage(slug, input, links, now);
-      writePageUnsafe(root, page);
-      result.created.push(slug);
-    }
+    // Merge into an existing page, or create a new one
+    const page = existing
+      ? mergePage(existing, input, links, now)
+      : createPage(slug, input, links, now);
+    recordRelations(root, page, input, result);
+    writePageUnsafe(root, page);
+    if (existing) result.updated.push(slug);
+    else result.created.push(slug);
 
     updateIndexUnsafe(root);
 
@@ -68,6 +66,32 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
 
   result.totalAffected = result.created.length + result.updated.length;
   return result;
+}
+
+/**
+ * Validate the relations of an ingest and record the accepted ones on the page.
+ * Relations are ignored with a notice when graph mode is off.
+ */
+function recordRelations(root: string, page: WikiPage, input: WikiIngestInput, result: WikiIngestResult): void {
+  if (!input.relations || input.relations.length === 0) return;
+  const schema = readGraphSchema(root);
+  if (!schema) {
+    result.notice = 'graph mode off';
+    return;
+  }
+  // A relations line that is not valid JSON is kept as raw text. Writing the new list next to it would leave two
+  // relations lines, and the next read would take the broken one, so the accepted relations would be lost.
+  if (page.frontmatter.extra?.some(line => /^relations\s*:/.test(line))) {
+    const reason = 'relations line in page is not valid JSON; fix it by hand';
+    result.rejectedRelations = [
+      ...(result.rejectedRelations ?? []),
+      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason })),
+    ];
+    return;
+  }
+  const { accepted, rejected } = checkRelations(root, schema, page, input.relations, input.sources?.[0]);
+  page.frontmatter.relations = addRelations(page.frontmatter.relations ?? [], accepted);
+  result.rejectedRelations = [...(result.rejectedRelations ?? []), ...rejected];
 }
 
 /** Create a new wiki page from ingest input. */

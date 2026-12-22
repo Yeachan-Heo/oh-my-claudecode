@@ -1,13 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterAll, describe, expect, it } from 'vitest';
 import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
@@ -58,6 +61,7 @@ async function dirWithActiveMode(
 interface RunResult {
   code: number | null;
   stderr: string;
+  stdout: string;
 }
 
 function childEnvironment(env: Record<string, string>): NodeJS.ProcessEnv {
@@ -78,12 +82,16 @@ function runHookInput(
       env: childEnvironment(env),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk);
     });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stderr }));
+    child.on('close', (code) => resolve({ code, stderr, stdout }));
     child.stdin.write(input);
     child.stdin.end();
   });
@@ -223,6 +231,33 @@ describe('git-guardrails hook', () => {
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
     ['A=1 { git push; }', 'git push'],
+    // An assignment or `!` after `{` is skipped as before the command word: bash runs git push (or git reset --hard) there.
+    ['{ A=1 git push origin main; }', 'git push'],
+    ["{ GIT_SSH_COMMAND='ssh -i k' git push origin main; }", 'git push'],
+    ['{ ! git push; }', 'git push'],
+    ['{ { A=1 git push; }; }', 'git push'],
+    ['time { A=1 git reset --hard; }', 'git reset --hard'],
+    // The repetition of skipPrefix: a keyword and an assignment alternate before the command word. Each row needs the second pass.
+    ['{ ! A=1 git push; }', 'git push'],
+    ['! A=1 git push', 'git push'],
+    ['if A=1 git push; then :; fi', 'git push'],
+    // An assignment before `!` is skipped as a prefix too: an over-block, kept as a block (no allow replaces it).
+    ['A=1 ! git push', 'git push'],
+    // `!` after a brace group, `if` and `while` after a brace group, and `!` after time: bash runs the command word after them.
+    ['{ ! git reset --hard; }', 'git reset --hard'],
+    ['{ if git push --force; then :; fi; }', 'git push'],
+    ['{ while git clean -fd; do break; done; }', 'git clean -f'],
+    ['time ! git push --force', 'git push'],
+    // An append (NAME+=v) and a subscripted (NAME[i]=v) assignment are prefixes too, as the first word and after `{`: bash runs the
+    // command word after them. `env` reads NAME+=v and NAME[i]=v as operands that set a variable, so git push runs after them.
+    ['A+=1 git push', 'git push'],
+    ['{ A+=1 git push; }', 'git push'],
+    ['A[1]=x git push', 'git push'],
+    ['{ A[1]=x git push; }', 'git push'],
+    // A subscript with a nested or an escaped ']' is still an assignment prefix: bash runs git push after it.
+    ['A[x[1]]=7 git push', 'git push'],
+    ['{ A[1\\]]=x git push; }', 'git push'],
+    ['env A+=1 git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -404,6 +439,11 @@ describe('git-guardrails hook', () => {
     ['xargs -n1 sh', 'command from input to inspect'],
     ['xargs bash -x', 'command from input to inspect'],
     ['xargs bash -o pipefail', 'command from input to inspect'],
+    ["xargs bash -- -c 'git push -f'", 'command from input to inspect'],
+    ["xargs bash - -c 'git push -f'", 'command from input to inspect'],
+    // The input can be the script after a -c whose separator has nothing after it, so a missing script is refused under xargs.
+    ['xargs bash -c --', 'command from input to inspect'],
+    ['xargs bash -c -', 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
     ['xargs zsh', 'command from input to inspect'],
@@ -506,6 +546,15 @@ describe('git-guardrails hook', () => {
     ["mksh -oc pipefail 'git push -f'", 'git push'],
     ["bash -eo pipefail -c 'git push -f'", 'git push'],
     ["bash -co pipefail 'git push -f'", 'git push'],
+    // The options after -c end with --, or are read as options: the script is the first word that is no option. bash, dash, sh and ksh take it.
+    ["bash -c -- 'git push -f'", 'git push'],
+    ["sh -c -- 'git reset --hard'", 'git reset --hard'],
+    ["bash -c - 'git push -f'", 'git push'],
+    ["bash -c -e - 'git push -f'", 'git push'],
+    ["bash -c -e 'git push -f'", 'git push'],
+    ["bash -c -x 'git push -f'", 'git push'],
+    ["bash -c -o pipefail 'git push -f'", 'git push'],
+    ["ksh -c -- 'git push -f'", 'git push'],
     // csh and tcsh: -D takes the rest of its word, and the -c after it is read.
     ["tcsh -DFOO -c 'git push -f'", 'git push'],
     ["csh -Dfoo -c 'git push -f'", 'git push'],
@@ -563,6 +612,12 @@ describe('git-guardrails hook', () => {
     ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
     ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
     ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // A newline inside a substitution reads no body of a here-document opened on the line before it: the push in the substitution is a command.
+    // The apostrophe of the outer body blinds the splitter, so only the tokenizer finds it.
+    ["cat <<A\nit's\nA\ncat <<EOF $(echo a\ngit push origin main)\nx\nEOF\n", 'git push'],
+    // UNTERMINATED: a here-document that a substitution opens and never reads has no body. The closing EOF line matters: read after the
+    // outer newline (the old reading) it is a terminated body, so this row is allowed without the fix.
+    ['x=$(cat <<EOF)\nfoo\nEOF\n', 'unterminated here-document to inspect'],
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
@@ -653,6 +708,35 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\na=(x $(git push origin main)", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
+    // The omc commands that roll back or undo the work: a checkpoint rollback with --force, and undo (a reset of HEAD).
+    ['omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx omc undo --yes', 'omc undo'],
+    ['omc-cli checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx -y -p oh-my-claude-sisyphus omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx --package=oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx -p oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx --registry https://registry.example.invalid -p oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx --prefix ./tools omc undo', 'omc undo'],
+    ['bunx omc undo', 'omc undo'],
+    ['npm exec -p oh-my-claude-sisyphus -- omc undo', 'omc undo'],
+    ['pnpm dlx -p oh-my-claude-sisyphus omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    // The graph approval that denies a run and rolls back with --force: the same rollback as checkpoint rollback --force.
+    ['omc graph approvals decide r1 a1 denied --rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['omc graph approvals decide r1 a1 denied --force --rollback=abc123', 'omc checkpoint rollback --force'],
+    // The plugin-only forms: the bridge script and the bin script run as node or bun, with or without node options.
+    ['node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['node ${CLAUDE_PLUGIN_ROOT}/bin/oh-my-claudecode.js undo', 'omc undo'],
+    ['node --no-warnings bridge/cli.cjs undo', 'omc undo'],
+    ['node --require ./preload.cjs bridge/cli.cjs undo', 'omc undo'],
+    ['bun bridge/cli.cjs undo', 'omc undo'],
+    ['bun run bridge/cli.cjs undo', 'omc undo'],
+    ['cd repo && node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs undo', 'omc undo'],
+    ['sudo node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs undo', 'omc undo'],
+    ["bash -c 'node \"$CLAUDE_PLUGIN_ROOT\"/bridge/cli.cjs undo'", 'omc undo'],
+    ['sudo omc undo', 'omc undo'],
+    ["bash -c 'omc undo'", 'omc undo'],
+    ['npx -c "omc checkpoint rollback abc123 --force"', 'omc checkpoint rollback --force'],
+    ['xargs omc checkpoint rollback abc123', 'omc checkpoint rollback --force'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -716,6 +800,19 @@ describe('git-guardrails hook', () => {
     "fish -C'echo ok'",
     "fish -d 1 -c 'echo ok'",
     "bash -cl 'echo ok'",
+    // The options after -c end with --, or are read as options: the script after them is echo ok.
+    "bash -c -- 'echo ok'",
+    "bash -c -e 'echo ok'",
+    // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
+    'bash -c --',
+    'bash -c -',
+    // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
+    "bash -- -c 'git push -f'",
+    "bash - -c 'git push -f'",
+    // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
+    "bash -c -- --login -c 'git push -f'",
+    // A bare - ends the options too: the script is the function definition, and the -c after it is a positional parameter.
+    "bash -c - '-(){ :; }; -' -c 'git push -f'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
@@ -746,6 +843,14 @@ describe('git-guardrails hook', () => {
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
+    '{ A=1 git status; }',
+    'time ! git status',
+    '{ if A=1 git status; then :; fi; }',
+    // The append and subscripted forms of an assignment before the command word, as the contrast of the blocked rows above.
+    'A+=1 git status',
+    '{ A+=1 git status; }',
+    'A[1]=x git status',
+    'env A+=1 git status',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
     'echo "git push"',
@@ -877,6 +982,21 @@ describe('git-guardrails hook', () => {
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
     // Outside a here-document and quotes, an ANSI-C word is an argument as before.
     "echo $'a\\nb'",
+    // The omc commands that only list, or roll back a path without --force (the dirty-tree refusal of the command stays): not blocked.
+    'omc checkpoint list',
+    'omc checkpoint rollback abc123',
+    'npx omc checkpoint list',
+    'npx -y -p oh-my-claude-sisyphus omc checkpoint rollback abc123',
+    'echo omc undo',
+    // The graph approvals without --force: a rollback without --force refuses a dirty tree itself; a denial without rollback changes no tree.
+    'omc graph approvals decide r1 a1 denied',
+    'omc graph approvals decide r1 a1 denied --rollback abc123',
+    'omc graph approvals list',
+    // The node scripts that are not omc, and the npm commands that are not exec.
+    'node bridge/cli.cjs checkpoint list',
+    'node scripts/build.mjs undo',
+    'bunx prettier --check .',
+    'npm install -p oh-my-claude-sisyphus',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -884,6 +1004,85 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
   });
+
+  it('allows a long tail of -c options without recursing', async () => {
+    const command = `bash ${'-c '.repeat(3000)}'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('allows a long tail of -c clusters without exceeding the argument limit', async () => {
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('bounds the script text accumulated by a long option scan', async () => {
+    const huge = `bash ${Array(15).fill(`-${'c'.repeat(8500)}`).join(' ')} 'echo ok'`;
+    const result = await runHook(huge, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('shell text too large to inspect');
+    const withPush = await runHook(`${huge}; git push -f`, enabled);
+    expect(withPush.code).toBe(2);
+    expect(withPush.stderr).toContain('blocked "git push"');
+    const splitterOnly = await runHook(huge.replace(' ', '\u00a0'), enabled);
+    expect(splitterOnly.code).toBe(2);
+    expect(splitterOnly.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('bounds generated commands from a semicolon-heavy -c option scan', async () => {
+    const command = `bash -c '-${'c;'.repeat(3000)}' || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the candidate count independently of text size', async () => {
+    const command = `bash ${Array(150000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('charges raw suffix length before resolving positional parameters', async () => {
+    const command = `bash -c '-${'c'.repeat(100000)}${'x'.repeat(2000000)}$@' unused || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('shares the expansion budget across the entire command', async () => {
+    const command = `${`bash -c '-${'c;'.repeat(1400)}' || :; `.repeat(12)}g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the scan work of expanded option suffixes under the hook deadline', async () => {
+    const command = `bash -c '-${'c'.repeat(20)}; find ${'git '.repeat(24000)}' || :; g$'it' push -f`;
+    const child = spawn('node', [runner, script], {
+      cwd: root,
+      env: childEnvironment(enabled),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const startedAt = performance.now();
+    const exit = new Promise<{ code: number | null; elapsedMs: number }>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, elapsedMs: performance.now() - startedAt }));
+    });
+    child.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: root }));
+    child.stdin.end();
+    const result = await exit;
+    expect(result.code).toBe(2);
+    expect(stderr).toContain('blocked "');
+    expect(result.elapsedMs).toBeLessThan(10000);
+  }, 40000);
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
   // here-document bodies below are expanded, so their substitutions run.
@@ -1068,7 +1267,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
-  it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {
+  it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1090,7 +1289,7 @@ describe('git-guardrails hook', () => {
           type: 'command',
           command: 'node',
           args: expect.arrayContaining(['${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs']),
-          timeout: 5,
+          timeout: 20,
         }),
       ]),
     );
@@ -1118,7 +1317,7 @@ describe('git-guardrails hook', () => {
       (resolve, reject) => {
         child.on('error', reject);
         child.on('close', (code) =>
-          resolve({ code, stderr, elapsedMs: performance.now() - startedAt }),
+          resolve({ code, stderr, stdout: '', elapsedMs: performance.now() - startedAt }),
         );
       },
     );
@@ -1164,7 +1363,7 @@ describe('git-guardrails hook', () => {
       (resolve, reject) => {
         child.on('error', reject);
         child.on('close', (code) =>
-          resolve({ code, stderr, elapsedMs: performance.now() - startedAt }),
+          resolve({ code, stderr, stdout: '', elapsedMs: performance.now() - startedAt }),
         );
       },
     );
@@ -1310,6 +1509,14 @@ describe('git-guardrails hook', () => {
       }
     });
 
+    it('omc rollback and undo pass without the switch or an active mode', async () => {
+      for (const command of ['omc checkpoint rollback abc123 --force', 'npx omc undo --yes']) {
+        const result = await runHook(command, {});
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
+      }
+    });
+
     it('non-git commands exit quickly without state checks', async () => {
       const result = await runHook('npm install', {});
       expect(result.code).toBe(0);
@@ -1395,5 +1602,200 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(2);
       expect(result.stderr).toContain('git branch -D');
     });
+  });
+});
+
+describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', () => {
+  const preserve = { OMC_PRESERVE_DIRTY: '1' };
+  const identity = {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+
+  function git(cwd: string, args: string[]): string {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } });
+  }
+
+  // A repository with one commit and one tracked change, plus an untracked file.
+  function dirtyRepo(): string {
+    const dir = freshGitDir();
+    writeFileSync(join(dir, 'tracked.txt'), 'one\n');
+    git(dir, ['add', 'tracked.txt']);
+    git(dir, ['commit', '-q', '-m', 'init']);
+    writeFileSync(join(dir, 'tracked.txt'), 'two\n');
+    writeFileSync(join(dir, 'new.txt'), 'untracked\n');
+    return dir;
+  }
+
+  function snapshots(repo: string): string[] {
+    const root = join(repo, '.git', 'omc-preserve');
+    return existsSync(root) ? readdirSync(root).sort() : [];
+  }
+
+  function sha256(path: string): string {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  }
+
+  function manifestOf(repo: string): Record<string, unknown> {
+    const [name] = snapshots(repo);
+    return JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8'));
+  }
+
+  it('snapshots before reset --hard and lets it run when the guard is off', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+    expect(result.stdout).toContain(join(repo, '.git', 'omc-preserve', snapshots(repo)[0]));
+    expect(result.stdout).toContain('Dirty worktree preserved at');
+  });
+
+  it('snapshots with the guard explicitly off and never blocks', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', { ...preserve, OMC_GIT_GUARDRAILS: '0' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('writes nothing without the switch', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', {}, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+    const hashes = { 'new.txt': sha256(join(repo, 'new.txt')), 'ignored.log': sha256(join(repo, 'ignored.log')) };
+
+    const result = await runHook('git clean -fdx', preserve, repo);
+    expect(result.code).toBe(0);
+    git(repo, ['clean', '-fdx']);
+
+    const [name] = snapshots(repo);
+    expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(true);
+    for (const [file, hash] of Object.entries(hashes)) {
+      expect(sha256(join(repo, '.git', 'omc-preserve', name, 'untracked', file))).toBe(hash);
+    }
+  });
+
+  it('snapshots the worktree named by git -C, not the working directory', async () => {
+    const root = freshGitDir();
+    const main = join(root, 'main');
+    const wt = join(root, 'wt');
+    mkdirSync(main);
+    mkdirSync(wt);
+    gitInit(main);
+    gitInit(wt);
+    writeFileSync(join(wt, 'tracked.txt'), 'one\n');
+    git(wt, ['add', 'tracked.txt']);
+    git(wt, ['commit', '-q', '-m', 'init']);
+    writeFileSync(join(wt, 'tracked.txt'), 'two\n');
+
+    const result = await runHook('git -C ../wt reset --hard', preserve, main);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(main)).toEqual([]);
+    expect(manifestOf(wt).worktree).toBe(resolve(main, '../wt'));
+    const [name] = snapshots(wt);
+    expect(readFileSync(join(wt, '.git', 'omc-preserve', name, 'diff.patch'), 'utf8')).toContain('+two');
+  });
+
+  it('snapshots the directory of a cd before git clean -fd', async () => {
+    const root = freshGitDir();
+    const sub = join(root, 'sub');
+    mkdirSync(sub);
+    gitInit(sub);
+    writeFileSync(join(sub, 'new.txt'), 'untracked\n');
+
+    const result = await runHook('cd sub && git clean -fd', preserve, root);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(sub)).toHaveLength(1);
+    expect(manifestOf(sub).worktree).toBe(sub);
+  });
+
+  it('marks a target taken from an expansion as uncertain, and refuses it under require', async () => {
+    const repo = dirtyRepo();
+    const first = await runHook('git -C "$DIR" reset --hard', preserve, repo);
+    expect(first.code).toBe(0);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true, snapshotComplete: false });
+
+    const required = await runHook('git -C "$DIR" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, repo);
+    expect(required.code).toBe(2);
+    expect(required.stderr).toContain('target-unknown');
+  });
+
+  it('refuses under require when an untracked file is over the byte limit', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, 'big.txt'), 'x'.repeat(200));
+    const env = { OMC_PRESERVE_DIRTY: 'require', OMC_PRESERVE_MAX_BYTES: '50' };
+
+    const result = await runHook('git reset --hard', env, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('max-bytes');
+  });
+
+  it('reads the directory of an omc rollback from the shell, so require does not refuse a clean repository', async () => {
+    const repo = freshGitDir();
+    writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+    git(repo, ['add', 'tracked.txt']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+
+    const result = await runHook('omc checkpoint rollback abc123 --force', { OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
+  });
+
+  it('snapshots a command whose label the guard cannot read, with the guard off', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('echo x | xargs git clean -fd', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true });
+  });
+
+  it('takes one snapshot when the same blocked command runs twice', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
+
+    expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
+    expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('records the tip of a branch that git branch -D deletes, without a tree snapshot', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'feature']);
+    const tip = git(repo, ['rev-parse', 'feature']).trim();
+
+    const result = await runHook('git branch -D feature', preserve, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
+    expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(false);
+  });
+
+  it('takes no snapshot before git push', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git push origin main', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toEqual([]);
   });
 });

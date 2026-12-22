@@ -135,8 +135,10 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 
 
 // Call only after resolveWorkerTarget has verified an exact canonical trusted target.
-// budget-guard.mjs is deliberately absent: its state-root resolution runs synchronous git
-// probes that a Worker cannot interrupt, so it stays on the killable child path.
+// These hooks run synchronous git probes that a Worker cannot interrupt, so they are deliberately
+// absent and stay on the killable child path: budget-guard.mjs, workflow-drift-guard.mjs,
+// code-simplifier.mjs, persistent-mode.mjs, session-start.mjs, subagent-tracker.mjs and
+// post-tool-use-failure.mjs.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
@@ -146,8 +148,6 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
   ['context-guard-stop.mjs', { event: 'Stop' }],
-  ['workflow-drift-guard.mjs', { event: 'Stop' }],
-  ['code-simplifier.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
 ]);
@@ -183,7 +183,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }
@@ -252,7 +252,31 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
+// the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
+function recordHookCrash(entry) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  try {
+    require('./lib/crash-log.cjs').recordCrash(entry);
+  } catch { /* fail-open */ }
+}
+
+// A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  if (exitCode === 0 || exitCode === 2) return;
+  const stack = (error && error.stack) || stderrTail || '';
+  recordHookCrash({
+    hook: basename(targetPath),
+    kind: 'exit-nonzero',
+    exitCode,
+    message: error ? error.message : signal ? `killed by ${signal}` : '',
+    stack: String(stack),
+  });
+}
+
 function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -780,6 +804,10 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       detached: true,
     });
     sink.attachChild(child);
+    let stderrTail = Buffer.alloc(0);
+    if (process.env.OMC_CRASH_LOG === '1') {
+      child.stderr?.on('data', (chunk) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-4096); });
+    }
     childIdentity = child.pid ? captureProcessStartIdentity(child.pid) : null;
 
     // The generic child is detached into its own process group (POSIX). If the
@@ -827,7 +855,7 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       });
     }, timeoutMs);
 
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (terminal) return;
       if (destinationClosed) return;
       settling = true;
@@ -853,6 +881,9 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
         }
         releaseGenericChild(child);
         const childStatus = typeof code === 'number' ? code : 0;
+        if (complete && !sink.hasClosedDestination()) {
+          recordExitNonzero(targetPath, typeof code === 'number' ? code : null, null, stderrTail.toString('utf8'), signal);
+        }
         finish(complete ? (sink.hasClosedDestination() ? 0 : childStatus) : 1);
       });
     });
@@ -943,9 +974,13 @@ import(targetUrl).then(
 
 /**
  * git-guardrails.mjs is a no-op when explicitly disabled; skip starting its
- * worker entirely. Returns 0 to exit, or null to run the worker.
+ * worker entirely. A team worker under the PR flow (OMC_TEAM_PR_FLOW=1 with
+ * OMC_TEAM_WORKER set) has its own enforcement, which git-guardrails.mjs applies
+ * whatever OMC_GIT_GUARDRAILS says, so the worker starts then. Returns 0 to exit,
+ * or null to run the worker.
  */
 function gitGuardrailsPreCheck() {
+  if (process.env.OMC_TEAM_PR_FLOW === '1' && process.env.OMC_TEAM_WORKER) return null;
   if (process.env.OMC_GIT_GUARDRAILS === '0') return 0;
   return null;
 }
@@ -956,6 +991,13 @@ function gitGuardrailsPreCheck() {
 // while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
 // Returns 0 to exit without starting the hook, or null to run it.
 const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+// The account notice prints only inside an account session. Outside one (OMC_ACCOUNTS_STATE_DIR unset or blank) it exits here, so the notice's own node process does not start.
+// The runner's node process has already started for these hooks in every session: that process is the cost the registration in hooks/hooks.json adds for every user.
+function accountsNoticePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'accounts-notice.mjs') return null;
+  return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1000,6 +1042,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();
@@ -1008,6 +1051,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         resolve(status);
       };
 
+      const deadlineAt = Date.now() + timeoutMs;
       timer = setTimeout(async () => {
         if (terminal) return;
         discardOutput = true;
@@ -1021,7 +1065,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink);
         sink.uninstall();
         resolve(0);
-      }, timeoutMs);
+      }, Math.max(0, deadlineAt - Date.now()));
 
       try {
         worker = new Worker(WORKER_STDIN_BOOTSTRAP, {
@@ -1029,7 +1073,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
           stdin: true,
           stdout: true,
           stderr: true,
-          env: process.env,
+          env: { ...process.env, OMC_HOOK_DEADLINE_MS: String(deadlineAt) },
           workerData: { omcWorkerTarget: pathToFileURL(targetPath).href },
         });
         if (process.stdin.readableEnded) worker.stdin.end();
@@ -1099,7 +1143,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1163,9 +1207,11 @@ module.exports = {
   desiredTimeoutCushionMs,
   platformTimeoutCushionMs,
   runGenericChild,
+  runWorker,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
+  accountsNoticePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

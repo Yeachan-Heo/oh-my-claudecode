@@ -5,6 +5,7 @@
  * the whole body of every request to Jev and every file the module writes.
  */
 
+import { TextEncoder } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
 import { register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
@@ -512,6 +513,24 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all, label).not.toContain('leftprivatecharsXX');
   }, 20000);
 
+  it('FULL_INPUT keeps every scoring request of a compaction within the window of Jev in bytes; the fixed lengths of the other runs overflow it', async () => {
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const requests = async (env) => {
+      const s = await host({ env, tokens: 190000 });
+      s.$.session.compact = async () => ({});
+      const { body } = await s.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(big)]));
+      const parsed = body.split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((b) => b.state?.results);
+      const bytes = Math.max(0, ...parsed.map((b) => new TextEncoder().encode(JSON.stringify(b)).length));
+      return { count: parsed.length, bytes };
+    };
+    const control = await requests({});
+    const full = await requests({ OMC_JEV_COMPACT_FULL_INPUT: 'active' });
+    expect(control.count).toBeGreaterThan(0);
+    expect(full.count).toBeGreaterThan(0);
+    expect(control.bytes).toBeGreaterThan(40000); // fixed lengths of 40 results overflow the window
+    expect(full.bytes).toBeLessThanOrEqual(40000); // the window of Jev in bytes
+  }, 20000);
+
   const DERIVED = 'KOVA-8815-zt';
 
   it('holds a message that quotes what a copy derived from the withheld result out of the pass that fills the verdicts', async () => {
@@ -538,20 +557,78 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all).not.toContain(IDENT);
   }, 20000);
 
-  it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
-    // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
-    const over = [{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => 'x'.repeat(501000) }];
+  // The conversation of both cases: the bulk result of `cat bulk-0.txt` is withheld alone, and the user messages quote it (IDENT) or not (PLAIN) and reach the task of a request.
+  const quoteConversation = (text) => handled([...conversation([{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => text }]).slice(0, -2),
+    Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
+    Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
+    ...tail()]);
+
+  it('past the quotation limit no request goes out, so neither the task nor the identifier reaches Jev', async () => {
+    // Beyond the limit every call is held for a copy and nothing is scored, so no request is made at all.
     const s = await host({ score: 1 });
-    const run = await s.compact(handled([...conversation(over).slice(0, -2),
-      Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
-      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
-      ...tail()]));
+    const run = await s.compact(quoteConversation('x'.repeat(501000)));
     expect(run.record).toMatchObject({ result: 'jev' });
-    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter(Array.isArray);
-    expect(tasks.length).toBeGreaterThan(0); // a request with the task went out
-    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
+    expect(s.bodies).toEqual([]);
     expect(run.body).not.toContain(IDENT);
   }, 30000);
+
+  it('below the quotation limit the same messages send the plain part of the task and never the identifier', async () => {
+    // The control of the case above: the same conversation with the bulk result under the limit does send a request, with the plain message in its task.
+    const s = await host({ score: 1 });
+    const run = await s.compact(quoteConversation(`${'x'.repeat(499000)} ${IDENT}`));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter((t) => t !== undefined);
+    expect(tasks.length).toBeGreaterThan(0);
+    expect(s.bodies.join('\n')).toContain(PLAIN);
+    expect(s.bodies.join('\n')).not.toContain(IDENT);
+    expect(run.body).not.toContain(IDENT);
+  }, 30000);
+});
+
+describe('the checkpoint of a Jev compaction (OMC_JEV_CHECKPOINT=active)', () => {
+  const GHP = 'ghp_' + 'A'.repeat(36);
+  const reads = (n) => Array.from({ length: n }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+  const rows = (calls) => handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(calls)]);
+  const checkpointsOf = (s) => [...s.files.entries()].filter(([p]) => /checkpoint-jev-.*\.json$/.test(p)).map(([, t]) => t);
+  const compactWith = async (env, calls, options = {}) => {
+    const s = await host({ env, tokens: 190000 });
+    s.$.session.compact = async () => ({});
+    await s.compact(rows(calls), options);
+    return s;
+  };
+
+  it('writes one jev checkpoint with the last user request, the last tool call and the five newest files', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, reads(40));
+    const written = checkpointsOf(s);
+    expect(written).toHaveLength(1);
+    expect(JSON.parse(written[0])).toMatchObject({
+      trigger: 'jev',
+      session_id: 'sess-paths',
+      current_work: {
+        last_user_message: 'Task: review the work.',
+        last_tool_call: { tool: 'Read', where: '/work/app/notes-39.txt' },
+        recent_files: ['/work/app/notes-39.txt', '/work/app/notes-38.txt', '/work/app/notes-37.txt', '/work/app/notes-36.txt', '/work/app/notes-35.txt'],
+      },
+    });
+  }, 20000);
+
+  it.each([[undefined], [''], ['1'], ['shadow'], ['Active']])('writes no checkpoint unless OMC_JEV_CHECKPOINT is exactly active (%s)', async (value) => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: value }, reads(40));
+    expect(checkpointsOf(s)).toHaveLength(0);
+  }, 20000);
+
+  it('writes no checkpoint for a compaction of a subagent', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, reads(40), { agentId: 'agent-1' });
+    expect(checkpointsOf(s)).toHaveLength(0);
+  }, 20000);
+
+  it('masks the file paths like the request text: a token in a path and a secret path leave no secret in the checkpoint', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, [...reads(3), call('Read', { file_path: '/home/u/.ssh/id_rsa' }), call('Read', { file_path: `/work/app/key-${GHP}.txt` })]);
+    const [text] = checkpointsOf(s);
+    expect(text).not.toContain('A'.repeat(36));
+    expect(text).not.toContain('id_rsa');
+    expect(JSON.parse(text).current_work.recent_files[0]).toMatch(/^\/work\/app\/key-/);
+  }, 20000);
 });
 
 describe('a chain of calls, each copying what the call before it derived from a withheld result', () => {
@@ -578,6 +655,39 @@ describe('a chain of calls, each copying what the call before it derived from a 
     const held = new Map([['pending-1', 'a copy of a withheld result'], ['pending-2', '/data/clients']]);
     const found = withheldWithCopies(messages, cfg, { secret: new Map(), held, moves: new Map() }, Date.now() + 60000);
     expect([...found.copyHeld]).toEqual(['pending-1']);
+  });
+});
+
+describe('a copy of a withheld result past the quotation limit', () => {
+  const cfg = { privatePaths: ['/home/u/vault'], notifications: false, blockTraces: false };
+  // A distinctive line of 40 characters, which the Write copies whole: the withheld results hold it, and the copy is held for it.
+  const LINE = 'line-QX7-0c9e3b1a7f2d4e6b8a0c1d3e5f7a9b2c4d6e8f';
+  const writeId = (messages) => messages.flatMap((m) => m.toolUses || []).find((u) => u.tool === 'Write').tool_use_id;
+
+  it.each([
+    // QUOTE_MAX_CHARS of hooks/jev-compaction.mjs, which the module does not export: the withheld text is exactly the length given.
+    ['past the limit', 501000],
+    ['at the limit', 500000],
+    ['just below the limit', 499999],
+  ])('holds a Write that copies a private Read, %s', (_label, length) => {
+    const messages = conversation([
+      { ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => `${'x'.repeat(length - LINE.length - 1)}\n${LINE}` },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
+  });
+
+  it('holds a Write that copies a line of Bash output past the limit', () => {
+    // Shell output is withheld whole while a private path is set: three results of 200000 characters pass the limit.
+    const messages = conversation([
+      { ...bash('make report'), text: () => `${'b'.repeat(200000)}\n${LINE}` },
+      { ...bash('make logs'), text: () => 'l'.repeat(200000) },
+      { ...bash('make tests'), text: () => 't'.repeat(200000) },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
   });
 });
 
@@ -791,10 +901,10 @@ describe('the directory a call ran in while private paths are configured', () =>
   });
 
   it.each([
-    ['a worktree entered', call('EnterWorktree', { name: 'w' }), [0, 2]],
-    ['a worktree left', call('ExitWorktree', {}), [0, 2]],
-    ['a shell call', bash('cd /work/app'), [0, 1, 2]],
-  ])('holds a call before and after %s', async (_label, mover, held) => {
+    ['a worktree entered', call('EnterWorktree', { name: 'w' }), [2]],
+    ['a worktree left', call('ExitWorktree', {}), [2]],
+    ['a shell call', bash('cd /work/app'), [1, 2]],
+  ])('judges a call before %s by the start directory and holds one after it', async (_label, mover, held) => {
     await expectHeld([relative, mover, agent], held);
   });
 

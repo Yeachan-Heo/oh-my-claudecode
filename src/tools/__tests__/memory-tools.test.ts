@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import {
   projectMemoryAddDirectiveTool,
   projectMemoryAddNoteTool,
@@ -101,7 +102,8 @@ describe('memory-tools payload validation', () => {
         workingDirectory: TEST_DIR,
       });
 
-      const centralizedPath = join(stateDir, 'non-git', 'project-memory.json');
+      const centralizedPath = getWorktreeProjectMemoryPath(TEST_DIR);
+      expect(dirname(centralizedPath)).toBe(join(stateDir, 'non-git', 'project-memory'));
 
       expect(result.content[0].text).toContain(centralizedPath);
       expect(JSON.parse(readFileSync(centralizedPath, 'utf-8')).projectRoot).toBe(TEST_DIR);
@@ -113,7 +115,8 @@ describe('memory-tools payload validation', () => {
   });
 
   it('should add a directive when existing memory lacks userDirectives', async () => {
-    const memoryPath = join(TEST_DIR, '.omc', 'project-memory.json');
+    const memoryPath = getWorktreeProjectMemoryPath(TEST_DIR);
+    mkdirSync(dirname(memoryPath), { recursive: true });
     writeFileSync(memoryPath, JSON.stringify({
       version: '1.0.0',
       lastScanned: Date.now(),
@@ -139,7 +142,8 @@ describe('memory-tools payload validation', () => {
   });
 
   it('should add a note when existing memory lacks customNotes', async () => {
-    const memoryPath = join(TEST_DIR, '.omc', 'project-memory.json');
+    const memoryPath = getWorktreeProjectMemoryPath(TEST_DIR);
+    mkdirSync(dirname(memoryPath), { recursive: true });
     writeFileSync(memoryPath, JSON.stringify({
       version: '1.0.0',
       lastScanned: Date.now(),

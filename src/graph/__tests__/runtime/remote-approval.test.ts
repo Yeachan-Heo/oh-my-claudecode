@@ -9,12 +9,20 @@ import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
   parseDecisionArtifact,
   writeApprovalDecision,
+  writeHumanAnswer,
 } from "../../runtime/remote-approval.js";
-import type { ApprovalRequest } from "../../runtime/types.js";
+import {
+  PUBLISH_LIMIT_BYTES,
+  listRunArtifacts,
+  sha256Hex,
+} from "../../runtime/human-ask-files.js";
+import { resolveRunDirHandle } from "../../runtime/run-dir.js";
+import type { ApprovalRequest, HumanAskRequest } from "../../runtime/types.js";
 
 const REQUEST: ApprovalRequest = {
   run_id: "run-1",
@@ -369,5 +377,303 @@ describe("approval artifact containment (#4011 follow-up)", () => {
     symlinkSync(outside, join(runDir, "approvals", "pending"), "dir");
 
     expect(listPendingApprovals(runsRoot)).toEqual([]);
+  });
+});
+
+describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
+  const FIELDS = [
+    { name: "env", type: "enum" as const, required: true, values: ["staging", "prod"] },
+  ];
+  const FILE_FIELDS = [{ name: "report", type: "filepath" as const, required: true }];
+  const ASK = (fields: HumanAskRequest["fields"] = FIELDS, publish: string[] = []): HumanAskRequest => ({
+    run_id: "run-1",
+    node_id: "ask",
+    activation_id: "ask-act0",
+    prompt_text: "Which environment?",
+    fields,
+    publish,
+    timeout_ms: 60_000,
+  });
+
+  /** Project root with a run directory; the answer CLI resolves paths against the project root. */
+  function setupProject(): { projectRoot: string; runsRoot: string; runDir: string } {
+    const projectRoot = makeRunsRoot();
+    const runsRoot = join(projectRoot, ".omc", "graph-runs");
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    return { projectRoot, runsRoot, runDir: join(runsRoot, "run-1") };
+  }
+
+  it("open writes the pending question once and keeps its deadline across a resume", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    const deadline = prompter.open(ASK(), Date.parse("2026-01-01T00:00:00Z"));
+    expect(deadline).toBe(Date.parse("2026-01-01T00:01:00Z"));
+    const pending = JSON.parse(
+      readFileSync(join(runsRoot, "run-1", "approvals", "pending", "ask-act0.json"), "utf8"),
+    );
+    expect(pending).toMatchObject({ kind: "answer", deadline_at: "2026-01-01T00:01:00.000Z" });
+    // Resumed later: the original deadline survives.
+    expect(prompter.open(ASK(), Date.parse("2026-01-01T00:30:00Z"))).toBe(deadline);
+    expect(listPendingApprovals(runsRoot)).toEqual([
+      expect.objectContaining({ kind: "answer", activation_id: "ask-act0" }),
+    ]);
+  });
+
+  it("refuses an answer with a wrong enum value and leaves the question open", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "qa" }, projectRoot }),
+    ).toThrow(/^invalid_request: field env must be one of: staging, prod$/);
+    expect(existsSync(join(runDir, "approvals", "decisions", "ask-act0.json"))).toBe(false);
+    expect(existsSync(join(runDir, "approvals", "pending", "ask-act0.json"))).toBe(true);
+    expect(prompter.poll(ASK())).toBeNull();
+  });
+
+  it("refuses unknown fields and missing required fields", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(), Date.now());
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging", x: 1 }, projectRoot }),
+    ).toThrow(/^invalid_request: unknown field x$/);
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: {}, projectRoot }),
+    ).toThrow(/^invalid_request: missing required field env$/);
+  });
+
+  it("accepts a valid answer and polls it back", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot, decidedBy: "alice" });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+    prompter.close(ASK());
+    expect(existsSync(join(runsRoot, "run-1", "approvals", "pending", "ask-act0.json"))).toBe(false);
+  });
+
+  it("refuses a second answer to the same question and keeps the first", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "prod" }, projectRoot }),
+    ).toThrow(/already answered/);
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
+  it("refuses a plain decision for a human-ask question and writes nothing", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "ask-act0", "approved", "cli")).toThrow(/use approvals answer/);
+    expect(existsSync(join(runDir, "approvals", "decisions", "ask-act0.json"))).toBe(false);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
+  it("keeps the first answer's published file when a second answer is refused", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const input = { report: "report.txt" };
+    writeFileSync(join(projectRoot, "report.txt"), "content A");
+    const first = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input, projectRoot });
+    writeFileSync(join(projectRoot, "report.txt"), "content B");
+    expect(() => writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input, projectRoot })).toThrow(/already answered/);
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts.map((artifact) => artifact.sha256)).toEqual([sha256Hex(Buffer.from("content A"))]);
+    expect(first.answer).toMatchObject({ report: { sha256: sha256Hex(Buffer.from("content A")) } });
+  });
+
+  it("refuses an answer where a stray plain decision sits, and leaves that file in place", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    mkdirSync(join(runDir, "approvals", "decisions"), { recursive: true });
+    const stray = join(runDir, "approvals", "decisions", "ask-act0.json");
+    writeFileSync(stray, JSON.stringify({ decision: "approved", decided_at: "2026-01-01T00:00:00Z" }));
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot }),
+    ).toThrow(/already answered/);
+    expect(readFileSync(stray, "utf8")).toContain("approved");
+    expect(prompter.poll(ASK())).toBeNull();
+  });
+
+  it("never unlinks a partly written decision that another writer is still producing", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(), Date.now());
+    mkdirSync(join(runDir, "approvals", "decisions"), { recursive: true });
+    const partial = join(runDir, "approvals", "decisions", "ask-act0.json");
+    writeFileSync(partial, '{"kind":"answer","answer":{"env":"pro');
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot }),
+    ).toThrow(/already answered/);
+    expect(readFileSync(partial, "utf8")).toBe('{"kind":"answer","answer":{"env":"pro');
+  });
+
+  it("leaves no published copy behind when a later field of the same answer is refused, and a smaller retry lands", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const TWO_FILES = [
+      { name: "report", type: "filepath" as const, required: true },
+      { name: "extra", type: "filepath" as const, required: true },
+    ];
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(TWO_FILES, ["report", "extra"]), Date.now());
+    writeFileSync(join(projectRoot, "report.bin"), Buffer.alloc(6 * 1024 * 1024, 1));
+    writeFileSync(join(projectRoot, "extra.bin"), Buffer.alloc(8 * 1024 * 1024, 2));
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "report.bin", extra: "extra.bin" }, projectRoot }),
+    ).toThrow(/exceed the 10485760 byte limit/);
+    expect(listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"))).toEqual([]);
+
+    writeFileSync(join(projectRoot, "small.bin"), Buffer.alloc(2 * 1024 * 1024, 3));
+    const record = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "report.bin", extra: "small.bin" }, projectRoot });
+    expect(listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"))).toHaveLength(2);
+    expect(record.answer).toMatchObject({ report: { sha256: sha256Hex(Buffer.alloc(6 * 1024 * 1024, 1)) } });
+  });
+
+  it("publishes a file with a trailing dot or a very long name under a bounded name", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    prompter.open({ ...ASK(FILE_FIELDS, ["report"]), activation_id: "ask-act1" }, Date.now());
+    writeFileSync(join(projectRoot, "report."), "dotted");
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "report." }, projectRoot });
+    const longName = `${"b".repeat(240)}.txt`;
+    writeFileSync(join(projectRoot, longName), "long");
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act1", input: { report: longName }, projectRoot });
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(2);
+    for (const artifact of artifacts) {
+      expect(artifact.name).not.toMatch(/[. ]$/);
+      expect(Buffer.byteLength(artifact.name)).toBeLessThanOrEqual(160);
+    }
+  });
+
+  it("refuses a source named by a path outside the runner's project, even when the answerer's cwd contains it", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());
+    const elsewhere = mkdtempSync(join(tmpdir(), "omc-answerer-"));
+    try {
+      writeFileSync(join(elsewhere, "report.pdf"), "pdf");
+      expect(() =>
+        writeHumanAnswer({
+          runsRoot,
+          runId: "run-1",
+          activationId: "ask-act0",
+          input: { report: join(elsewhere, "report.pdf") },
+          projectRoot: elsewhere,
+        }),
+      ).toThrow(/points outside the project and the run directory/);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a source file whose name starts with two dots", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());
+    writeFileSync(join(projectRoot, "..notes.txt"), "notes");
+    const record = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "..notes.txt" }, projectRoot });
+    expect(record.answer).toMatchObject({ report: { sha256: sha256Hex(Buffer.from("notes")) } });
+  });
+
+  it("ignores a decision file that fails validation when polled", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    mkdirSync(join(runDir, "approvals", "decisions"), { recursive: true });
+    writeFileSync(
+      join(runDir, "approvals", "decisions", "ask-act0.json"),
+      JSON.stringify({ kind: "answer", answer: { env: "qa" }, decided_at: "2026-01-01T00:00:00Z" }),
+    );
+    expect(prompter.poll(ASK())).toBeNull();
+  });
+
+  it("refuses a filepath that escapes the project through .. or a symlink", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "../../../../../../../../etc/passwd" }, projectRoot }),
+    ).toThrow(/^invalid_request: field report points outside the project and the run directory$/);
+    symlinkSync("/etc/passwd", join(projectRoot, "link.txt"));
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "link.txt" }, projectRoot }),
+    ).toThrow(/invalid_request: field report points outside/);
+  });
+
+  it("publishes a filepath answer so it survives removal of the source file", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const bytes = Buffer.alloc(1024, 7);
+    writeFileSync(join(projectRoot, "report.bin"), bytes);
+    const record = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "report.bin" }, projectRoot });
+    rmSync(join(projectRoot, "report.bin"));
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({ size: 1024, sha256: sha256Hex(bytes) });
+    expect(record.answer).toMatchObject({ report: { sha256: sha256Hex(bytes) } });
+  });
+
+  it("refuses published files beyond the per-run cap", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    writeFileSync(join(projectRoot, "big.bin"), Buffer.alloc(PUBLISH_LIMIT_BYTES + 1));
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "big.bin" }, projectRoot }),
+    ).toThrow(/exceed the 10485760 byte limit/);
+  });
+
+  it("lists and counts a published file whose own name contains .tmp.", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const bytes = Buffer.alloc(1024, 3);
+    writeFileSync(join(projectRoot, "x.tmp.txt"), bytes);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "x.tmp.txt" }, projectRoot });
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({ size: 1024, sha256: sha256Hex(bytes) });
+  });
+
+  it("lists a published file named like a temp file, so it cannot hide from the cap", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const bytes = Buffer.alloc(64, 4);
+    writeFileSync(join(projectRoot, "x.tmp.abcdef123456"), bytes);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "x.tmp.abcdef123456" }, projectRoot });
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({ size: 64, sha256: sha256Hex(bytes) });
+  });
+
+  it("counts a published file named like a temp file against the per-run cap", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open({ ...ASK(FILE_FIELDS, ["report"]), activation_id: "ask-act0" }, Date.now());
+    prompter.open({ ...ASK(FILE_FIELDS, ["report"]), activation_id: "ask-act1" }, Date.now());
+    writeFileSync(join(projectRoot, "big.tmp.bin"), Buffer.alloc(PUBLISH_LIMIT_BYTES - 100, 1));
+    writeFileSync(join(projectRoot, "small.txt"), Buffer.alloc(200, 2));
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "big.tmp.bin" }, projectRoot });
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act1", input: { report: "small.txt" }, projectRoot }),
+    ).toThrow(/exceed the 10485760 byte limit/);
+  });
+
+  it("parses answer decisions and keeps approval decisions unchanged", () => {
+    expect(parseDecisionArtifact('{"kind":"answer","answer":{"env":"prod"}}')).toMatchObject({
+      kind: "answer",
+      answer: { env: "prod" },
+    });
+    expect(parseDecisionArtifact('{"kind":"answer","answer":"prod"}')).toBeNull();
+    expect(parseDecisionArtifact('{"decision":"approved","decided_by":"alice"}')).toEqual({
+      decision: "approved",
+      decided_at: expect.any(String),
+      decided_by: "alice",
+    });
   });
 });

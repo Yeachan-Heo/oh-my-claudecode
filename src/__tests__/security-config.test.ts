@@ -10,6 +10,8 @@ vi.mock('fs', async () => {
 });
 
 import { existsSync, readFileSync } from 'fs';
+import { join } from 'path';
+import { getConfigDir } from '../utils/paths.js';
 import {
   getSecurityConfig,
   clearSecurityConfigCache,
@@ -24,6 +26,19 @@ import {
 
 const mockedExistsSync = vi.mocked(existsSync);
 const mockedReadFileSync = vi.mocked(readFileSync);
+
+/** Serve a user and/or project security section, keyed by the exact paths the module reads. */
+function mockConfigFiles(files: { user?: unknown; project?: unknown }): void {
+  const contents = new Map<string, string>();
+  if (files.user !== undefined) {
+    contents.set(join(getConfigDir(), 'claude-omc', 'config.jsonc'), JSON.stringify({ security: files.user }));
+  }
+  if (files.project !== undefined) {
+    contents.set(join(process.cwd(), '.claude', 'omc.jsonc'), JSON.stringify({ security: files.project }));
+  }
+  mockedExistsSync.mockImplementation((path) => contents.has(String(path)));
+  mockedReadFileSync.mockImplementation((path) => contents.get(String(path)) ?? '{}');
+}
 
 describe('security-config', () => {
   const originalSecurity = process.env.OMC_SECURITY;
@@ -234,6 +249,98 @@ describe('security-config', () => {
       clearSecurityConfigCache();
 
       expect(getSecurityConfig().hardMaxIterations).toBe(0);
+    });
+  });
+
+  describe('user and project config precedence', () => {
+    beforeEach(() => {
+      delete process.env.OMC_SECURITY;
+      clearSecurityConfigCache();
+    });
+
+    it('keeps user tightening when the project file has an empty security block', () => {
+      mockConfigFiles({
+        user: { restrictToolPaths: true, disableProjectSkills: true, hardMaxIterations: 100 },
+        project: {},
+      });
+
+      const config = getSecurityConfig();
+      expect(config.restrictToolPaths).toBe(true);
+      expect(config.disableProjectSkills).toBe(true);
+      expect(config.hardMaxIterations).toBe(100);
+    });
+
+    it('does not let project false or a higher iteration cap relax user settings', () => {
+      mockConfigFiles({
+        user: { restrictToolPaths: true, disableProjectSkills: true, hardMaxIterations: 100 },
+        project: { restrictToolPaths: false, disableProjectSkills: false, hardMaxIterations: 1000 },
+      });
+
+      const config = getSecurityConfig();
+      expect(config.restrictToolPaths).toBe(true);
+      expect(config.disableProjectSkills).toBe(true);
+      expect(config.hardMaxIterations).toBe(100);
+    });
+
+    it('applies project tightening over defaults when there is no user file', () => {
+      mockConfigFiles({ project: { restrictToolPaths: true } });
+
+      const config = getSecurityConfig();
+      expect(config.restrictToolPaths).toBe(true);
+      expect(config.disableProjectSkills).toBe(false);
+      expect(config.hardMaxIterations).toBe(500);
+    });
+
+    it('lets project true tighten a user false', () => {
+      mockConfigFiles({
+        user: { restrictToolPaths: false },
+        project: { restrictToolPaths: true },
+      });
+
+      expect(getSecurityConfig().restrictToolPaths).toBe(true);
+    });
+
+    it('lets a lower project iteration cap tighten the user cap', () => {
+      mockConfigFiles({
+        user: { hardMaxIterations: 100 },
+        project: { hardMaxIterations: 50 },
+      });
+
+      expect(getSecurityConfig().hardMaxIterations).toBe(50);
+    });
+
+    it('lets a positive project cap tighten a user cap of 0 (unlimited)', () => {
+      mockConfigFiles({
+        user: { hardMaxIterations: 0 },
+        project: { hardMaxIterations: 50 },
+      });
+
+      expect(getSecurityConfig().hardMaxIterations).toBe(50);
+    });
+
+    it('ignores a project cap of 0 so it cannot lift a user cap to unlimited', () => {
+      mockConfigFiles({
+        user: { hardMaxIterations: 100 },
+        project: { hardMaxIterations: 0 },
+      });
+
+      expect(getSecurityConfig().hardMaxIterations).toBe(100);
+    });
+
+    it('strict mode: project file that relaxes settings cannot go below the strict floor', () => {
+      process.env.OMC_SECURITY = 'strict';
+      mockConfigFiles({
+        project: { restrictToolPaths: false, disableProjectSkills: false, hardMaxIterations: 1000 },
+      });
+
+      const config = getSecurityConfig();
+      expect(config.restrictToolPaths).toBe(true);
+      expect(config.pythonSandbox).toBe(true);
+      expect(config.disableProjectSkills).toBe(true);
+      expect(config.disableAutoUpdate).toBe(true);
+      expect(config.disableRemoteMcp).toBe(true);
+      expect(config.disableExternalLLM).toBe(true);
+      expect(config.hardMaxIterations).toBe(200);
     });
   });
 });

@@ -81,17 +81,50 @@ export function formatRange(range: Range): string {
   return start === end ? start : `${start}-${end}`;
 }
 
+function locationPath(location: Location): string | undefined {
+  const uri = location.uri || (location as any).targetUri;
+  return uri ? uriToPath(uri) : undefined;
+}
+
+function locationRange(location: Location): Range | undefined {
+  return location.range || (location as any).targetRange || (location as any).targetSelectionRange;
+}
+
 /**
  * Format a location for display
  */
 export function formatLocation(location: Location): string {
-  const uri = location.uri || (location as any).targetUri;
-  if (!uri) return 'Unknown location';
-  const path = uriToPath(uri);
-  const locationRange = location.range || (location as any).targetRange || (location as any).targetSelectionRange;
-  if (!locationRange) return path;
-  const range = formatRange(locationRange);
-  return `${path}:${range}`;
+  const path = locationPath(location);
+  if (!path) return 'Unknown location';
+  const range = locationRange(location);
+  if (!range) return path;
+  return `${path}:${formatRange(range)}`;
+}
+
+/**
+ * Group lines under one `## file` heading per file, files in order of first appearance
+ */
+function groupByFile<T>(
+  items: T[],
+  fileOf: (item: T) => string | undefined,
+  lineOf: (item: T) => string,
+): string {
+  const groups = new Map<string, string[]>();
+  for (const item of items) {
+    const file = fileOf(item) ?? 'Unknown location';
+    const lines = groups.get(file);
+    if (lines) {
+      lines.push(lineOf(item));
+    } else {
+      groups.set(file, [lineOf(item)]);
+    }
+  }
+  return [...groups].map(([file, lines]) => [`## ${file}`, ...lines].join('\n')).join('\n\n');
+}
+
+export interface LocationFormatOptions {
+  /** One `## file` heading per file with the ranges under it */
+  grouped?: boolean;
 }
 
 /**
@@ -123,12 +156,26 @@ export function formatHover(hover: Hover | null): string {
 /**
  * Format locations array
  */
-export function formatLocations(locations: Location | Location[] | null): string {
+export function formatLocations(
+  locations: Location | Location[] | null,
+  options: LocationFormatOptions = {},
+): string {
   if (!locations) return 'No locations found';
 
   const locs = Array.isArray(locations) ? locations : [locations];
 
   if (locs.length === 0) return 'No locations found';
+
+  if (options.grouped) {
+    return groupByFile(
+      locs,
+      loc => locationPath(loc),
+      loc => {
+        const range = locationRange(loc);
+        return `  ${range ? formatRange(range) : 'Unknown range'}`;
+      },
+    );
+  }
 
   return locs.map(loc => formatLocation(loc)).join('\n');
 }
@@ -167,8 +214,24 @@ export function formatDocumentSymbols(symbols: DocumentSymbol[] | SymbolInformat
 /**
  * Format workspace symbols
  */
-export function formatWorkspaceSymbols(symbols: SymbolInformation[] | null): string {
+export function formatWorkspaceSymbols(
+  symbols: SymbolInformation[] | null,
+  options: LocationFormatOptions = {},
+): string {
   if (!symbols || symbols.length === 0) return 'No symbols found';
+
+  if (options.grouped) {
+    return groupByFile(
+      symbols,
+      symbol => locationPath(symbol.location),
+      symbol => {
+        const kind = SYMBOL_KINDS[symbol.kind] || 'Unknown';
+        const range = locationRange(symbol.location);
+        const container = symbol.containerName ? ` (in ${symbol.containerName})` : '';
+        return `  ${range ? formatRange(range) : 'Unknown range'} ${kind}: ${symbol.name}${container}`;
+      },
+    );
+  }
 
   const lines = symbols.map(symbol => {
     const kind = SYMBOL_KINDS[symbol.kind] || 'Unknown';
@@ -215,6 +278,19 @@ export function formatCodeActions(actions: CodeAction[] | null): string {
 }
 
 /**
+ * A WorkspaceEdit.documentChanges entry: a text edit, or a resource operation
+ * (create, rename, delete) that the client type does not describe.
+ */
+interface DocumentChange {
+  kind?: string;
+  uri?: string;
+  oldUri?: string;
+  newUri?: string;
+  textDocument?: { uri: string };
+  edits?: Array<{ range: Range; newText: string }>;
+}
+
+/**
  * Format workspace edit
  */
 export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
@@ -237,7 +313,21 @@ export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
   }
 
   if (edit.documentChanges) {
-    for (const docChange of edit.documentChanges) {
+    for (const docChange of edit.documentChanges as DocumentChange[]) {
+      if (docChange.kind !== undefined) {
+        const renamed = docChange.newUri !== undefined;
+        if (renamed ? docChange.oldUri === undefined : docChange.uri === undefined) {
+          throw new Error(`malformed ${docChange.kind} resource operation`);
+        }
+        const target = renamed
+          ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri ?? '')}`
+          : uriToPath(docChange.uri ?? '');
+        lines.push(`${docChange.kind}: ${target}`);
+        continue;
+      }
+      if (!docChange.textDocument || !docChange.edits) {
+        throw new Error('malformed document change');
+      }
       const path = uriToPath(docChange.textDocument.uri);
       lines.push(`File: ${path}`);
       for (const change of docChange.edits) {
@@ -268,8 +358,12 @@ export function countEdits(edit: WorkspaceEdit | null): { files: number; edits: 
   }
 
   if (edit.documentChanges) {
-    files += edit.documentChanges.length;
-    edits += edit.documentChanges.reduce((sum, doc) => sum + doc.edits.length, 0);
+    for (const doc of edit.documentChanges as DocumentChange[]) {
+      files += 1;
+      if (doc.kind !== undefined) continue;
+      if (!doc.edits) throw new Error('malformed document change');
+      edits += doc.edits.length;
+    }
   }
 
   return { files, edits };

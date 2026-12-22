@@ -5,6 +5,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { delimiter, join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
@@ -119,17 +120,35 @@ const REWRITE_AT_WIRING_CHECK_DRIVER = [
 ].join('\n');
 // the guard runs in another working directory (a relative path of a settings entry is read from it)
 const CHDIR_DRIVER = ['import os, runpy, sys', 'os.chdir(sys.argv[1])', 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
-// the first reads of the usage cache from the given time on (argv: cache, time, count) see what a refresh of OMC shows in the middle: an empty file, then half a document
+// the stored pause ends `delay` seconds after this script starts (argv: state, delay), so a slow interpreter start cannot make the pause already over at start
+const RESUME_AFTER_START_DRIVER = [
+  'import json, runpy, sys, time',
+  'state, delay = sys.argv[1], float(sys.argv[2])',
+  'with open(state) as f:',
+  '    doc = json.load(f)',
+  'doc["resume_at"] = time.time() + delay',
+  'with open(state, "w") as f:',
+  '    json.dump(doc, f)',
+  'sys.argv = sys.argv[3:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// the first reads of the usage cache from the given time on (argv: cache, state, delay, count) see what a refresh of OMC shows in the middle: an empty file, then half a document; the pause ends `delay` seconds after this script starts
 const TORN_CACHE_DRIVER = [
-  'import builtins, io, runpy, sys, time',
-  'real, cache, since, torn = builtins.open, sys.argv[1], float(sys.argv[2]), [int(sys.argv[3])]',
+  'import builtins, io, json, runpy, sys, time',
+  'real, cache, state, torn = builtins.open, sys.argv[1], sys.argv[2], [int(sys.argv[4])]',
+  'since = time.time() + float(sys.argv[3])',
+  'with real(state) as f:',
+  '    doc = json.load(f)',
+  'doc["resume_at"] = since',
+  'with real(state, "w") as f:',
+  '    json.dump(doc, f)',
   'def spy(path, *args, **kw):',
   '    if str(path) == cache and time.time() >= since and torn[0] > 0:',
   '        torn[0] -= 1',
   '        return io.StringIO("" if torn[0] % 2 else \'{"timestamp": 17\')',
   '    return real(path, *args, **kw)',
   'builtins.open = spy',
-  'sys.argv = sys.argv[4:]',
+  'sys.argv = sys.argv[5:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
 // The guard runs with sys.stdout.write watched: at the moment a THRESHOLD line is printed, the pause file must already
@@ -949,10 +968,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('a slip that takes a pause beyond the hook timeout is reported once with what it means, and the pause is still extended (a cap would open a gap for the calls that arrive later)', async () => {
     const f = fixture('slip-beyond-timeout', { cache: { pct: 97, resetMs: Date.now() + 3000 * 1000 } });
     writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 21000, resume_at: now() + 2 }), 'utf8');
-    const g = startGuard(f);
+    const g = spawnPyCode(RESUME_AFTER_START_DRIVER, [f.state, '2', GUARD, ...guardArgs(f)]);
     try {
       await waitFor(() => /reset slipped/.test(readText(f.log)), 20000, 'slip line');
-      const log = readText(f.log);
+      // the warning is logged after the slip line: wait for it, then read the log it is in
+      const log = await waitFor(() => {
+        const text = readText(f.log);
+        return /WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/.test(text) ? text : undefined;
+      }, 20000, 'pause-beyond-timeout warning');
       expect(log).toMatch(/WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/);
       expect(existsSync(f.pause), 'the pause goes on').toBe(true);
       // the slip is logged before the pause file is rewritten: wait for the write (under load a read right after the line sees the old file)
@@ -961,7 +984,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
     const short = fixture('slip-within-timeout', { cache: { pct: 97, resetMs: Date.now() + 3000 * 1000 } });
     writeFileSync(short.state, JSON.stringify({ paused: true, since: now() - 1000, resume_at: now() + 2 }), 'utf8');
-    const g2 = startGuard(short);
+    const g2 = spawnPyCode(RESUME_AFTER_START_DRIVER, [short.state, '2', GUARD, ...guardArgs(short)]);
     try {
       await waitFor(() => /reset slipped/.test(readText(short.log)), 20000, 'slip line');
       expect(readText(short.log), 'a pause that stays within the timeout is not reported').not.toMatch(/minimum timeout/);
@@ -970,9 +993,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
   it('a read of the usage cache that catches a refresh in the middle (an empty or a half-written document) is repeated: the tick that ends a pause does not take it for stale data and release the calls', async () => {
     const f = fixture('torn-read', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
-    const resumeAt = now() + 2;
-    writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: resumeAt }), 'utf8');
-    const g = spawnPyCode(TORN_CACHE_DRIVER, [f.cache, String(resumeAt), '3', GUARD, ...guardArgs(f)]);
+    writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: now() + 2 }), 'utf8');
+    const g = spawnPyCode(TORN_CACHE_DRIVER, [f.cache, f.state, '2', '3', GUARD, ...guardArgs(f)]);
     try {
       await waitFor(() => /reset slipped|RESUMED/.test(readText(f.log)), 20000, 'the tick after the resume time');
       expect(readText(f.log), 'the pause is extended: the reading is still high with a later reset').toMatch(/reset slipped: 5h still 98\.0 %/);
@@ -982,9 +1004,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
     // a cache that stays unreadable is not waited for for ever: the reads stop and the entry is stale as before
     const bad = fixture('torn-read-permanent', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
-    const badResume = now() + 2;
-    writeFileSync(bad.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: badResume }), 'utf8');
-    const gb = spawnPyCode(TORN_CACHE_DRIVER, [bad.cache, String(badResume), '1000', GUARD, ...guardArgs(bad)]);
+    writeFileSync(bad.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: now() + 2 }), 'utf8');
+    const gb = spawnPyCode(TORN_CACHE_DRIVER, [bad.cache, bad.state, '2', '1000', GUARD, ...guardArgs(bad)]);
     try {
       await waitFor(() => /RESUMED \(reset time reached \(cache stale, fail-open\)\)/.test(readText(bad.log)), 30000, 'the release on an unreadable cache');
       expect(readText(bad.log)).toMatch(/WARNING \(cache-unreadable\)/);
@@ -1268,6 +1289,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(readText(f.log), 'a wired hook: no warning').not.toMatch(/WARNING/);
       writeFileSync(f.settings, JSON.stringify({ hooks: {} }), 'utf8');
       await waitFor(() => /WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/.test(readText(f.log)), 20000, 'the wiring warning during the pause');
+      // the tick is 0.2 s and --warn-every is 1 s: at most one check per second, so at most 3 warnings in 2.5 s
+      const warnings = (): number => (readText(f.log).match(/WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/g) ?? []).length;
+      const before = warnings();
+      await sleep(2500);
+      expect(warnings() - before, 'wiring warnings in 2.5 s at --warn-every 1').toBeLessThanOrEqual(3);
     } finally { await stopGuard(g); }
   });
 
@@ -1330,6 +1356,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
     writePause(f, { pid: deadPid() });
     expect(runSync(GUARD, guardArgs(f, ['--once'])).status, 'a leftover pause of the guard is still removed').toBe(0);
+    expect(existsSync(f.pause)).toBe(false);
+  });
+
+  it('a version 3 pause file whose entries name an id that is not a text or a since that is not a number is refused at start, and kept', () => {
+    const f = fixture('v3-entry-shape', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const entry = (over: Record<string, unknown>) => ({ kind: 'model_weekly', id: 'opus', family: 'opus', since: now(), resume_at: now() + 600, percent: 98, ...over });
+    for (const over of [{ id: ['opus'] }, { id: {} }, { id: '' }, { since: {} }, { since: 'now' }]) {
+      writePauseV3(f, [entry(over)], { pid: deadPid() });
+      const text = readText(f.pause);
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${JSON.stringify(over)}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr).toMatch(/is not a pause file of this guard/);
+      expect(readText(f.pause), 'the file is untouched').toBe(text);
+    }
+    writePauseV3(f, [entry({})], { pid: deadPid() });
+    expect(runSync(GUARD, guardArgs(f, ['--once'])).status, 'the same entry with a text id and a number since is a leftover pause of the guard').toBe(0);
     expect(existsSync(f.pause)).toBe(false);
   });
 
@@ -6899,7 +6941,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const target = join(f.dir, 'target-pause.json');
     writeFileSync(target, JSON.stringify({ v: 2, paused: true, since: now() - 5, resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: 97, pid: 1 }), 'utf8');
     const before = readText(target);
-    const g = startGuard(f);
+    // The first tick can finish before the link is in place; a short interval lets the next one observe it without waiting for the default 30 s.
+    const g = startGuard(f, ['--interval', '0.2']);
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       symlinkSync(target, f.pause);
@@ -8581,6 +8624,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
   });
 
+  it('a weekly pause checks the hook entry again while it lasts: a hook removed after it began is reported', async () => {
+    const f = fixture('wiring-during-weekly-pause');
+    writeGoldenCache(f, 'derived-weekly-99');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, weekly_pause: true }), 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] }] } }), 'utf8');
+    const g = startGuard(f, ['--warn-every', '1']);
+    try {
+      await waitFor(() => existsSync(f.pause), 20000, 'the weekly pause');
+      writeFileSync(f.settings, JSON.stringify({ hooks: {} }), 'utf8');
+      await waitFor(() => /WARNING \(pause\): hook five-hour-guard-hook\.py is NOT registered/.test(readText(f.log)), 20000, 'the wiring warning during the weekly pause');
+    } finally { await stopGuard(g); }
+  });
+
   it('the weekly pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
     const f = fixture('weekly-threshold-line-order');
     writeGoldenCache(f, 'derived-weekly-99');
@@ -10083,5 +10139,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
       await waitFor(() => /WARNING \(pause-command-ended\): pause_command ended with status/.test(g.out), 20000, 'the guard says the holder ended');
       await waitFor(() => new RegExp(`WARNING \\(pause-command-started\\): pause_command started again \\(pid ${second}\\)`).test(g.out), 20000, 'the guard says it started the holder that now holds the slot');
     } finally { await stopGuard(g); }
+  });
+});
+
+describe('the macOS job of the guard tests', () => {
+  it('runs for a change to the package manifest and the TypeScript config, as well as to the test runner config and the lockfile', () => {
+    const workflow = createRequire(import.meta.url)('js-yaml').load(readFileSync(new URL('../../.github/workflows/five-hour-guard-macos.yml', import.meta.url), 'utf8')) as { on: Record<'push' | 'pull_request', { paths: string[] }> };
+    for (const event of ['push', 'pull_request'] as const) {
+      expect(workflow.on[event].paths, event).toEqual(expect.arrayContaining(['package.json', 'tsconfig.json', 'vitest.config.ts', 'package-lock.json']));
+    }
   });
 });
