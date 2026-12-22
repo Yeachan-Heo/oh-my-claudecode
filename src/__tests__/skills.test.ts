@@ -152,7 +152,6 @@ describe('Builtin Skills', () => {
         'co-change',
         'compress-file',
         'code-wiki',
-        'compress-file',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
