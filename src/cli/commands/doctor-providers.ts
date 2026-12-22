@@ -23,7 +23,7 @@ import {
   type TeamRoleAssignmentSpec,
   type TeamRoleProvider,
 } from '../../shared/types.js';
-import { BUILTIN_AGENT_TYPES } from '../../team/providers.js';
+import { isBuiltinAgentType, isCustomProviderName, listKnownProviders } from '../../team/providers.js';
 
 export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
 
@@ -139,6 +139,38 @@ function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): { row: ProviderR
       model: modelOf(provider, cfg),
       cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
       version: version || '-',
+    },
+    fixes,
+  };
+}
+
+// muse is an `omc ask` provider that /team does not route, so the table lists it beside the team providers.
+const ASK_ONLY_CLI_PROVIDERS = ['muse'];
+
+/** Built-in and custom providers from listKnownProviders(), then the ask-only CLIs. */
+function cliProviderNames(): string[] {
+  return [...new Set([...listKnownProviders(), ...ASK_ONLY_CLI_PROVIDERS])];
+}
+
+/**
+ * A row for a custom team provider or an ask-only CLI. Only presence and version are probed, because their login and
+ * model sources are not known. A missing custom provider gets a fix line, since /team routes roles to it.
+ */
+function externalCliRow(name: string, cfg: PluginConfig): { row: ProviderRow; fixes: Fix[] } {
+  const custom = isCustomProviderName(name);
+  const binary = custom ? cfg.team?.customProviders?.[name]?.binary ?? name : name;
+  const probe = probeCli(binary);
+  const fixes: Fix[] = [];
+  if (!probe.found && custom) fixes.push({ rank: 2, text: `install ${binary} on PATH (team.customProviders.${name})` });
+  return {
+    row: {
+      provider: name,
+      kind: 'cli',
+      status: probe.found ? 'ok' : 'missing',
+      auth: 'unknown',
+      model: '-',
+      cost: 'unknown',
+      version: nonEmpty(probe.version) ?? '-',
     },
     fixes,
   };
@@ -282,7 +314,7 @@ export async function doctorProvidersCommand(options: { json?: boolean }): Promi
     return 1;
   }
 
-  const cli = BUILTIN_AGENT_TYPES.map((provider) => cliRow(provider, cfg));
+  const cli = cliProviderNames().map((name) => (isBuiltinAgentType(name) ? cliRow(name, cfg) : externalCliRow(name, cfg)));
   const copilot = copilotRow();
   const jev = jevRow();
   const rows = [
