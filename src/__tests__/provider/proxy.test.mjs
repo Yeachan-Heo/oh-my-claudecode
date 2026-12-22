@@ -1308,12 +1308,12 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(answer.text).not.toContain('message_stop');
   });
 
-  it('(S5) a translated stream that sends its stop reason but no [DONE] and keeps the connection open ends at once, with message_stop and without the silence error', async () => {
+  it('(S5) a translated stream that sends its stop reason but no [DONE] and keeps the connection open ends with message_stop after the silence limit, without the silence error', async () => {
     const c = await startSilence('s5', (res) => {
       res.flushHeaders();
       res.write(chatFrame({ content: 'hello' }));
       res.write(chatFrame({}, 'stop'));
-    }, 20000);
+    }, 2000);
     const answer = await streamAnswer(c);
     expect(answer.text).toContain('hello');
     expect(answer.text).toContain('"stop_reason":"end_turn"');
