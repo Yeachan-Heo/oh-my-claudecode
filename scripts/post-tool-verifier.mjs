@@ -1307,43 +1307,73 @@ function resultText(toolName, value) {
   return null;
 }
 
+// The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
+function contentBlocks(value) {
+  if (Array.isArray(value)) return value;
+  return isPlainObject(value) && Array.isArray(value.content) ? value.content : null;
+}
+
 /**
- * Cuts the text of a masked result. In `on` mode the masked original goes to `<stateRoot>/state/compress/<session>/`, the cut
- * text (with its marker) replaces the text in `composed.updatedToolOutput`, and the saving is added to `composed.savings`. In
- * `shadow` mode the same cut and marker are computed and counted, and nothing is written or replaced. Throws on a failure;
- * composeToolOutput keeps the result as it was then.
+ * Cuts one text. Returns `{ text, saving }`, the cut text with its marker and the savings row, or null. In `on` mode the masked
+ * original is stored; in `shadow` mode its path is named and nothing is written. Throws on a failure.
  */
-function compressResult(composed, toolName, value, data, mode, stateRoot) {
-  const shape = resultText(toolName, value);
-  if (!shape) return;
+function cutText(toolName, text, data, mode, stateRoot) {
   const session = data.session_id || data.sessionId || 'unknown';
   const shadow = mode === 'shadow';
   if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
-  const before = Buffer.byteLength(shape.text, 'utf8');
-  const saving = (kind, after) => ({
+  const before = Buffer.byteLength(text, 'utf8');
+  const result = compressToolOutput({ toolName, text, store: { stateRoot: stateRoot ?? '', session, dryRun: shadow } });
+  if (!result) return null;
+  let out = result.text;
+  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
+  // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
+  if (result.kind !== 'json') {
+    const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
+    const compressedBytes = Buffer.byteLength(out, 'utf8');
+    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path })}`;
+  }
+  const saving = {
     ts: new Date().toISOString(),
     session,
     agent: data.agent_id || data.agentId || null,
     tool: toolName,
-    kind,
+    kind: result.kind,
     rule: null,
     before,
-    after,
+    after: Buffer.byteLength(out, 'utf8'),
     shadow,
-  });
+  };
+  return { text: out, saving };
+}
 
-  const result = compressToolOutput({ toolName, text: shape.text, store: { stateRoot: stateRoot ?? '', session, dryRun: shadow } });
-  if (!result) return;
-  let text = result.text;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
-  // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
-  if (result.kind !== 'json') {
-    const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
-    const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path })}`;
+/**
+ * Cuts the text of a masked result. A string result or Bash stdout is cut as one text. An MCP result (`mcp__` name) is cut block by
+ * block: each `{type:'text'}` block is cut on its own and the other blocks stay as they are. The replacement is then the block list,
+ * the form the masking replacement already takes for an MCP `content` result (docs/HOOKS.md). The savings rows go to
+ * `composed.savings`, and the replacement is set in `on` mode only. Throws on a failure; composeToolOutput keeps the result then.
+ */
+function compressResult(composed, toolName, value, data, mode, stateRoot) {
+  const shape = resultText(toolName, value);
+  if (shape) {
+    const cut = cutText(toolName, shape.text, data, mode, stateRoot);
+    if (!cut) return;
+    if (mode !== 'shadow') composed.updatedToolOutput = shape.key === null ? cut.text : { ...value, [shape.key]: cut.text };
+    composed.savings.push(cut.saving);
+    return;
   }
-  if (!shadow) composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
-  composed.savings.push(saving(result.kind, Buffer.byteLength(text, 'utf8')));
+  const blocks = toolName.startsWith('mcp__') ? contentBlocks(value) : null;
+  if (!blocks) return;
+  const savings = [];
+  const cutBlocks = blocks.map((block) => {
+    if (!isPlainObject(block) || block.type !== 'text' || typeof block.text !== 'string') return block;
+    const cut = cutText(toolName, block.text, data, mode, stateRoot);
+    if (!cut) return block;
+    savings.push(cut.saving);
+    return { ...block, text: cut.text };
+  });
+  if (savings.length === 0) return;
+  if (mode !== 'shadow') composed.updatedToolOutput = cutBlocks;
+  composed.savings.push(...savings);
 }
 
 /**
