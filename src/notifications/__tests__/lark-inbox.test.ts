@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { ackItem, captureItem, markProcessing, reactProcessing, readItem, replyItem } from "../lark-inbox.js";
+import { ackItem, captureItem, markProcessing, reactProcessing, readItem, replyItem, replyUuid } from "../lark-inbox.js";
 
 const EVENT = {
   kind: "message" as const,
@@ -114,7 +114,7 @@ describe("Lark inbox", () => {
       expect.objectContaining({
         method: "POST",
         url: expect.stringMatching(/\/messages\/om_in_1\/reply$/),
-        body: { msg_type: "text", content: JSON.stringify({ text: "done" }) },
+        body: { msg_type: "text", content: JSON.stringify({ text: "done" }), uuid: replyUuid("om_in_1") },
       }),
     );
   });

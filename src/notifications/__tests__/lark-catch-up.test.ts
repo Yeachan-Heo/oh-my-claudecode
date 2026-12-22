@@ -274,7 +274,7 @@ describe("Lark inbox catch-up, reply and ack", () => {
 
 describe("Lark inbox item kinds", () => {
   it("refuses to reply to a doc comment item as if it were an IM message", async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), "omc-lark-kind-"));
+    const stateDir = mkdtempSync(join(homedir(), "omc-lark-kind-"));
     try {
       captureItem(stateDir, { kind: "doc_comment", messageId: "doc-r1", route: "docs", chatId: "doccn1", senderId: "ou_owner", text: "please check", createTimeMs: 1000 });
       markProcessing(stateDir, "docs", "doc-r1");
