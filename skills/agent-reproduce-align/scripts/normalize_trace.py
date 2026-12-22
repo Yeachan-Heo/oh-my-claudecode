@@ -23,17 +23,22 @@ def content_hash(value: str) -> str:
 
 
 def json_body(record: dict[str, Any]) -> tuple[Any, dict[str, Any] | None]:
-    # The parsed body, or for a body cut short (not valid JSON) its hash and length. The cut text cannot be parsed, so
-    # only that digest says what was sent.
+    # The parsed body. A body that is not JSON is compared by a digest: a body that is not UTF-8 by its base64 text, a
+    # body cut at the capture limit by the digest of the whole body that llm_dump keeps, and any other text by its hash.
     body = record.get("body") or {}
     if body.get("json") is not None:
         return body["json"], None
+    if body.get("kind") == "base64":
+        base64 = body.get("base64") or ""
+        return None, {"base64_hash": content_hash(base64), "base64_len": len(base64)}
     text = body.get("text")
     if not text:
         return None, None
     try:
         return json.loads(text), None
     except json.JSONDecodeError:
+        if body.get("truncated") and "sha256" in body:
+            return None, {"sha256": body["sha256"], "length": body["length"]}
         return None, {"text_hash": content_hash(text), "text_len": len(text)}
 
 
@@ -84,7 +89,13 @@ PARITY_BODY_VALUE_KEYS = (
     "response_format",
     "seed",
     "reasoning_effort",
+    "reasoning",
     "parallel_tool_calls",
+    "thinking",
+    "max_output_tokens",
+    "stop_sequences",
+    "text",
+    "output_config",
 )
 
 
@@ -117,11 +128,20 @@ def walk_tools(value: Any) -> list[dict[str, Any]]:
     if isinstance(value, dict):
         if "tools" in value and isinstance(value["tools"], list):
             for tool in value["tools"]:
-                tools.append(summarize_tool(tool))
+                # Gemini groups its function declarations under one tool entry.
+                if isinstance(tool, dict) and isinstance(tool.get("functionDeclarations"), list):
+                    tools.extend(summarize_tool(declaration) for declaration in tool["functionDeclarations"])
+                else:
+                    tools.append(summarize_tool(tool))
         if "functions" in value and isinstance(value["functions"], list):
             for fn in value["functions"]:
                 tools.append(summarize_tool({"type": "function", "function": fn}))
     return tools
+
+
+# The keys that summarize_tool reads itself. Any other key of a tool definition goes into extra_hash.
+TOOL_KEYS = frozenset({"type", "name", "description", "parameters", "input_schema", "function"})
+FUNCTION_KEYS = frozenset({"name", "description", "parameters", "input_schema"})
 
 
 def summarize_tool(tool: Any) -> dict[str, Any]:
@@ -132,6 +152,11 @@ def summarize_tool(tool: Any) -> dict[str, Any]:
     if isinstance(fn, dict):
         params = fn.get("parameters") or fn.get("input_schema")
     schema = normalize_schema(params) if isinstance(params, dict) else {}
+    # What else the definition carries (format, strict, nested tools) is hashed, so a change there is a difference.
+    extra = {
+        "tool": {key: value for key, value in tool.items() if key not in TOOL_KEYS},
+        "function": {key: value for key, value in fn.items() if key not in FUNCTION_KEYS} if isinstance(fn, dict) else None,
+    }
     return {
         "type": tool.get("type"),
         "name": fn.get("name") if isinstance(fn, dict) else None,
@@ -145,6 +170,7 @@ def summarize_tool(tool: Any) -> dict[str, Any]:
         if isinstance(params, dict) and isinstance(params.get("properties"), dict)
         else [],
         "schema": schema,
+        "extra_hash": content_hash(json.dumps(extra, ensure_ascii=False, sort_keys=True)),
     }
 
 
@@ -185,6 +211,9 @@ def summarize_messages(value: Any) -> list[dict[str, Any]]:
         elif isinstance(value.get("input"), str):
             # Responses API shorthand: a string input is one user message.
             messages = [{"role": "user", "content": value["input"]}]
+        elif isinstance(value.get("contents"), list):
+            # Gemini: contents holds the turns, each with a role and parts.
+            messages = value["contents"]
     if messages is None:
         messages = []
     summary = []
