@@ -161,12 +161,16 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      terminating = terminateTree(child, 'SIGTERM');
-      setTimeout(() => {
-        const forced = terminateTree(child, 'SIGKILL');
-        terminating = Promise.all([terminating, forced]).then(() => undefined);
-        if (!settled) void terminating.then(() => settle(EXIT_STOP[reason]));
-      }, killGraceMs);
+      const sigterm = terminateTree(child, 'SIGTERM');
+      // The forced tree kill runs after the grace period even when the leader has already closed,
+      // and settlement waits for it, so descendants that ignore SIGTERM never outlive the call.
+      terminating = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          const forced = terminateTree(child, 'SIGKILL');
+          void Promise.all([sigterm, forced]).then(() => resolve());
+        }, killGraceMs);
+      });
+      void terminating.then(() => settle(EXIT_STOP[reason]));
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
