@@ -127,6 +127,40 @@ describe('omc sparkshell', () => {
     expect(result.stdout).not.toContain('MIIEvQ/Bk');
   });
 
+  it.each(['-----END PGP PRIVATE KEY BLOCK-----', '---- END SSH2 ENCRYPTED PRIVATE KEY ----'])(
+    'drops the lines a tail cut into, up to the END line %s, when the BEGIN line is cut away',
+    async (endLine) => {
+      const dir = fakeClaudeDir();
+      const script = `process.stdout.write('a'.repeat(300) + '\\n' + 'MIIEvQ/Bk\\n' + 'xyz/QRS12abcdefgh\\n' + '${endLine}\\n' + 'done\\n');`;
+      await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+      const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+      expect(stdin).toContain('done');
+      expect(stdin).not.toContain('xyz/QRS12abcdefgh');
+    },
+  );
+
+  it('drops the base64 lines a tail holds when it has neither the BEGIN nor the END line of the key', async () => {
+    const dir = fakeClaudeDir();
+    const script =
+      `process.stdout.write('a'.repeat(300) + '\\n' + 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\r\\n' + 'xyz/QRS12abcdefghijklmnopqrstuvwxyz0123456789\\r\\n' + 'done\\n');`;
+    await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).toContain('done');
+    expect(stdin).not.toContain('xyz/QRS12abcdefghijklmnopqrstuvwxyz0123456789');
+  });
+
+  it('drops the value of a flag that the cut split from the flag, so the value never reaches the model', async () => {
+    const dir = fakeClaudeDir();
+    const script = "process.stdout.write('a'.repeat(100) + ' ' + 'b'.repeat(60) + ' hunter2swordfish ' + 'z'.repeat(30));";
+    await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).not.toContain('hunter2swordfish');
+    expect(stdin).toContain('z'.repeat(30));
+  });
+
   it('cuts a line-less output at its last space or comma, so the words before the cut are kept', async () => {
     const dir = fakeClaudeDir();
     const script = "process.stdout.write('x'.repeat(40) + ' ' + 'y'.repeat(80) + ' ' + 'z'.repeat(120));";
@@ -332,6 +366,16 @@ describe('commandLaunch', () => {
 
   it('starts a command it does not find with no shell, as given', () => {
     expect(commandLaunch(['nothing', 'x'], 'win32', env, has())).toEqual({ file: 'nothing', args: ['x'] });
+  });
+
+  it('finds a .cmd shim in a PATH entry written in quotes, and runs it through cmd.exe', () => {
+    const launch = commandLaunch(
+      ['npm', 'run'],
+      'win32',
+      { PATH: '"C:\\Program Files\\nodejs";C:\\bin', PATHEXT: '.cmd' },
+      has('C:\\Program Files\\nodejs\\npm.cmd'),
+    );
+    expect(launch.file).toBe('cmd.exe');
   });
 
   it('starts other platforms with no shell, the program and its arguments as given', () => {

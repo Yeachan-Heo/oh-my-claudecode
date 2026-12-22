@@ -514,21 +514,85 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 
 type TextSanitizer = (text: string) => string;
 
+/** A mask the sanitizers insert: a run of `*`, a second run after a space (`*** ***`), and the quote a mask may end with. */
+const MASK_IN_OUTPUT = /\*+(?:[ \t]\*+)?["']?/g;
+
 /**
- * Sanitizes ANSI text in three steps. First every escape sequence other than SGR, and every C0 control character other than tab,
- * newline and carriage return, is removed, so a secret that one of them splits is joined. Then each text piece between the SGR
- * sequences is sanitized, where an SGR sequence is a word boundary for the patterns (sanitizing the whole text would turn
- * `\x1b[31mWORD` into `\x1b[***`). Then the text with the SGR sequences removed is sanitized, which joins a secret that an SGR
- * splits. The result is never weaker than either pass: `text` is the sanitized plain text, and `ansi` is the cleaned input when
- * no step changes any text (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split.
+ * The characters of `source` that `masked` keeps. `masked` is `source` with some parts replaced by masks, so without the masks it is a
+ * subsequence of `source`. The leftmost and the rightmost placement of that subsequence fix the index of each of its characters in every
+ * placement; a character whose two indexes agree is kept, and every other character counts as masked, so the result errs towards masking.
+ */
+function keptChars(source: string, masked: string): Uint8Array {
+  const kept = new Uint8Array(source.length);
+  if (masked === source) return kept.fill(1);
+  const rest = masked.replace(MASK_IN_OUTPUT, '');
+  const first = new Int32Array(rest.length);
+  let at = 0;
+  for (let k = 0; k < rest.length; k++) {
+    const p = source.indexOf(rest.charAt(k), at);
+    if (p === -1) return kept;
+    first[k] = p;
+    at = p + 1;
+  }
+  at = source.length - 1;
+  for (let k = rest.length - 1; k >= 0; k--) {
+    const p = source.lastIndexOf(rest.charAt(k), at);
+    if (p === first[k]) kept[p] = 1;
+    at = p - 1;
+  }
+  return kept;
+}
+
+/**
+ * The sanitized text for `chunkings`. Each chunking splits the same plain text into consecutive chunks, and each chunk is sanitized on
+ * its own, so a sanitizer sees a chunk's start and end as text boundaries; no sanitizer runs on text another one already changed. When
+ * the chunkings that change the text agree on the result, that result is returned. When they disagree, a character is kept only if every
+ * chunking keeps it, and each run of masked characters becomes one REDACTED mask.
+ */
+function sanitizeUnion(chunkings: readonly (readonly string[])[], sanitize: TextSanitizer): string {
+  const plain = chunkings[0].join('');
+  const sanitized = chunkings.map((chunks) => chunks.map((chunk) => sanitize(chunk)));
+  const outputs = new Set(sanitized.map((outs) => outs.join('')).filter((out) => out !== plain));
+  if (outputs.size === 0) return plain;
+  if (outputs.size === 1) return [...outputs][0];
+  const keep = new Uint8Array(plain.length).fill(1);
+  chunkings.forEach((chunks, c) => {
+    let offset = 0;
+    chunks.forEach((chunk, j) => {
+      const kept = keptChars(chunk, sanitized[c][j]);
+      for (let i = 0; i < chunk.length; i++) keep[offset + i] &= kept[i];
+      offset += chunk.length;
+    });
+  });
+  const out: string[] = [];
+  for (let i = 0; i < plain.length; i++) {
+    if (keep[i] === 1) out.push(plain.charAt(i));
+    else if (out[out.length - 1] !== REDACTED) out.push(REDACTED);
+  }
+  return out.join('');
+}
+
+/**
+ * Sanitizes ANSI text. The plain text is read in three cuts: whole; cut at every sequence (each piece is sanitized on its own, so a
+ * sequence is a word boundary); and cut only at the sequences that are not SGR (so a colour inside a word does not split it, while a
+ * cursor move still does). `text` is sanitizeUnion over the three cuts. The ANSI output keeps the colour only when nothing changes
+ * (`preserved`); otherwise it is `text` with no colour, because the colour cannot be kept without the split.
  */
 function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; text: string; preserved: boolean } {
   // Odd parts are the matched sequences and controls: SGR is kept, anything else is dropped.
   const parts = ansi.split(ESCAPE_OR_CONTROL).map((part, index) => (index % 2 === 0 || SGR_SEQUENCE.test(part) ? part : ''));
   const cleaned = parts.join('');
-  const segmented = parts.map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part)).join('');
-  const text = sanitizeText(stripAnsi(segmented));
-  const preserved = segmented === cleaned && text === stripAnsi(cleaned);
+  const pieces = parts.filter((_, index) => index % 2 === 0).map((piece) => stripAnsi(piece));
+  const plain = pieces.join('');
+  // The same pieces with the SGR cuts joined. A dropped sequence is '' in `parts`, so it still cuts; an SGR sequence joins its two pieces.
+  const acrossSgr: string[] = [pieces[0]];
+  parts.forEach((separator, index) => {
+    if (index % 2 === 0) return;
+    if (SGR_SEQUENCE.test(separator)) acrossSgr[acrossSgr.length - 1] += pieces[(index + 1) / 2];
+    else acrossSgr.push(pieces[(index + 1) / 2]);
+  });
+  const text = sanitizeUnion([[plain], pieces, acrossSgr], sanitizeText);
+  const preserved = text === plain && plain === stripAnsi(cleaned);
   return preserved ? { ansi: cleaned, text, preserved } : { ansi: text, text, preserved };
 }
 

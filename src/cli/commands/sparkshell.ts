@@ -29,9 +29,11 @@ const TAIL_LINES = 30;
 const MATCH_PATTERN = /error|warn|fail|panic|Traceback/i;
 const LINE_MAX_BYTES = 200;
 const CUT_MARK = ' [...]';
-// The BEGIN and END lines of a private key block.
-const PEM_BEGIN_LINE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-const PEM_END_LINE = /-----END [A-Z ]*PRIVATE KEY-----/;
+// The BEGIN and END lines of a private key block, read as maskPrivateKeys reads them (PEM, PGP and SSH2).
+const PEM_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}/;
+const PEM_END_LINE = /-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}/;
+// A base64 line of a key body, with an optional CR before the line break.
+const KEY_BODY_LINE = /^[A-Za-z0-9+\/]{16,}=*\r?$/;
 // Where a cut of a line-less output may end: a space, a tab, a newline or a comma.
 const CUT_BOUNDARY = /[\s,]/;
 // After the command exits, its output is read for this long: a background process that inherited the pipes keeps them open.
@@ -89,7 +91,7 @@ function parseArgs(args: readonly string[]): Parsed {
 /**
  * The head and the tail of a cut output, reduced to whole lines. A part with no line break is cut at its last (head) or first (tail)
  * boundary, so no word the cut split is kept. A tail that starts inside a private key block drops its lines up to the END line when
- * no BEGIN line comes before it, since the mask reads a key block only from its BEGIN line. An open block in the head needs no edit:
+ * no BEGIN line comes before it; when it holds neither BEGIN nor END, its leading base64 lines go. The mask reads a key block only from its BEGIN line. An open block in the head needs no edit:
  * the mask reads it to the end of the text.
  */
 function wholeLines(head: string, tail: string): { head: string; tail: string } {
@@ -97,13 +99,22 @@ function wholeLines(head: string, tail: string): { head: string; tail: string } 
   const keptHead = headEnd === -1 ? head.slice(0, lastBoundary(head) + 1) : head.slice(0, headEnd + 1);
   const first = tail.indexOf('\n');
   if (first === -1) {
+    // A cut inside `--password` leaves its value as the first whole word after the first boundary, so that word goes too.
     const boundary = tail.search(CUT_BOUNDARY);
-    return { head: keptHead, tail: boundary === -1 ? '' : tail.slice(boundary + 1) };
+    if (boundary === -1) return { head: keptHead, tail: '' };
+    const rest = tail.slice(boundary + 1);
+    const next = rest.search(CUT_BOUNDARY);
+    return { head: keptHead, tail: next === -1 ? '' : rest.slice(next + 1) };
   }
   const lines = tail.slice(first + 1).split('\n');
   const end = lines.findIndex((line) => PEM_END_LINE.test(line));
   const begin = lines.findIndex((line) => PEM_BEGIN_LINE.test(line));
-  const start = end !== -1 && (begin === -1 || end < begin) ? end + 1 : 0;
+  let start = 0;
+  if (end !== -1 && (begin === -1 || end < begin)) {
+    start = end + 1;
+  } else if (begin === -1) {
+    while (start < lines.length && KEY_BODY_LINE.test(lines[start])) start++;
+  }
   return { head: keptHead, tail: lines.slice(start).join('\n') };
 }
 
@@ -194,9 +205,10 @@ const BATCH_FILE = /\.(cmd|bat)$/i;
  * directory is not searched. A name that already ends in a PATHEXT extension is tried as it is.
  */
 function windowsCommandFile(name: string, env: NodeJS.ProcessEnv, exists: (file: string) => boolean): string | undefined {
-  const extensions = (env.PATHEXT ?? WINDOWS_PATHEXT).split(';').map((ext) => ext.trim().toUpperCase()).filter(Boolean);
-  const suffixes = extensions.includes(win32.extname(name).toUpperCase()) ? [''] : extensions;
-  const dirs = /[\\/:]/.test(name) ? [''] : (env.PATH ?? env.Path ?? '').split(';').filter(Boolean);
+  const extensions = (env.PATHEXT ?? WINDOWS_PATHEXT).split(';').map((ext) => ext.trim()).filter(Boolean);
+  // The comparison ignores case; each suffix is added as PATHEXT writes it.
+  const suffixes = extensions.some((ext) => ext.toUpperCase() === win32.extname(name).toUpperCase()) ? [''] : extensions;
+  const dirs = /[\\/:]/.test(name) ? [''] : (env.PATH ?? env.Path ?? '').split(';').map((dir) => dir.replace(/"/g, '').trim()).filter(Boolean);
   for (const dir of dirs) {
     for (const suffix of suffixes) {
       const file = dir === '' ? `${name}${suffix}` : win32.join(dir, `${name}${suffix}`);
