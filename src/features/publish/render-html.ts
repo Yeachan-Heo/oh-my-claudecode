@@ -69,8 +69,8 @@ function escapedLine(text: string): string {
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    // The Jev masks run first. Their `***` is then a key-shape value that the second pass turns into `****`, so the
-    // final check of the artifact core finds nothing left to change on the page.
+    // The Jev masks run first, so a secret of any shape is hidden before the key-shape pass. The `***` they leave may be
+    // read as a key-shape value and turned into `****`; either way the final check of the artifact core finds no change.
     const masked = redactTokens(maskSecrets(text, { keepGitHashes: true }), { keyShapes: true });
     if (masked !== text) masks++;
     return masked;
