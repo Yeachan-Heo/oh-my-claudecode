@@ -4689,10 +4689,8 @@ async function sessionStart($, e, next) {
   try {
     if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
   } catch { /* no command API: /cut stays out */ }
-  // A new session starts a new cycle of the facts before a compaction.
-  session.memoryFlushed = false;
   try {
-    if ((await $.env.get('OMC_SHAKE')) === '1') $.command.register({ name: 'omc-shake', argumentHint: '[elide|images|thinking]' });
+    if ((await $.env.get('OMC_SHAKE')) === '1') $.command.register({ name: 'omc-shake', description: 'Shape the next /compact: elide, images or thinking', argumentHint: '[elide|images|thinking]' });
   } catch { /* no command API: /omc-shake stays out */ }
   return next(e);
 }
@@ -4814,33 +4812,37 @@ async function cutCompaction($, e, plan) {
 
 // /omc-shake (OMC_SHAKE=1): the plan of the next compaction the user asks with /compact. It asks nothing of Jev and runs no model; the answer says so.
 const SHAKE_USAGE = 'usage: /omc-shake [elide|images|thinking]';
-async function shakeCommand($, e) {
+// What shakeCompaction returns for a conversation the plan cannot serve (see compact).
+const UNSERVED = Symbol('unserved');
+// The command is ours only with OMC_SHAKE=1 and its own name; anything else goes on to the next hook, as cutCommand does. The plan keeps the session it was made in.
+async function shakeCommand($, e, next) {
+  let on = false;
+  try { on = (await $.env.get('OMC_SHAKE')) === '1'; } catch { on = false; }
+  if (!on || String(e?.command ?? '').replace(/^\/+/, '') !== 'omc-shake') return next(e);
   const reply = (text) => ({ text, isTextDisplayOnly: true });
   const mode = shakeModeOf(e?.args);
   if (mode === undefined) return reply(SHAKE_USAGE);
-  session.manualPlan = { kind: 'shake', mode };
+  session.manualPlan = { kind: 'shake', mode, sessionId: await sessionIdOf($) };
   return reply('run /compact now');
 }
 
 // The compaction of an /omc-shake plan (trigger manual, main loop). elide traces the text results before the tail that have a file, the oldest first, until the
 // characters are at most the target share (OMC_JEV_COMPACT_TARGET); images traces the non-text results; thinking traces none. A traced result keeps its full text
 // in the archive file its trace names. The rows before the open loop are rebuilt as build does, which also drops their thinking. Nothing is asked of Jev and no
-// model runs. A conversation the plan cannot serve (no API form, no state directory, private paths, rows build would not keep whole) goes to the host's
-// compaction, as /compact alone would.
-async function shakeCompaction($, e, cfg, plan, passThrough) {
+// model runs. A conversation the plan cannot serve (no API form, no state directory, private paths, rows build would not keep whole) is not served here: the
+// UNSERVED sentinel goes back to compact(), which passes on to the host's compaction with the point off, and to the module's own compaction with it on.
+async function shakeCompaction($, e, cfg, plan, sessionId) {
   const messages = Array.isArray(e.messages) ? e.messages : [];
-  let sessionId;
-  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
-  if (!sessionId || !cfg.archiveDir || cfg.privatePaths.length || messages.length <= (cfg.tailByLoop ? 2 : KEEP_LAST + 1)) return passThrough();
+  if (!sessionId || !cfg.archiveDir || cfg.privatePaths.length || messages.length <= (cfg.tailByLoop ? 2 : KEEP_LAST + 1)) return UNSERVED;
   const apiRead = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
   const api = apiFormOf(apiRead.value);
-  if (!api) return passThrough();
+  if (!api) return UNSERVED;
   const group = groupsOf(messages, api);
   const keepFrom = openLoopStart(messages, group);
-  if (!keptCallsIn(messages, keepFrom, api)) return passThrough();
+  if (!keptCallsIn(messages, keepFrom, api)) return UNSERVED;
   const delivered = queuedOf(messages, api);
   const queued = delivered ? delivered.rows : new Map();
-  if (serverBlocks(messages, api, keepFrom).inTail || tailRedacted(messages, api, keepFrom) || splitsTail(messages, queued, keepFrom, group)) return passThrough();
+  if (serverBlocks(messages, api, keepFrom).inTail || tailRedacted(messages, api, keepFrom) || splitsTail(messages, queued, keepFrom, group)) return UNSERVED;
   const before = messages.reduce((s, m) => s + messageChars(m), 0);
   const candidates = findCandidates(messages, cfg.privatePaths, false, { tailFrom: cfg.tailByLoop ? messages.length : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest })
     .filter((c) => c.useIdx < keepFrom && !c.secret && !c.proseSecret && !c.taskOutput);
@@ -4858,13 +4860,16 @@ async function shakeCompaction($, e, cfg, plan, passThrough) {
   const traced = candidates.filter((c) => c.keep === 'trace');
   if (plan.mode !== 'thinking' && traced.length === 0) return { skip: 'omc-shake: nothing to shake' };
   const built = build(messages, traced, keepFrom, group, {}, queued);
-  if (!pairingOk(messages, built)) return passThrough();
+  if (!pairingOk(messages, built)) return UNSERVED;
   const out = { messages: built };
   armGrowthGate(e, out);
-  await writeRecord($, cfg, {
-    ts: isoNow(), point: POINT, event: 'shake', session_id: sessionId, agent_id: null, trigger: e.trigger, mode: plan.mode, result: 'shaken',
-    traced: traced.length, messages_before: messages.length, messages_after: built.length, chars_before: before, chars_after: built.reduce((s, m) => s + messageChars(m), 0),
-  });
+  // With the compaction point off no SessionStart reads the spool, so the record would stay there for good: none is written (as cutCompaction).
+  if (cfg.mode !== 'off') {
+    await writeRecord($, cfg, {
+      ts: isoNow(), point: POINT, event: 'shake', session_id: sessionId, agent_id: null, trigger: e.trigger, mode: plan.mode, result: 'shaken',
+      traced: traced.length, messages_before: messages.length, messages_after: built.length, chars_before: before, chars_after: built.reduce((s, m) => s + messageChars(m), 0),
+    });
+  }
   return out;
 }
 
@@ -9065,10 +9070,17 @@ async function compact($, e, next) {
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   // A /omc-shake plan (OMC_SHAKE=1) is taken by the next compaction the user asks with /compact (trigger manual, main loop), once, with the point off or on.
+  // A plan of another session is dropped. A conversation the plan cannot serve goes on as without it: to the host's summary with the point off, else below.
   if (session.manualPlan && e.trigger === 'manual' && e.agentId === undefined) {
     const plan = session.manualPlan;
     session.manualPlan = undefined;
-    return shakeCompaction($, e, cfg, plan, passThrough);
+    const sessionId = await sessionIdOf($);
+    if (plan.sessionId !== undefined && plan.sessionId === sessionId) {
+      session.memoryFlushed = false;
+      const out = await shakeCompaction($, e, cfg, plan, sessionId);
+      if (out !== UNSERVED) return out;
+      if (cfg.mode === 'off') return passThrough();
+    }
   }
   if (cfg.mode === 'off') return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while

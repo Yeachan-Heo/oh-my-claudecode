@@ -571,8 +571,10 @@ function readSpool(spoolDir, sessionId) {
   });
 }
 
-// A record that compacted the conversation: a module compaction, or a /cut that removed groups (a refused cut compacted nothing).
-const isCompactionRecord = (record) => record?.event === 'compact' || (record?.event === 'cut' && record.result === 'cut');
+// A record that compacted the conversation: a module compaction, a /cut that removed groups (a refused cut compacted nothing), or an /omc-shake that traced results.
+const isCompactionRecord = (record) => record?.event === 'compact' || (record?.event === 'cut' && record.result === 'cut') || (record?.event === 'shake' && record.result === 'shaken');
+// The records that are no built-in summary: a /cut or an /omc-shake plan.
+const USER_COMPACTION = new Set(['cut', 'shake']);
 
 // The compaction a SessionStart reports: the module record of the subagent its transcript names (no other record then), else,
 // only when the transcript names no agent, the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
@@ -623,8 +625,8 @@ export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env =
     const merged = entries.filter((x) => x === claimed || !(isCompactionRecord(x.record) && now - Date.parse(x.record.ts) < RECORD_MATCH_MS && data.source === 'compact'));
     const rows = merged.map((x) => x.record ?? { ts: new Date(now).toISOString(), point: POINT, event: 'bad_module_file', session_id: sessionId, agent_id: null, file: x.name });
     const out = {};
-    // A /cut is no module compaction: it is never missing its record, and the registry and the checkpoint stay out of its context.
-    if (data.source === 'compact' && claimed?.record.event !== 'cut') {
+    // A /cut or an /omc-shake plan is no built-in summary: it is never missing its record, and the registry and the checkpoint stay out of its context.
+    if (data.source === 'compact' && !USER_COMPACTION.has(claimed?.record.event)) {
       const agent = claimed ? claimed.record.agent_id : (transcriptAgent(data.transcript_path) ?? data.agent_id ?? null);
       if (!claimed && startedBeforeModule(data.transcript_path)) {
         // The session started before the module was installed: not a missing module, but the built-in
