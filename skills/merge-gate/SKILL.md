@@ -27,13 +27,14 @@ and `--execute` is given.
 | `head_mismatch` | local HEAD differs from the remote head | push or fetch so both are the same commit |
 | `not_open` | the pull request is closed or merged | nothing to merge |
 | `not_mergeable` | GitHub reports conflicts (`mergeable` is not `MERGEABLE`) | resolve them; see the owner override below |
-| `changes_requested` | a reviewer requested changes | address them with a new review |
-| `no_review_on_head` | no review of this head by someone else with write access (an approval or a comment; a dismissed review, the author's own review and a decision review do not count) | get a review on this head |
+| `changes_requested` | the review decision is 'changes requested', or the newest approval, change request or dismissal of a writer on this head is a change request | address them; a later approval from that writer replaces the request |
+| `no_review_on_head` | no review of this head by someone else with write, maintain or admin permission on the repository (an approval or a comment; a dismissed review, the author's own review, a decision review and a review by someone with read permission do not count); a failed permission lookup counts as no permission | get a review on this head |
 | `base_moved` | the base branch moved after the gate's last decision on this head | rebase or re-check, then record a new decision |
-| `no_verification` | the ledger has no row for this head with a passing verdict, or the newest row failed | run verification and append its row |
+| `no_verification` | the ledger has no row for this head with a passing verdict, or the newest row failed; a row counts when its ref is the pull request number, the head branch name or the repository id (`git-common-dir:<path>`, as stacked-delivery writes it) | run verification and append its row |
 | `unresolved_threads` | a review thread is open, or there are more than 100 threads | resolve them |
 | `protected_surface` | a changed path (or a rename's previous path) is in the protected list, or the pull request changes `.omc/merge-gate.json` | a maintainer decides; see below |
 | `files_truncated` | the pull request has 3000 changed files or more, so the list may be cut | split the pull request |
+| `reviews_truncated` | the pull request has 3000 reviews or more, so the list may be cut | a maintainer decides |
 | `delivery_check_<verdict>` | `omc delivery check --stage merge` did not accept | fix what the check reports; the check runs only when `OMC_DELIVERY_CHECK_COMMAND` is set, and without it the gate skips it with no reason in the output |
 
 ## Recording the decision
@@ -67,11 +68,11 @@ again from step 1.
   default). Without `OMC_PR_MERGE=1` the script refuses with exit 3 and merges
   nothing.
 - After a successful merge the script prints the commands that synchronize the
-  default branch. It does not run them; run them yourself.
+  base branch of the pull request. It does not run them; run them yourself.
 
 ## Protected surface
 
-`protectedPaths` in `.omc/merge-gate.json` are glob patterns (`**` for any depth,
+`.omc/merge-gate.json` is read from the repository root, whatever directory the gate runs in. Its `protectedPaths` are glob patterns (`**` for any depth,
 `*` for one segment). Without that file, the authority-surface list of the plugin's
 `pr-safety-precheck.mjs` applies. A change to such a path is held until
 the maintainer passes `--maintainer-authorized` for this merge. A rename counts
@@ -94,4 +95,4 @@ the review on the head, the verification row, or the review threads. Without
 - Merge a head that differs from the one that was reviewed and verified.
 - Merge with an open review thread. The gate has no override for threads.
 - Add `--admin` without the owner's request in this session.
-- Run the default-branch sync commands from the script output for the owner.
+- Run the base-branch sync commands from the script output for the owner.

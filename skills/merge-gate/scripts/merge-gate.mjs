@@ -1,6 +1,6 @@
 /* global console, process */
 // Merge gate: decides whether a pull request may be merged, and merges it only with --execute and OMC_PR_MERGE=1.
-// Exports: decide({ run, ledger, config, args }) -> { decision: 'merge_ok' | 'hold', reasons, head_sha, method }
+// Exports: decide({ run, ledger, config, args }) -> { decision: 'merge_ok' | 'hold', reasons, head_sha, method, base }
 //          main(argv, deps) -> exit code. `run(file, args)` returns { code, stdout, stderr }; `ledger` is an array of rows.
 // Exit codes: 0 merge_ok (or merged), 1 hold or a failed merge, 2 usage or the gate cannot run, 3 --execute without OMC_PR_MERGE=1.
 
@@ -9,21 +9,31 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isProtectedPath } from '../../../scripts/pr-safety-precheck.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 // A decision review carries this marker and a `base: <sha>` line; a review without it is a reviewer's own review.
 export const GATE_MARKER = 'omc-merge-gate';
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
-// Authors with write access: their reviews count, and their marked reviews are gate decisions.
+// The association narrows who is asked for permission; the permission endpoint decides whether they can write.
 const WRITE_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const WRITE_PERMISSIONS = new Set(['write', 'maintain', 'admin']);
+// Writers' reviews that count as a reviewer's review when they approve or comment.
 const REVIEW_STATES_COUNTED = new Set(['APPROVED', 'COMMENTED']);
+// The states that replace an earlier one: the newest of them per writer says whether changes are still requested.
+const REVIEW_STATES_DECIDING = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
 // The ledger vocabulary minus the blocking verdicts 'verifier-blocked' and 'verifier-failed'; a word outside it does not pass.
 const PASSING_VERDICTS = new Set(['live-ui-verified', 'unit-test-verified', 'type-check-only', 'enforcement-verified', 'formally-verified']);
 const CONFIG_PATH = '.omc/merge-gate.json';
-const FILES_PAGE_SIZE = 100;
+const PAGE_SIZE = 100;
 const FILES_MAX_PAGES = 30; // GitHub lists at most 3000 changed files
+const REVIEWS_MAX_PAGES = 30;
 const THREADS_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) '
   + '{ pullRequest(number: $number) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } }';
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+// The omc command of this plugin, run by the node binary that runs the gate: no PATH lookup and no .cmd shim on Windows.
+const OMC_CLI = join(PLUGIN_ROOT, 'bin', 'oh-my-claudecode.js');
 
 function parseJson(reply, what) {
   if (reply.code !== 0) throw new Error(`${what} failed (exit ${reply.code}): ${reply.stderr ?? ''}`.trim());
@@ -76,25 +86,58 @@ function touchesProtectedSurface(files, protectedPaths) {
 // The changed files of the pull request, page by page. A rename lists its previous path too, so a file moved out of a
 // protected path is seen. `truncated` is true when the page limit was reached and the list may be cut.
 function changedFiles(run, owner, name, pr) {
+  const { items, truncated } = listAll(run, `repos/${owner}/${name}/pulls/${pr}/files`, 'gh api pull request files', FILES_MAX_PAGES);
   const files = [];
-  for (let page = 1; page <= FILES_MAX_PAGES; page += 1) {
-    const batch = parseJson(
-      run('gh', ['api', `repos/${owner}/${name}/pulls/${pr}/files?per_page=${FILES_PAGE_SIZE}&page=${page}`]),
-      'gh api pull request files',
-    );
-    for (const file of batch) {
-      files.push(file.filename);
-      if (file.previous_filename) files.push(file.previous_filename);
-    }
-    if (batch.length < FILES_PAGE_SIZE) return { files, truncated: false };
+  for (const file of items) {
+    files.push(file.filename);
+    if (file.previous_filename) files.push(file.previous_filename);
   }
-  return { files, truncated: true };
+  return { files, truncated };
+}
+
+// Every page of a REST list, PAGE_SIZE items at a time, up to maxPages. `truncated` is true when the page limit was reached.
+function listAll(run, path, what, maxPages) {
+  const items = [];
+  for (let page = 1; page <= maxPages; page += 1) {
+    const batch = parseJson(run('gh', ['api', `${path}?per_page=${PAGE_SIZE}&page=${page}`]), what);
+    items.push(...batch);
+    if (batch.length < PAGE_SIZE) return { items, truncated: false };
+  }
+  return { items, truncated: true };
+}
+
+// Whether a login has write, maintain or admin permission on the repository. A failed lookup counts as no permission,
+// so the gate holds instead of trusting the reviewer.
+function hasWriteAccess(run, owner, name) {
+  const cache = new Map();
+  return (login) => {
+    if (!cache.has(login)) {
+      const reply = run('gh', ['api', `repos/${owner}/${name}/collaborators/${login}/permission`]);
+      let permission;
+      if (reply.code === 0) {
+        try {
+          permission = JSON.parse(reply.stdout).permission;
+        } catch {
+          permission = undefined;
+        }
+      }
+      cache.set(login, WRITE_PERMISSIONS.has(permission));
+    }
+    return cache.get(login);
+  };
+}
+
+// The repository id that stacked-delivery writes into the verification receipts of this checkout: the git common directory.
+function repositoryIdOf(run) {
+  const reply = run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (reply.code !== 0) throw new Error(`git rev-parse --git-common-dir failed (exit ${reply.code}): ${reply.stderr ?? ''}`.trim());
+  return `git-common-dir:${realpathSync(reply.stdout.trim())}`;
 }
 
 export function decide({ run, ledger, config = {}, args }) {
   const pr = String(args.pr);
   const view = parseJson(
-    run('gh', ['pr', 'view', pr, '--json', 'headRefOid,baseRefOid,headRefName,state,mergeable,reviewDecision,author']),
+    run('gh', ['pr', 'view', pr, '--json', 'headRefOid,baseRefOid,baseRefName,headRefName,state,mergeable,reviewDecision,author']),
     'gh pr view',
   );
   const headSha = view.headRefOid;
@@ -107,36 +150,46 @@ export function decide({ run, ledger, config = {}, args }) {
   if (local.code !== 0 || local.stdout.trim() !== headSha) reasons.push('head_mismatch');
   if (view.state !== 'OPEN') reasons.push('not_open');
   if (view.mergeable !== 'MERGEABLE' && !overrides) reasons.push('not_mergeable');
-  if (view.reviewDecision === 'CHANGES_REQUESTED') reasons.push('changes_requested');
 
   const repo = parseJson(run('gh', ['repo', 'view', '--json', 'owner,name']), 'gh repo view');
   const owner = repo.owner.login;
   const name = repo.name;
 
-  const reviews = parseJson(run('gh', ['api', `repos/${owner}/${name}/pulls/${pr}/reviews?per_page=100`]), 'gh api reviews');
-  const onHead = reviews.filter((review) => review.commit_id === headSha);
+  const hasWrite = hasWriteAccess(run, owner, name);
+  const isWriter = (review) => WRITE_ASSOCIATIONS.has(review.author_association)
+    && review.user?.login !== undefined && hasWrite(review.user.login);
+  const reviews = listAll(run, `repos/${owner}/${name}/pulls/${pr}/reviews`, 'gh api reviews', REVIEWS_MAX_PAGES);
+  if (reviews.truncated) reasons.push('reviews_truncated');
+  const onHead = reviews.items.filter((review) => review.commit_id === headSha);
   // A gate decision is a marked review by someone with write access.
-  const isGateReview = (review) => WRITE_ASSOCIATIONS.has(review.author_association)
-    && String(review.body ?? '').includes(GATE_MARKER);
+  const isGateReview = (review) => isWriter(review) && String(review.body ?? '').includes(GATE_MARKER);
   const gateReviews = onHead.filter(isGateReview);
   // A reviewer's review: not a gate decision, by someone with write access other than the pull request author,
   // approved or commented (a dismissed review does not count).
   const reviewerReviews = onHead.filter((review) => !isGateReview(review)
-    && WRITE_ASSOCIATIONS.has(review.author_association)
     && REVIEW_STATES_COUNTED.has(review.state)
-    && review.user?.login !== undefined && review.user.login !== view.author?.login);
+    && isWriter(review) && review.user.login !== view.author?.login);
   if (reviewerReviews.length === 0) reasons.push('no_review_on_head');
+  // The newest state review of each writer on this head decides: a later approval or dismissal replaces a request for changes.
+  const newestState = new Map();
+  for (const review of onHead) {
+    if (REVIEW_STATES_DECIDING.has(review.state) && isWriter(review)) newestState.set(review.user.login, review);
+  }
+  const requestsChanges = [...newestState.values()].some((review) => review.state === 'CHANGES_REQUESTED');
+  if (view.reviewDecision === 'CHANGES_REQUESTED' || requestsChanges) reasons.push('changes_requested');
   const lastGate = gateReviews.at(-1);
   const recordedBase = lastGate ? /base: ([0-9a-f]{40})/.exec(lastGate.body)?.[1] : undefined;
   if (recordedBase !== undefined && recordedBase !== view.baseRefOid) reasons.push('base_moved');
 
+  // The rows of this pull request (its number or its head branch) and the receipts of this repository (its id).
+  const repositoryId = repositoryIdOf(run);
   const rows = ledger.filter((row) => row.sha === headSha
-    && (String(row.ref) === pr || (view.headRefName !== undefined && row.ref === view.headRefName)));
+    && (String(row.ref) === pr || (view.headRefName !== undefined && row.ref === view.headRefName) || row.ref === repositoryId));
   const latest = rows.at(-1);
   if (latest === undefined || !PASSING_VERDICTS.has(latest.verdict)) reasons.push('no_verification');
 
   if (config.env?.OMC_DELIVERY_CHECK_COMMAND) {
-    const check = run('omc', ['delivery', 'check', '--stage', 'merge', '--json']);
+    const check = run(process.execPath, [OMC_CLI, 'delivery', 'check', '--stage', 'merge', '--json']);
     const verdict = parseVerdict(check.stdout);
     if (check.code !== 0 || verdict !== 'accepted') reasons.push(`delivery_check_${verdict}`);
   }
@@ -158,6 +211,7 @@ export function decide({ run, ledger, config = {}, args }) {
     reasons,
     head_sha: headSha,
     method: config.mergeMethod ?? 'squash',
+    base: view.baseRefName,
   };
 }
 
@@ -177,9 +231,16 @@ function parseArgs(argv) {
   return parsed;
 }
 
-// .omc/merge-gate.json in the repository: optional protectedPaths (glob list), mergeMethod and defaultBranch.
-function loadConfig(cwd) {
-  const path = join(cwd, '.omc', 'merge-gate.json');
+// The top of the working tree the gate runs in: .omc/merge-gate.json is read from there, whatever directory it was started in.
+function repoRoot(run) {
+  const reply = run('git', ['rev-parse', '--show-toplevel']);
+  if (reply.code !== 0) throw new Error(`git rev-parse --show-toplevel failed (exit ${reply.code}): ${reply.stderr ?? ''}`.trim());
+  return reply.stdout.trim();
+}
+
+// .omc/merge-gate.json at the repository root: optional protectedPaths (glob list) and mergeMethod.
+function loadConfig(root) {
+  const path = join(root, '.omc', 'merge-gate.json');
   if (!existsSync(path)) return {};
   const config = JSON.parse(readFileSync(path, 'utf8'));
   if (config.mergeMethod !== undefined && !MERGE_METHODS.has(config.mergeMethod)) {
@@ -226,7 +287,7 @@ export async function main(argv, deps = {}) {
   let config;
   let ledger;
   try {
-    config = deps.config ?? loadConfig(process.cwd());
+    config = deps.config ?? loadConfig(repoRoot(run));
     ledger = deps.ledger ?? await loadLedger();
   } catch (error) {
     console.error(error.message);
@@ -256,9 +317,9 @@ export async function main(argv, deps = {}) {
     console.error(`gh pr merge failed (exit ${merged.code}): ${merged.stderr ?? ''}`.trim());
     return 1;
   }
-  const branch = config.defaultBranch ?? 'main';
-  console.log(`Merged. The default branch is not synchronized; run these yourself:\n`
-    + `  git fetch origin ${branch}\n  git switch ${branch}\n  git merge --ff-only origin/${branch}`);
+  const base = result.base;
+  console.log(`Merged. The base branch is not synchronized; run these yourself:\n`
+    + `  git fetch origin ${base}\n  git switch ${base}\n  git merge --ff-only origin/${base}`);
   return 0;
 }
 
