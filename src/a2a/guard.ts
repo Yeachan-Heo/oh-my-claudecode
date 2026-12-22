@@ -31,6 +31,10 @@ const SECRET_NAME_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS/
 const ASSIGNMENT = /\b([A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS))["'`]?\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
 /** A bare PASS, PWD or key with a colon is a word of prose when its value is harmless: "All tests pass: 1234/1234", "PWD: /root/projekt". */
 const BARE_PROSE_NAME = /^(?:PASS|PWD|KEY)$/i;
+/** Punctuation that ends a sentence or closes a bracket or emphasis after a value: "1234/1234.", "(user_id_v2)", "1234/1234**". */
+const TRAILING_PUNCTUATION = /[.!?)\]}*]+$/;
+/** The most segments of an identifier after `key`: "user_id_v2" and "feature-flag-v2" pass; "abcd-efgh-ijkl-mnop" has four. */
+const IDENTIFIER_MAX_SEGMENTS = 3;
 /** What stands before a name that makes it a compound: a dash or an underscore, or one of these words and a space ("x-api-key", "api key"). */
 const COMPOUND_PREFIX = /[-_]$|(?:^|[^A-Za-z0-9_])(?:api|secret|access|private|auth|db)\s+$/i;
 /** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or a path does not use. */
@@ -93,13 +97,26 @@ function hasAssignedSecret(text: string): boolean {
 }
 
 /**
- * The values a bare PASS, PWD or key may carry with a colon: a count or a ratio ("1234/1234"), an absolute path for PWD only, or an
- * identifier of words joined by `_` or `-`, each word letters only or at most 3 characters ("user_id_v2"). A random token fails all three.
+ * The values a bare PASS, PWD or key may carry with a colon, once trailing punctuation is cut: a count or a ratio ("1234/1234", any
+ * length with a `/`, at most 10 digits without one), an absolute path for PWD only, and for key only an identifier (see isIdentifier).
+ * A random token, a passphrase of four segments and an identifier after PASS or PWD all fail.
  */
 function isHarmlessBareValue(name: string, value: string): boolean {
-  if (/^[0-9/]+$/.test(value)) return true;
-  if (/^PWD$/i.test(name) && /^~?\//.test(value)) return true;
-  return value.split(/[_-]/).every((word) => /^[A-Za-z]+$/.test(word) || /^[A-Za-z0-9]{1,3}$/.test(word));
+  const body = value.replace(TRAILING_PUNCTUATION, '');
+  if (/^[0-9/]+$/.test(body) && (body.includes('/') || body.length <= 10)) return true;
+  if (/^PWD$/i.test(name) && /^~?\//.test(body)) return true;
+  return /^KEY$/i.test(name) && isIdentifier(body);
+}
+
+/**
+ * An identifier: at most IDENTIFIER_MAX_SEGMENTS segments joined by `_` or `-`, each segment letters only or at most 3 characters.
+ */
+function isIdentifier(value: string): boolean {
+  const segments = value.split(/[_-]/);
+  return (
+    segments.length <= IDENTIFIER_MAX_SEGMENTS &&
+    segments.every((segment) => /^[A-Za-z]+$/.test(segment) || /^[A-Za-z0-9]{1,3}$/.test(segment))
+  );
 }
 
 function hasMixedCase(text: string): boolean {

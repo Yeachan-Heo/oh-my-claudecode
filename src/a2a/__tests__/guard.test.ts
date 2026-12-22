@@ -152,6 +152,38 @@ describe('secret scan: the examples of the review', () => {
   });
 });
 
+describe('secret scan: a bare PASS, PWD or key with a colon', () => {
+  it.each([
+    'All tests pass: 1234/1234.',
+    'All tests pass: 1234/1234)',
+    '**All tests pass: 1234/1234**',
+    'primary key: user_id_v2.',
+    '(primary key: user_id_v2)',
+  ])('lets the count or the identifier through once its trailing punctuation is cut: %s', (sample) => {
+    expect(scanSecrets(sample)).toEqual([]);
+  });
+
+  it.each([
+    'PASS: s3cr3t-passw0rd.',
+    'pass: abcd-efgh-ijkl-mnop',
+    'key: abcd-efgh-ijkl-mnop',
+    'key: 4929123456781234',
+    'pass: 12345678901',
+  ])('still flags %s', (sample) => {
+    expect(scanSecrets(sample)).toContain('assigned-secret');
+  });
+
+  it('lets an identifier of up to three segments after key through, joined by _ or -', () => {
+    expect(scanSecrets('key: feature-flag-v2')).toEqual([]);
+    expect(scanSecrets('key: user_id_v2')).toEqual([]);
+  });
+
+  it('lets a count of up to 10 digits through for PASS, and a count with a slash of any length', () => {
+    expect(scanSecrets('pass: 1234567890')).toEqual([]);
+    expect(scanSecrets('All tests pass: 1234567890123/1234')).toEqual([]);
+  });
+});
+
 describe('model guard', () => {
   it('lets a message through when the guard model says allow', async () => {
     const { bin } = fakeClaude(verdict('allow'));
