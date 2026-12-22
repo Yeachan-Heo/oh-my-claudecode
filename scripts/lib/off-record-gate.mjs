@@ -64,11 +64,15 @@ export function offRecordMarkerPath(sessionId, env = process.env) {
   return logDir ? join(logDir, "off-record", markerName(sessionId)) : undefined;
 }
 
-/** Synchronous egress check: the switch is on and the session's marker exists. */
-export function offRecordMarkedSync(sessionId, env = process.env) {
-  if (!offRecordSwitchOn(env)) return false;
+/** Whether the session's marker file exists, whatever the switch says: the reply daemon reads the marker only. */
+export function offRecordMarkerExists(sessionId, env = process.env) {
   const path = offRecordMarkerPath(sessionId, env);
   return path !== undefined && existsSync(path);
+}
+
+/** Synchronous egress check: the switch is on and the session's marker exists. */
+export function offRecordMarkedSync(sessionId, env = process.env) {
+  return offRecordSwitchOn(env) && offRecordMarkerExists(sessionId, env);
 }
 
 /**

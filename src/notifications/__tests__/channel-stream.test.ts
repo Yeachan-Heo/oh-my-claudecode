@@ -597,6 +597,31 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(count('sendMessage')).toBe(1);
   });
 
+  it('keeps an off-record session silent when the daemon runs without the switch, and sends again after on-record', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    await stream.tick(0);
+    expect(setOffRecord({ sessionId: 'dm1', offRecord: true }, process.env)).toBe(true);
+    delete process.env.OMC_OFF_RECORD;
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    recordChannelStreamRow('Stop', { session_id: 'dm1', cwd: proj, last_assistant_message: 'private answer' }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([]);
+    expect(existsSync(pointerPath('dm1'))).toBe(false);
+
+    expect(setOffRecord({ sessionId: 'dm1', offRecord: false }, process.env)).toBe(true);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    await stream.tick(2000);
+    recordChannelStreamRow('Stop', { session_id: 'dm1', cwd: proj, last_assistant_message: 'back on record' }, proj);
+    await stream.tick(3000);
+    expect(sentMessages()).toEqual(['back on record']);
+  });
+
   it('masks passwords and key headers in a tool command before the row is written', () => {
     const pw = `hunt${'er'}2x`;
     const key = `key-${'Q'.repeat(12)}`;

@@ -21,7 +21,7 @@ import {
 import { chunkBlock, formatProgressDraft, type ProgressRow } from './progress-draft.js';
 import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
-import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
+import { offRecordMarkerExists } from '../../scripts/lib/off-record-gate.mjs';
 
 /** How often the daemon checks the pointers and the rows. */
 export const CHANNEL_TICK_MS = 500;
@@ -316,7 +316,8 @@ export class ChannelStream {
 
   private async advance(turn: Turn, now: number): Promise<void> {
     const first = turn.offset === null;
-    if (isOffRecordEgress({ sessionId: turn.sessionId }, process.env)) {
+    // The marker alone decides: a daemon started without the switch must still keep an off-record session silent.
+    if (offRecordMarkerExists(turn.sessionId, process.env)) {
       // An off-record session sends nothing: its draft is deleted, and its rows and pointer are dropped unread.
       await this.closeDrafts(turn);
       this.turns.delete(turn.sessionId);
