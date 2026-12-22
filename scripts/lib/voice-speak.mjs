@@ -1,6 +1,6 @@
 /* global process, console */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,6 +9,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Runs in a detached node process: reads the reply from its file, removes the file, then speaks it. */
 const REPLY_RUNNER = `
+import { readFileSync, unlinkSync } from "node:fs";
 const [moduleUrl, replyPath] = process.argv.slice(1);
 const message = readFileSync(replyPath, "utf8");
 unlinkSync(replyPath);
