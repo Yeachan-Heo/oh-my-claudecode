@@ -115,7 +115,7 @@ export function ignoredPointNames(env: NodeJS.ProcessEnv, masterOff: boolean): s
     const token = entry.trim();
     if (!token) continue;
     const colon = token.lastIndexOf(':');
-    const name = (colon === -1 ? token : token.slice(0, colon)).trim();
+    const name = colon === -1 ? token : token.slice(0, colon);
     if (name && name !== 'all' && !known.has(name)) names.add(name);
   }
   return [...names];

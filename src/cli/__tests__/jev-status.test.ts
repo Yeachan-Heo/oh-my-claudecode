@@ -167,7 +167,7 @@ describe('collectJevStatus', () => {
     expect(status.points.find((point) => point.name === 'model-routing')).toMatchObject({ state: 'shadow', registryStatus: 'experimental' });
     expect(renderJevStatus(status)).toMatch(/^  delegation\s+off\s+experimental$/m);
     expect(renderJevStatus(status)).toMatch(/^  model-routing\s+shadow\s+experimental$/m);
-    expect(renderJevStatus(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' }), NOW))).toMatch(/^  session-routing\s+off\s+experimental$/m);
+    expect(renderJevStatus(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'delegation' }), NOW))).toMatch(/^  session-routing\s+off\s+experimental$/m);
   });
 
   it('shows the log directory it reads, in text and JSON', () => {
@@ -245,7 +245,21 @@ describe('collectJevStatus', () => {
 
   it('reports off with the reason when OMC_JEV=off, even with a key', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off' }), NOW);
-    expect(status).toMatchObject({ state: 'off', reason: 'OMC_JEV=off', apiKey: 'set' });
+    expect(status).toMatchObject({ state: 'off', reason: 'OMC_JEV=off', apiKey: 'set', ignoredPoints: [] });
+  });
+
+  it('lists a name with a space before its colon as ignored, the way the parser reads it', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing :active' }), NOW);
+    expect(status.ignoredPoints).toEqual(['model-routing ']);
+    expect(status.points.find((point) => point.name === 'model-routing')).toMatchObject({ state: 'off' });
+  });
+
+  it('withholds the key when it is typed into OMC_JEV as an entry', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: `model-routing,${KEY}` }), NOW);
+    const text = renderJevStatus(status) + JSON.stringify(status);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
   });
 
   it('never shows the key or any fragment of it', () => {
@@ -263,6 +277,13 @@ describe('collectJevStatus', () => {
     expect(status.endpoint).toBe(ENDPOINT);
     expect(JSON.stringify(status)).not.toContain('pw-SECRET');
     expect(JSON.stringify(status)).not.toContain('token=abc');
+  });
+
+  it('gives a point listed as shadow its state beside an active one, and the status the highest', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing:active,delegation' }), NOW);
+    expect(status.points.find((point) => point.name === 'delegation')).toMatchObject({ state: 'shadow' });
+    expect(status.points.find((point) => point.name === 'model-routing')).toMatchObject({ state: 'active' });
+    expect(status.state).toBe('active');
   });
 
   it('gives each point its state from pointState and lists the named-only points too', () => {
