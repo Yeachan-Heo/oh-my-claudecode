@@ -135,6 +135,20 @@ describe('media understanding hook: audio', () => {
     expect(calls('whisper')).toBe(2);
   });
 
+  it('marks a transcript cut at the recognizer output limit in the context, and caches none of it', () => {
+    // The recognizer's file is over the 64 KiB output limit, so the transcript is cut to it.
+    writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(70 * 1024));
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/$stem.txt"`);
+    const env = { OMC_MEDIA_MAX_CHARS: '2000' };
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('[transcript cut: the recognizer output was over its limit; the rest of the recording was not read]');
+    expect(context).toContain('a'.repeat(1000));
+    const cacheDir = join(paths.project, '.omc', 'state', 'media-cache');
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    runHook(`przeczytaj ${paths.audio}`, env);
+    expect(calls('whisper')).toBe(2);
+  });
+
   it('skips a file under 1024 bytes without calling a recognizer', () => {
     fakeRecognizer('whisper', 'ala ma kota');
     const small = join(paths.project, 'small.mp3');
