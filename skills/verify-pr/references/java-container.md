@@ -49,11 +49,14 @@ omc verify-pr java battery <dir> --context <file> --arm head -- test
 omc verify-pr java battery <dir> --context <file> --arm head --row sdk-write -- install
 ```
 
-The battery runs `mvn -o -s /tmp/omc/settings.xml -Dmaven.repo.local=/m2 ...` with `--network none`, as the host user
-(`--user <uid>:<gid>`), and the arm's repository mounted read-only. The battery writes the same mirror settings as the
+The battery runs `mvn -o -s /tmp/omc/settings.xml -Dmaven.repo.local=/m2 ...` with `--network none`, and the arm's
+repository mounted read-only. With a rootful runtime it runs as the host user (`--user <uid>:<gid>`). The runtime is
+asked whether it is rootless (`docker info` SecurityOptions contains `rootless`; `podman info` host.security.rootless is
+true); there root in the container is the host user, so `--user` is not passed. If the runtime does not answer, `--user`
+is kept. The battery writes the same mirror settings as the
 seed, with the same id `omc-mirror`: Maven records which repository an artifact came from, and offline builds only
-accept the artifacts of a repository the build names. The source is copied in with `docker cp -a`, so the host user owns
-it inside the container and `target/` can be written.
+accept the artifacts of a repository the build names. Rootful: the source is copied in with `docker cp -a`, so the host user owns it inside the container and `target/` can be
+written. Rootless: the copy is made without `-a`; the files belong to root inside the container, which is the host user.
 
 A row that writes gets its own read-write copy with `--row`. The log is `logs/battery-<arm>-<n>.log`, or
 `logs/battery-<arm>-<row>-<n>.log` with `--row`. The exit code is the exit code of Maven (124 on timeout). The battery
@@ -67,5 +70,5 @@ writes no gate record of its own.
 - The seed attestation is host-constructed, not measured. `gate` is `null`.
 - The strip is a regex over pom text, not an XML parse. A `<extension>` element inside a plugin's configuration is
   stripped with the build extensions.
-- Rootless Docker and rootless Podman are not supported: `--user <uid>:<gid>` maps to a subordinate uid there, which
-  cannot write the copy the host owns.
+- Rootless Docker and rootless Podman are supported by the detection and the argument change above, and are not checked
+  by a real run: the tests use a runtime double. The copy-out and the battery's write to `target/` are unverified there.

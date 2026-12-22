@@ -17,11 +17,16 @@ const path = require('path');
 const dir = __dirname;
 const args = process.argv.slice(2);
 const input = args[0] === 'exec' && args.includes('-i') ? fs.readFileSync(0, 'utf8') : null;
-fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ args, input, envKeys: Object.keys(process.env).sort() }) + '\\n');
+fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ bin: path.basename(process.argv[1]), args, input, envKeys: Object.keys(process.env).sort() }) + '\n');
 if (args[0] === 'cp' && !args[1].startsWith('/')) {
   fs.mkdirSync(args[2], { recursive: true });
   fs.writeFileSync(path.join(args[2], 'artifact.jar'), 'jar');
   if (process.env.FAKE_DOCKER_LINK_TARGET) fs.symlinkSync(process.env.FAKE_DOCKER_LINK_TARGET, path.join(args[2], 'seed.json'));
+  process.exit(0);
+}
+if (args[0] === 'info') {
+  if (process.env.FAKE_DOCKER_INFO === undefined) process.exit(1);
+  process.stdout.write(process.env.FAKE_DOCKER_INFO + '\n');
   process.exit(0);
 }
 if (args[0] === 'exec') process.exit(args.includes('mvn') ? Number(process.env.FAKE_DOCKER_EXEC_EXIT || 0) : 0);
@@ -59,6 +64,8 @@ beforeEach(() => {
   mkdirSync(binDir, { recursive: true });
   writeFileSync(join(binDir, 'docker'), DOCKER_SCRIPT);
   chmodSync(join(binDir, 'docker'), 0o755);
+  writeFileSync(join(binDir, 'podman'), DOCKER_SCRIPT);
+  chmodSync(join(binDir, 'podman'), 0o755);
   restorePath = prependPath(binDir);
 
   const origin = join(root, 'origin');
@@ -130,6 +137,7 @@ function seedHead() {
 }
 
 interface DockerCall {
+  bin: string;
   args: string[];
   input: string | null;
 }
@@ -163,6 +171,30 @@ function withMvnExit<T>(code: string, action: () => T): T {
     if (previous === undefined) delete process.env.FAKE_DOCKER_EXEC_EXIT;
     else process.env.FAKE_DOCKER_EXEC_EXIT = previous;
   }
+}
+
+/** Runs the action with the runtime double answering `info` with `output`; undefined makes the double fail `info`. */
+function withRuntimeInfo<T>(output: string | undefined, action: () => T): T {
+  const previous = process.env.FAKE_DOCKER_INFO;
+  if (output === undefined) delete process.env.FAKE_DOCKER_INFO;
+  else process.env.FAKE_DOCKER_INFO = output;
+  try {
+    return action();
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_DOCKER_INFO;
+    else process.env.FAKE_DOCKER_INFO = previous;
+  }
+}
+
+/** Seeds the head arm, then runs its battery with the runtime double answering `info` with `info`. */
+function batteryWith(runtime: 'docker' | 'podman', info: string | undefined) {
+  seedHead();
+  const result = withRuntimeInfo(info, () => runBattery({ roundDir, context, arm: 'head', runtime, image: JAVA_IMAGE, timeoutSec: 60, mavenArgs: ['test'] }));
+  const creates = readDockerCalls().filter((call) => call.args[0] === 'create');
+  const created = creates[creates.length - 1];
+  const name = created.args[created.args.indexOf('--name') + 1];
+  const copy = dockerArgs('cp').find((args) => args[args.length - 1] === `${name}:/work`)!;
+  return { result, create: created.args, bin: created.bin, copy, name };
 }
 
 describe('verify-pr java profile', () => {
@@ -300,6 +332,41 @@ describe('verify-pr java profile', () => {
     expect(create).toContain('--user');
     expect(existsSync(join(own, 'artifact.jar'))).toBe(true);
     expect(create).not.toContain(`${m2RepoDir(roundDir, 'head')}:/m2:ro`);
+  });
+
+  it('runs the battery as the host user with rootful docker and copies the source with -a', () => {
+    const { result, create, copy, name } = batteryWith('docker', '["name=seccomp,profile=default"]');
+    expect(result.exitCode).toBe(0);
+    expect(create[create.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+    expect(copy).toEqual(['cp', '-a', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+  });
+
+  it('drops --user and -a for rootless docker, where root in the container is the host user', () => {
+    const { result, create, copy, name } = batteryWith('docker', '["name=rootless","name=seccomp,profile=default"]');
+    expect(result.exitCode).toBe(0);
+    expect(create).not.toContain('--user');
+    expect(copy).toEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+  });
+
+  it('drops --user and -a for rootless podman', () => {
+    const { result, create, copy, name, bin } = batteryWith('podman', 'true');
+    expect(result.exitCode).toBe(0);
+    expect(bin).toBe('podman');
+    expect(create).not.toContain('--user');
+    expect(copy).toEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+  });
+
+  it('keeps --user and -a for rootful podman', () => {
+    const { create, copy, name, bin } = batteryWith('podman', 'false');
+    expect(bin).toBe('podman');
+    expect(create[create.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+    expect(copy).toEqual(['cp', '-a', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
+  });
+
+  it('keeps --user and -a when the runtime does not answer the rootless question', () => {
+    const { create, copy, name } = batteryWith('docker', undefined);
+    expect(create[create.indexOf('--user') + 1]).toBe(`${process.getuid?.()}:${process.getgid?.()}`);
+    expect(copy).toEqual(['cp', '-a', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
   });
 
   it('strips repositories, plugin repositories and build extensions and keeps dependencies and plugins', () => {

@@ -138,6 +138,28 @@ function hostUser(): string {
   return `${uid}:${gid}`;
 }
 
+/**
+ * Whether the runtime runs containers rootless: root inside the container is then the host user, so the copy already
+ * belongs to it and `--user` and `cp -a` are not used. Undefined when the runtime does not answer; the caller then keeps
+ * the rootful arguments.
+ */
+function rootlessRuntime(runtime: ContainerRuntime): boolean | undefined {
+  if (runtime === 'docker') {
+    const info = runtimeCall(runtime, ['info', '--format', '{{json .SecurityOptions}}']);
+    if (info.status !== 0) return undefined;
+    try {
+      const options = JSON.parse(info.stdout) as unknown;
+      return Array.isArray(options) && options.some((option) => String(option).includes('rootless'));
+    } catch {
+      return undefined;
+    }
+  }
+  const info = runtimeCall(runtime, ['info', '--format', '{{.Host.Security.Rootless}}']);
+  if (info.status !== 0) return undefined;
+  const value = info.stdout.trim();
+  return value === 'true' ? true : value === 'false' ? false : undefined;
+}
+
 function containerName(kind: string, arm: JavaArm, context: PrepareContext, roundDir: string): string {
   return `omc-java-${kind}-${arm}-pr${context.pr}-${basename(roundDir)}-${randomBytes(3).toString('hex')}`;
 }
@@ -298,11 +320,12 @@ export interface BatteryOptions {
 }
 
 /** Starts the created battery container, copies the source in, writes the mirror settings, runs Maven, and removes the container. */
-function runBatteryContainer(runtime: ContainerRuntime, name: string, source: string, settings: string, argv: readonly string[], timeoutSec: number): { exitCode: number; output: string } {
+function runBatteryContainer(runtime: ContainerRuntime, name: string, source: string, settings: string, argv: readonly string[], timeoutSec: number, rootless: boolean): { exitCode: number; output: string } {
   try {
     mustRun(runtime, ['start', name], 'start battery container');
-    // -a keeps the host ownership of the copy, so the container user (--user) can write target/ in it.
-    mustRun(runtime, ['cp', '-a', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
+    // Rootful: -a keeps the host ownership of the copy, so the container user (--user) can write target/ in it.
+    const copyFlags = rootless ? [] : ['-a'];
+    mustRun(runtime, ['cp', ...copyFlags, `${source}/.`, `${name}:/work`], 'copy sanitized source in');
     mustRun(runtime, ['exec', '-i', name, ...SETTINGS_WRITE], 'write mirror settings', settings);
     const run = runtimeCall(runtime, ['exec', '-w', '/work', name, ...argv], undefined, timeoutSec * 1000);
     const timedOut = run.error !== undefined && (run.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
@@ -322,7 +345,8 @@ export function runBattery(options: BatteryOptions): BatteryResult {
   const marker = readSeedMarker(roundDir, arm, context);
   const source = sourceDir(roundDir, arm);
   if (!existsSync(source)) throw new JavaRefusal(1, `no sanitized source for ${arm}: run java seed first`);
-  const user = hostUser();
+  const rootless = rootlessRuntime(runtime) === true;
+  const userArgs = rootless ? [] : ['--user', hostUser()];
 
   let mount = m2RepoDir(roundDir, arm);
   let mode: 'ro' | 'rw' = 'ro';
@@ -336,8 +360,8 @@ export function runBattery(options: BatteryOptions): BatteryResult {
   const name = containerName('battery', arm, context, roundDir);
   // The settings are the seed's own mirror settings: Maven tracks the repository an artifact came from by its id.
   const argv = ['mvn', '-o', '-B', '-ntp', '-s', SETTINGS_FILE, '-Dmaven.repo.local=/m2', ...mavenArgs];
-  mustRun(runtime, ['create', '--name', name, '--user', user, '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
-  const { exitCode, output } = runBatteryContainer(runtime, name, source, mirrorSettings(marker.mirror), argv, timeoutSec);
+  mustRun(runtime, ['create', '--name', name, ...userArgs, '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
+  const { exitCode, output } = runBatteryContainer(runtime, name, source, mirrorSettings(marker.mirror), argv, timeoutSec, rootless);
 
   const logsDir = join(roundDir, 'logs');
   mkdirSync(logsDir, { recursive: true });
