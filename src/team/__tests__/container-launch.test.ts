@@ -200,6 +200,32 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       );
     });
 
+    it('attempts the cleanup of every launched worker when the cleanup of the first one fails', async () => {
+      const cwd = join(ROOT, 'rollback-repo');
+      const startError = new Error('start_failed');
+      // Neither worker has a launch attempt id, so each cleanup is refused before any tmux call. The refusal is recorded and the next worker is still attempted.
+      const thrown = await rollbackStartedNativeWorktreeStartup({
+        teamName: 't2',
+        cwd,
+        cause: startError,
+        sessionName: 'omc-team-t2',
+        workerPaneIds: ['%1', '%2'],
+        sessionMode: 'split-pane',
+        launchedWorkers: [
+          { name: 'worker-1', paneId: '%1', provider: 'claude' },
+          { name: 'worker-2', paneId: '%2', provider: 'claude' },
+        ],
+        startedContainers: [],
+        instance: {} as never,
+      }).then(() => null, (error: unknown) => error);
+      expect((thrown as Error).message).toBe('worker_cleanup_incomplete');
+      expect((thrown as Error & { cause?: unknown }).cause).toBe(startError);
+      const evidence = JSON.parse(readFileSync(join(teamStateRoot(cwd, 't2'), 'startup-failure.json'), 'utf8'));
+      expect(evidence.rollback_error).toBe(
+        'worker_cleanup_incomplete:worker-1:missing_launch_attempt_id; worker_cleanup_incomplete:worker-2:missing_launch_attempt_id',
+      );
+    });
+
     it('builds the removal argv from the deterministic name', () => {
       expect(buildContainerRemoveArgv(containerNameFor('t1', 'worker-2', '/w/t1'))).toEqual([
         'rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1'),
