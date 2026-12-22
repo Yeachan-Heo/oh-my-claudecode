@@ -8,7 +8,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
 // @ts-expect-error Local hook library is a JS module loaded directly by the tests.
 import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SCRIPT_PATH = fileURLToPath(new URL('../../scripts/pre-tool-enforcer.mjs', import.meta.url));
