@@ -593,7 +593,7 @@ export function routeInbound(
   if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
   if (!routesEnabled(config)) return false;
   if (message.text === "") return false;
-  const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
   chatRouting().batcher.push(message, match);
   return true;
@@ -1237,10 +1237,13 @@ export async function pollDiscord(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.discordBotToken;
+
   try {
     // The bot identity is read only for the routes; without it the routes are skipped and the replies go on.
     const botId = routesEnabled(config)
-      ? await routeIdentity("discord", () => discordBotAccountId(config.discordBotToken))
+      ? await routeIdentity("discord", () => discordBotAccountId(botToken))
       : null;
     const after = state.discordLastMessageId
       ? `?after=${state.discordLastMessageId}&limit=10`
@@ -1468,6 +1471,9 @@ export async function pollTelegram(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.telegramBotToken;
+
   try {
     const offset = state.telegramLastUpdateId
       ? state.telegramLastUpdateId + 1
@@ -1477,7 +1483,7 @@ export async function pollTelegram(
     const updates: any[] = (await telegramGet(path)) || [];
     // The bot identity is read only for the routes and the mention check; without it they are skipped and the replies go on.
     const bot = routesEnabled(config)
-      ? await routeIdentity("telegram", () => telegramBotAccount(config.telegramBotToken))
+      ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
       : null;
 
     const cutoff = routeCutoff(state.telegramLastUpdateId === null, state);
