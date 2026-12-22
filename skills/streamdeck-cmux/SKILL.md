@@ -31,12 +31,12 @@ for, and `omc deck` is the only machine interface the panel uses. Scope, the rep
    masked text only; do not copy the question text of an entry into a commit or a shared note.
 4. Take the target surface from the pending-action entry (`CMUX_SURFACE_ID`, `CMUX_WORKSPACE_ID`), not from the focused
    tree decoration of `cmux tree`. Confirm the surface with `cmux identify --no-caller` when the operator asks which one is focused.
-5. Send only to a session that `omc deck status --json` lists with `"reachable": true`, and only through `omc deck reply`.
+5. Answer a pending action only through `omc deck reply`, and only for a session that `omc deck status --json` lists with `"reachable": true`.
 6. Use the `id` printed by `omc deck status --json` as the only authority for a reply. Pass it with `--id`; never reuse
    an id from an earlier status read.
 7. Do not answer a stale, resolved or unreachable action from a fixed key. A reply that `omc deck reply` refuses with exit
    code 2 is reported to the operator; do not retry it with another key.
-8. Send `shift+tab` as one atomic key event: `omc deck reply <session> --id <id> --key shift+tab`. Do not emulate it with
+8. Send `shift+tab` only when the operator asks for a permission mode change. It cycles the permission modes of Claude Code, which include acceptEdits and bypass permissions; it does not change the thinking level. Send it as one atomic key event: `omc deck reply <session> --id <id> --key shift+tab`. Do not emulate it with
    separately delivered `esc`-prefixed text.
 9. Do not open a second cmux surface for a session that already has one. Reply to the surface its entry names.
 10. Do not reply to a surface that is not the entry's surface, even when it is focused. The entry is the only target.
@@ -76,13 +76,12 @@ The command runs five checks before it sends anything, and each refusal exits wi
 A missing `cmux` binary exits with code 1.
 
 Answer a permission prompt with the option number the screen shows (`1`, `2` or `3`). Answer a question with its option
-number, or with `enter` when the screen has the option highlighted. Use `esc` to decline a question and `shift+tab` to
-switch the mode, as shown in the key map below.
+number, or with `enter` when the screen has the option highlighted. Use `esc` to decline a question. `shift+tab` is not an answer to any prompt: send it only as invariant 8 allows.
 
 ## cmux key map
 
-The session controls are typed into the focused session with `cmux send` and `cmux send-key`, on the surface the operator
-names. Use the surface and the workspace of the entry, and the same flags as the cmux CLI:
+The session controls are typed into the session with `cmux send` and `cmux send-key`, on the surface the operator
+names. The surface and the workspace are the ones the operator names: `omc deck status --json` does not return them. These controls are not replies to a pending action (invariant 5 covers those). Use the same flags as the cmux CLI:
 
 ```sh
 cmux send --surface <surface> --workspace <workspace> '/model <profile>'
@@ -96,7 +95,6 @@ cmux send-key --surface <surface> --workspace <workspace> enter
 | Exit | `/exit` then `enter` | Clean shutdown of the session. |
 | Clear | `/clear` then `enter` | Clears the context; the session id stays. |
 | Side question | `/btw <text>` then `enter` | An ephemeral side question that does not join the turn. |
-| Think level | `shift+tab` as one key | Cycles the thinking mode of the session. |
 
 Type a command and submit it only when the operator asks for the submit. A skill name typed into the prompt is left for the
 operator to complete.
@@ -121,7 +119,7 @@ The panel shows the rows of `omc deck status --json`. For each row with `reachab
 
 A row whose `coordinator` is set is answered through the coordinator, not through `omc deck reply`.
 
-After a successful reply, the entry is removed, so the next `omc deck status --json` read no longer lists it. The hooks remove
+After a successful reply, a permission or idle entry is removed, so the next `omc deck status --json` read no longer lists it. A question entry stays, marked answered: a second key for it is refused (exit code 2) while the host still waits, and the hooks remove it when the call ends. A question with several questions in one call cannot be answered past its first question from the panel. The hooks remove
 an entry when the session moves on (the tool it names finishes or fails, a prompt is submitted, the turn ends, or the session
 ends). Nothing is listed while `deck.enabled` is off.
 
