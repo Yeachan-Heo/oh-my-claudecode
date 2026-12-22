@@ -103,7 +103,21 @@ describe('PostToolUse with secrets stored', () => {
   });
 
   it('masks a stored value in the structured result of an agent, and keeps the rest of the result', async () => {
-    const file = yieldRecordFile(await resolveOmcStateRoot(home), 'sess-yield', 'agent-yield-1');
+    // The hook runs with HOME set to home, and the root of a directory outside a repository is under the HOME of the process.
+    // This process has its own HOME, so the root is resolved with HOME and USERPROFILE set to home, as the hook sees them.
+    const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    let omcRoot: string;
+    try {
+      omcRoot = await resolveOmcStateRoot(home);
+    } finally {
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    const file = yieldRecordFile(omcRoot, 'sess-yield', 'agent-yield-1');
     if (file === undefined) throw new Error('the yield record path is not safe');
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ schema: YIELD_RECORD_SCHEMA, session_id: 'sess-yield', agent_id: 'agent-yield-1', declaration: null, terminal: { data: { token: VALUE, note: 'kept' } }, sections: {}, items: {}, schema_failures: 0, schema_overridden: false }));
