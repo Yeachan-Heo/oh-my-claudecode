@@ -1,8 +1,8 @@
 /**
  * Handoff gate of a chat adapter. Without handoff settings the adapter forwards every notification. With them,
- * a notification goes out when the presence command exits 0, or when the screen has been locked for at least
- * idleSeconds, counted from the lock time the system reports. A screen state the system cannot read, and a lock
- * whose start the system does not report, never hold a notification. The settings come from
+ * a notification goes out when the presence command exits 0, or while the screen is locked. A lock whose start the
+ * system reports holds the notification until idleSeconds have passed since that start. A screen state the system
+ * cannot read, and a lock whose start the system does not report, never hold a notification. The settings come from
  * OMC_<ID>_HANDOFF_IDLE_SECONDS and OMC_<ID>_HANDOFF_PRESENCE_CMD.
  */
 
@@ -35,8 +35,8 @@ export function handoffSettings(platform: string, env: NodeJS.ProcessEnv = proce
 
 /**
  * Whether a notification for the platform goes out now. Settings absent: always. Presence command exit 0: always.
- * Screen unlocked: never. Screen locked: once the lock has lasted idleSeconds by the system's clock. Screen state
- * unknown, or lock time not reported: always.
+ * Screen unlocked: never. Screen locked: at once when the system reports no lock time (Linux, macOS), otherwise once
+ * the lock has lasted idleSeconds by the system's clock. Screen state unknown: always.
  */
 export function handoffAllows(
   platform: string,
