@@ -9,7 +9,7 @@ import path from 'path';
 import os from 'os';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { queryWiki } from '../query.js';
-import { listPages, readIndex, readPage, writePage } from '../storage.js';
+import { deletePageUnsafe, listPages, readIndex, readPage, resolvePageReference, writePage } from '../storage.js';
 import { readHistoryRows, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
 import { listPageVersions } from '../past-time.js';
@@ -163,15 +163,15 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toEqual(['older.md']);
   });
 
-  it('merges a duplicate into the surviving page and undo restores both pages byte for byte', () => {
+  it('merges a duplicate into the surviving page and undo restores the content of both pages', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');
     seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].', {
       links: ['southeast-university.md'],
     });
-    const seuBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
-    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
-    const anaBefore = sha256Hex(fs.readFileSync(wikiPath('ana.md')));
+    const seuBefore = readPage(tempDir, 'seu.md')?.content;
+    const otherBefore = readPage(tempDir, 'southeast-university.md')?.content;
+    const anaBefore = readPage(tempDir, 'ana.md')?.content;
 
     runWikiLifecycle(tempDir, {
       action: 'merge',
@@ -195,9 +195,10 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       reason: 'merged by mistake',
     });
 
-    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(seuBefore);
-    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
-    expect(sha256Hex(fs.readFileSync(wikiPath('ana.md')))).toBe(anaBefore);
+    expect(readPage(tempDir, 'seu.md')?.content).toBe(seuBefore);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toBeUndefined();
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toBe(otherBefore);
+    expect(readPage(tempDir, 'ana.md')?.content).toBe(anaBefore);
     const archive = path.join(tempDir, '.omc', 'wiki', 'archive');
     expect(fs.existsSync(archive) ? fs.readdirSync(archive).filter(name => name.endsWith('.md')) : []).toEqual([]);
   });
@@ -259,9 +260,9 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     })).toThrow(/target: use 1 to 128/);
   });
 
-  it('undo of a withdrawal restores the page byte for byte', () => {
+  it('undo of a withdrawal restores the page content as a new version', () => {
     seed('auth.md', 'Auth', 'old text');
-    const before = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    const before = readPage(tempDir, 'auth.md')?.content;
     runWikiLifecycle(tempDir, {
       action: 'withdraw',
       page: 'auth.md',
@@ -277,12 +278,14 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       reason: 'withdrawn by mistake',
     });
 
-    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(before);
+    expect(readPage(tempDir, 'auth.md')?.content).toBe(before);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.revision).toBe(3);
   });
 
   it('undo of a correction restores the original page and removes the replacement', () => {
     seed('auth.md', 'Auth', 'old text');
-    const before = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    const before = readPage(tempDir, 'auth.md')?.content;
     runWikiLifecycle(tempDir, {
       action: 'correct',
       page: 'auth.md',
@@ -300,7 +303,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       reason: 'not needed',
     });
 
-    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(before);
+    expect(readPage(tempDir, 'auth.md')?.content).toBe(before);
     expect(listPages(tempDir)).toEqual(['auth.md']);
   });
 
@@ -426,6 +429,220 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
 
     expect(queryWiki(tempDir, 'text', { includeInactive: true, asOf: new Date().toISOString() }).map(match => match.page.filename))
       .toEqual(['auth.md']);
+  });
+
+  it('keeps the versions an archived page left under its name when a correction takes the name, and undo keeps them', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    seed('southeast-university.md', 'Southeast University', 'second text');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-name',
+      reason: 'same university',
+    });
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    expect(readHistoryRows(wiki, 'southeast-university.md').map(row => row.revision)).toEqual([1, 2]);
+
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'seu.md',
+      title: 'Southeast University',
+      content: 'new text',
+      expectedRevision: 2,
+      requestId: 'req-correct-name',
+      reason: 'new name',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-name',
+      requestId: 'req-undo-name',
+      reason: 'not needed',
+    });
+
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
+    expect(readHistoryRows(wiki, 'southeast-university.md').map(row => row.revision)).toEqual([1, 2]);
+    expect(fs.existsSync(path.join(wiki, 'archive', 'southeast-university.md'))).toBe(true);
+  });
+
+  it('deletes the page that holds a name and keeps the versions an archived page left under it', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    seed('southeast-university.md', 'Southeast University', 'second text');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-delete',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'seu.md',
+      title: 'Southeast University',
+      content: 'new text',
+      expectedRevision: 2,
+      requestId: 'req-correct-delete',
+      reason: 'new name',
+    });
+
+    expect(deletePageUnsafe(tempDir, 'southeast-university.md')).toBe(true);
+    expect(readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'southeast-university.md').map(row => row.revision)).toEqual([1, 2]);
+  });
+
+  it('points relations and superseded_by at the survivor on merge, carries aliases and relations, and undo reverts them', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      aliases: ['SEU'],
+      relations: [{ rel: 'LOCATED_IN', to: 'city.md', source: 'notes.md', evidence: 'in the city' }],
+    });
+    seed('city.md', 'City', 'A city.');
+    seed('ana.md', 'Ana', 'Ana studies in the city.', {
+      relations: [{ rel: 'STUDIES_AT', to: 'southeast-university.md', source: 'notes.md', evidence: 'Ana studies there' }],
+    });
+    seed('old.md', 'Old', 'An old note.', { lifecycle: 'superseded', superseded_by: 'southeast-university.md' });
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-graph',
+      reason: 'same university',
+    });
+
+    expect(readPage(tempDir, 'ana.md')?.frontmatter.relations).toEqual([
+      { rel: 'STUDIES_AT', to: 'seu.md', source: 'notes.md', evidence: 'Ana studies there' },
+    ]);
+    expect(readPage(tempDir, 'old.md')?.frontmatter.superseded_by).toBe('seu.md');
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toEqual(['Southeast University', 'SEU']);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.relations).toEqual([
+      { rel: 'LOCATED_IN', to: 'city.md', source: 'notes.md', evidence: 'in the city' },
+    ]);
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-graph',
+      requestId: 'req-undo-graph',
+      reason: 'merged by mistake',
+    });
+
+    expect(readPage(tempDir, 'ana.md')?.frontmatter.relations?.[0].to).toBe('southeast-university.md');
+    expect(readPage(tempDir, 'old.md')?.frontmatter.superseded_by).toBe('southeast-university.md');
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toBeUndefined();
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('records the first stored version of an existing page no earlier than its last update', () => {
+    const updated = '2026-02-01T09:00:00.000Z';
+    seed('auth.md', 'Auth', 'old text', { updated });
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-time',
+      reason: 'wrong source',
+    });
+
+    expect(readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'auth.md')[0].recordedAt).toBe(updated);
+  });
+
+  it('resolves the file name of an archived page only in historical reads', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-ref',
+      reason: 'same university',
+    });
+
+    expect(resolvePageReference(tempDir, 'southeast-university.md', true)).toBe('southeast-university.md');
+    expect(resolvePageReference(tempDir, 'southeast-university.md')).not.toBe('southeast-university.md');
+  });
+
+  it('keeps a block list under supersedes through the next write', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const text = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
+    fs.writeFileSync(wikiPath('auth.md'), text.replace('\n---\n', '\nsupersedes:\n  - old-adr\n---\n'));
+
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-block',
+      reason: 'wrong source',
+    });
+
+    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('supersedes:\n  - old-adr');
+  });
+
+  it('refuses a request id used before for a different request, and changes nothing', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const request = { action: 'withdraw' as const, page: 'auth.md', expectedRevision: 1, requestId: 'req-same-id', reason: 'first reason' };
+    runWikiLifecycle(tempDir, request);
+    const after = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
+
+    expect(() => runWikiLifecycle(tempDir, { ...request, reason: 'second reason' })).toThrow(/already used for a different request/);
+    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toBe(after);
+  });
+
+  it('refuses a second undo of the same operation', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-twice',
+      reason: 'wrong source',
+    });
+    runWikiLifecycle(tempDir, { action: 'undo', target: 'req-withdraw-twice', requestId: 'req-undo-first', reason: 'mistake' });
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-withdraw-twice',
+      requestId: 'req-undo-second',
+      reason: 'mistake',
+    })).toThrow(/already undone by req-undo-first/);
+  });
+
+  it('refuses an undo of an undo', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-undo-of-undo',
+      reason: 'wrong source',
+    });
+    runWikiLifecycle(tempDir, { action: 'undo', target: 'req-withdraw-undo-of-undo', requestId: 'req-undo-first-chain', reason: 'mistake' });
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-undo-first-chain',
+      requestId: 'req-undo-of-undo',
+      reason: 'mistake',
+    })).toThrow('an undo cannot be undone');
+  });
+
+  it('undo of a supersede restores the replaced pages and the survivor', () => {
+    seed('current.md', 'Current', 'current text');
+    seed('older.md', 'Older', 'older text');
+    runWikiLifecycle(tempDir, {
+      action: 'supersede',
+      page: 'current.md',
+      replaces: ['older.md'],
+      expectedRevision: 1,
+      requestId: 'req-supersede-undo',
+      reason: 'newer source',
+    });
+
+    runWikiLifecycle(tempDir, { action: 'undo', target: 'req-supersede-undo', requestId: 'req-undo-supersede', reason: 'not needed' });
+
+    expect(readPage(tempDir, 'older.md')?.frontmatter.lifecycle).toBeUndefined();
+    expect(readPage(tempDir, 'older.md')?.frontmatter.superseded_by).toBeUndefined();
+    expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toBeUndefined();
   });
 
   it('refuses to run with the switch off', () => {
