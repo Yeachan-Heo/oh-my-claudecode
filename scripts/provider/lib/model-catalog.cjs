@@ -44,7 +44,7 @@ function catalogKey(id) {
   let key = id.trim().toLowerCase();
   const slash = key.lastIndexOf('/');
   if (slash >= 0) key = key.slice(slash + 1);
-  key = key.replace(/\[1m\]$/, '');
+  key = key.replace(/\[1m\]$/, '').trim();
   return key === '' ? null : key;
 }
 
@@ -199,7 +199,9 @@ function writeCacheAtomic(file, doc) {
 async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetch, timeoutMs = REFRESH_TIMEOUT_MS, now = Date.now() }) {
   const file = cacheFile(stateDir);
   const cached = usableCatalog(readJson(file));
-  if (cached && now - Date.parse(cached.fetchedAt) < REFRESH_INTERVAL_MS) return { status: 'fresh' };
+  // A stamp in the future (a clock that went back) is stale, not fresh until that date.
+  const age = cached ? now - Date.parse(cached.fetchedAt) : NaN;
+  if (age >= 0 && age < REFRESH_INTERVAL_MS) return { status: 'fresh' };
   try {
     const etag = cached && typeof cached.etag === 'string' ? cached.etag : null;
     const got = await downloadModelsDev({ url, fetchImpl, timeoutMs, etag });
@@ -226,7 +228,7 @@ function startCatalogRefresh(env, stateDir) {
   const child = spawn(process.execPath, [__filename, stateDir], {
     detached: true,
     stdio: 'ignore',
-    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS },
+    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NO_PROXY: env.NO_PROXY, no_proxy: env.no_proxy, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS },
   });
   child.on('error', () => {});
   child.unref();
