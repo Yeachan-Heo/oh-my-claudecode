@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../../cli/commands/intake.js';
@@ -29,14 +29,26 @@ function fakeCrontab() {
 describe('scheduleTeamReport', () => {
   let cwd: string;
   let host: ReturnType<typeof fakeCrontab>;
+  let savedConfigDir: string | undefined;
   const env = () => ({ runner: host.runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/cli.js' });
+
+  /** Writes the notification config file of the config dir that CLAUDE_CONFIG_DIR points to for this test. */
+  function writeNotifications(section: unknown): void {
+    const configDir = join(cwd, 'claude-config');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ notifications: section }));
+  }
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), 'omc-team-report-schedule-'));
     host = fakeCrontab();
+    savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(cwd, 'claude-config');
   });
 
   afterEach(() => {
+    if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
     rmSync(cwd, { recursive: true, force: true });
   });
 
@@ -105,9 +117,26 @@ describe('scheduleTeamReport', () => {
   });
 
   it('puts repositories and the Discord channel into the script', () => {
-    scheduleTeamReport({ cwd, period: 'day', orgs: [], repos: ['acme/api'], discordChannel: '123456789012345678', discordTokenInConfig: true }, env());
+    writeNotifications({ enabled: true, 'discord-bot': { enabled: true, botToken: 'file-token', channelId: '1' } });
+    scheduleTeamReport({ cwd, period: 'day', orgs: [], repos: ['acme/api'], discordChannel: '123456789012345678' }, env());
     const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'), 'utf8');
     expect(script).toContain('--period day --repo acme/api --discord-channel 123456789012345678');
+  });
+
+  it('accepts a Discord channel when the token is in the notifications section the job reads, and the script exports that config dir', () => {
+    writeNotifications({ enabled: true, 'discord-bot': { enabled: true, botToken: 'file-token', channelId: '1' } });
+    const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [], discordChannel: '123456789012345678' }, env());
+    expect(result.exitCode).toBe(0);
+    const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'), 'utf8');
+    expect(script).toContain(`export CLAUDE_CONFIG_DIR='${join(cwd, 'claude-config')}'`);
+  });
+
+  it('refuses a Discord channel when the notifications section has no boolean enabled, because the job reads no token from it', () => {
+    writeNotifications({ 'discord-bot': { botToken: 'file-token', channelId: '1' } });
+    const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [], discordChannel: '123456789012345678' }, env());
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('no Discord bot token reaches a scheduled job');
+    expect(host.calls).toHaveLength(0);
   });
 
   it('refuses an invalid scope before touching the crontab', () => {
@@ -118,9 +147,11 @@ describe('scheduleTeamReport', () => {
   });
 
   it('refuses a Discord channel when the bot token is only in the environment, and writes nothing', () => {
+    vi.stubEnv('OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'env-token');
     const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [], discordChannel: '123456789012345678' }, env());
+    vi.unstubAllEnvs();
     expect(result.exitCode).toBe(1);
-    expect(result.message).toContain('only from OMC_DISCORD_NOTIFIER_BOT_TOKEN');
+    expect(result.message).toContain('no Discord bot token reaches a scheduled job');
     expect(host.calls).toHaveLength(0);
     expect(existsSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'))).toBe(false);
   });

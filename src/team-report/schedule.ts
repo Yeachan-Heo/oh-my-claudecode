@@ -7,6 +7,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { addCronJob, type CronEnv, type CronResult, defaultCronEnv, listCronJobs } from '../cli/commands/cron.js';
+import { getFileDiscordBotToken } from '../notifications/config.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
 import type { ReportPeriod } from './collect-github.js';
 import { validateScope } from './generate.js';
 
@@ -27,8 +29,6 @@ export interface ScheduleOptions {
   orgs: string[];
   repos: string[];
   discordChannel?: string;
-  /** True when the notification config file holds the Discord bot token. A scheduled job starts with an empty environment, so a token from the environment alone never reaches it. */
-  discordTokenInConfig?: boolean;
 }
 
 export function jobNameFor(period: ReportPeriod): string {
@@ -43,6 +43,8 @@ export interface ScriptRuntime {
   execPath: string;
   cliPath: string;
   path?: string;
+  /** The resolved config dir when CLAUDE_CONFIG_DIR is set for the scheduling process: the job reads its config from the same place. */
+  configDir?: string;
 }
 
 /** A single-quoted word in the script cannot hold a quote or a line break. */
@@ -62,6 +64,7 @@ export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>,
     '# Written by omc team-report schedule. Run schedule again to change it.',
     'set -euo pipefail',
     ...(runtime.path ? [`export PATH='${runtime.path}'`] : []),
+    ...(runtime.configDir ? [`export CLAUDE_CONFIG_DIR='${runtime.configDir}'`] : []),
     'export OMC_TEAM_REPORT=1',
     `'${runtime.execPath}' '${runtime.cliPath}' team-report generate ${args.join(' ')}`,
     '',
@@ -75,10 +78,10 @@ function unquotable(label: string, value: string): string | undefined {
 export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<CronEnv> = {}): CronResult {
   const problem = validateScope(options.orgs, options.repos, options.discordChannel);
   if (problem) return { exitCode: 1, message: problem };
-  if (options.discordChannel !== undefined && options.discordTokenInConfig !== true) {
+  if (options.discordChannel !== undefined && getFileDiscordBotToken() === undefined) {
     return {
       exitCode: 1,
-      message: 'the Discord bot token comes only from OMC_DISCORD_NOTIFIER_BOT_TOKEN, and a scheduled job starts with an empty environment, so every run would fail without it. Put the token in the discord-bot profile of the notifications section in .omc-config.json, or schedule without --discord-channel.',
+      message: 'no Discord bot token reaches a scheduled job: it starts with an empty environment, and the token in OMC_DISCORD_NOTIFIER_BOT_TOKEN never gets there, so every run would fail. Put the token in the discord-bot entry of the notifications section of .omc-config.json, and give that section a boolean enabled, or schedule without --discord-channel.',
     };
   }
 
@@ -95,13 +98,16 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
     };
   }
   if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
+  const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
   const runtime: ScriptRuntime = {
     execPath: env.execPath,
     cliPath: env.cliPath,
     path: env.platform === 'win32' ? undefined : process.env.PATH,
+    configDir: configured ? getClaudeConfigDir() : undefined,
   };
   const checked: Array<[string, string]> = [['node path', runtime.execPath], ['omc CLI path', runtime.cliPath]];
   if (runtime.path) checked.push(['PATH', runtime.path]);
+  if (runtime.configDir) checked.push(['CLAUDE_CONFIG_DIR', runtime.configDir]);
   for (const [label, value] of checked) {
     const refused = unquotable(label, value);
     if (refused) return { exitCode: 1, message: refused };

@@ -12,7 +12,7 @@ import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { getFileDiscordBotToken, getNotificationConfig } from '../../notifications/config.js';
+import { getNotificationConfig } from '../../notifications/config.js';
 import { redactTokens } from '../../notifications/redact.js';
 import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
@@ -153,7 +153,6 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
           orgs: options.org,
           repos: options.repo,
           discordChannel: options.discordChannel,
-          discordTokenInConfig: getFileDiscordBotToken() !== undefined,
         });
         if (result.exitCode === 0) console.log(result.message);
         else console.error(result.message);

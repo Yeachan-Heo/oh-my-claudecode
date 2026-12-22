@@ -25,17 +25,21 @@ import {
   mergeHookConfigIntoNotificationConfig,
 } from "./hook-config.js";
 
-const CONFIG_FILE = join(getClaudeConfigDir(), ".omc-config.json");
 const DEFAULT_TMUX_TAIL_LINES = 15;
 
+/** The path is resolved on each call, so it follows CLAUDE_CONFIG_DIR as the process has it then. */
+function configFilePath(): string {
+  return join(getClaudeConfigDir(), ".omc-config.json");
+}
 
 /**
  * Read raw config from .omc-config.json
  */
 function readRawConfig(): Record<string, unknown> | null {
-  if (!existsSync(CONFIG_FILE)) return null;
+  const file = configFilePath();
+  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(CONFIG_FILE, "utf-8"));
+    return JSON.parse(readFileSync(file, "utf-8"));
   } catch {
     return null;
   }
@@ -634,12 +638,13 @@ export function getEscalationSection(): unknown {
 }
 
 /**
- * The discord-bot token of the `notifications` section of .omc-config.json, without environment variables. A scheduled job starts
- * with an empty environment, so only this token reaches it.
+ * The discord-bot token that a scheduled job reads from .omc-config.json. The job starts with an empty environment, so only the
+ * `notifications` section reaches it, and getNotificationConfig gives no config for a section without a boolean `enabled`.
  */
 export function getFileDiscordBotToken(): string | undefined {
   const notifications = readRawConfig()?.notifications as NotificationConfig | undefined;
-  return notifications?.["discord-bot"]?.botToken || undefined;
+  if (typeof notifications?.enabled !== "boolean") return undefined;
+  return notifications["discord-bot"]?.botToken || undefined;
 }
 
 /**

@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { REMOTE_COMMAND } from '../ssh/remote.js';
@@ -275,6 +275,75 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(edited.content[0].text).toContain('git_metadata');
     expect(readFileSync(join(rootDir, '.git', 'config'), 'utf8')).toBe('[core]\n');
     expect(existsSync(join(rootDir, '.git', 'new'))).toBe(false);
+  });
+
+  it('refuses a write into the metadata directory that a .git link in the root points to, by its path or its real path', async () => {
+    mkdirSync(join(rootDir, '.repo', 'x.git'), { recursive: true });
+    writeFileSync(join(rootDir, '.repo', 'x.git', 'config'), '[core]\n');
+    symlinkSync(join(rootDir, '.repo', 'x.git'), join(rootDir, '.git'));
+    for (const path of ['.git/config', '.repo/x.git/config', '.repo/x.git/hooks/pre-commit', '.git/hooks/pre-commit']) {
+      const written = await tool('ssh_write').handler({ host: 'prod', path, content: 'x\n' });
+      expect(written.isError, path).toBe(true);
+      expect(written.content[0].text, path).toContain('git_metadata');
+    }
+    expect(readFileSync(join(rootDir, '.repo', 'x.git', 'config'), 'utf8')).toBe('[core]\n');
+    expect(existsSync(join(rootDir, '.repo', 'x.git', 'hooks'))).toBe(false);
+    const other = await tool('ssh_write').handler({ host: 'prod', path: '.repo/manifests/default.xml', content: '<m/>\n' });
+    expect(other.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, '.repo', 'manifests', 'default.xml'), 'utf8')).toBe('<m/>\n');
+  });
+
+  it('refuses a write into the directory that a gitdir file in the root points to', async () => {
+    mkdirSync(join(rootDir, '.bare'));
+    writeFileSync(join(rootDir, '.bare', 'config'), '[core]\n');
+    writeFileSync(join(rootDir, '.git'), 'gitdir: .bare\n');
+    for (const path of ['.bare/config', '.bare/hooks/pre-commit']) {
+      const written = await tool('ssh_write').handler({ host: 'prod', path, content: 'x\n' });
+      expect(written.isError, path).toBe(true);
+      expect(written.content[0].text, path).toContain('git_metadata');
+    }
+    expect(readFileSync(join(rootDir, '.bare', 'config'), 'utf8')).toBe('[core]\n');
+    expect(existsSync(join(rootDir, '.bare', 'hooks'))).toBe(false);
+  });
+
+  it('walks a root with a bare repository layout and runs no git, even when its config holds a command', async () => {
+    writeFileSync(join(rootDir, 'HEAD'), 'ref: refs/heads/main\n');
+    const marker = join(base, 'config-ran');
+    writeFileSync(join(rootDir, 'config'), `[core]\n\tbare = false\n\tfsmonitor = touch '${marker}'\n\thooksPath = ${marker}-hooks\n`);
+    mkdirSync(join(rootDir, 'objects'));
+    writeFileSync(join(rootDir, 'objects', 'x'), 'needle in object\n');
+    mkdirSync(join(rootDir, 'refs'));
+    writeFileSync(join(rootDir, 'refs', 'x'), 'needle in ref\n');
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    // A git on PATH that only records its calls: any run of git in the search leaves the log behind.
+    const gitLog = join(base, 'git-calls.log');
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$@" >> '${gitLog}'\nexit 0\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${savedPath}`;
+    try {
+      const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('app.txt:1: needle here');
+      expect(result.content[0].text).toContain('objects/x:1: needle in object');
+      expect(result.content[0].text).toContain('refs/x:1: needle in ref');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+    expect(existsSync(gitLog)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('does not report incomplete for a link to a directory in a repository', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    mkdirSync(join(rootDir, 'sub'));
+    writeFileSync(join(rootDir, 'sub', 'inner.txt'), 'needle sub\n');
+    symlinkSync('sub', join(rootDir, 'alias'));
+    execFileSync('git', ['add', '-A'], { cwd: rootDir });
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('sub/inner.txt:1: needle sub');
+    expect(result.content[0].text).not.toContain('incomplete: true');
   });
 
   it('searches a repository whose .git/config sets core.fsmonitor without running that command', async () => {

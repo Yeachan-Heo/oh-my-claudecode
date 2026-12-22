@@ -4,7 +4,8 @@
  *
  * Every path is resolved on the host. A path that leaves the root, through ".." or through a link, is refused with
  * outside_root. Writes go to a temporary file in the same directory followed by a rename, and keep the owner, group and
- * mode of the file they replace. A write into a .git directory is refused. Needs a POSIX shell and python3 on the host.
+ * mode of the file they replace. A write into a .git directory, or into the metadata directory that a .git link or gitdir file in the
+ * root points to, is refused. Search reads git's file list only from a repository whose .git is a real directory. Needs a POSIX shell and python3 on the host.
  */
 
 const PROGRAM = String.raw`
@@ -88,10 +89,29 @@ def in_git_dir(path, root):
     return any(part.lower() == '.git' for part in os.path.relpath(path, root).split(os.sep))
 
 
+def git_metadata_dirs(root):
+    # The metadata directory that a .git link or a gitdir file in the root points to, when there is one.
+    entry = os.path.join(root, '.git')
+    if os.path.islink(entry):
+        return [os.path.realpath(entry)]
+    if os.path.isfile(entry):
+        try:
+            with open(entry, 'rb') as handle:
+                first = handle.read(4096).decode('utf-8', 'replace').split('\n')[0].strip()
+        except OSError:
+            return []
+        if first.startswith('gitdir:'):
+            return [os.path.realpath(os.path.join(root, first[len('gitdir:'):].strip()))]
+    return []
+
+
 def writable_path(root, rel, must_exist):
     path = resolve_path(root, rel, must_exist)
-    if in_git_dir(path, root):
+    # The path as written is checked too: through a link to a .git directory, the resolved path has no .git segment.
+    if in_git_dir(os.path.normpath(os.path.join(root, rel)), root) or in_git_dir(path, root):
         refuse('git_metadata', 'the path is inside a .git directory, which is never written: ' + rel)
+    if any(inside(path, meta) for meta in git_metadata_dirs(root)):
+        refuse('git_metadata', 'the path is inside the metadata directory of the .git link of the root, which is never written: ' + rel)
     return path
 
 
@@ -136,7 +156,7 @@ def write_atomic(path, data, existing):
             try:
                 os.chown(temp, existing.st_uid, existing.st_gid)
             except PermissionError:
-                refuse('permission', 'the owner and group of the file cannot be kept, so it was not changed')
+                refuse('permission', 'the file belongs to another user, so its owner and group cannot be kept: only its owner or root can change it, and it was not changed')
             os.chmod(temp, stat.S_IMODE(existing.st_mode))
         os.replace(temp, path)
     except BaseException:
@@ -255,15 +275,32 @@ def op_edit(req, root):
     return {'replacements': len(chosen), 'bytes': len(out), 'sha256': sha256(out)}
 
 
+def git_repository(root):
+    # Only a real .git directory of root or of its parent makes a repository here. Any other layout, including one the ssh tools
+    # wrote into root (HEAD, config, objects, refs), is walked as plain files, so git never reads a configuration it did not
+    # find in the host's own repository.
+    for candidate in (root, os.path.dirname(root)):
+        entry = os.path.join(candidate, '.git')
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            return candidate
+    return None
+
+
 def git_files(root):
     # Inside a repository, ls-files lists the files under root, whatever the repository's top level is, and honours every
-    # .gitignore above root. Outside a repository it fails and the caller walks the tree. The repository's own config cannot
-    # run a command here: core.fsmonitor and the hooks are overridden for this call only.
+    # .gitignore above root. The git directory and the work tree are given explicitly. Outside a repository it is not run and
+    # the caller walks the tree. The repository's config cannot run a command here: core.fsmonitor and the hooks are overridden
+    # for this call only, and missing objects are not fetched lazily.
+    repository = git_repository(root)
+    if repository is None:
+        return None
+    env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     try:
         done = subprocess.run(
-            ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+            ['git', '-C', root, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--git-dir=' + os.path.join(repository, '.git'), '--work-tree=' + repository, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
         )
     except OSError:
         return None
@@ -316,7 +353,8 @@ def op_search(req, root):
                 path = resolve_path(root, rel, True)
             except Refusal as refusal:
                 # A directory is a submodule or a nested repository, which ls-files lists by its path only: it is not searched.
-                if refusal.code == 'not_file':
+                # A link to a directory is listed the same way, and skipping it loses nothing.
+                if refusal.code == 'not_file' and not os.path.islink(os.path.join(root, rel)):
                     incomplete = True
                 continue
             if not os.path.isfile(path):
