@@ -11,14 +11,14 @@ import { existsSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, walkKernelPath } from './kernel-path.mjs';
-import { RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import { DEV_WRAPPERS } from './shell-wrappers.mjs';
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby', 'node']);
 const FETCHERS = new Set(['curl', 'wget', 'fetch']);
-const FETCHED = /\b(?:curl|wget|fetch)\b/;
+const ENV_GLOB = /(?:^|\/)\.env(?![^/]*\.example$)[^/]*$/;
 const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i;
@@ -47,35 +47,74 @@ const hasExpansion = (parts) =>
       (part.kind === 'double' && hasExpansion(part.parts)),
   );
 
+// The here-document bodies of a token list, by the offset of the operator that opens each one (redirStart).
+const bodiesOf = (heredocs = []) => new Map(heredocs.filter((doc) => doc.redirStart !== undefined).map((doc) => [doc.redirStart, doc.body]));
+
+// True when a substitution in a word ($(...), `...` or <(...)) runs a download command, at any depth: its text is read again.
+function substitutionFetches(parts, source) {
+  let fetches = false;
+  walkParts(parts, (part) => {
+    if (fetches || part.tokens === undefined) return;
+    const inner = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : source.slice(part.start + 2, part.closed ? part.end - 1 : part.end);
+    fetches = bashPipelines(inner).pipelines.some((pipeline) => pipeline.some((command) => FETCHERS.has(commandOf(command.words).name)));
+  });
+  return fetches;
+}
+
 // The simple commands of one token list, split at the operators; a pipe puts the next command into the same pipeline.
-// A command is { words: [{ value, dynamic }], heredoc }: value is the word's text (null when the tokenizer cannot decode it),
-// dynamic is true when the word holds an expansion.
-function collect(tokens, source, heredoc, pipelines) {
+// A command is { words, targets, inputs, stdin }. A word is { value, dynamic, raw, subFetch }: value is the word's text, dynamic is true
+// when it holds an expansion, subFetch is true when a substitution in it runs a download. targets are the values of the files of the
+// output redirections. inputs are the words of the < and <<< redirections, each with its op. stdin is the text the command reads from its
+// standard input: its own here-document or here-string, else the text that the command before it in the pipeline reads (null when none).
+function collect(tokens, source, bodies, pipelines) {
   let pipeline = [];
   let words = [];
   let targets = [];
-  let pendingTarget = false;
+  let inputs = [];
+  let heredoc = null;
+  let pendingTarget = null;
   let afterPipe = false;
   const endCommand = () => {
-    if (words.length > 0 || targets.length > 0) pipeline.push({ words, targets, heredoc });
+    const herestring = inputs.filter((input) => input.op === '<<<').pop();
+    if (words.length > 0 || targets.length > 0 || inputs.length > 0 || heredoc !== null) {
+      pipeline.push({ words, targets, inputs, stdin: heredoc ?? herestring?.value ?? null });
+    }
     words = [];
     targets = [];
+    inputs = [];
+    heredoc = null;
   };
   const endPipeline = () => {
     endCommand();
-    if (pipeline.length > 0) pipelines.push(pipeline);
+    if (pipeline.length > 0) {
+      let carried = null;
+      for (const command of pipeline) {
+        command.stdin ??= carried;
+        carried = command.stdin;
+      }
+      pipelines.push(pipeline);
+    }
     pipeline = [];
   };
   for (const token of tokens) {
     if (token.type === 'word') {
       afterPipe = false;
       const value = wordValue(token, source) ?? null;
+      const word = {
+        value,
+        dynamic: hasExpansion(token.parts),
+        raw: source.slice(token.start, token.end),
+        subFetch: substitutionFetches(token.parts, source),
+      };
       // The word after a redirection without a target of its own is the file that redirection names: a target, not an argument.
-      if (pendingTarget) targets.push(value);
-      else words.push({ value, dynamic: hasExpansion(token.parts), raw: source.slice(token.start, token.end) });
-      pendingTarget = false;
+      if (pendingTarget === null) words.push(word);
+      else if (pendingTarget === '<' || pendingTarget === '<<<') inputs.push({ op: pendingTarget, ...word });
+      else targets.push(value);
+      pendingTarget = null;
     } else if (token.type === 'redir') {
-      pendingTarget = token.target === undefined;
+      // The delimiter of a here-document is its target word; the body it opens is read from the bodies of this token list.
+      if (token.target !== undefined) heredoc = bodies.get(token.start) ?? '';
+      pendingTarget = token.target === undefined ? token.value : null;
     } else if (token.type === 'op') {
       // A newline or a parenthesis right after a pipe still belongs to the next command of that pipeline.
       if (afterPipe && (token.value === '\n' || token.value === '(')) continue;
@@ -98,7 +137,7 @@ function commandOf(words) {
       names.push(null);
       break;
     }
-    if (RESERVED_BEFORE_COMMAND.has(value)) {
+    if (RESERVED_BEFORE_COMMAND.has(value) && !Object.hasOwn(DEV_WRAPPERS, value)) {
       index += 1;
       continue;
     }
@@ -127,7 +166,22 @@ function commandOf(words) {
   };
 }
 
-// The shell text a command runs: the -c text of a shell or its here-document, the words of eval, or the -S text of env. Null when the
+// The options of a shell that take a value as the next word: that value is not the script the shell runs.
+const SHELL_OPTIONS_WITH_VALUE = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+
+// True when the arguments of a shell with no -c name a script to run: a word that is not an option. -s and a lone - read the standard input.
+function namesScript(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '-s' || arg === '-') return false;
+    if (arg === '--') return index + 1 < args.length;
+    if (SHELL_OPTIONS_WITH_VALUE.has(arg)) index += 1;
+    else if (typeof arg === 'string' && !arg.startsWith('-') && !arg.startsWith('+')) return true;
+  }
+  return false;
+}
+
+// The shell text a command runs: the -c text of a shell or its standard input, the words of eval, or the -S text of env. Null when the
 // command runs no text of its own.
 function nestedText(command) {
   const { name, args } = commandOf(command.words);
@@ -138,9 +192,12 @@ function nestedText(command) {
   if (name === 'eval') return args.every((arg) => typeof arg === 'string') ? args.join(' ') : null;
   if (name === null || !SHELLS.has(name)) return null;
   const option = args.findIndex((arg) => typeof arg === 'string' && SHELL_COMMAND_OPTION.test(arg));
-  if (option === -1) return command.heredoc === '' ? null : command.heredoc;
-  const text = args[option + 1];
-  return typeof text === 'string' ? text : null;
+  if (option !== -1) {
+    const text = args[option + 1];
+    return typeof text === 'string' ? text : null;
+  }
+  // Without -c the shell reads its standard input, unless its arguments name a script to run.
+  return namesScript(args) ? null : command.stdin;
 }
 
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
@@ -149,11 +206,12 @@ function nestedText(command) {
 function readBash(text, pipelines, depth) {
   const parsed = tokenizeBash(text);
   if (parsed.errors.length > 0) return false;
-  const heredoc = parsed.heredocs.map((doc) => doc.body).join('\n');
   const found = [];
-  collect(parsed.tokens, text, heredoc, found);
+  collect(parsed.tokens, text, bodiesOf(parsed.heredocs), found);
   walkBashParts(parsed.tokens, (part) => {
-    if (part.tokens) collect(part.tokens, part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : text, heredoc, found);
+    if (!part.tokens) return;
+    if (part.kind === 'backtick') collect(part.tokens, part.text.replace(/\\([`\\$])/g, '$1'), bodiesOf(part.heredocs), found);
+    else collect(part.tokens, text, bodiesOf(parsed.heredocs), found);
   });
   let readable = true;
   for (const pipeline of found) {
@@ -162,7 +220,7 @@ function readBash(text, pipelines, depth) {
       const inner = nestedText(command);
       if (inner === null) continue;
       if (depth >= MAX_NESTED || !readBash(inner, pipelines, depth + 1)) {
-        pipelines.push([{ words: [{ value: null, dynamic: true }], heredoc: '' }]);
+        pipelines.push([{ words: [{ value: null, dynamic: true, subFetch: false }], targets: [], inputs: [], stdin: null }]);
         readable = false;
       }
     }
@@ -196,7 +254,7 @@ function* eachCommand(bash) {
   if (!bash) return;
   for (const pipeline of bash.pipelines) {
     for (const command of pipeline) {
-      yield { ...commandOf(command.words), heredoc: command.heredoc, targets: command.targets ?? [] };
+      yield { ...commandOf(command.words), stdin: command.stdin, targets: command.targets, inputs: command.inputs };
     }
   }
 }
@@ -213,6 +271,27 @@ const deny = (reason) => ({ decision: 'deny', reason });
 const isRecursiveFlag = (arg) => arg === '--recursive' || (typeof arg === 'string' && /^-[^-]/.test(arg) && /[rR]/.test(arg));
 const isRmTarget = (arg) => arg !== '--' && (arg === null || !arg.startsWith('-'));
 
+// The options of docker that take a value as the next word (docker -H host rm).
+const DOCKER_OPTIONS_WITH_VALUE = new Set(['-H', '--host', '-c', '--context', '-l', '--log-level', '--config', '--tlscacert', '--tlscert', '--tlskey']);
+
+// The subcommand of a docker call: its first word that is neither a global option nor the value of one. Null when a word is unknown.
+function dockerSubcommand(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (typeof arg !== 'string') return null;
+    if (DOCKER_OPTIONS_WITH_VALUE.has(arg)) index += 1;
+    else if (!arg.startsWith('-')) return arg;
+  }
+  return null;
+}
+
+// True when docker itself runs rm (docker rm, docker container rm). A rm that docker exec or docker run starts in a container is not docker's.
+function isDockerRm(args) {
+  const subcommand = dockerSubcommand(args);
+  if (subcommand === 'container') return dockerSubcommand(args.slice(args.indexOf('container') + 1)) === 'rm';
+  return subcommand === 'rm';
+}
+
 // find runs a recursive rm with -exec or -execdir: the paths it removes are the ones find prints, which this reading does not know.
 const findExecRemovesRecursively = (args) => {
   const start = args.findIndex((arg) => arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir');
@@ -228,7 +307,10 @@ function grantsWorldWrite(mode) {
   return mode.split(',').some((clause) => {
     const match = /^([ugoa]*)((?:[-+=][rwxXst]*)+)$/.exec(clause);
     if (match === null || !/^$|[oa]/.test(match[1])) return false;
-    return [...match[2].matchAll(/([-+=])([rwxXst]*)/g)].some(([, op, perms]) => op !== '-' && perms.includes('w'));
+    // With no who list the umask takes the write bit away from others, so +w alone does not grant it; a set (=w) still counts.
+    return [...match[2].matchAll(/([-+=])([rwxXst]*)/g)].some(
+      ([, op, perms]) => op !== '-' && perms.includes('w') && (match[1] !== '' || op === '='),
+    );
   });
 }
 
@@ -319,7 +401,7 @@ export const POLICIES = [
             const { name, args } = commandOf(prev.words);
             return name === 'echo' || name === 'printf' ? args : [];
           });
-          const text = [...piped, ...client.args, command.heredoc].filter((value) => typeof value === 'string').join('\n');
+          const text = [...piped, ...client.args, command.stdin].filter((value) => typeof value === 'string').join('\n');
           // Each statement is checked alone: a WHERE in another statement does not excuse a DELETE.
           if (text.split(';').some((statement) => SQL_DESTRUCTIVE.test(statement))) {
             return deny('SQL that drops, truncates or deletes without WHERE');
@@ -340,13 +422,10 @@ export const POLICIES = [
       for (const pipeline of bash?.pipelines ?? []) {
         if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }
-      // A shell or an interpreter whose word runs a download: a substitution in that word that fetches (bash -c "$(curl ...)",
-      // bash <(curl ...)). A word the tokenizer cannot decode counts when the text fetches anywhere, since its content is unknown.
-      const fetches = [...eachCommand(bash)].some((command) => FETCHERS.has(command.name));
+      // A shell or an interpreter whose word or input runs a download in a substitution: bash -c "$(curl ...)", bash <(curl ...),
+      // bash < <(curl ...), bash <<< "$(curl ...)". A word that only names a download (python3 fetch.py) is not one.
       const runsDownload = (bash?.pipelines ?? []).some((pipeline) =>
-        pipeline.some((command) =>
-          isRunner(command) && command.words.some((word) => (word.value === null ? fetches : word.dynamic === true && FETCHED.test(word.raw))),
-        ),
+        pipeline.some((command) => isRunner(command) && [...command.words, ...command.inputs].some((word) => word.subFetch)),
       );
       return runsDownload ? deny(reason) : ALLOW;
     },
@@ -376,7 +455,7 @@ export const POLICIES = [
       bash,
       (c) =>
         c.name === 'docker' &&
-        ((c.args.includes('rm') &&
+        ((isDockerRm(c.args) &&
           c.args.some((arg) => typeof arg === 'string' && (arg === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)))) ||
           (c.args.includes('system') && c.args.includes('prune'))),
     )
@@ -401,13 +480,18 @@ export const POLICIES = [
     ({ toolName, toolInput, bash }) => {
       if (toolName === 'Bash') {
         for (const c of eachCommand(bash)) {
-          const arg = [...c.args, ...c.targets].find((value) => typeof value === 'string' && isEnvFile(value));
+          const arg = [...c.args, ...c.targets, ...c.inputs.map((input) => input.value)].find(
+            (value) => typeof value === 'string' && isEnvFile(value),
+          );
           if (arg !== undefined) return deny(`the secrets file ${baseName(arg)} is refused`);
         }
         return ALLOW;
       }
-      const path = [toolInput.file_path, toolInput.path].find((value) => typeof value === 'string');
-      return path !== undefined && isEnvFile(path) ? deny(`the secrets file ${baseName(path)} is refused`) : ALLOW;
+      const path = [toolInput.file_path, toolInput.path].find((value) => typeof value === 'string' && isEnvFile(value));
+      if (path !== undefined) return deny(`the secrets file ${baseName(path)} is refused`);
+      // A Grep glob such as .env* searches the env files, so it is refused as well.
+      const glob = toolName === 'Grep' ? toolInput.glob : undefined;
+      return typeof glob === 'string' && ENV_GLOB.test(glob) ? deny(`the glob ${glob} names the secrets files`) : ALLOW;
     },
   ),
   policy('block-outside-project', 'workspace', WRITE, 'Refuses writes that reach outside the project root.', ({ toolInput, cwd }) => {
