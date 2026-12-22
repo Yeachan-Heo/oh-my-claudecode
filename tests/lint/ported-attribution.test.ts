@@ -57,11 +57,36 @@ describe('NOTICE-qwen-code.md other ported sources', () => {
   it.each([
     ['https://github.com/openclaw/openclaw', 'Copyright (c) 2026 OpenClaw Foundation'],
     ['https://github.com/Yeachan-Heo/oh-my-codex', 'Copyright (c) 2026 Yeachan-Heo'],
-    ['https://github.com/can1357/oh-my-pi', 'Copyright (c) 2026 Stencil Labs, Inc.'],
   ])('names the repository %s with its MIT licence and copyright line', (repo, copyright) => {
     expect(NOTICE).toContain(repo);
     expect(NOTICE).toContain(copyright);
     expect(NOTICE).toContain('MIT');
+  });
+});
+
+// oh-my-pi text is carried into skills/prompt-craft. Its MIT licence needs the three copyright lines and the permission text.
+const OMP_COPYRIGHT_LINES = [
+  'Copyright (c) 2025 Mario Zechner',
+  'Copyright (c) 2025-2026 Can Bölük',
+  'Copyright (c) 2026 Stencil Labs, Inc.',
+];
+const OMP_ROW = NOTICE.split('\n').find((line) => line.startsWith('| oh-my-pi (Stencil Labs) |')) ?? '';
+const OMP_SECTION = NOTICE.split(/^(?=## )/m).find((part) => part.startsWith('## MIT License text (oh-my-pi)')) ?? '';
+
+describe('NOTICE-qwen-code.md oh-my-pi attribution', () => {
+  it('names the oh-my-pi repository under the MIT licence', () => {
+    expect(NOTICE).toContain('https://github.com/can1357/oh-my-pi');
+    expect(NOTICE).toContain('MIT');
+  });
+
+  it.each(OMP_COPYRIGHT_LINES)('keeps the copyright line "%s" in the table row and in the section', (line) => {
+    expect(OMP_ROW).toContain(line);
+    expect(OMP_SECTION).toContain(line);
+  });
+
+  it('keeps the MIT permission text in the oh-my-pi section', () => {
+    expect(OMP_SECTION).toContain('Permission is hereby granted, free of charge, to any person obtaining a copy');
+    expect(OMP_SECTION).toContain('The above copyright notice and this permission notice shall be included in all');
   });
 });
 
