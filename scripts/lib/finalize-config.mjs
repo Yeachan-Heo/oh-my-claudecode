@@ -4,8 +4,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { commandProblems, gitTop } from './finalize-receipts.mjs';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const FINALIZE_KEYS = ['commands', 'requirePr', 'requireReview'];
+// Control characters (C0, DEL and C1) are removed from the messages about the config: a key or a fragment of the file can carry
+// an escape sequence, and the message reaches the terminal and the hook output as it is.
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** The text without control characters, for a message about the config. */
+export function stripControlChars(text) {
+  return String(text).replace(CONTROL_CHARS_RE, '');
+}
 
 // Comments are removed first, string-aware. The trailing-comma pass then runs on comment-free text, so a comma inside a
 // string literal (grep -E 'foo{1,}', echo [a,]) is never touched.
@@ -78,9 +87,9 @@ export function readProjectConfigObject(cwd) {
   if (!existsSync(path)) return {};
   let config;
   try {
-    config = JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
+    config = JSON.parse(stripJsonc(stripLeadingUtf8Bom(readFileSync(path, 'utf8'))));
   } catch (error) {
-    throw new Error(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(stripControlChars(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`));
   }
   if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${path} cannot be read: the top level must be an object`);
   return config;
@@ -112,7 +121,7 @@ export function finalizeSectionProblems(section) {
   for (const key of ['requirePr', 'requireReview']) {
     if (section[key] !== undefined && typeof section[key] !== 'boolean') problems.push(`finalize.${key} must be a boolean`);
   }
-  return problems;
+  return problems.map(stripControlChars);
 }
 
 /**
