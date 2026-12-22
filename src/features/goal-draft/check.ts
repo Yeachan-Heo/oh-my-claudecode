@@ -90,8 +90,9 @@ export function checkGoalCondition(condition: string): GoalCheckResult {
   const outcomeCount = bodies('Outcome').length;
   if (outcomeCount > 1) errors.push(`Outcome appears ${outcomeCount} times; write exactly one`);
 
-  const doneWhen = bodies('Done when')[0];
-  if (doneWhen !== undefined) checkDoneWhen(doneWhen, errors);
+  const doneWhenBodies = bodies('Done when');
+  if (doneWhenBodies.length > 1) errors.push(`Done when appears ${doneWhenBodies.length} times; write exactly one`);
+  for (const doneWhen of doneWhenBodies) checkDoneWhen(doneWhen, errors);
 
   for (const segment of segments) {
     if (segment.label === 'Must not') continue;
