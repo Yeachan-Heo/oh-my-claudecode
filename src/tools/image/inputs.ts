@@ -19,12 +19,14 @@ const MAX_INPUT_IMAGES = 16;
 
 /**
  * A project file as an inline image. A relative path is taken from the project root; `resolveToolFile` refuses a path
- * that lies outside the root. Its size is checked against the image cap and against the bytes left of the call's total
- * before it is read.
+ * that lies outside the root. The path must be a regular file (a directory is refused here, not at the read). Its size is
+ * checked against the image cap and against the bytes left of the call's total before it is read.
  */
 function loadProjectImage(path: string, bytesLeft: number): InlineImage {
   const file = resolveToolFile(resolve(validateWorkingDirectory(), path), { insideProject: true });
-  const size = statSync(file).size;
+  const stat = statSync(file);
+  if (!stat.isFile()) throw new Error(`Input image is not a regular file: ${path}`);
+  const size = stat.size;
   if (size > IMAGE_MAX_BYTES) throw new Error(`Input image is larger than 35 MiB: ${path}`);
   if (size > bytesLeft) throw new Error(IMAGE_TOTAL_TOO_LARGE_MESSAGE);
   const bytes = readFileSync(file);

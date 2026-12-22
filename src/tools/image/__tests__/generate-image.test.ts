@@ -2,7 +2,7 @@
  * generate_image (OMC_ENABLE_TOOLS=image): the configuration checks, the OpenAI Images API route and the guards around
  * it. `fetch` is replaced by a stub, so no request leaves the test. The key used here is a made-up value.
  */
-import { mkdtempSync, rmSync, statSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -161,6 +161,16 @@ describe('generate_image: configuration', () => {
 });
 
 describe('generate_image: input images', () => {
+  it('refuses a directory given as an input image, before any request, with a clean message', async () => {
+    setEnv({ OMC_IMAGE_PROVIDER: 'gemini', OMC_IMAGE_MODEL: 'gemini-2.5-flash-image', OMC_IMAGE_API_KEY: KEY });
+    mkdirSync(join(projectRoot, 'folder.png'));
+    const result = await tool().handler({ subject: 'a fox', input_images: ['folder.png'] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not a regular file');
+    expect(textOf(result)).toContain('folder.png');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses input images that together pass 64 MiB, before the second one is read or any request is sent', async () => {
     setEnv({ OMC_IMAGE_PROVIDER: 'gemini', OMC_IMAGE_MODEL: 'gemini-2.5-flash-image', OMC_IMAGE_API_KEY: KEY });
     for (const name of ['first.png', 'second.png']) {
