@@ -1,7 +1,8 @@
 /**
  * The memory blacklist (OMC_MEMORY_GUARD=1): patterns that no memory write may contain.
  *
- * Entries live in .omc/memory/blacklist.json. A substring entry matches without regard to case;
+ * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list.
+ * A substring entry matches without regard to case;
  * a regex entry is compiled case-insensitively and must pass safe-regex when it is added and again
  * when it is checked. safe-regex is a heuristic: it refuses nested repetition and too many
  * quantifiers, but some overlapping alternations under a repetition (for example (a|aa)+$) pass it,
@@ -9,8 +10,9 @@
  */
 
 import { createHash } from 'crypto';
+import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import safe from 'safe-regex';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
@@ -31,8 +33,26 @@ export interface BlacklistEntry {
 /** Longest regex pattern accepted; the limit used by loom's conflict rules. */
 export const MAX_REGEX_LENGTH = 256;
 
-function blacklistPath(root: string): string {
-  return join(getOmcRoot(root), 'memory', 'blacklist.json');
+/**
+ * The root every worktree of one repository shares: the top level of the main worktree, found from the git common dir.
+ * A root that is not a worktree of a normal repository (a submodule, a directory outside git) stands for itself.
+ */
+export function blacklistRootOf(root: string): string {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: root,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return basename(commonDir) === '.git' ? dirname(commonDir) : root;
+  } catch {
+    return root;
+  }
+}
+
+/** The blacklist file of the repository `root` belongs to: one list for all of its worktrees. */
+export function blacklistPath(root: string): string {
+  return join(getOmcRoot(blacklistRootOf(root)), 'memory', 'blacklist.json');
 }
 
 export function readBlacklist(root: string): BlacklistEntry[] {
@@ -114,7 +134,8 @@ export function removeBlacklistEntry(root: string, id: string): boolean {
 
 /**
  * Throws `BLACKLISTED:<id>` when any of the texts matches an entry. Only with the guard on;
- * every memory write and every restore (lifecycle undo and merge) calls it.
+ * every write through the memory tools and every restore (lifecycle undo and merge) calls it. Hooks that write
+ * notes directly (the <remember> tags) do not.
  */
 export function assertNotBlacklisted(root: string, texts: string[]): void {
   if (!memoryGuardEnabled()) return;

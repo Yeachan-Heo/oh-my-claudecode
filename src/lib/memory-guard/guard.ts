@@ -46,10 +46,16 @@ export async function judgeMemoryWrite(
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
   assertNotBlacklisted(root, [input.title, input.text]);
-  const policy = conflictPolicy();
   const candidates = (await gatherCandidates(root, input, memory, exclude))
     .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
   const judgement = judgeWrite(input, candidates);
+  // A note or a wiki page never removes a user directive: when a directive is among the sides of a conflict, the write is
+  // flagged for review instead of replacing the older side.
+  const configured = conflictPolicy();
+  const policy: ConflictPolicy = configured === 'newest_wins' && input.kind !== 'directive'
+    && judgement.with.some(id => id.startsWith('directive:'))
+    ? 'manual_review'
+    : configured;
   if (input.kind !== 'notepad' && policy === 'newest_wins' && judgement.verdict === 'conflict'
     && judgement.with.some(isWikiId) && !historyEnabled()) {
     throw new Error('OMC_MEMORY_CONFLICT_POLICY=newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1');
@@ -197,8 +203,6 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
-  // A blacklisted text may not reach the memory through any field or key, so the whole memory is checked before anything changes.
-  assertNoBlacklistedField(root, next);
   // An item is unchanged only when the same id and text were stored before, whatever order its keys were written in.
   const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${canonicalJson(item)}`) : []);
   const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${canonicalJson(item)}`));
@@ -208,6 +212,8 @@ export async function settleChangedMemoryItems(
   for (const { id } of changed) changedPerId.set(id, (changedPerId.get(id) ?? 0) + 1);
   const clash = [...changedPerId].find(([, count]) => count > 1);
   if (clash) throw new Error(`two notes or directives share the id ${clash[0]}; give each one its own timestamp`);
+  // A blacklisted text may not reach the memory through any field or key, so the whole memory is checked before anything is judged or changed.
+  assertNoBlacklistedField(root, next);
 
   const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
   for (const { id, item } of changed) {

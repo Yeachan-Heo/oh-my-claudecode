@@ -104,15 +104,17 @@ describe('memory_conflicts', () => {
   });
 
   it('refuses a resolution for a pair that is not in conflict', async () => {
+    // Both pages exist, so the refusal is the no-conflict one; a missing page gets the "gone or not active" refusal instead.
+    await wikiAddTool.handler({ title: 'Office kitchen', content: 'The office kitchen stocks green tea.', workingDirectory: root });
     const result = await memoryConflictsTool.handler({
       action: 'resolve',
-      id: 'wiki:nothing-here',
+      id: 'wiki:office-kitchen',
       other: 'wiki:deploy-schedule',
       resolution: 'contract',
       workingDirectory: root,
     });
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('no open conflict between wiki:nothing-here and wiki:deploy-schedule');
+    expect(result.content[0].text).toContain('no open conflict between wiki:office-kitchen and wiki:deploy-schedule');
   });
 });

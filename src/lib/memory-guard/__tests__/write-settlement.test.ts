@@ -79,24 +79,21 @@ describe('write settlement under newest_wins', () => {
 
   it('refuses a blacklisted text in a field other than notes and directives', async () => {
     addBlacklistEntry(root, { pattern: 'hunter2', kind: 'substring', reason: 'test' });
-    const next = memoryOf([]) as unknown as ProjectMemory & { conventions: string };
-    next.conventions = 'the password is hunter2';
+    const next = { ...memoryOf([]), conventions: 'the password is hunter2' } as unknown as ProjectMemory;
 
     await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
   });
 
   it('matches a blacklisted text that JSON would escape', async () => {
     addBlacklistEntry(root, { pattern: 'say "hi"', kind: 'substring', reason: 'test' });
-    const next = memoryOf([]) as unknown as ProjectMemory & { build: string };
-    next.build = 'run: say "hi" now';
+    const next = { ...memoryOf([]), build: 'run: say "hi" now' } as unknown as ProjectMemory;
 
     await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
   });
 
   it('names the key that holds a blacklisted text and the way out', async () => {
     addBlacklistEntry(root, { pattern: 'hunter2', kind: 'substring', reason: 'test' });
-    const next = memoryOf([]) as unknown as ProjectMemory & { conventions: Record<string, string> };
-    next.conventions = { 'hunter2-key': 'value' };
+    const next = { ...memoryOf([]), conventions: { 'hunter2-key': 'value' } } as unknown as ProjectMemory;
 
     await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow(
       'in project memory key name conventions.hunter2-key',
@@ -129,13 +126,26 @@ describe('write settlement under newest_wins', () => {
   });
 
   it('contract on a note pair withdraws the note and keeps the other', async () => {
-    const memory = memoryOf([note(1, THURSDAY), note(2, FRIDAY)]);
+    // The file is loaded only when its projectRoot is this root (storage.ts), so the fixture names it.
+    const memory = { ...memoryOf([note(1, THURSDAY), note(2, FRIDAY)]), projectRoot: root };
     markConflict(memory, 'note:1', 'note:2');
     await saveProjectMemory(root, memory);
 
     await memoryConflictsTool.handler({ action: 'resolve', id: 'note:1', other: 'note:2', resolution: 'contract', workingDirectory: root });
 
     expect((await loadProjectMemory(root))?.customNotes.map(item => item.timestamp)).toEqual([2]);
+  });
+
+  it('a note never removes a stored directive under newest_wins: both sides are flagged', async () => {
+    const directive = { timestamp: 1, directive: THURSDAY, context: '', source: 'explicit', priority: 'normal' } as unknown as ProjectMemory['userDirectives'][number];
+    const previous = { ...memoryOf([]), projectRoot: root, userDirectives: [directive] };
+    const next = { ...memoryOf([note(2, FRIDAY)]), projectRoot: root, userDirectives: [directive] };
+
+    await settleChangedMemoryItems(root, previous, next);
+
+    expect(next.userDirectives.map(item => item.timestamp)).toEqual([1]);
+    expect(next.userDirectives[0].conflicted).toBe(true);
+    expect(next.customNotes[0].conflicted).toBe(true);
   });
 });
 

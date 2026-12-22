@@ -26,7 +26,6 @@ import {
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -180,8 +179,11 @@ export const memoryBlacklistTool: ToolDefinition<{
   },
   handler: async (args: MemoryBlacklistArgs) => {
     try {
-      // The root project memory writes use: judgeMemoryWrite reads the blacklist there, so an entry added here applies to them.
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(args.workingDirectory));
+      // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
+      // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) throw resolved.error;
+      const root = resolved.root;
 
       if (args.action === 'list') {
         const entries = readBlacklist(root);

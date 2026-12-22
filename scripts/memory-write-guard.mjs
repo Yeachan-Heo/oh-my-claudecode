@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 
 /**
- * PreToolUse hook: memory write guard for native memory files.
+ * Memory write guard for native memory files (OMC_MEMORY_GUARD=1).
  *
  * Claude Code's own memory (a `memory` directory under a project's
  * `~/.claude/projects/<project>/`) is written by Write, Edit and MultiEdit, which
- * skip the MCP write paths. This hook judges such a write before it runs:
+ * skip the MCP write paths. nativeMemoryWriteDecision judges such a write before it runs:
  *
  *   - the new text matches a blacklist entry            -> deny (BLACKLISTED:<id>)
  *   - the new text conflicts with a stored wiki page    -> ask (the user decides)
  *
- * Active only with OMC_MEMORY_GUARD=1. Any other tool, path or text exits silently.
- * Output follows the PreToolUse hookSpecificOutput shape, so the host applies the decision.
+ * The PreToolUse hook scripts/pre-tool-enforcer.mjs calls it, so the guard starts no node process of its own.
+ * Run as a script, it judges one PreToolUse payload from stdin and prints the decision.
+ * Any other tool, path or text gets no decision.
  */
 
 import { createHash } from 'crypto';
@@ -21,8 +22,6 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-
-hardenWindowsExeSearch();
 
 const MEMORY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
@@ -78,30 +77,24 @@ async function loadCore() {
   const load = (...parts) => import(pathToFileURL(join(distRoot, ...parts)).href);
   const config = await load('lib', 'memory-guard', 'config.js');
   const verdict = await load('lib', 'memory-guard', 'verdict.js');
+  const blacklist = await load('lib', 'memory-guard', 'blacklist.js');
   const wiki = await load('hooks', 'wiki', 'storage.js');
   const paths = await load('lib', 'worktree-paths.js');
-  return { config, verdict, wiki, paths };
+  return { config, verdict, blacklist, wiki, paths };
 }
 
-async function main() {
-  if (process.env.OMC_MEMORY_GUARD !== '1') process.exit(0);
+/**
+ * The decision for one PreToolUse call: null when the call passes, else { decision, reason } with decision 'deny' or 'ask'.
+ * `toolInput` is the tool's input and `cwd` the session directory. Nothing is judged unless OMC_MEMORY_GUARD=1.
+ */
+export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
+  if (process.env.OMC_MEMORY_GUARD !== '1') return null;
+  if (!MEMORY_TOOLS.has(toolName)) return null;
+  if (!isNativeMemoryPath(toolInput?.file_path, getClaudeConfigDir())) return null;
 
-  let payload = null;
-  try {
-    payload = JSON.parse(await readStdin(1000));
-  } catch {
-    process.exit(0);
-  }
-  if (!payload || !MEMORY_TOOLS.has(payload.tool_name)) process.exit(0);
+  const texts = writtenTexts(toolName, toolInput);
+  if (texts.length === 0) return null;
 
-  const configDir = getClaudeConfigDir();
-  const filePath = payload.tool_input?.file_path;
-  if (!isNativeMemoryPath(filePath, configDir)) process.exit(0);
-
-  const texts = writtenTexts(payload.tool_name, payload.tool_input);
-  if (texts.length === 0) process.exit(0);
-
-  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
   let core = null;
   try {
     core = await loadCore();
@@ -109,29 +102,36 @@ async function main() {
     process.stderr.write(`memory-write-guard: the dist modules did not load (${error.message}); only the blacklist is checked. Run the build.\n`);
   }
   // The root and state directory the MCP tools use: the git top level of the session, then getOmcRoot (OMC_STATE_DIR).
+  // The blacklist file is the one of the repository (blacklistPath), shared by its worktrees.
   // Without dist the blacklist still applies, read from the session directory.
   const root = core ? core.paths.getGitTopLevel(cwd) || cwd : cwd;
   const omcRoot = core ? core.paths.getOmcRoot(root) : join(cwd, '.omc');
-  const blacklistFile = join(omcRoot, 'memory', 'blacklist.json');
+  const blacklistFile = core ? core.blacklist.blacklistPath(root) : join(omcRoot, 'memory', 'blacklist.json');
   const entries = readJsonArray(blacklistFile);
   if (entries === null) {
-    emit('ask', `Memory guard: ${blacklistFile} is not a JSON array. Repair or remove the file; the write needs confirmation until then.`);
-    process.exit(0);
+    return {
+      decision: 'ask',
+      reason: `Memory guard: ${blacklistFile} is not a JSON array. Repair or remove the file; the write needs confirmation until then.`,
+    };
   }
 
   for (const text of texts) {
     const hit = blacklistMatch(entries, text);
     if (hit?.unusable) {
-      emit('ask', `Memory guard: blacklist entry ${hit.entry.id} is not a valid regex, so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`);
-      process.exit(0);
+      return {
+        decision: 'ask',
+        reason: `Memory guard: blacklist entry ${hit.entry.id} is not a valid regex, so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`,
+      };
     }
     if (hit) {
-      emit('deny', `BLACKLISTED:${hit.entry.id} (${hit.entry.reason || 'blacklisted text'}). Remove the text or remove the entry with memory_blacklist.`);
-      process.exit(0);
+      return {
+        decision: 'deny',
+        reason: `BLACKLISTED:${hit.entry.id} (${hit.entry.reason || 'blacklisted text'}). Remove the text or remove the entry with memory_blacklist.`,
+      };
     }
   }
 
-  if (!core || !core.config.memoryGuardEnabled()) process.exit(0);
+  if (!core || !core.config.memoryGuardEnabled()) return null;
   const { verdict, wiki } = core;
 
   const pages = wiki.readAllPages(root).filter(wiki.isActivePage);
@@ -152,11 +152,13 @@ async function main() {
       candidates.filter(candidate => !allowed.has(pairKey(text, candidate.text))),
     );
     if (judgement.verdict === 'conflict') {
-      emit('ask', `Memory guard: this write conflicts with ${judgement.with.join(', ')}. Confirm the write, or correct the wiki page it conflicts with.`);
-      process.exit(0);
+      return {
+        decision: 'ask',
+        reason: `Memory guard: this write conflicts with ${judgement.with.join(', ')}. Confirm the write, or correct the wiki page it conflicts with.`,
+      };
     }
   }
-  process.exit(0);
+  return null;
 }
 
 // The pairs of texts the user allowed (memory_conflicts allow), by the sha256 of each text, as conflicts.ts stores them.
@@ -190,6 +192,24 @@ function emit(permissionDecision, permissionDecisionReason) {
   process.stdout.write(`${JSON.stringify({
     hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason },
   })}\n`);
+}
+
+async function main() {
+  hardenWindowsExeSearch();
+  if (process.env.OMC_MEMORY_GUARD !== '1') process.exit(0);
+
+  let payload = null;
+  try {
+    payload = JSON.parse(await readStdin(1000));
+  } catch {
+    process.exit(0);
+  }
+  if (!payload) process.exit(0);
+
+  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+  const found = await nativeMemoryWriteDecision(payload.tool_name, payload.tool_input, cwd);
+  if (found) emit(found.decision, found.reason);
+  process.exit(0);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -49,6 +49,7 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3682,6 +3683,15 @@ async function main() {
     if (generatedFileDeny) {
       generatedFileDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('generated-file', generatedFileDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(generatedFileDeny, data);
+      return;
+    }
+
+    // Opt-in memory write guard (OMC_MEMORY_GUARD=1): a Write, Edit or MultiEdit of a Claude Code memory file is judged before it runs.
+    const memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
+    if (memoryWrite) {
+      emitPreToolUseOutput({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: memoryWrite.decision, permissionDecisionReason: memoryWrite.reason },
+      }, data);
       return;
     }
 

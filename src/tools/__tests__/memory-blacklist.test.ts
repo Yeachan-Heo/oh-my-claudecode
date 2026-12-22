@@ -212,4 +212,42 @@ describe('memory_blacklist', () => {
     expect(result.content[0].text).toContain('share the id');
     expect(savedMemory().customNotes ?? []).toEqual([]);
   });
+
+  it('refuses a directory of another repository, and its sweep does not touch this repository', async () => {
+    await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: root });
+    const other = realpathSync(mkdtempSync(join(tmpdir(), 'memory-blacklist-other-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: other });
+
+      const result = await add('api_key=', 'substring', { sweep: true, workingDirectory: other });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('belongs to a different repository');
+      expect(existsSync(wikiFile('deploy.md'))).toBe(true);
+      const listed = await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root });
+      expect(listed.content[0].text).toBe('No blacklist entries.');
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps one blacklist for the worktrees of a repository', async () => {
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+    const holder = realpathSync(mkdtempSync(join(tmpdir(), 'memory-blacklist-linked-')));
+    const worktree = join(holder, 'linked');
+    try {
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: root });
+
+      const added = await add('api_key=', 'substring', { workingDirectory: worktree });
+      const id = /bl-[0-9a-f]{8}/.exec(added.content[0].text)?.[0] ?? '';
+      expect(id).not.toBe('');
+
+      const listed = await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root });
+      expect(listed.content[0].text).toContain(id);
+      const result = await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: root });
+      expect(result.content[0].text).toContain(`BLACKLISTED:${id}`);
+    } finally {
+      rmSync(holder, { recursive: true, force: true });
+    }
+  });
 });
