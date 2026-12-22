@@ -925,6 +925,9 @@ const MODE_ENV_KEYS = new Set(['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_AP
 // variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
 // src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
 const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
+// The endpoint profile names, its key slots, its registry file and the shared breaker: hookJevProfile reads them before the mode, so a gap takes the
+// settings' env value first, by the rule of takesSettingsValue.
+const PROFILE_ENV_KEYS = ['OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8', 'OMC_JEV_BREAKER', 'OMC_JEV_BREAKER_DIR'];
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
@@ -1061,25 +1064,12 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
 // The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
 // primary is read at the scope of the primary endpoint and key, as the resolver script does.
 async function hookJevProfile($, env) {
-  const primaryName = await $.env.get('OMC_JEV_ENDPOINT_PROFILE');
-  const fallbackName = await $.env.get('OMC_JEV_FALLBACK_PROFILE');
+  const primaryName = env.OMC_JEV_ENDPOINT_PROFILE;
+  const fallbackName = env.OMC_JEV_FALLBACK_PROFILE;
   if (!nonBlank(primaryName) && !nonBlank(fallbackName)) return undefined;
-  // The variables the selection reads (the keys by slot, the registry file location); read only when a profile is named.
-  const profileEnv = {
-    ...env,
-    OMC_JEV_ENDPOINT_PROFILE: primaryName,
-    OMC_JEV_FALLBACK_PROFILE: fallbackName,
-    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
-    XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME'),
-    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
-    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
-    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
-    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
-    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
-    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
-    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
-    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
-  };
+  // The variables the selection reads (the profile names, the key slots, the registry file, the shared breaker) come from readConfig, which fills them
+  // from the process or the settings' env block. XDG_CONFIG_HOME is read from the process only, as the scripts side reads it.
+  const profileEnv = { ...env, XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME') };
   // The registry path as scripts/lib/endpoint-profiles.mjs builds it: HOME, else the home directory of the OS (USERPROFILE on Windows).
   // Without either there is no default file to read, and the selection reports no_registry instead of a path under "undefined".
   const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
@@ -1173,6 +1163,17 @@ export async function readConfig($) {
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
+    OMC_JEV_ENDPOINT_PROFILE: await $.env.get('OMC_JEV_ENDPOINT_PROFILE'),
+    OMC_JEV_FALLBACK_PROFILE: await $.env.get('OMC_JEV_FALLBACK_PROFILE'),
+    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
+    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
+    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
+    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
+    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
+    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
+    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
+    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
+    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
@@ -1199,6 +1200,15 @@ export async function readConfig($) {
     const fromSettings = await settingsEnv(CONFIG_TTL_MS);
     if (fromSettings) {
       for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
+  }
+  // The profile's variables are gaps the settings' env fills before the profile is chosen (the same read as the round above, with its 1 s deadline when
+  // it is the first). With Jev off the profile is not read at all.
+  const profileGaps = PROFILE_ENV_KEYS.filter((name) => takesSettingsValue(name, env[name]));
+  if (activation !== 'off' && profileGaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of profileGaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
     }
   }
   // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.

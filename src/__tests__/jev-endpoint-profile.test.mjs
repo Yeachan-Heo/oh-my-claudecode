@@ -233,6 +233,15 @@ describe('Jev profile refusals and gates', () => {
     expect(await readConfig(invalid.$)).toMatchObject({ mode: 'off', key: '' });
   });
 
+  it('the hook takes the profile name, the key slots and the registry file from the settings env when the process does not set them', async () => {
+    const settingsEnv = { OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2', TYPESAFE_API_KEY: 'tk' };
+    const run = fakeDollar({ env: { OMC_JEV: 'compaction:active' }, settingsEnv });
+    run.files.set('/srv/endpoints.jsonc', REGISTRY);
+    const cfg = await readConfig(run.$);
+    expect(cfg).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2' });
+    expect(cfg.endpoint).not.toBe(DEFAULT_ENDPOINT);
+  });
+
   it('on Windows without HOME the registry is read under USERPROFILE, never under "undefined"', async () => {
     const env = { OMC_JEV: 'compaction:active', OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\u', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS };
     const win = fakeDollar({ env });
