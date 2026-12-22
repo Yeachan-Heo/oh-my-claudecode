@@ -351,6 +351,29 @@ describe('debate-tally verdict script', () => {
       expect(vetoed.json.warnings.join(' ')).toContain('veto by seat C (security)');
     });
 
+    it('warns about a veto role whose ratification verdict is outside approve, comment and reject', () => {
+      const seats = [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')];
+      const quorum = { met: true, valid: 3, blind_seats: [] };
+      const answers = {
+        'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+        'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+        'rounds/r002_C.md': 'Ship it as well.\nVERDICT: APPROVE\n',
+      };
+      const run = summaryRun(
+        {
+          ...base,
+          quorum,
+          seats,
+          vetoes: [],
+          ratified: [{ seat: 'C', persona: 'security', verdict: 'rejected', chair: false, blind: false }],
+        },
+        answers,
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.unratified).toEqual([{ seat: 'C', persona: 'security', verdict: 'rejected', chair: false, blind: false }]);
+      expect(run.json.warnings).toContain('veto role seat C (security) gave no usable verdict in the ratification: rejected');
+    });
+
     it('does not recommend act-with-note while a veto stands, and keeps the veto in the warnings', () => {
       const seats = [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')];
       const quorum = { met: true, valid: 3, blind_seats: [] };

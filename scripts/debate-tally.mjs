@@ -211,10 +211,12 @@ export function tallyDebateSummary(summary, runDir) {
   const tally = tallyDebate(seats);
   const quorumMet = summary.quorum.met === true;
   const status = quorumMet ? tally.status : 'no_quorum';
-  // A veto in vetoes[] keeps act and act-with-note out of the result. A veto role whose ratification gave no verdict is only a warning.
+  // A veto in vetoes[] keeps act and act-with-note out of the result. A veto role whose ratification gave no usable verdict
+  // (none, or a word outside approve, comment and reject) is only a warning.
   const vetoes = Array.isArray(summary.vetoes) ? summary.vetoes : [];
+  const usableVerdicts = new Set(['approve', 'comment', 'reject']);
   const unratified = (Array.isArray(summary.ratified) ? summary.ratified : []).filter((entry) => (
-    entry && entry.chair !== true && entry.blind !== true && entry.verdict === 'none'
+    entry && entry.chair !== true && entry.blind !== true && !usableVerdicts.has(entry.verdict)
   ));
   // Only a tally with quorum from known families, at least two of them, supports a recommendation.
   const counted = recommend(tally.counts, tally.voting, status === 'ok');
@@ -227,7 +229,7 @@ export function tallyDebateSummary(summary, runDir) {
     ...unparsed.map((seat) => `seat ${seat}: the answer has no parsable VERDICT line; counted as ABSTAIN`),
     ...blind.map((seat) => `seat ${seat}: blind; its vote is not counted`),
     ...vetoes.map((veto) => `veto by seat ${veto.seat} (${veto.persona}): ${veto.reason}`),
-    ...unratified.map((entry) => `veto role seat ${entry.seat} (${entry.persona}) gave no verdict in the ratification`),
+    ...unratified.map((entry) => `veto role seat ${entry.seat} (${entry.persona}) gave no usable verdict in the ratification: ${entry.verdict}`),
   ];
   if (vetoes.length > 0) warnings.push('a veto blocks act and act-with-note');
   return {

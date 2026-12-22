@@ -26,8 +26,8 @@ The output is JSON. The fields a reader needs:
 - `recommendation`: see the table below.
 - `strongest_dissent`: the longest sentence of the dissenting seats' answers, quoted verbatim, or `null`. A sentence is read per line; lines in a fenced code block and VERDICT lines are not read.
 - `vetoes`: the summary's `vetoes[]`, each with `seat`, `persona` and `reason`.
-- `unratified`: the veto-role seats of `ratified[]` with verdict `none`. The chair and a blind seat are not listed.
-- `warnings`: for example a one-family panel, an answer with no parsable VERDICT line, a blind seat, a veto, or a veto role without a verdict.
+- `unratified`: the veto-role seats of `ratified[]` whose verdict is not approve, comment or reject (`none`, or a word such as `rejected`). The chair and a blind seat are not listed.
+- `warnings`: for example a one-family panel, an answer with no parsable VERDICT line, a blind seat, a veto, or a veto role without a usable verdict.
 
 Exit codes: 0 ok, 1 no quorum or an invalid summary, 2 input error, 3 one family, 4 unknown family.
 
@@ -42,7 +42,7 @@ Exit codes: 0 ok, 1 no quorum or an invalid summary, 2 input error, 3 one family
 
 A recommendation applies only when the summary's `quorum.met` is true and the status is `ok`. Without quorum the status is `no_quorum`; with voters from one family or from an unknown family the status is `invalid_panel` or `unverified_panel`. In each of these cases the recommendation is `inconclusive`.
 
-A non-empty `vetoes[]` keeps the recommendation from being `act` or `act-with-note`: an approve count becomes `inconclusive`, and the host lists each veto for the user at gate A. `do-not-act` stays as the counts give it, with the veto in `warnings`. A veto role in `unratified` (verdict `none`) is only a warning: the host reports that the role gave no verdict.
+A non-empty `vetoes[]` keeps the recommendation from being `act` or `act-with-note`: an approve count becomes `inconclusive`, and the host lists each veto for the user at gate A. `do-not-act` stays as the counts give it, with the veto in `warnings`. A veto role in `unratified` is only a warning: the host reports that the role gave no usable verdict.
 
 ## Limits
 
