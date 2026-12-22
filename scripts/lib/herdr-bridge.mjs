@@ -24,7 +24,7 @@ export const HERDR_BRIDGE_AGENT = 'claude';
 const CLI_TIMEOUT_MS = 5000;
 // The seq lock is taken synchronously, before the report's first await: a few short retries, a 50 ms probe of a dead owner, and at most
 // 100 ms overall. When the lock is not taken, no report is sent: a clock value issued without the lock can equal another process's value
-// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 3 s, the transport's limit.
+// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 3 s for the seq lock; its transport call keeps the CLI limit.
 const HOOK_SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 3000 };
 export const MAX_MESSAGE_LEN = 120;
@@ -32,7 +32,6 @@ export const MAX_MESSAGE_LEN = 120;
 const LEGACY_STATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 // A team's status whose reason matches this counts as blocked on the user. This is free text: no worker field marks user blocks yet.
 const USER_BLOCK_REASON = /(user|input|approval|permission|decision|confirm)/i;
-const TEAM_TERMINAL_PHASES = new Set(['completed', 'failed']);
 const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
@@ -54,6 +53,16 @@ export function herdrInPane(env = process.env) {
 /** Gate: OMC_HERDR_BRIDGE=1, inside a Herdr pane, with a well-formed pane id. */
 export function herdrBridgeEnabled(env = process.env) {
   return env.OMC_HERDR_BRIDGE === '1' && herdrInPane(env);
+}
+
+/**
+ * A session nested in another one (for example `claude -p` run by OMC itself) inherits the pane variables of its parent and must not
+ * move the parent's pane. CLAUDE_CODE_ENTRYPOINT names the entry point of the session: unset or `cli` is the interactive terminal session;
+ * any other value is non-interactive.
+ */
+export function isNestedNonInteractive(env = process.env) {
+  const entrypoint = typeof env.CLAUDE_CODE_ENTRYPOINT === 'string' ? env.CLAUDE_CODE_ENTRYPOINT.trim() : '';
+  return entrypoint !== '' && entrypoint !== 'cli';
 }
 
 /** A transport the bridge can reach: the socket, or a trust-pinned binary. */
@@ -533,9 +542,38 @@ function currentWorkerNames(teamDir, manifest) {
   return namesFrom(manifest) ?? namesFrom(readJson(join(teamDir, 'config.json')));
 }
 
+/** The task records the team runtime writes: state/team/<team>/tasks/<id>.json, each with its status and optional retry metadata. */
+function readTeamTasks(teamDir) {
+  const tasksDir = join(teamDir, 'tasks');
+  let names;
+  try {
+    names = readdirSync(tasksDir).filter((name) => name.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  return names.map((name) => readJson(join(tasksDir, name))).filter((task) => task && typeof task === 'object');
+}
+
+/**
+ * A team is over when its tasks are settled: none pending, blocked or in progress, and no failed task with retries left. A team with no
+ * task records yet is not over. The runtime's own phase (inferPhase in src/team/phase-controller.ts) is not stored on disk, so the rule
+ * is derived here from the same task records. A failed task without retry metadata counts as final.
+ */
+function teamIsOver(tasks) {
+  if (tasks.length === 0) return false;
+  for (const task of tasks) {
+    if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
+    const meta = task.metadata ?? {};
+    const failed = task.status === 'failed' || (task.status === 'completed' && meta.permanentlyFailed === true);
+    const retriesLeft = Number.isFinite(meta.retryCount) && Number.isFinite(meta.maxRetries) && meta.retryCount < meta.maxRetries;
+    if (failed && retriesLeft) return false;
+  }
+  return true;
+}
+
 /**
  * The worker statuses of the teams this session leads: state/team/<team>/workers/<worker>/status.json. A team is read only when its
- * manifest names this session as leader and its phase is not terminal (the canonical team reader's rule). Only workers the team
+ * manifest names this session as leader and its tasks are not all over (teamIsOver). Only workers the team
  * still lists count, so a scale-down leaves no vote behind in its remaining status directory. A status written before its team
  * started belongs to an older run and is not read.
  */
@@ -545,9 +583,8 @@ function readTeamWorkers(stateRoot, sessionId) {
   for (const team of subdirectories(teamsDir)) {
     const teamDir = join(teamsDir, team);
     const manifest = readJson(join(teamDir, 'manifest.json'));
-    const phase = readJson(join(teamDir, 'phase-state.json'));
-    if (!manifest || !phase || !sessionId || manifest.leader?.session_id !== sessionId) continue;
-    if (TEAM_TERMINAL_PHASES.has(phase.current_phase)) continue;
+    if (!manifest || !sessionId || manifest.leader?.session_id !== sessionId) continue;
+    if (teamIsOver(readTeamTasks(teamDir))) continue;
     const startedAt = Date.parse(manifest.created_at);
     const members = currentWorkerNames(teamDir, manifest);
     for (const name of subdirectories(join(teamDir, 'workers'))) {
@@ -604,6 +641,7 @@ function skipped(reason) {
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
+  if (isNestedNonInteractive(env)) return skipped('nested non-interactive session');
   if (!hasTransport(env)) {
     return skipped('no herdr transport (HERDR_SOCKET_PATH or an absolute HERDR_BIN_PATH)');
   }

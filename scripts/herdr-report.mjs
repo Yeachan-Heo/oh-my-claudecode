@@ -21,7 +21,7 @@ async function main() {
   }
   if (!data || typeof data.hook_event_name !== 'string') return;
   const { reportHerdrLifecycle } = await import('./lib/herdr-bridge.mjs');
-  await reportHerdrLifecycle(data.hook_event_name, data, process.env, { timeoutMs: 3000 });
+  await reportHerdrLifecycle(data.hook_event_name, data, process.env);
 }
 
 main();
