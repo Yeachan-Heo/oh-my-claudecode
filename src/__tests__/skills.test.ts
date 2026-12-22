@@ -1036,7 +1036,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames();
 
       // 129 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + eval-integrity + moonshot.
-      expect(names).toHaveLength(127);
+      expect(names).toHaveLength(129);
       expect(names).toContain('webchat');
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
