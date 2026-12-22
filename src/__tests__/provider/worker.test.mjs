@@ -26,6 +26,21 @@ const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
 
+// Quota endpoint on loopback: `reply` gives { status, body } for each request; state.hits counts the requests.
+function serveQuota(reply) {
+  const state = { hits: 0, reply };
+  const server = createServer((req, res) => {
+    state.hits += 1;
+    const { status = 200, body = {} } = state.reply();
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(json(body));
+  });
+  return new Promise((done) => server.listen(0, '127.0.0.1', () => done({ state, origin: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((closed) => server.close(() => closed())) })));
+}
+const limitsBody = (...limits) => ({ body: { success: true, data: { limits } } });
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
+
 describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   let tmp;
   let realClaude;
