@@ -12,6 +12,10 @@ import process from 'node:process';
 
 const require = createRequire(import.meta.url);
 
+// The reads of the batch may run to this many budgets. The child's hard exit (session-advisory.mjs) is later, so a line that settles is
+// written before it, and a line the hook no longer waits for stays on its record.
+const READ_BUDGET_FACTOR = 2;
+
 export async function batchAutocollectLine({ directory, env = process.env, budgetMs }) {
   if (env.OMC_BATCH !== '1' || env.OMC_BATCH_AUTOCOLLECT === '0') return null;
   const { contextOf } = require('../provider/lib/batch-context.cjs');
@@ -19,7 +23,8 @@ export async function batchAutocollectLine({ directory, env = process.env, budge
   const root = realpathSync(directory);
   const ctx = contextOf(env, root);
   const deadline = budgetMs === undefined ? undefined : Date.now() + budgetMs;
-  const notices = await engine.sessionNotices(ctx, { project: root, deadline });
+  const readDeadline = budgetMs === undefined ? undefined : Date.now() + budgetMs * READ_BUDGET_FACTOR;
+  const notices = await engine.sessionNotices(ctx, { project: root, deadline, readDeadline });
   const heads = notices.flatMap((notice) => notice.lines).filter((line) => line.startsWith('task '));
   if (heads.length === 0) return null;
   return { line: heads.join('; '), confirm: () => engine.confirmNotices(ctx, notices) };

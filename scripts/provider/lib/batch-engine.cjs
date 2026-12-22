@@ -129,6 +129,9 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
         if (item.attempt === attemptNo) Object.assign(item, { status: 'failed', reason: `submission rejected: ${error.message}` });
       }
       ledger.writeRecord(dir, task);
+      if (error.uploadMayRemain === true) {
+        throw new BatchError(EXIT.FAILURE, `task ${task.id}: submission rejected (${error.message}); no batch was created, retry is safe; the input file may have been stored at the provider, so check its console`);
+      }
       throw new BatchError(EXIT.FAILURE, `task ${task.id}: submission rejected (${error.message}); nothing was created, retry is safe`);
     }
     attempt.state = 'submit-unknown';
@@ -512,10 +515,11 @@ async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
   throw new BatchError(EXIT.FAILURE, `task ${task.id}: attempt ${attempt.n} is ${attempt.state}`);
 }
 
-// A read of the batch cut short at the deadline is not a failure of the task: the wait reports it as still running.
-function stalledAtDeadline(deadline, taskId) {
+// A read of the batch cut short at the deadline is not a failure of the task: the wait reports it as still running. The wire marks
+// such a failure (atDeadline) when its timer fires at the deadline, so this does not compare the clock.
+function stalledAtDeadline(taskId) {
   return (error) => {
-    if (!(error?.transient === true && Date.now() >= deadline)) throw error;
+    if (error?.atDeadline !== true) throw error;
     return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout; collect again later`] };
   };
 }
@@ -528,7 +532,7 @@ async function collect(ctx, taskId, { wait, timeoutMs, batchId = null }) {
   let named = batchId;
   for (;;) {
     // The named batch is taken once: after it the attempt is no longer held.
-    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named, deadline).catch(stalledAtDeadline(deadline, taskId)));
+    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named, deadline).catch(stalledAtDeadline(taskId)));
     named = null;
     if (outcome.settled || !wait) return outcome.lines;
     if (timeoutMs !== null && Date.now() - started >= timeoutMs) {
@@ -688,13 +692,14 @@ async function collectReady(ctx, { project }) {
 // The SessionStart collect: settles each open task of the project once, without waiting. The lines of a task it settles are kept as
 // its notice on the record until confirmNotices clears them, so a line the session never received is offered by the next SessionStart.
 // Returns every pending notice of the project as { id, lines }. A task that is busy or fails stays open and adds no line here: the
-// next SessionStart retries it, and collect --all-ready reports the failure.
-async function sessionNotices(ctx, { project, deadline }) {
+// next SessionStart retries it, and collect --all-ready reports the failure. No task starts at or after `deadline`, and the batch
+// reads end at `readDeadline` (both epoch ms): a slow read cannot hold the lines of the other tasks past the caller's bound.
+async function sessionNotices(ctx, { project, deadline, readDeadline }) {
   for (const { dir } of openTasks(ctx, project)) {
     if (deadline !== undefined && Date.now() >= deadline) break;
     try {
       await ledger.withLock(dir, async () => {
-        const outcome = await collectOnce(ctx, dir);
+        const outcome = await collectOnce(ctx, dir, null, readDeadline);
         if (outcome.settled && outcome.lines.length > 0) {
           const task = ledger.readRecord(dir);
           task.notice = outcome.lines;

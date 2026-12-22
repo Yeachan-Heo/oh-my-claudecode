@@ -275,7 +275,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const before = hitsOf(state, 'POST', '/v1/batches').length;
     const real = await submit('plan-upload.json', plan([{ id: 'v', source: 'a.md', target: 'out/v.md' }]));
     expect(real.status).toBe(1);
-    expect(`${real.stdout}${real.stderr}`).toContain('nothing was created, retry is safe');
+    expect(`${real.stdout}${real.stderr}`).toContain('no batch was created, retry is safe');
+    expect(`${real.stdout}${real.stderr}`).toContain('the input file may have been stored at the provider');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
     const out = await run(['collect', task], { cwd: project, env });
@@ -382,6 +383,11 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const on = await sessionStart(payload, { cwd: project, env: sessionEnv });
     expect(on?.systemMessage).toMatch(/task [0-9a-f]{16}: 1 delivered/);
     expect(readFileSync(join(project, 'session/s.md'), 'utf8')).toBe('S-OUT');
+    // The line reached the output, so the hook acknowledged it: the record holds no notice and the next start offers nothing.
+    const taskDir = join(tmp.dir, 'state', 'batch', taskOf(fresh.stdout));
+    expect(JSON.parse(readFileSync(join(taskDir, 'task.json'), 'utf8')).notice).toBeUndefined();
+    const again = await sessionStart(payload, { cwd: project, env: sessionEnv });
+    expect(String(again?.systemMessage ?? '')).not.toContain(`task ${taskOf(fresh.stdout)}`);
   });
 
   it('SessionStart does not kill its collect at the budget: a slow collect finishes after the hook returned and the task settles', async () => {
@@ -405,6 +411,13 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     // The collect wrote its record and released the task lock before it ended: no lock is left for the next command.
     expect(existsSync(lock)).toBe(false);
     expect(JSON.parse(readFileSync(join(taskDir, 'task.json'), 'utf8')).attempts.at(-1).state).toBe('collected');
+    // The hook had returned before the collect settled, so the line stayed on the record as a notice: the next SessionStart offers it,
+    // and its confirmation clears it.
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const offered = await batchAutocollectLine({ directory: project, env: { ...env } });
+    expect(offered.line).toContain(`task ${taskOf(fresh.stdout)}: 1 delivered`);
+    await offered.confirm();
+    expect(await batchAutocollectLine({ directory: project, env: { ...env } })).toBeNull();
   }, 30000);
 
   it('the SessionStart collect skips a task another command holds, with no line for the user', async () => {

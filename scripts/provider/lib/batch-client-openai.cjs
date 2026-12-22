@@ -62,7 +62,11 @@ async function retrying(attempt, deadline = Infinity) {
     } catch (error) {
       if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
       const wait = error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS);
-      if (Date.now() + wait >= deadline) throw error;
+      if (Date.now() + wait >= deadline) {
+        // A wait that would end after the deadline is refused: the failure is one the deadline cut short.
+        error.atDeadline = true;
+        throw error;
+      }
       await sleep(wait);
     }
   }
@@ -133,9 +137,18 @@ async function json(response) {
 function readJson(url, apiKey, deadline = Infinity) {
   return retrying(async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(TIMEOUT_MS, deadline - Date.now())));
+    // A read the deadline cuts short is marked atDeadline when its timer fires: the wait reports it as still running, not as a failure.
+    const span = deadline - Date.now();
+    let fired = false;
+    const timer = setTimeout(() => {
+      fired = true;
+      controller.abort();
+    }, Math.max(1, Math.min(TIMEOUT_MS, span)));
     try {
       return await json(await request('GET', url, apiKey, { signal: controller.signal }));
+    } catch (error) {
+      if (fired && span < TIMEOUT_MS && error instanceof WireError) error.atDeadline = true;
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -205,7 +218,9 @@ async function submit({ baseUrl, apiKey, requests }) {
     upload = await json(await request('POST', `${baseUrl}/files`, apiKey, { multipart: form }));
   } catch (error) {
     // No batch exists before the upload is answered: nothing is billed and no batch can be matched, so the refusal is definite.
+    // A lost answer or a 5xx may still have stored the file; a 4xx refusal did not.
     error.definite = true;
+    error.uploadMayRemain = !(error.httpStatus >= 400 && error.httpStatus < 500);
     throw error;
   }
   if (typeof upload?.id !== 'string' || upload.id === '') throw new WireError('the upload answer names no file id', true);
@@ -295,7 +310,13 @@ async function results({ baseUrl, apiKey, resultsUrl = null, errorUrl = null, id
   for (const url of [resultsUrl, errorUrl]) {
     if (url === null) continue;
     if (!sameOrigin(baseUrl, url)) throw new WireError('results_url is not on the endpoint origin', false);
-    out = out.concat(await download(url, apiKey, idleMs));
+    try {
+      out = out.concat(await download(url, apiKey, idleMs));
+    } catch (error) {
+      // The paid answers of the output file are kept when the error file is missing (404): its items have no row, and the engine
+      // fails them with 'no result line'. Any other failure of either file still fails the collect.
+      if (url !== errorUrl || error.httpStatus !== 404) throw error;
+    }
   }
   return out;
 }
