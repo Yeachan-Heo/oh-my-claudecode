@@ -199,6 +199,22 @@ describe('reward record guard (pre-tool-enforcer.mjs)', () => {
     expect(decisionOf(notebook)).toBe('deny');
   });
 
+  it('denies a write to decisions.jsonl under OMC_STATE_DIR, where the CLI writes it', () => {
+    const state = join(tmp, 'state', 'proj-abc', 'ultragoal');
+    const legacy = runHook({ tool_name: 'Write', tool_input: { file_path: join(state, 'decisions.jsonl'), content: ROW } });
+    expect(decisionOf(legacy)).toBe('deny');
+    const planned = runHook({ tool_name: 'Edit', tool_input: { file_path: join(state, 'plans', 'p1', 'decisions.jsonl'), old_string: 'a', new_string: 'b' } });
+    expect(decisionOf(planned)).toBe('deny');
+  });
+
+  it('decides a command with 60 options at once, and still denies reward apply behind them', () => {
+    const options = Array.from({ length: 60 }, (_, index) => `-DOPTION_${index}=1`).join(' ');
+    const started = Date.now();
+    expectAllowed(bash(`cmake ${options} ..`), 'cmake with 60 options');
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(decisionOf(bash(`omc ${options} ultragoal reward apply --goal-id G001-x --preview-id abc`))).toBe('deny');
+  });
+
   it('denies a Write whose path goes through .. or through a symlink to decisions.jsonl', () => {
     mkdirSync(join(tmp, '.omc', 'ultragoal'), { recursive: true });
     writeFileSync(join(tmp, '.omc', 'ultragoal', 'decisions.jsonl'), '');
