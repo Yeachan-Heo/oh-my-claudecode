@@ -46,6 +46,8 @@ def run_code(request_id, code, namespace):
 
 
 def main():
+    # Python puts the directory of this script first on sys.path. The imports of the code must find the project folder.
+    sys.path[0] = os.getcwd()
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
     # Writes that the user code makes to file descriptor 1 (also from subprocesses) go to stderr, never to the protocol.
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())

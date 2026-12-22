@@ -173,6 +173,14 @@ describe('research_exec', () => {
     expect(textOf(result)).toContain('hello from the project');
   });
 
+  it('imports a module that lies in the project folder', async () => {
+    writeFileSync(join(state.projectRoot, 'analysis.py'), 'VALUE = 42\n');
+    await start('run-1');
+    const result = await exec('import analysis\nprint(analysis.VALUE)');
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('42');
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');
