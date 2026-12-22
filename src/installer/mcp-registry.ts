@@ -428,6 +428,14 @@ function entriesEqual(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+/** Claude Code writes "type": "stdio" next to a command; a registry entry leaves it out, so it is not a difference. */
+function withoutStdioType(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEntry {
+  if (entry.type !== 'stdio' || !entry.command) return entry;
+  const copy = { ...entry };
+  delete copy.type;
+  return copy;
+}
+
 function codexEntriesEqual(
   codexEntry: UnifiedMcpRegistryEntry,
   registryEntry: UnifiedMcpRegistryEntry,
@@ -1333,6 +1341,25 @@ export function syncUnifiedMcpRegistryTargets(
       unreadablePaths,
     },
   };
+}
+
+/**
+ * The targets that already hold an entry under this name which differs from `entry`: "Claude" for the Claude MCP config,
+ * "Codex" for the Codex config. Each one is compared as the sync reads it, so an identical entry is not a difference.
+ */
+export function getUnifiedMcpTargetMismatches(name: string, entry: UnifiedMcpRegistryEntry): string[] {
+  const normalized = normalizeRegistryEntry(entry);
+  if (!normalized) return [];
+  const mismatches: string[] = [];
+  const claudeEntry = extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()))[name];
+  if (claudeEntry && !entriesEqual(withoutStdioType(claudeEntry), withoutStdioType(normalized))) mismatches.push('Claude');
+  const codexConfigPath = getCodexConfigPath();
+  if (existsSync(codexConfigPath)) {
+    const codex = parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'));
+    const codexEntry = codex.entries[name];
+    if (codexEntry && !codexEntriesEqual(codexEntry, normalized, codex.typeFieldsPresent.has(name))) mismatches.push('Codex');
+  }
+  return mismatches;
 }
 
 /** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
