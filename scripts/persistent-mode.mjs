@@ -495,11 +495,17 @@ function reportLockFailure(operation) {
   }
 }
 
-function workflowStopResponse(state) {
+// The delivery key of a workflow stage prompt: a repeated Stop of the same stage of the same run is a reminder; a new run or stage is in full.
+function workflowStageKey(state) {
+  return `workflow-stage:${state.workflowRunId}:${state.pipelineTracking?.stages?.[state.pipelineTracking?.currentStageIndex]?.id}`;
+}
+
+async function workflowStopResponse(directory, sessionId, state) {
   const stage = state?.workflow?.stages?.[state?.pipelineTracking?.currentStageIndex];
   if (!stage) return { decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." };
   const prompt = resolveWorkflowStagePrompt(state, stage);
-  return { decision: "block", reason: prompt || "[AUTOPILOT WORKFLOW] workflow_stage_dispatch_failed. Run /cancel and re-invoke the workflow." };
+  if (!prompt) return { decision: "block", reason: "[AUTOPILOT WORKFLOW] workflow_stage_dispatch_failed. Run /cancel and re-invoke the workflow." };
+  return { decision: "block", reason: await deliveredStopText(directory, sessionId, workflowStageKey(state), prompt) };
 }
 
 function commitWorkflowAdvance(path, advance) {
@@ -2222,7 +2228,7 @@ async function main() {
           if (commit.committed) {
             // Workflow advanced; dispatch the newly activated stage's prompt
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, "workflow-stage", workflowAdvance.nextStagePrompt) });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }
@@ -2687,7 +2693,7 @@ async function main() {
           const commit = commitWorkflowAdvance(autopilot.path, workflowAdvance);
           if (commit.committed) {
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, "workflow-stage", workflowAdvance.nextStagePrompt) });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }
@@ -2696,7 +2702,7 @@ async function main() {
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE);
+            emit(hasNamedWorkflowMarkers(commit.state) ? await workflowStopResponse(directory, stateSessionId, commit.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2722,7 +2728,7 @@ async function main() {
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE);
+            emit(refresh.committed ? await workflowStopResponse(directory, stateSessionId, refresh.state) : SAFE_CONTINUE);
           }
           return;
         }

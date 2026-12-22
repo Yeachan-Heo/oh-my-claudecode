@@ -64,16 +64,32 @@ describe('deliverContext', () => {
     expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
   });
 
-  it('sends the full text when a newer compaction record of the session exists', () => {
-    deliver(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
-    const spool = join(stateRoot, 'state', 'compaction-spool');
-    mkdirSync(spool, { recursive: true });
-    const record = join(spool, `${session}--x.json`);
-    writeFileSync(record, '{}');
-    const future = new Date(Date.now() + 60_000);
-    utimesSync(record, future, future);
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+  it('sends the full text when a newer compaction record is in the compaction spool of the Jev log', () => {
+    // The compaction module writes its records to <Jev log dir>/compaction-spool; the Jev log dir is set inside the state root.
+    const previous = process.env.OMC_JEV_LOG_DIR;
+    process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
+    try {
+      deliver(STAGE_PROMPT);
+      approveContextBaselines({ stateRoot, session });
+      const future = new Date(Date.now() + 60_000);
+      // A record under the state root is not the compaction module's spool, so it does not count.
+      const wrongSpool = join(stateRoot, 'state', 'compaction-spool');
+      mkdirSync(wrongSpool, { recursive: true });
+      const wrongRecord = join(wrongSpool, `${session}--old.json`);
+      writeFileSync(wrongRecord, '{}');
+      utimesSync(wrongRecord, future, future);
+      expect(deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
+      approveContextBaselines({ stateRoot, session });
+      const spool = join(stateRoot, 'jev-log', 'compaction-spool');
+      mkdirSync(spool, { recursive: true });
+      const record = join(spool, `${session}--x.json`);
+      writeFileSync(record, '{}');
+      utimesSync(record, future, future);
+      expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
+      else process.env.OMC_JEV_LOG_DIR = previous;
+    }
   });
 
   it('sends the full text when the stored full text is damaged', () => {
@@ -186,6 +202,44 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
   const reminderOf = (fixed: string) => new RegExp(
     `^\\[RALPH LOOP - ITERATION \\d+/100\\] Work is NOT done\\. Continue working\\.\\n\\[ralph unchanged since the last turn, sha ${sha256(fixed).slice(0, 8)}; full text: [^\\]]+\\]\\nTask: ${RALPH_PROMPT}$`,
   );
+
+  // A named autopilot workflow on its first stage, laid out as the Stop hook reads it (the same shape the stop-progress tests write).
+  function writeWorkflowState(sessionId: string): string {
+    const transcript = join(homeDir, '.claude', 'projects', `${sessionId}.jsonl`);
+    mkdirSync(dirname(transcript), { recursive: true });
+    writeFileSync(transcript, '');
+    const st = statSync(transcript, { bigint: true });
+    const descriptor = { descriptorVersion: 1, profileVersion: 1, stages: ['ralplan', 'execution'], workflowName: 'release-flow' };
+    const now = new Date().toISOString();
+    const stages = descriptor.stages.map((id, i) => ({ id, status: i === 0 ? 'active' : 'pending', iterations: 0, ...(i === 0 ? { startedAt: now } : {}) }));
+    const boundary = { transcriptPath: transcript, transcriptRoot: dirname(transcript), transcriptBasename: `${sessionId}.jsonl`, sessionId, byteOffset: 0, fileIdentity: { device: Number(st.dev), inode: Number(st.ino), size: 0, mtimeNs: st.mtimeNs.toString(), ctimeNs: st.ctimeNs.toString(), contentSha256: sha256('') } };
+    const state = { active: true, mode: 'autopilot', prompt: 'ship the release', phase: 'ralplan', directory: projectDir, project_path: projectDir, session_id: sessionId, workflowRunId: '11111111-1111-4111-8111-111111111111', started_at: now, updated_at: now, last_checked_at: now, workflow: { ...descriptor, profileHash: sha256(JSON.stringify(descriptor)) }, pipelineTracking: { stages, currentStageIndex: 0, trackingRevision: 0, activationBoundary: boundary, completionObservations: [] } };
+    const dir = join(omcStateDir, 'non-git', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'autopilot-state.json'), JSON.stringify(state));
+    return transcript;
+  }
+
+  const workflowStopReason = (sessionId: string, transcript: string, env: Record<string, string>): string => {
+    const out = runHook('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: sessionId, stop_hook_active: false, transcript_path: transcript, last_assistant_message: '' }, env);
+    expect(out.decision).toBe('block');
+    return String(out.reason ?? '');
+  };
+
+  it('sends a repeated workflow stage prompt as a reminder with the switch on and in full with it off', () => {
+    const on = 'delta-workflow-on';
+    const onTranscript = writeWorkflowState(on);
+    const first = workflowStopReason(on, onTranscript, ON);
+    expect(first).not.toMatch(/unchanged since the last turn/);
+    const second = workflowStopReason(on, onTranscript, ON);
+    expect(second).toMatch(/^\[workflow-stage:11111111-1111-4111-8111-111111111111:ralplan unchanged since the last turn, sha [0-9a-f]{8}; full text: .+\]$/);
+
+    const off = 'delta-workflow-off';
+    const offTranscript = writeWorkflowState(off);
+    const offFirst = workflowStopReason(off, offTranscript, OFF);
+    expect(workflowStopReason(off, offTranscript, OFF)).toBe(offFirst);
+    expect(offFirst).not.toMatch(/unchanged since the last turn/);
+  });
 
   it('keeps the ralph Stop text byte for byte with the switch unset', () => {
     writeRalphState('delta-off');

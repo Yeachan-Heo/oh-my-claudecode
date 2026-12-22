@@ -12,6 +12,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { stateDirOf } from './jev-compaction-state.mjs';
+
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const safeSegment = (session) => String(session ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'session';
 const dirOf = (stateRoot) => join(stateRoot, 'state', 'context-delivery');
@@ -44,10 +46,12 @@ function writeAtomic(path, text) {
 const writeState = (stateRoot, session, state) => writeAtomic(stateFileOf(stateRoot, session), JSON.stringify(state));
 
 // The newest compaction record of the session in the spool that is newer than `since` (milliseconds), or 0.
-function newestCompactionRecord(stateRoot, session, since) {
+function newestCompactionRecord(session, since) {
+  // The spool the compaction module writes to: <state dir>/compaction-spool, where the state dir is that of the Jev log.
+  const spool = join(stateDirOf(), 'compaction-spool');
   let names;
   try {
-    names = readdirSync(join(stateRoot, 'state', 'compaction-spool'));
+    names = readdirSync(spool);
   } catch {
     return 0;
   }
@@ -55,7 +59,7 @@ function newestCompactionRecord(stateRoot, session, since) {
   for (const name of names) {
     if (!name.startsWith(`${session}--`)) continue;
     try {
-      const modified = statSync(join(stateRoot, 'state', 'compaction-spool', name)).mtimeMs;
+      const modified = statSync(join(spool, name)).mtimeMs;
       if (modified > since && modified > newest) newest = modified;
     } catch {
       // a record that vanished while listing is not counted
@@ -79,7 +83,7 @@ function storedIntact(file, hash) {
  */
 export function deliverContext({ stateRoot, session, key, fixed }) {
   const state = readState(stateRoot, session);
-  const newest = newestCompactionRecord(stateRoot, session, Math.max(state.approvedAt, state.spoolSeenMs));
+  const newest = newestCompactionRecord(session, Math.max(state.approvedAt, state.spoolSeenMs));
   if (newest > 0) {
     state.epoch += 1;
     state.spoolSeenMs = newest;
