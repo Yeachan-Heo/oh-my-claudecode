@@ -119,8 +119,8 @@ describe("screen lock probe", () => {
     const lockedAt = clock - 30_000;
     spawnSync.mockReturnValue(ok(`LockedHint=yes\nIdleSinceHint=${lockedAt * 1000}\n`));
     const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
-    expect(handoffAllows("fake-chat", undefined, env, undefined, clock)).toBe(false);
+    expect(handoffAllows("fake-chat", undefined, env, clock)).toBe(false);
     vi.setSystemTime(new Date(clock + 31_000));
-    expect(handoffAllows("fake-chat", undefined, env, undefined, clock + 31_000)).toBe(true);
+    expect(handoffAllows("fake-chat", undefined, env, clock + 31_000)).toBe(true);
   });
 });

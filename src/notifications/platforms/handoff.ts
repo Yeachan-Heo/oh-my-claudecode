@@ -36,13 +36,12 @@ export function handoffSettings(platform: string, env: NodeJS.ProcessEnv = proce
 /**
  * Whether a notification for the platform goes out now. Settings absent: always. Presence command exit 0: always.
  * Screen unlocked: never. Screen locked: once the lock has lasted idleSeconds by the system's clock. Screen state
- * unknown, or lock time not reported: always. `_stateFile` is no longer read; it keeps the dispatcher's call shape.
+ * unknown, or lock time not reported: always.
  */
 export function handoffAllows(
   platform: string,
   sensor: PresenceSensor = defaultPresenceSensor,
   env: NodeJS.ProcessEnv = process.env,
-  _stateFile?: string,
   now: number = Date.now(),
 ): boolean {
   const settings = handoffSettings(platform, env);
