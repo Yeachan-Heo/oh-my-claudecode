@@ -12,6 +12,8 @@ import { ipLookupTool } from './geoip-tools.js';
 import { sshTools } from './ssh-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
+import { sandboxTools } from './sandbox-tools.js';
+import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
@@ -50,11 +52,13 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.JQ]: 'jq: jq_query runs a jq filter on JSON text or a project file, built in.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release and list worktrees.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
 };
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
- * Each group step adds one row, for example:
+ * Each group adds one row, for example:
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
@@ -92,6 +96,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),
