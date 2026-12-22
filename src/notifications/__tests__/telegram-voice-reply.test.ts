@@ -79,7 +79,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -231,6 +231,25 @@ describe("session-idle voice note after a dispatch timeout", () => {
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 
     expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("Dispatch timeout");
+  });
+
+  it("logs nothing about the voice note when no voice message is waiting for a reply", async () => {
+    writeVoiceOrigin(new Date(Date.now() - 20 * 60_000).toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("voice reply not sent");
+  });
+
+  it("logs nothing about the voice note when Telegram is not switched on for the session", async () => {
+    delete process.env.OMC_TELEGRAM;
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("voice reply not sent");
   });
 });
 

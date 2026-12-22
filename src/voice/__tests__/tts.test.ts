@@ -150,6 +150,13 @@ function isAlive(pid: number): boolean {
 describe("splitArgv and engineEnv", () => {
   it("groups quoted tokens and refuses an unclosed quote", () => {
     expect(splitArgv("say -f '{text_path}'", "OMC_VOICE_TTS_WAV_CMD")).toEqual(["say", "-f", "{text_path}"]);
+    expect(splitArgv('say -v "Zosia Premium" -f {text_path}', "OMC_VOICE_TTS_WAV_CMD")).toEqual([
+      "say",
+      "-v",
+      "Zosia Premium",
+      "-f",
+      "{text_path}",
+    ]);
     expect(() => splitArgv('say "unclosed', "OMC_VOICE_TTS_WAV_CMD")).toThrow("OMC_VOICE_TTS_WAV_CMD has an unclosed quote");
   });
 

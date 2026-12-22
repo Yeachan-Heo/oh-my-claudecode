@@ -163,6 +163,13 @@ async function registerReplyMessage(
   });
 }
 
+/** Whether a voice note is due: the last incoming voice message reached this session within the reply window. */
+async function voiceReplyDue(sessionId: string): Promise<boolean> {
+  const { getVoiceOrigin } = await import("./reply-listener.js");
+  const { voiceReplyWindowOpen } = await import("./telegram-voice.js");
+  return voiceReplyWindowOpen(getVoiceOrigin(), sessionId);
+}
+
 /**
  * Sends the reply as a Telegram voice note to the chat of the event's Telegram config, when the last incoming voice
  * message reached this session within the reply window. Nothing is sent otherwise. Failures (ffmpeg missing included)
@@ -175,9 +182,8 @@ async function replyByVoice(
   replyTo: string | undefined,
 ): Promise<NotificationResult | null> {
   try {
-    const { getVoiceOrigin } = await import("./reply-listener.js");
-    const { voiceReplyWindowOpen, sendVoiceReply } = await import("./telegram-voice.js");
-    if (!voiceReplyWindowOpen(getVoiceOrigin(), sessionId)) return null;
+    if (!(await voiceReplyDue(sessionId))) return null;
+    const { sendVoiceReply } = await import("./telegram-voice.js");
     const result = await sendVoiceReply(telegram, text, replyTo);
     if (!result.success) await reportVoiceFailure(result.error ?? "unknown error");
     return result;
@@ -410,7 +416,13 @@ export async function notify(
     if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
       const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
       const telegramText = result.results.find((r) => r.platform === "telegram");
-      if (telegram?.enabled && !telegramText && result.results.some((r) => r.error === "Dispatch timeout")) {
+      if (
+        telegram?.enabled &&
+        activePlatforms.has("telegram") &&
+        !telegramText &&
+        result.results.some((r) => r.error === "Dispatch timeout") &&
+        (await voiceReplyDue(payload.sessionId))
+      ) {
         // The timed-out result has no Telegram entry, so the text's message id is unknown and no voice note can reply to it.
         await reportVoiceFailure("Dispatch timeout: no Telegram text result, so no voice note was sent");
       }

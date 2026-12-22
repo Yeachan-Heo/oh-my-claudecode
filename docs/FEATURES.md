@@ -425,7 +425,7 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-This is an internal library: it converts reply text to speech text for the Telegram voice note sent by `OMC_VOICE_TELEGRAM_REPLY`. Everything is off by default.
+Internal library behind the Telegram voice note sent by `OMC_VOICE_TELEGRAM_REPLY`: it converts reply text to speech text and writes the WAV. Everything is off by default.
 
 ### Variables
 
@@ -433,24 +433,11 @@ This is an internal library: it converts reply text to speech text for the Teleg
 |----------|---------|----------|
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 
-### Implementation
-
-- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
-
-## Local Voice Conversation
-
-Internal library: the file render for Telegram voice notes. It writes the WAV that `OMC_VOICE_TELEGRAM_REPLY` sends.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-
 The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 
 ### Implementation
 
-- Modules: `src/voice/` (`index.ts` barrel, `tts.ts`).
+- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 
 ## Telegram Voice Messages
 
