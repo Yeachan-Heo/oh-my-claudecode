@@ -230,6 +230,19 @@ describe('regressions of review round 2', () => {
     }
   });
 
+  it('the diagram of a name reached in two steps keeps a call written on the line of one of two definitions', async () => {
+    const { repoDb } = await indexedRepo({
+      'src/store.ts': 'export class Store {\n  purge(id: string): void {\n    void id;\n  }\n}\n',
+      'src/service.ts': 'export class Service {\n  purge(id: string): void { new Store().purge(id); remove(id); }\n}\n',
+      'src/list.ts': 'export function remove(id: string): void {\n  void id;\n}\n',
+    });
+    try {
+      expect(diagramOf(repoDb, 'remove', 2)).toMatch(/(n\d+)\["purge"\] --> \1\["purge"\]/);
+    } finally {
+      repoDb.close();
+    }
+  });
+
   it('code_callees keeps a call written on the line of a definition with two definitions', async () => {
     const { repo, repoDb } = await indexedRepo({
       'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
