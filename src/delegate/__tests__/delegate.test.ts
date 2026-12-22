@@ -78,10 +78,12 @@ describe('delegate skill (sub-step 5)', () => {
   it('is manual-only and within the size budgets', () => {
     const core = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
     const levels = readFileSync(join(SKILL_DIR, 'levels.md'), 'utf8');
+    const guard = readFileSync(join(SKILL_DIR, 'guard.md'), 'utf8');
     expect(core).toMatch(/^---\nname: delegate\n/);
     expect(core).toContain('disable-model-invocation: true');
     expect(Buffer.byteLength(core, 'utf8')).toBeLessThanOrEqual(3500);
     expect(Buffer.byteLength(levels, 'utf8')).toBeLessThanOrEqual(2000);
+    expect(Buffer.byteLength(guard, 'utf8')).toBeLessThanOrEqual(2000);
   });
 
   it('lists the hard blocks before the tool limits, the sandbox, the audit and the account', () => {
