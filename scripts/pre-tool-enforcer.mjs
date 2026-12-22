@@ -3857,6 +3857,15 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
     const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
     if (sandboxDeny) {
       sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);

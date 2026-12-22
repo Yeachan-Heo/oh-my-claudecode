@@ -1190,6 +1190,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },

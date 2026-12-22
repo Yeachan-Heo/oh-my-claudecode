@@ -86,7 +86,7 @@ describe('workflow registry — aliases and classification', () => {
   it('classifies all 129 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 129 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + session-audit, webchat, aside, import-session, migrate-config, ui-design-qa, streamdeck-cmux, annotate, instructions-promote, mcp-call, verify-pr, mem-search, pr-reviewers, follow-through.
+    // execute/review/research and graph ship as real skill directories; 129 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + migrate-config + ui-design-qa, streamdeck-cmux, pr-reviewers, mem-search, session-audit, webchat, follow-through, annotate, instructions-promote, mcp-call, verify-pr.
     expect(skills).toHaveLength(129);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {

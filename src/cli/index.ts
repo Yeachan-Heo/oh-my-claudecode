@@ -72,6 +72,7 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
+import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { presenceCommand } from './commands/presence.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
