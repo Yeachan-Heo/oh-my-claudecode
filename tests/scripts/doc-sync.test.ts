@@ -349,6 +349,7 @@ describe('doc-sync scan', () => {
 
     const result = scan(cwd, ['--base', 'main']);
 
+    expect(result.base).toBe(git(cwd, ['merge-base', 'HEAD', 'main']).trim());
     expect(result.diff_stat).not.toContain('added-on-main');
   });
 

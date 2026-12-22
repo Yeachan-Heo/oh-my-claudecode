@@ -27,7 +27,7 @@ const response = await fetch(endpoint, {
   signal: AbortSignal.timeout(30000),
 });
 console.log(`HTTP ${response.status} from ${parsed.origin}`);
-if (!response.ok) fail('the service did not return the project list');
+if (response.status !== 200) fail(`the service answered HTTP ${response.status}, not 200 with the project list`);
 const body = await response.json();
 const names = Array.isArray(body?.value) ? body.value.map((project) => project?.name).filter((name) => typeof name === 'string') : [];
 console.log(`${names.length} projects: ${names.join(', ')}`);

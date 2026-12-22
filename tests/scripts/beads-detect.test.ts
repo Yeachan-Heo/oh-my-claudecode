@@ -144,7 +144,7 @@ describe('beads-prime hook with the beads hint', () => {
     expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
   }, 120_000);
 
-  it('adds the hint as the last section of additionalContext after compaction when the switch is 1', async () => {
+  it('adds the hint to additionalContext after compaction when the switch is 1', async () => {
     const dir = repoWithBeads('compact-on');
     const out = JSON.parse(runBeadsPrime(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
     expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');

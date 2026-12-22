@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
@@ -19,6 +19,8 @@ const HOOK = join(REPO_ROOT, 'scripts', 'beads-prime.mjs');
 const DIST_BEADS = join(REPO_ROOT, 'dist', 'hooks', 'beads-context', 'core.js');
 const CONTEXT_LIMIT = 9500;
 const created = [];
+// The fakes are shebang scripts without an extension, which Windows does not launch.
+const posixDescribe = process.platform === 'win32' ? describe.skip : describe;
 
 // Fake command bodies. Each file starts with a shebang that runs this same node binary.
 const fakeScript = body => `#!${process.execPath}\n${body}`;
@@ -43,13 +45,23 @@ else {
 }
 `);
 
-// go: `version` succeeds silently; an install is recorded with the environment it ran with.
-const FAKE_GO = fakeScript(`const { appendFileSync } = require('node:fs');
+// go: `version` succeeds silently; `env` prints GOBIN and GOPATH; an install is recorded with the environment it ran with
+// and writes bd into the GOPATH bin directory, as go install does.
+const FAKE_GO = fakeScript(`const { appendFileSync, chmodSync, copyFileSync, mkdirSync } = require('node:fs');
+const { join } = require('node:path');
 const args = process.argv.slice(2);
-if (args[0] !== 'version') {
-  appendFileSync(process.env.CALLS, 'go ' + args.join(' ') + ' CGO_ENABLED=' + process.env.CGO_ENABLED + ' GOFLAGS=' + process.env.GOFLAGS + '\\n');
-  appendFileSync(process.env.CWD_LOG, process.cwd() + '\\n');
+if (args[0] === 'version') process.exit(0);
+if (args[0] === 'env') {
+  process.stdout.write((process.env.GOBIN || '') + '\n' + (process.env.GOPATH || '') + '\n');
+  process.exit(0);
 }
+appendFileSync(process.env.CALLS, 'go ' + args.join(' ') + ' CGO_ENABLED=' + process.env.CGO_ENABLED + ' GOFLAGS=' + process.env.GOFLAGS + '\n');
+appendFileSync(process.env.CWD_LOG, process.cwd() + '\n');
+const bin = join(process.env.GOPATH, 'bin');
+mkdirSync(bin, { recursive: true });
+const bd = join(bin, 'bd');
+copyFileSync(process.env.FAKE_BD_SOURCE, bd);
+chmodSync(bd, 0o755);
 `);
 
 beforeAll(() => {
@@ -112,6 +124,7 @@ function hookEnv(ctx, extra = {}) {
     CWD_LOG: join(ctx.home, 'cwd.log'),
     PRIME_OUTPUT: ctx.primeOutput,
     FAKE_BD_SOURCE: ctx.fakeBdSource,
+    GOPATH: join(ctx.home, 'gopath'),
     ...extra,
   };
 }
@@ -147,7 +160,7 @@ async function waitFor(check, timeoutMs = 30_000) {
 const installLog = ctx => join(ctx.home, 'state', 'non-git', 'state', 'beads-install.log');
 const installFinished = ctx => existsSync(installLog(ctx)) && readFileSync(installLog(ctx), 'utf8').includes('finished');
 
-describe('beads-prime SessionStart hook: taskTool beads', () => {
+posixDescribe('beads-prime SessionStart hook: taskTool beads', () => {
   it.each(['startup', 'resume', 'clear', 'compact'])('passes the output of bd prime --hook-json on %s', (source) => {
     const ctx = setup({ taskTool: 'beads' });
     installFakeBd(ctx);
@@ -180,7 +193,7 @@ describe('beads-prime SessionStart hook: taskTool beads', () => {
   }, 60_000);
 });
 
-describe('beads-prime SessionStart hook: other task tools', () => {
+posixDescribe('beads-prime SessionStart hook: other task tools', () => {
   it('prints the beads-rust instructions for taskTool beads-rust', () => {
     const ctx = setup({ taskTool: 'beads-rust' });
     expect(additionalContext(runHook(ctx))).toContain('Task Management: Beads-Rust');
@@ -206,7 +219,7 @@ describe('beads-prime SessionStart hook: other task tools', () => {
   }, 60_000);
 });
 
-describe('beads-prime SessionStart hook: install in a remote web session', () => {
+posixDescribe('beads-prime SessionStart hook: install in a remote web session', () => {
   it('does nothing without CLAUDE_CODE_REMOTE=true', () => {
     const ctx = setup({ taskTool: 'beads' });
     installFake(ctx, 'npm', FAKE_NPM);
@@ -236,10 +249,11 @@ describe('beads-prime SessionStart hook: install in a remote web session', () =>
     await waitFor(() => installFinished(ctx));
     const dirs = readFileSync(join(ctx.home, 'cwd.log'), 'utf8').split('\n').filter(Boolean);
     expect(dirs).toHaveLength(2);
-    for (const dir of dirs) expect(dir.startsWith(ctx.project)).toBe(false);
+    const project = realpathSync(ctx.project);
+    for (const dir of dirs) expect(dir.startsWith(project)).toBe(false);
   }, 120_000);
 
-  it('retries with go install using the no-ICU build flags when npm fails', async () => {
+  it('installs bd with go into the GOPATH bin directory, then runs bd init', async () => {
     const ctx = setup({ taskTool: 'beads' });
     installFake(ctx, 'npm', FAKE_NPM);
     installFake(ctx, 'go', FAKE_GO);
@@ -248,6 +262,7 @@ describe('beads-prime SessionStart hook: install in a remote web session', () =>
     expect(callLines(ctx)).toEqual([
       'npm install -g @beads/bd',
       'go install github.com/steveyegge/beads/cmd/bd@latest CGO_ENABLED=1 GOFLAGS=-tags=gms_pure_go',
+      'bd init --quiet',
     ]);
   }, 120_000);
 
@@ -261,4 +276,38 @@ describe('beads-prime SessionStart hook: install in a remote web session', () =>
     const exported = readFileSync(envFile, 'utf8').split('\n').filter(line => line === 'export PATH="$PATH:$HOME/go/bin"');
     expect(exported).toHaveLength(1);
   }, 60_000);
+
+  describe('install lock', () => {
+    const remoteEnv = ctx => ({ OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', CLAUDE_ENV_FILE: join(ctx.home, 'claude-env') });
+    const lockOf = ctx => join(dirname(installLog(ctx)), 'beads-install.lock');
+    function holdLock(ctx, ageMs) {
+      mkdirSync(dirname(lockOf(ctx)), { recursive: true });
+      writeFileSync(lockOf(ctx), '');
+      const at = (Date.now() - ageMs) / 1000;
+      utimesSync(lockOf(ctx), at, at);
+    }
+
+    it.each([
+      ['a fresh', 60_000],
+      // The three step limits (npm, go, bd init) add up to 30 minutes; the lock is still held at 35.
+      ['a 35 minute old', 35 * 60_000],
+    ])('does not start npm while %s lock is held', async (_label, ageMs) => {
+      const ctx = setup({ taskTool: 'beads' });
+      installFake(ctx, 'npm', FAKE_NPM);
+      holdLock(ctx, ageMs);
+      runHook(ctx, { env: remoteEnv(ctx) });
+      await waitFor(() => existsSync(installLog(ctx)) && readFileSync(installLog(ctx), 'utf8').includes('holds the lock'));
+      expect(callLines(ctx)).toEqual([]);
+      expect(existsSync(lockOf(ctx))).toBe(true);
+    }, 120_000);
+
+    it('replaces a lock older than the stale limit and installs', async () => {
+      const ctx = setup({ taskTool: 'beads' });
+      installFake(ctx, 'npm', FAKE_NPM);
+      holdLock(ctx, 2 * 60 * 60_000);
+      runHook(ctx, { env: remoteEnv(ctx) });
+      await waitFor(() => installFinished(ctx));
+      expect(callLines(ctx)).toContain('npm install -g @beads/bd');
+    }, 120_000);
+  });
 });

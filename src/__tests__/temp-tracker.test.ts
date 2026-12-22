@@ -311,6 +311,8 @@ describe('session end', () => {
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
     TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP,
+    TEMP: process.env.TEMP,
   };
 
   beforeEach(() => {
@@ -343,10 +345,12 @@ describe('session end', () => {
   it('neither tracks nor deletes a test file outside the temp directory', async () => {
     const project = join(root, 'project-outside');
     initProject(project);
-    // os.tmpdir() reads TMPDIR on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
+    // os.tmpdir() reads TMPDIR (POSIX) or TEMP and TMP (Windows) on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
     const tmp = join(root, 'tmp');
     mkdirSync(tmp);
     process.env.TMPDIR = tmp;
+    process.env.TMP = tmp;
+    process.env.TEMP = tmp;
     const inside = makeFile('test_in.py', join(tmp, 'work'));
     const outside = makeFile('test_out.py', join(root, 'home-user'));
     const projectState = join(project, '.omc', 'state');
@@ -357,6 +361,7 @@ describe('session end', () => {
     process.env.OMC_TEMP_CLEANUP = 'clean';
     await runForegroundSessionEndCleanup(project, 'sOut', false);
 
+    expect(existsSync(inside)).toBe(false);
     expect(existsSync(outside)).toBe(true);
   });
 

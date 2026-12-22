@@ -25,6 +25,8 @@ try {
   mkdirSync(home);
   mkdirSync(project);
   const env = { ...process.env, HOME: home, USERPROFILE: home };
+  // BEADS_DIR and BEADS_DB would point bd at the owner's own database, so they are removed.
+  for (const key of Object.keys(env)) if (key.startsWith('BEADS_')) delete env[key];
   const version = spawnSync('bd', ['--version'], { encoding: 'utf8', env, timeout: TIMEOUT_MS });
   if (version.error) {
     report.reason = version.error.code === 'ENOENT' ? 'bd is not on PATH' : version.error.message;

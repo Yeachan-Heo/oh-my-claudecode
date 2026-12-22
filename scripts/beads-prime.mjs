@@ -15,7 +15,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
@@ -28,7 +28,8 @@ const CONTEXT_LIMIT = 9500;
 const BD_PRIME_TIMEOUT_MS = 7000;
 const INSTALL_TIMEOUT_MS = 600_000;
 const INSTALL_FLAG = '--install-beads';
-const INSTALL_LOCK_STALE_MS = 10 * 60 * 1000;
+// Above the sum of the three step limits (npm, go, bd init), so a live install keeps its lock.
+const INSTALL_LOCK_STALE_MS = 4 * INSTALL_TIMEOUT_MS;
 const GO_BIN_PATH_LINE = 'export PATH="$PATH:$HOME/go/bin"';
 
 function parseObject(text) {
@@ -58,16 +59,30 @@ function userRunsBdPrime(settingsPaths) {
   });
 }
 
+// npm installs bd on Windows as an extensionless shim and a bd.cmd. As in resolveCliBinaryPath (src/team/model-contract.ts),
+// the launchable PATHEXT candidate is chosen. A .cmd shim runs through the shell; its arguments are constants.
+function bdLaunch() {
+  if (process.platform !== 'win32') return { file: 'bd', shell: false };
+  const found = spawnSync('where', ['$PATH:bd'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const path = (found.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => /\.(cmd|exe)$/i.test(line));
+  if (!path) return { file: 'bd', shell: false };
+  return /\.cmd$/i.test(path) ? { file: `"${path}"`, shell: true } : { file: path, shell: false };
+}
+
+function spawnBd(args, options) {
+  const bd = bdLaunch();
+  return spawnSync(bd.file, args, { ...options, shell: bd.shell, windowsHide: true });
+}
+
 function bdAvailable(cwd) {
-  return spawnSync('bd', ['--version'], { cwd, stdio: 'ignore', timeout: 5000, windowsHide: true }).status === 0;
+  return spawnBd(['--version'], { cwd, stdio: 'ignore', timeout: 5000 }).status === 0;
 }
 
 function runBdPrime(cwd) {
-  const result = spawnSync('bd', ['prime', '--hook-json'], {
+  const result = spawnBd(['prime', '--hook-json'], {
     cwd,
     encoding: 'utf8',
     timeout: BD_PRIME_TIMEOUT_MS,
-    windowsHide: true,
   });
   if (result.error) {
     return { ok: false, reason: result.error.code === 'ENOENT' ? 'bd is not on PATH' : result.error.message };
@@ -87,8 +102,20 @@ function ensureGoBinOnPath(envFile) {
     const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
     if (!current.split('\n').includes(GO_BIN_PATH_LINE)) appendFileSync(envFile, `${GO_BIN_PATH_LINE}\n`);
   } catch {
-    // The install still works through an absolute path when the variable file is unavailable.
+    // The hook and its install child put the Go bin directory on their own PATH (addGoBinToPath).
   }
+}
+
+// `go install` writes bd to GOBIN, or else to the bin directory of the first GOPATH entry. That directory joins this process's
+// PATH, which the install child inherits, so bdAvailable and runBdPrime find the new bd. go runs in the temporary directory,
+// so the go.mod of the project is not read.
+function addGoBinToPath() {
+  const result = spawnSync('go', ['env', 'GOBIN', 'GOPATH'], { cwd: tmpdir(), encoding: 'utf8', timeout: 5000, windowsHide: true });
+  if (result.status !== 0) return;
+  const [gobin = '', gopath = ''] = result.stdout.split(/\r?\n/).map((line) => line.trim());
+  const dir = gobin || (gopath ? join(gopath.split(delimiter)[0], 'bin') : '');
+  const entries = (process.env.PATH ?? '').split(delimiter);
+  if (dir && !entries.includes(dir)) process.env.PATH = [...entries, dir].join(delimiter);
 }
 
 // One install at a time: the lock is created exclusively, and a lock older than the stale limit is replaced.
@@ -143,7 +170,10 @@ function installBeads(cwd, omcRoot) {
       // A missing log does not change the install.
     }
   };
-  if (!acquireInstallLock(lock)) return;
+  if (!acquireInstallLock(lock)) {
+    note('another install holds the lock');
+    return;
+  }
   let scratch = null;
   try {
     scratch = mkdtempSync(join(tmpdir(), 'omc-beads-install-'));
@@ -159,9 +189,10 @@ function installBeads(cwd, omcRoot) {
         env: { ...process.env, CGO_ENABLED: '1', GOFLAGS: '-tags=gms_pure_go' },
       });
       note(`go install github.com/steveyegge/beads/cmd/bd@latest: exit ${go.status}`);
+      addGoBinToPath();
     }
     if (bdAvailable(cwd) && !existsSync(join(cwd, '.beads'))) {
-      const init = spawnSync('bd', ['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
+      const init = spawnBd(['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS });
       note(`bd init --quiet: exit ${init.status}`);
     }
   } catch {
@@ -179,6 +210,7 @@ function installBeads(cwd, omcRoot) {
 
 async function maybeInstallBeads(cwd) {
   if (process.env.OMC_BEADS_WEB_INSTALL !== '1' || process.env.CLAUDE_CODE_REMOTE !== 'true') return;
+  addGoBinToPath();
   if (bdAvailable(cwd)) return;
   ensureGoBinOnPath(process.env.CLAUDE_ENV_FILE);
   startBeadsInstall(cwd, await resolveOmcStateRoot(cwd));
