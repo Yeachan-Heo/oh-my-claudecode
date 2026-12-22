@@ -29,9 +29,25 @@ export interface PollPlan {
   renumbered: boolean;
 }
 
-export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor | undefined): PollPlan {
+/** The first poll of an account without a cursor and without the project's state file looks back this far, in minutes. */
+export const FIRST_POLL_WINDOW_MINUTES = 60;
+
+/**
+ * Without a stored cursor, `notBeforeMs` is the lower bound of the first poll: mail sent before it is not delivered, and mail
+ * with no readable date counts as old. The cursor then stands just below the oldest mail that is delivered, or on the newest
+ * UID when none is. Without `notBeforeMs` a first poll delivers nothing.
+ */
+export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor | undefined, notBeforeMs?: number): PollPlan {
   const newest = envelopes.reduce((value, envelope) => Math.max(value, envelope.id), 0);
-  if (stored === undefined) return { base: { lastUid: newest }, fresh: [], renumbered: false };
+  if (stored === undefined) {
+    const young = envelopes
+      .filter((envelope) => notBeforeMs !== undefined && envelope.sentMs !== undefined && envelope.sentMs >= notBeforeMs)
+      .map((envelope) => envelope.id)
+      .sort((a, b) => a - b);
+    const fresh = [...new Set(young)];
+    if (fresh.length === 0) return { base: { lastUid: newest }, fresh: [], renumbered: false };
+    return { base: { lastUid: fresh[0] - 1 }, fresh, renumbered: false };
+  }
   if (envelopes.length === 0) return { base: stored, fresh: [], renumbered: false };
   if (newest < stored.lastUid) return { base: { lastUid: newest }, fresh: [], renumbered: true };
   const fresh = envelopes

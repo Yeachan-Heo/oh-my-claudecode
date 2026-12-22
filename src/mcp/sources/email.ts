@@ -1,7 +1,8 @@
 /**
  * Mailbox source of the omc-channel server. Each poll lists the newest envelopes of the agent's mailbox through the
  * himalaya CLI and sends each envelope above the saved cursor as a channel event, oldest first. The first poll only
- * sets the cursor, so mail that arrived before the source started is not sent. The source runs only when OMC_EMAIL=1
+ * sets the cursor, so mail that arrived before the source started is not sent; an account without a cursor and without the
+ * project's state file sends only mail sent within FIRST_POLL_WINDOW_MINUTES. The source runs only when OMC_EMAIL=1
  * and is a singleton: one session polls the mailbox at a time. Replies to mail the source emitted go out through
  * himalaya too, in the thread of that mail.
  */
@@ -23,7 +24,16 @@ import {
   type SessionMail,
   type TriggerConfig,
 } from '../../mail/trigger.js';
-import { cursorFile, leaseFile, planPoll, raiseCursor, readCursor, startCursor, writeCursor } from '../../mail/cursor.js';
+import {
+  cursorFile,
+  FIRST_POLL_WINDOW_MINUTES,
+  leaseFile,
+  planPoll,
+  raiseCursor,
+  readCursor,
+  startCursor,
+  writeCursor,
+} from '../../mail/cursor.js';
 import { acquireLease, type LeaseOwner, processLeaseOwner, refreshLease, releaseLease } from '../channel-lease.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
@@ -179,7 +189,12 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): 
   const file = cursorFile(poll.stateDir, poll.config.address);
   const own = readCursor(file);
   const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
-  const plan = planPoll(envelopes, stored);
+  let notBeforeMs: number | undefined;
+  if (stored === undefined) {
+    notBeforeMs = Date.now() - FIRST_POLL_WINDOW_MINUTES * 60_000;
+    poll.log(`no cursor and no email/state.json: sending only mail of the last ${FIRST_POLL_WINDOW_MINUTES} minutes`);
+  }
+  const plan = planPoll(envelopes, stored, notBeforeMs);
   if (plan.renumbered) {
     poll.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
   }
@@ -208,6 +223,9 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): 
     }
     raiseCursor(file, envelope.id);
   }
+  // A first poll ends with the cursor past everything listed, so mail older than the window above the oldest delivered UID
+  // is not sent by a later poll.
+  if (stored === undefined) raiseCursor(file, Math.max(0, ...envelopes.map((envelope) => envelope.id)));
 }
 
 async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promise<void> {

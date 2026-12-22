@@ -157,6 +157,24 @@ describe('mail trigger', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('the first poll without a cursor takes only the mail inside maxAgeMinutes, never the older mail', async () => {
+    const when = (minutesAgo: number) =>
+      `${new Date(Date.now() - minutesAgo * 60_000).toISOString().slice(0, 16).replace('T', ' ')}+00:00`;
+    writeFileSync(
+      join(root, 'envelopes.json'),
+      JSON.stringify([
+        { id: 1, from: 'szef@firma.pl', subject: 'old', has_attachment: false, date: when(240) },
+        { id: 2, from: 'szef@firma.pl', subject: 'new', has_attachment: false, date: when(5) },
+      ]),
+    );
+    writeMessage(2, [`From: szef@firma.pl`, 'Subject: Zrób kopię', fresh()], 'Zrób kopię proszę.');
+    verified();
+    const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
+    await runTriggerPoll(trigger, envelopes, runHimalaya);
+    await waitFor(() => callsOf(root).includes('message export 2 --full'));
+    expect(callsOf(root).some((call) => call.startsWith('message export 1 '))).toBe(false);
+  });
+
   it('sets the cursor on the first poll, runs claude once per new mail, and never twice for one UID', async () => {
     writeMessage(3, [`From: szef@firma.pl`, 'Subject: Zrób kopię', fresh()], 'Zrób kopię proszę.');
     verified();

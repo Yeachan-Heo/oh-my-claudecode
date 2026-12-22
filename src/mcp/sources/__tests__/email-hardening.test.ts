@@ -115,6 +115,45 @@ describe('the cursor is one per account', () => {
   });
 });
 
+describe('the first poll of an account without a cursor', () => {
+  /** The date as himalaya prints it in the envelope list, minute precision, UTC. */
+  const when = (minutesAgo: number): string =>
+    `${new Date(Date.now() - minutesAgo * 60_000).toISOString().slice(0, 16).replace('T', ' ')}+00:00`;
+
+  it('sends only the mail of the window, and nothing older or undated, then nothing again', async () => {
+    const listed = [
+      { id: 51, from: SENDER, subject: 'old', has_attachment: false, date: when(180) },
+      { id: 52, from: SENDER, subject: 'new', has_attachment: false, date: when(5) },
+      { id: 53, from: SENDER, subject: 'newer', has_attachment: false, date: when(4) },
+      { id: 54, from: SENDER, subject: 'undated', has_attachment: false },
+    ];
+    const run: HimalayaRunner = async (args) => {
+      if (args[0] === 'envelope') return JSON.stringify(listed);
+      return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <${args[2]}@example.org>\r\n\r\nhello\r\n`;
+    };
+    const emitted: ChannelEvent[] = [];
+    const logged: string[] = [];
+    const first = () =>
+      pollMailbox({
+        config: config({ trustFrom: true }),
+        omcRoot,
+        stateDir: stateDir(),
+        run,
+        emit: async (event) => {
+          emitted.push(event);
+          return true;
+        },
+        log: (line) => logged.push(line),
+      });
+    await first();
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-52', 'email-53']);
+    expect(cursor()).toBe(54);
+    expect(logged.some((line) => line.includes('no cursor'))).toBe(true);
+    await first();
+    expect(emitted).toHaveLength(2);
+  });
+});
+
 describe('one poll per account', () => {
   const owner = (pid: number, isAlive: (pid: number) => boolean = () => true): LeaseOwner => ({
     pid,

@@ -231,7 +231,13 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
     const file = cursorFile(trigger.stateDir, trigger.account);
     const own = readCursor(file);
     const stored = startCursor(own, trigger.legacyCursor);
-    const plan = planPoll(envelopes, stored);
+    let notBeforeMs: number | undefined;
+    if (stored === undefined) {
+      const windowMinutes = trigger.config.admit.maxAgeMinutes;
+      notBeforeMs = Date.now() - windowMinutes * 60_000;
+      trigger.log(`no cursor and no email/state.json: admitting only mail of the last ${windowMinutes} minutes`);
+    }
+    const plan = planPoll(envelopes, stored, notBeforeMs);
     if (plan.renumbered) {
       trigger.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
       queue.epoch += 1;

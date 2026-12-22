@@ -39,6 +39,29 @@ describe('cursor writes within one numbering', () => {
 });
 
 describe('planPoll', () => {
+  const dated = (id: number, sentMs: number | undefined): EmailEnvelope => ({
+    id,
+    from: undefined,
+    subject: '',
+    hasAttachment: false,
+    sentMs,
+  });
+
+  it('on a first poll without a cursor delivers only mail sent after the bound, and the cursor stands below it', () => {
+    const plan = planPoll([dated(1, 100), dated(2, 500), dated(3, 600), dated(4, undefined)], undefined, 400);
+    expect(plan).toEqual({ base: { lastUid: 1 }, fresh: [2, 3], renumbered: false });
+  });
+
+  it('on a first poll with no mail inside the bound the cursor goes to the newest UID', () => {
+    const plan = planPoll([dated(1, 100), dated(2, 200)], undefined, 400);
+    expect(plan).toEqual({ base: { lastUid: 2 }, fresh: [], renumbered: false });
+  });
+
+  it('a first poll without a bound delivers nothing even when the mail has dates', () => {
+    const plan = planPoll([dated(1, 500), dated(2, 600)], undefined);
+    expect(plan).toEqual({ base: { lastUid: 2 }, fresh: [], renumbered: false });
+  });
+
   it('sets the cursor to the current end on the first poll and delivers nothing', () => {
     const plan = planPoll([envelope(1), envelope(2), envelope(3)], undefined);
     expect(plan).toEqual({ base: { lastUid: 3 }, fresh: [], renumbered: false });
