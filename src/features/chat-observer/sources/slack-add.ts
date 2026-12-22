@@ -51,7 +51,9 @@ export function readSlackProgress(file: string, name: string, addedAt: string): 
 }
 
 export function writeSlackProgress(file: string, name: string, addedAt: string, progress: SlackProgress): void {
-  const sources = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as SlackProgressFile).sources ?? {} : {};
+  const sources: NonNullable<SlackProgressFile['sources']> = existsSync(file)
+    ? (JSON.parse(readFileSync(file, 'utf8')) as SlackProgressFile).sources ?? {}
+    : {};
   sources[name] = { addedAt, channels: progress };
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify({ sources }, null, 2)}\n`, { mode: 0o600 });
