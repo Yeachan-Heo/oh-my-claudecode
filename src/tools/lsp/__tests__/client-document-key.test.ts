@@ -159,7 +159,8 @@ describe('LspClient document identity', () => {
     const hover = await client.withOpenDocument(file, () => client.hover(file, 0, 0));
 
     expect(hover).toBeNull();
-    expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen']);
+    // The nested request reuses the open document, so it revalidates it once before the hover.
+    expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didChange']);
   });
 
   it('forgets the text of open documents when the client is force-killed', async () => {

@@ -202,6 +202,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -510,6 +518,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KEYWORD_QUESTION_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_KNOWLEDGE_MODE",
       "class": "public"
     },
@@ -524,6 +536,10 @@
     {
       "name": "OMC_LSP_CONTAINER_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
     },
     {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
@@ -870,6 +886,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -895,6 +915,10 @@
     },
     {
       "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_STRICT_FUZZY",
       "class": "public"
     },
     {
@@ -935,6 +959,10 @@
     },
     {
       "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
       "class": "public"
     },
     {
@@ -1218,6 +1246,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1267,14 +1299,6 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_REWRITE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {
