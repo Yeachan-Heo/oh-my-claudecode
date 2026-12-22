@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { createPrWatchDaemonEnv } from '../daemon.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { createPrWatchDaemonEnv, prWatchDaemonStatus, stopPrWatchDaemon } from '../daemon.js';
 
 const SOURCE = {
   PATH: '/bin',
@@ -42,5 +45,21 @@ describe('createPrWatchDaemonEnv', () => {
     const env = onPlatform('win32', () => createPrWatchDaemonEnv(SOURCE));
     expect(env.NoDefaultCurrentDirectoryInExePath).toBe('1');
     expect(env.APPDATA).toBe(SOURCE.APPDATA);
+  });
+});
+
+describe('daemon pid file', () => {
+  it('a pid whose start time is another process is not the daemon, and stop sends it no signal', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr-watch-pid-'));
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      writeFileSync(join(root, 'daemon.pid'), JSON.stringify({ pid: process.pid, startToken: 'another-start-time' }));
+      expect(prWatchDaemonStatus(root)).toEqual({ running: false });
+      expect(stopPrWatchDaemon(root).success).toBe(false);
+      expect(kill.mock.calls.some(([, signal]) => signal === 'SIGTERM')).toBe(false);
+    } finally {
+      kill.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
