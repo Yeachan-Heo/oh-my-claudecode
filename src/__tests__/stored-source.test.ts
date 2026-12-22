@@ -256,7 +256,7 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
   });
 
   it.skipIf(process.platform === 'win32')('refuses a sha: source over the limit in bytes, where its characters fit, and runs nothing', async () => {
-    // 2 000 characters of 2 bytes: 4 000 bytes, inside a limit of 2 001 characters, over a limit of 3 000 bytes.
+    // 2 000 characters of 2 bytes: 4 000 bytes, inside the 3 001 characters that fetch returns, over a limit of 3 000 bytes.
     const sandbox = await toolFrom(STORED_ENV, 'sandbox_run');
     const produced = await sandbox.handler({ language: 'bash', code: "printf 'ż%.0s' $(seq 1 2000)" });
     const sha = SHA_IN_TEXT.exec(replyText(produced as Reply))?.[1];
