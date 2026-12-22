@@ -210,7 +210,7 @@ describe('judge and wiki hits', () => {
   it('calls the judge when the wiki search has hits and injects the hit it marks relevant', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     process.env.OMC_MEMORY_INDEX = '1';
-    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.'));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     try {
       const result = await runRecall({
@@ -232,7 +232,7 @@ describe('judge and wiki hits', () => {
   it('does not judge or inject a judged wiki hit again within the dedupe window', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     process.env.OMC_MEMORY_INDEX = '1';
-    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.'));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     const env = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
     try {
@@ -308,6 +308,7 @@ describe('approved items, reminders and the deadline', () => {
   it('reads the judge key only from an OMC_ variable', () => {
     const base = { OMC_MEMORY_JUDGE_URL: 'https://judge.example/v1/chat' };
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' })?.key).toBeNull();
+    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'tg' })?.key).toBeNull();
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_MEMORY_JUDGE_KEY', OMC_MEMORY_JUDGE_KEY: 'judge-key' })?.key).toBe('judge-key');
   });
 
@@ -324,6 +325,54 @@ describe('approved items, reminders and the deadline', () => {
     } finally {
       if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
       else process.env.OMC_MEMORY_RECALL = savedMode;
+    }
+  });
+});
+
+describe('approval, past questions and secrets', () => {
+  it('does not inject an approved page past its valid_until', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'Deploy tylko w czwartek po 14:00',
+      valid_until: '2020-01-01T00:00:00.000Z',
+    }));
+    const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('does not treat the words of a question about the past as a topic match', async () => {
+    writePage(root, wikiPage('lint.md', 'Lint', 'x', { recall: true, recall_summary: 'Remember to run lint before commit' }));
+    const result = await runRecall({ root, sessionId: SESSION, prompt: 'do you remember the port?', env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('masks quoted JSON secrets, URL passwords, command-line passwords and basic auth in the query', () => {
+    const query = sanitizeQuery('{"password": "hunter2"} postgres://app:Haslo123@db/prod --password hunter2 Authorization: Basic dXNlcjpwYXNz');
+    expect(query).not.toContain('hunter2');
+    expect(query).not.toContain('Haslo123');
+    expect(query).not.toContain('dXNlcjpwYXNz');
+  });
+
+  it('drops a reranked hit below the default threshold of 0.6 when the threshold is unset', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.5 }] })));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.context).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
     }
   });
 });

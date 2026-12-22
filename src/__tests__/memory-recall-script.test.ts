@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -69,6 +69,7 @@ describe('scripts/memory-recall.mjs', () => {
 
   it('answers with suppressOutput when the recall switch is off', () => {
     const cwd = tempDir('recall-script-off-');
+    writeDeployPage(cwd);
     const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-2', cwd, prompt: PAST_PROMPT }, {});
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
@@ -95,9 +96,23 @@ describe('scripts/memory-recall.mjs', () => {
     const compact = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, env);
     expect(compact.status).toBe(0);
     expect(compact.stdout.trim()).toBe('');
-    expect(JSON.parse(readFileSync(statePath, 'utf-8')).injected).toEqual({});
+    // The record stays for reminders and the summary; only its dedupe window is over.
+    expect(Object.keys(JSON.parse(readFileSync(statePath, 'utf-8')).injected)).toEqual(['wiki:deploy']);
     const again = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-4', cwd, prompt: PAST_PROMPT }, env);
     expect(again.stdout).toContain('czwartek');
+  });
+
+  it('sends nothing and injects nothing in an off-record session', () => {
+    const cwd = tempDir('recall-script-offrecord-');
+    writeDeployPage(cwd);
+    const jevDir = tempDir('recall-script-jev-');
+    mkdirSync(join(jevDir, 'off-record'), { recursive: true });
+    writeFileSync(join(jevDir, 'off-record', 's-script-6'), '');
+    const result = runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-script-6', cwd, prompt: PAST_PROMPT },
+      { OMC_MEMORY_RECALL: 'on', OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir },
+    );
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
   it('prints the injected items for the summary at PreCompact', () => {
