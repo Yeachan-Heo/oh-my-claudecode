@@ -7,6 +7,7 @@ import fsp from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { liveRelations } from '../graph.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { queryWiki } from '../query.js';
 import { deletePageUnsafe, listPages, readIndex, readPage, resolvePageReference, writePage } from '../storage.js';
@@ -413,12 +414,188 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       requestId: 'req-undo-history',
       reason: 'merged by mistake',
     });
-    // The undo writes the archived bytes back as a new version; the archive row stays in the history.
+    // The undo writes the archived bytes back as a new version; the archive row stays in the history, unmarked.
     expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.revision)).toEqual([1, 2, 3]);
     const rows = readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'southeast-university.md');
     expect(rows.map(row => row.revision)).toEqual([1, 2]);
-    expect(rows[1].archived).toBe(true);
+    expect(rows[1].op).toBe('merge');
+    expect(rows[1].archived).toBeUndefined();
     expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('second text');
+  });
+
+  it('deletes a page that an undo of its merge put back, with its whole history', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    seed('southeast-university.md', 'Southeast University', 'second text');
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-delete-undo',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-delete-undo',
+      requestId: 'req-undo-delete-undo',
+      reason: 'merged by mistake',
+    });
+
+    expect(deletePageUnsafe(tempDir, 'southeast-university.md')).toBe(true);
+
+    expect(readHistoryRows(wiki, 'southeast-university.md')).toEqual([]);
+  });
+
+  it('deletes a page that was merged again after an undo, with its whole history', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-first',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-first',
+      requestId: 'req-undo-first',
+      reason: 'merged by mistake',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-again',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-again',
+      requestId: 'req-undo-again',
+      reason: 'merged by mistake again',
+    });
+
+    expect(deletePageUnsafe(tempDir, 'southeast-university.md')).toBe(true);
+
+    expect(readHistoryRows(wiki, 'southeast-university.md')).toEqual([]);
+  });
+
+  it('undoes a merge that an earlier undo stopped after it wrote the page back', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-stopped',
+      reason: 'same university',
+    });
+    // The stopped undo had written the page back and had not yet removed the archive file.
+    fs.copyFileSync(wikiPath('archive/southeast-university.md'), wikiPath('southeast-university.md'));
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-stopped',
+      requestId: 'req-undo-stopped',
+      reason: 'merged by mistake',
+    });
+
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('The same university.');
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-stopped.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBe('req-undo-stopped');
+  });
+
+  it('undoes a merge that an earlier undo stopped after it removed the archive file', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-removed',
+      reason: 'same university',
+    });
+    // The stopped undo had written the page back and removed the archive file, and stopped before the next step.
+    fs.copyFileSync(wikiPath('archive/southeast-university.md'), wikiPath('southeast-university.md'));
+    fs.unlinkSync(wikiPath('archive/southeast-university.md'));
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-removed',
+      requestId: 'req-undo-removed',
+      reason: 'merged by mistake',
+    });
+
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('The same university.');
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-removed.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBe('req-undo-removed');
+  });
+
+  it('refuses an undo of a merge when another page took the name after an earlier undo stopped', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-taken',
+      reason: 'same university',
+    });
+    seed('southeast-university.md', 'Southeast University', 'a different page');
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-taken',
+      requestId: 'req-undo-taken',
+      reason: 'merged by mistake',
+    })).toThrow(/a page named southeast-university\.md exists; undo refused/);
+
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('a different page');
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+  });
+
+  it('keeps a dead quote of the merged page out of the survivor and out of the graph', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('billing.md', 'Billing', 'Billing is run by the finance team.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: 'Alice owns billing' }],
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-dead-quote',
+      reason: 'same university',
+    });
+
+    expect(readPage(tempDir, 'seu.md')?.content).not.toContain('Alice owns billing');
+    expect(liveRelations(tempDir).map(edge => edge.evidence)).not.toContain('Alice owns billing');
+  });
+
+  it('points the links of a quote the survivor takes at the survivor, and records the pages it links', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('billing.md', 'Billing', 'Billing is run by the finance team.');
+    const quote = '[[Billing]] belongs to [[Southeast University]].';
+    seed('southeast-university.md', 'Southeast University', quote, {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: quote }],
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-quote-links',
+      reason: 'same university',
+    });
+
+    const survivor = readPage(tempDir, 'seu.md');
+    expect(survivor?.content).toContain('[[Billing]] belongs to [[seu]].');
+    expect(survivor?.content).not.toContain('[[Southeast University]]');
+    expect(survivor?.frontmatter.links).toContain('billing.md');
+    expect(survivor?.frontmatter.links).not.toContain('seu.md');
   });
 
   it('includes a withdrawn page in a query at a world time when inactive pages are asked for', () => {

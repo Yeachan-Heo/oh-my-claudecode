@@ -38,10 +38,12 @@ export interface HistoryRow {
   requestId?: string;
   /** sha256 of the stored bytes; absent on a marker row */
   sha256?: string;
-  /** Set on the row a merge wrote when it archived the page: the versions of that page end at this row */
+  /** Set on the row a merge wrote when it archived the page: the versions of that page end at this row. An undo of that merge clears it. */
   archived?: true;
   /** Set on a marker row: revisions from..to were folded out of the history */
   merged?: { from: number; to: number };
+  /** Set on a marker row: the revisions of the archive rows it folded that no undo has cleared */
+  archivedRevisions?: number[];
 }
 
 export interface HistorySnapshot {
@@ -145,16 +147,48 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
   const folded = stored.slice(0, excess);
   for (const row of folded) rmSync(join(dir, `${row.revision}.md`), { force: true });
   const last = folded[folded.length - 1];
-  const foldsArchive = marker?.archived === true || folded.some(row => row.archived === true);
+  // A marker keeps the revisions of the archive rows it folded, so the versions of an archived page stay apart from a reused name.
+  const archivedRevisions = [
+    ...(marker?.archivedRevisions ?? []),
+    ...folded.filter(row => row.archived === true).map(row => row.revision),
+  ];
   const folding: HistoryRow = {
     revision: last.revision,
     recordedAt: marker?.recordedAt ?? folded[0].recordedAt,
     supersededAt: last.supersededAt,
-    // A marker that covers an archive keeps its mark, so the versions of an archived page stay apart from a reused name.
-    ...(foldsArchive ? { archived: true } : {}),
+    ...(archivedRevisions.length > 0 ? { archivedRevisions } : {}),
     merged: { from: marker?.merged?.from ?? folded[0].revision, to: last.revision },
   };
   return [folding, ...rows.filter(row => row.merged === undefined && !folded.includes(row))];
+}
+
+/** True on the row that ends the versions of an archived page: a stored archive row, or a marker that folded one. */
+function isArchiveBoundary(row: HistoryRow): boolean {
+  return row.archived === true || (row.archivedRevisions?.length ?? 0) > 0;
+}
+
+/**
+ * Lift the archive mark of a merge that an undo has reverted: the stored row of that merge request, or the marker that
+ * folded the archived revision. The row stays as the version it was. MUST be called inside withWikiLock.
+ */
+export function unarchiveHistoryUnsafe(wikiDir: string, filename: string, mergeRequestId: string, revision: number): void {
+  const dir = historyDirFor(wikiDir, filename);
+  const rows = readHistoryRows(wikiDir, filename);
+  const next = rows.map((row): HistoryRow => {
+    if (row.archived === true && row.requestId === mergeRequestId) {
+      const plain: HistoryRow = { ...row };
+      delete plain.archived;
+      return plain;
+    }
+    if (row.archivedRevisions?.includes(revision)) {
+      const remaining = row.archivedRevisions.filter(item => item !== revision);
+      const plain: HistoryRow = { ...row };
+      delete plain.archivedRevisions;
+      return remaining.length > 0 ? { ...plain, archivedRevisions: remaining } : plain;
+    }
+    return row;
+  });
+  if (next.some((row, index) => row !== rows[index])) writeRowsUnsafe(dir, next);
 }
 
 /**
@@ -164,7 +198,7 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
 export function removeCurrentHistoryUnsafe(wikiDir: string, filename: string): void {
   const dir = historyDirFor(wikiDir, filename);
   const rows = readHistoryRows(wikiDir, filename);
-  const boundary = rows.map(row => row.archived === true).lastIndexOf(true);
+  const boundary = rows.map(isArchiveBoundary).lastIndexOf(true);
   if (boundary === -1) {
     rmSync(dir, { recursive: true, force: true });
     return;

@@ -23,6 +23,7 @@ import {
   recordedSince,
   revisionAfterRows,
   sha256Hex,
+  unarchiveHistoryUnsafe,
 } from './history.js';
 import {
   appendLogUnsafe,
@@ -68,7 +69,7 @@ export type WikiLifecycleInput =
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
-  | { kind: 'archive'; filename: string; sha256: string; revision?: number };
+  | { kind: 'archive'; filename: string; sha256: string; revision: number };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -321,14 +322,22 @@ function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: 
  * The aliases and relations the survivor takes from the merged page. The merged page's title becomes an alias, its
  * relations move to the survivor with their evidence, and a relation that would point at the survivor itself is dropped.
  */
-function absorb(survivor: WikiPage, other: WikiPage): Pick<WikiPage['frontmatter'], 'aliases' | 'relations'> {
+function absorb(
+  survivor: WikiPage,
+  other: WikiPage,
+  renameLinks: (text: string) => string,
+): Pick<WikiPage['frontmatter'], 'aliases' | 'relations'> {
   const aliases = unique([
     ...(survivor.frontmatter.aliases ?? []),
     other.frontmatter.title,
     ...(other.frontmatter.aliases ?? []),
   ]).filter(alias => alias !== '' && alias !== survivor.frontmatter.title);
   const moved = (other.frontmatter.relations ?? [])
-    .map(relation => ({ ...relation, to: relation.to === other.filename ? survivor.filename : relation.to }))
+    .map(relation => ({
+      ...relation,
+      evidence: renameLinks(relation.evidence),
+      to: relation.to === other.filename ? survivor.filename : relation.to,
+    }))
     .filter(relation => relation.to !== survivor.filename);
   const kept = (survivor.frontmatter.relations ?? []).filter(relation => relation.to !== other.filename);
   const seen = new Set<string>();
@@ -342,21 +351,32 @@ function absorb(survivor: WikiPage, other: WikiPage): Pick<WikiPage['frontmatter
 }
 
 /**
- * The survivor after a merge: the aliases, relations and merged_from of the merged page. A moved relation is checked
- * against the content of the page it sits on, and that content goes with the merged page, so each quote that the
- * survivor's content lacks is added to it.
+ * The survivor after a merge: the aliases, relations and merged_from of the merged page. A quote is added to the survivor's
+ * content only when the merged page still holds it, so a relation that is already dead stays dead. A link in an added
+ * quote or in moved evidence points at the survivor, and the links it names are added to the survivor's links.
  */
-function absorbInto(survivor: WikiPage, other: WikiPage): WikiPage {
-  const quotes = unique((other.frontmatter.relations ?? [])
-    .filter(relation => relation.to !== survivor.filename)
-    .map(relation => relation.evidence))
-    .filter(evidence => !survivor.content.includes(evidence));
+function absorbInto(root: string, survivor: WikiPage, other: WikiPage): WikiPage {
+  const renameLinks = (text: string): string => text.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
+    resolvePageFilename(root, inner.trim()) === other.filename ? `[[${survivor.frontmatter.title}]]` : match);
+  const relations = other.frontmatter.relations ?? [];
+  const quotes = unique(relations
+    .filter(relation => relation.to !== survivor.filename && other.content.includes(relation.evidence))
+    .map(relation => renameLinks(relation.evidence)))
+    .filter(quote => !survivor.content.includes(quote));
+  const absorbed = absorb(survivor, other, renameLinks);
+  const movedEvidence = relations
+    .filter(relation => relation.to !== other.filename && relation.to !== survivor.filename)
+    .map(relation => renameLinks(relation.evidence));
+  const linkNames = [...quotes, ...movedEvidence].flatMap(text => extractWikiLinkNames(text));
+  const links = unique([...survivor.frontmatter.links, ...linkNames.map(name => resolvePageFilename(root, name))])
+    .filter(link => link !== survivor.filename);
   return {
     ...survivor,
     content: quotes.length === 0 ? survivor.content : `${survivor.content.trimEnd()}\n\n${quotes.join('\n\n')}\n`,
     frontmatter: {
       ...survivor.frontmatter,
-      ...absorb(survivor, other),
+      ...absorbed,
+      links,
       merged_from: unique([...(survivor.frontmatter.merged_from ?? []), other.filename]),
     },
   };
@@ -390,7 +410,7 @@ function merge(
     const redirected = redirectLinks(root, page, other, survivor);
     if (!redirected && !isSurvivor) continue;
     const base = redirected ?? page;
-    const updated: WikiPage = isSurvivor ? absorbInto(base, other) : base;
+    const updated: WikiPage = isSurvivor ? absorbInto(root, base, other) : base;
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
@@ -427,21 +447,33 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
       const restored = join(wikiDir, effect.filename);
-      if (!existsSync(archived) || sha256Hex(readFileSync(archived)) !== effect.sha256) {
+      const archivedBytes = existsSync(archived) ? readFileSync(archived) : null;
+      const restoredExists = existsSync(restored);
+      // An undo that stopped after it moved the page back has removed the archive file; the stored version holds its bytes.
+      const bytes = archivedBytes ?? (restoredExists ? readSnapshotBytes(wikiDir, effect.filename, effect.revision) : null);
+      if (!bytes || sha256Hex(bytes) !== effect.sha256) {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
-      if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
-      const page = parseFrontmatter(readFileSync(archived, 'utf-8'));
+      const page = parseFrontmatter(bytes.toString('utf-8'));
       if (!page) throw new Error(`${effect.filename} in the archive cannot be read; undo refused`);
-      // The archive row stays, so a read between the merge and this undo still finds the page archived. The page comes
-      // back as a new version, recorded now.
+      if (restoredExists) {
+        // An undo that stopped after it wrote the page back finds the same content here; another page of that name is a refusal.
+        const current = readPage(root, effect.filename);
+        if (!current || current.content.trim() !== page.content.trim()) {
+          throw new Error(`a page named ${effect.filename} exists; undo refused`);
+        }
+      }
+      // The page comes back as a new version, recorded now. Its archive row is unmarked only once the page is back.
       steps.push(() => {
-        writePageUnsafe(root, {
-          filename: effect.filename,
-          frontmatter: { ...page.frontmatter, updated: nowIso() },
-          content: page.content,
-        }, { op: 'undo', requestId: undoRequestId });
-        unlinkSync(archived);
+        if (!restoredExists) {
+          writePageUnsafe(root, {
+            filename: effect.filename,
+            frontmatter: { ...page.frontmatter, updated: nowIso() },
+            content: page.content,
+          }, { op: 'undo', requestId: undoRequestId });
+        }
+        if (archivedBytes) unlinkSync(archived);
+        unarchiveHistoryUnsafe(wikiDir, effect.filename, targetId, effect.revision);
       });
       continue;
     }
