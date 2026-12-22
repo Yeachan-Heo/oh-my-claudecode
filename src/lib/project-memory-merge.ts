@@ -38,7 +38,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirective): UserDirective {
   const rejected = [...new Set([...(a.rejected ?? []), ...(b.rejected ?? [])])];
   const checkedAt = Math.max(a.checkedAt ?? -Infinity, b.checkedAt ?? -Infinity);
-  const proposal = [winner, a, b].find((copy) => copy.provisional && !rejected.includes(copy.provisional.text))?.provisional;
+  // A proposal that already is the directive text was confirmed; a stale copy must not offer it again.
+  const proposal = [winner, a, b].find((copy) => (
+    copy.provisional && copy.provisional.text !== winner.directive && !rejected.includes(copy.provisional.text)
+  ))?.provisional;
   const merged: UserDirective = { ...winner };
   delete merged.provisional;
   return {
@@ -101,7 +104,7 @@ export function deepMerge<T extends Record<string, unknown>>(
  * Merge two arrays with field-aware deduplication based on the field name.
  *
  * - `customNotes`: deduplicate by category+content, keep newer timestamp
- * - `userDirectives`: deduplicate by directive text, keep newer timestamp
+ * - `userDirectives`: deduplicate by id when both entries have one, otherwise by directive text; keep newer timestamp
  * - `hotPaths`: deduplicate by path, merge access counts
  * - `languages`, `frameworks`: deduplicate by name, incoming wins
  * - `workspaces`, `mainDirectories`, `keyFiles`, `markers`: string union
@@ -118,12 +121,7 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
       );
 
     case 'userDirectives':
-      return mergeByKey(
-        base as UserDirective[],
-        incoming as UserDirective[],
-        (d: UserDirective) => d.directive,
-        (a, b) => keepTunerFields(b.timestamp >= a.timestamp ? b : a, a, b),
-      );
+      return mergeDirectives(base as UserDirective[], incoming as UserDirective[]);
 
     case 'hotPaths':
       return mergeByKey(
@@ -152,6 +150,34 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
     default:
       return mergeScalarArray(base, incoming);
   }
+}
+
+/**
+ * Directives with an id on both sides are the same entry when the ids match. Other directives are the same entry when
+ * their text matches. A correction changes the text of an entry but not its id, so a stale copy cannot restore the old text.
+ */
+function mergeDirectives(base: UserDirective[], incoming: UserDirective[]): UserDirective[] {
+  const merged: UserDirective[] = [];
+  for (const item of [...base, ...incoming]) {
+    const index = merged.findIndex((existing) => isSameDirective(existing, item));
+    if (index === -1) merged.push(item);
+    else merged[index] = keepTunerFields(newerDirective(merged[index], item), merged[index], item);
+  }
+  return merged;
+}
+
+function isSameDirective(a: UserDirective, b: UserDirective): boolean {
+  if (a.id && b.id) return a.id === b.id;
+  return a.directive === b.directive;
+}
+
+// The newer copy wins. At the same time a copy that is not waiting for review wins, so a confirmed correction beats a stale
+// proposal (confirming does not move the time).
+function newerDirective(a: UserDirective, b: UserDirective): UserDirective {
+  if (a.timestamp !== b.timestamp) return b.timestamp > a.timestamp ? b : a;
+  if (a.provisional && !b.provisional) return b;
+  if (b.provisional && !a.provisional) return a;
+  return b;
 }
 
 /**

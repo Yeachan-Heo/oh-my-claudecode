@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
@@ -85,6 +85,27 @@ describe('tuner switch and model gate', () => {
 
     const status = await cli(['status'], NOW + HOUR);
     expect(status.out).toContain(`paused until ${new Date(NOW + 5 * HOUR).toISOString()}`);
+  });
+
+  it.each([
+    "You've hit your session limit · resets 12pm",
+    "You've hit your weekly limit · resets Dec 4, 10am (Europe/Berlin)",
+    'You have reached your Opus limit · resets 5pm',
+  ])('the subscription limit text "%s" pauses the tuners for five hours', async (text) => {
+    // A fake claude that fails with this text only; the shared fake in helpers.ts answers other texts.
+    const bin = join(box.root, 'claude-limit.cjs');
+    const payload = JSON.stringify({ type: 'result', is_error: true, result: text }) + '\n';
+    writeFileSync(bin, `#!${process.execPath}\n'use strict';\ntry { require('node:fs').readFileSync(0); } catch { /* no prompt */ }\nprocess.stdout.write(${JSON.stringify(payload)});\nprocess.exit(1);\n`);
+    chmodSync(bin, 0o755);
+    process.env.OMC_CLAUDE_CHILD_BIN = bin;
+    await cli(['on']);
+
+    const first = await askTunerModel({ directory: box.project, tuner: 'skills', role: 'r', prompt: 'p', now: NOW });
+    expect(first).toEqual({ ok: false, reason: 'quota' });
+    expect(readTunerState(box.project).pausedUntil).toBe(NOW + 5 * HOUR);
+
+    const second = await askTunerModel({ directory: box.project, tuner: 'preferences', role: 'r', prompt: 'p', now: NOW + HOUR });
+    expect(second).toEqual({ ok: false, reason: 'paused' });
   });
 
   it('allows the daily number of calls per tuner, counting only the last 24 hours', async () => {

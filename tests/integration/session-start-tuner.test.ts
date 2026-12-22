@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { HOUR, sandbox, setAnswer, type Sandbox } from '../../src/features/tuner/__tests__/helpers.js';
+import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } from '../../src/features/tuner/__tests__/helpers.js';
 import { readTunerState, setTunerMode } from '../../src/features/tuner/state.js';
 import { SCHEMA_VERSION } from '../../src/hooks/project-memory/constants.js';
 import { saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
@@ -25,7 +25,7 @@ afterEach(() => {
 // A project memory with the directive "Use tabs" and its correction "Use spaces" waiting for review.
 async function memoryWithProvisional(): Promise<void> {
   const now = Date.now();
-  const directive: UserDirective = {
+  await memoryWithDirective({
     id: 'dir-tabs',
     timestamp: now - 2 * HOUR,
     directive: 'Use tabs',
@@ -33,7 +33,12 @@ async function memoryWithProvisional(): Promise<void> {
     source: 'explicit',
     priority: 'normal',
     provisional: { id: 'prv-00000001', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: now },
-  };
+  });
+}
+
+// Saves the project memory of the sandbox with the given directive.
+async function memoryWithDirective(directive: UserDirective): Promise<void> {
+  const now = Date.now();
   const memory = {
     version: SCHEMA_VERSION,
     lastScanned: now,
@@ -54,7 +59,14 @@ async function memoryWithProvisional(): Promise<void> {
 function startSession(sessionId: string): { status: number | null; stdout: string } {
   const result = spawnSync(process.execPath, [script], {
     cwd: box.project,
-    env: { PATH: process.env.PATH, HOME: box.root, USERPROFILE: box.root, ...box.env },
+    env: {
+      PATH: process.env.PATH,
+      HOME: box.root,
+      USERPROFILE: box.root,
+      // A closed local port: the update check of the session start gets a refused connection, not the npm registry.
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      ...box.env,
+    },
     input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: sessionId, cwd: box.project }),
     encoding: 'utf8',
     timeout: 30_000,
@@ -76,6 +88,31 @@ describe('SessionStart hooks: offline tuner', () => {
     expect(lastRunAt).toBeGreaterThanOrEqual(started);
     expect(lastRunAt).toBeLessThanOrEqual(Date.now());
   });
+
+  it('with the tuner on, a scheduled run started by a session start calls the model with the later user message', async () => {
+    setTunerMode(box.project, 'on');
+    const now = Date.now();
+    await memoryWithDirective({
+      id: 'dir-tabs',
+      timestamp: now - 2 * HOUR,
+      directive: 'Use tabs',
+      context: '',
+      source: 'explicit',
+      priority: 'normal',
+    });
+    const message = 'From now on use spaces, not tabs.';
+    writeTranscript(box, 'tuner-run', [{ role: 'user', text: message, ts: new Date(now - HOUR).toISOString() }]);
+
+    const result = startSession('tuner-run');
+
+    expect(result.status).toBe(0);
+    // The run is a detached child. Its model call in the fake log is the proof that it ran; the wait ends on that call.
+    const deadline = Date.now() + 25_000;
+    while (!readCalls(box).some((call) => call.prompt.includes(message)) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(readCalls(box).some((call) => call.prompt.includes(message))).toBe(true);
+  }, 30_000);
 
   it('with the tuner off, a session start shows the directive without the provisional marker and records no run', async () => {
     setTunerMode(box.project, 'off');
