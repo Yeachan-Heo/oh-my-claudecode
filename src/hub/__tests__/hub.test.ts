@@ -438,7 +438,8 @@ describe('hub mutations', () => {
       ['/api/questions/q1/answer', { answers: { 'Pick one?': 'B' } }],
       ['/api/permissions/p1/decision', { decision: 'allow' }],
     ];
-    for (const headers of [{}, { authorization: `Bearer ${SECRET.slice(0, -1)}` }]) {
+    const headerSets: Array<Record<string, string>> = [{}, { authorization: `Bearer ${SECRET.slice(0, -1)}` }];
+    for (const headers of headerSets) {
       for (const [path, body] of changes) {
         expect((await send(port, 'POST', path, headers, body)).status).toBe(401);
       }
