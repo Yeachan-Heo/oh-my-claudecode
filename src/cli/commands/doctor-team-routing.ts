@@ -4,9 +4,15 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
-import { codexRestrictEnv, parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
+import { resolveRoleAssignment } from '../../team/stage-router.js';
+import {
+  codexWorkerHome,
+  parseWorkerPermissionSwitch,
+  readOnlyAgentRoles,
+  type WorkerPermissionSwitch,
+} from '../../team/worker-permissions.js';
 import { codexMcpServers, restrictedSurfaceEnabled } from '../../../scripts/lib/restricted-surface.mjs';
-import type { TeamRoleProvider } from '../../shared/types.js';
+import type { CliHome, TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
   provider: TeamRoleProvider;
@@ -39,18 +45,32 @@ export function permissionPostureLines(
 }
 
 /**
- * Restricted surface of the read roles: one line with the Codex MCP servers that a read-only run switches off, then one
- * line per server or config the restriction skips. Empty when OMC_RESTRICTED_SURFACE=0. An unreadable Codex config is
- * reported in the skipped lines; only an explicit OMC_RESTRICTED_SURFACE=1 makes it an error line.
+ * Restricted surface of the read roles: for the default Codex home and for each read role whose account names another
+ * home, one line with the Codex MCP servers that a read-only run switches off, then one line per server or config the
+ * restriction skips. Empty when OMC_RESTRICTED_SURFACE=0. An unreadable Codex config is reported in the skipped lines; only
+ * an explicit OMC_RESTRICTED_SURFACE=1 makes it an error line. A home that cannot be told is reported instead of counted.
  */
 export function readRoleLines(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
   if (!restrictedSurfaceEnabled(env, true)) return [];
   try {
-    const { names, skipped } = codexMcpServers({ env: codexRestrictEnv(env, undefined), cwd });
-    return [`read roles: mcp off (${names.length} codex servers)`, ...skipped.map((note) => `read roles: ${note}`)];
+    const cfg = loadConfig();
+    const lines = codexRoleLines('read roles', env, undefined, cwd);
+    for (const role of [...readOnlyAgentRoles()].sort()) {
+      const assignment = resolveRoleAssignment(role as Parameters<typeof resolveRoleAssignment>[0], cfg);
+      if (assignment.provider !== 'codex' || assignment.cliHome === undefined) continue;
+      lines.push(...codexRoleLines(`read roles ${role} (account ${assignment.cliHome.account})`, env, assignment.cliHome, cwd));
+    }
+    return lines;
   } catch (err) {
     return [`read roles: ${err instanceof Error ? err.message : String(err)}`];
   }
+}
+
+function codexRoleLines(label: string, env: NodeJS.ProcessEnv, cliHome: CliHome | undefined, cwd: string): string[] {
+  const home = codexWorkerHome(env, cliHome);
+  if ('unknown' in home) return [`${label}: not switched off, the Codex home is unknown (${home.unknown})`];
+  const { names, skipped } = codexMcpServers({ env: home.env, cwd });
+  return [`${label}: mcp off (${names.length} codex servers)`, ...skipped.map((note) => `${label}: ${note}`)];
 }
 
 function collectConfiguredProviders(): Set<TeamRoleProvider> {

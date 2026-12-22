@@ -300,6 +300,33 @@ describe('team worker permission posture', () => {
     }
   });
 
+  it('counts the Codex servers of a read role with an account from that account home, and names the role', () => {
+    useDefaultCodexHome();
+    const accountHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-account-'));
+    try {
+      writeFileSync(join(accountHome, 'config.toml'), '[mcp_servers.acct]\ncommand = "a"\n');
+      mocks.loadConfig.mockReturnValue({
+        team: {
+          accounts: [{ id: 'codex-2', key: { dir: accountHome } }],
+          roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } },
+        },
+      });
+      expect(readRoleLines({}, '/nonexistent-repo')).toEqual([
+        'read roles: mcp off (0 codex servers)',
+        'read roles code-reviewer (account codex-2): mcp off (1 codex servers)',
+      ]);
+    } finally {
+      rmSync(accountHome, { recursive: true, force: true });
+    }
+  });
+
+  it('reports that no Codex server is switched off when the passthrough names CODEX_HOME', () => {
+    useDefaultCodexHome();
+    expect(readRoleLines({ OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'CODEX_HOME' }, '/nonexistent-repo')).toEqual([
+      'read roles: not switched off, the Codex home is unknown (OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account)',
+    ]);
+  });
+
   it('reports an unreadable Codex config in the doctor line, and fails only when the switch is set to 1', () => {
     const codexHome = useDefaultCodexHome();
     try {

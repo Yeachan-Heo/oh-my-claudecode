@@ -119,12 +119,22 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
   return guardedProfile(request, env);
 }
 
+/** The Codex home a worker starts with, as an env that carries its CODEX_HOME, or the reason that home cannot be told. */
+export type CodexWorkerHome = { env: NodeJS.ProcessEnv } | { unknown: string };
+
 /**
- * The env that picks the Codex home a read role's restriction reads. A worker is launched with its account home only
- * (cliHomeEnv), so the leader's CODEX_HOME never reaches it: without an account the Codex default home applies.
+ * The Codex home a worker reads its config from. An account names it: the worker's provider env sets CODEX_HOME to the
+ * account dir over any passthrough value. Without an account the leader's CODEX_HOME never reaches the worker, so the Codex
+ * default applies, unless OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME: the pane shell then takes the leader's value
+ * and a login rc may replace it. That home is not known from here, so nothing is guessed (see the callers).
  */
-export function codexRestrictEnv(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): NodeJS.ProcessEnv {
-  return { ...env, CODEX_HOME: undefined, ...cliHomeEnv(cliHome) };
+export function codexWorkerHome(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): CodexWorkerHome {
+  if (cliHome) return { env: { ...env, ...cliHomeEnv(cliHome) } };
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map((key) => key.trim().toUpperCase());
+  if (passthrough.includes('CODEX_HOME')) {
+    return { unknown: 'OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account' };
+  }
+  return { env: { ...env, CODEX_HOME: undefined } };
 }
 
 function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
@@ -132,7 +142,13 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
     // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
-    const restricted = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env: codexRestrictEnv(env, request.cliHome), cwd: request.cwd }) : undefined;
+    let restricted: ReturnType<typeof codexRestrictArgs> | undefined;
+    if (readOnly && restrictedSurfaceEnabled(env, true)) {
+      const home = codexWorkerHome(env, request.cliHome);
+      // With an unknown home no server is switched off by name: a name may not exist in the home the worker reads.
+      if ('unknown' in home) logPermissionNote(request, `read role MCP servers stay on: ${home.unknown}`);
+      else restricted = codexRestrictArgs({ env: home.env, cwd: request.cwd });
+    }
     for (const note of restricted?.skipped ?? []) logPermissionNote(request, note);
     return {
       mode: 'profile',
@@ -198,7 +214,7 @@ type ProbeOutcome =
  * keeps the host's mode, with denied prompts for Claude. An unreadable policy gives no bypass and one log line.
  */
 function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
-  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env);
+  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env, request.cliHome);
   if (outcome.status === 'unreadable') {
     logPermissionNote(request, outcome.reason);
     return {
@@ -243,12 +259,15 @@ function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
 const TOML_TABLE_HEADER = /^\[\[?[^[\]]+\]\]?\s*(#.*)?$/;
 
 /**
- * Reads the top-level keys of `$CODEX_HOME/config.toml`. Tables are skipped, so an approval key in a profile table does
- * not count, but a top-level `profile` selects one of those tables, so it counts as configured. A line that is neither
- * a comment, a table header nor a `key = value` line makes the file unreadable here.
+ * Reads the top-level keys of the `config.toml` of the worker's Codex home (codexWorkerHome). Tables are skipped, so an
+ * approval key in a profile table does not count, but a top-level `profile` selects one of those tables, so it counts as
+ * configured. A line that is neither a comment, a table header nor a `key = value` line makes the file unreadable here.
+ * A home that cannot be told is unreadable too.
  */
-function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
-  const home = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+function probeCodexConfig(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): ProbeOutcome {
+  const worker = codexWorkerHome(env, cliHome);
+  if ('unknown' in worker) return { status: 'unreadable', reason: worker.unknown };
+  const home = worker.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
   const file = join(home, 'config.toml');
   if (!existsSync(file)) return { status: 'unconfigured' };
   let text: string;

@@ -418,6 +418,28 @@ describe('read profile for roles without Write and Edit', () => {
     }
   });
 
+  it('codex read role without an account switches no server off by name when the passthrough names CODEX_HOME', () => {
+    const leaderHome = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-leader-'));
+    const home = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-default-'));
+    const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-passthrough-state-'));
+    try {
+      writeFileSync(join(leaderHome, 'config.toml'), '[mcp_servers.leader]\ncommand = "x"\n');
+      mkdirSync(join(home, '.codex'));
+      writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.default]\ncommand = "d"\n');
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: leaderHome, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_X, CODEX_HOME', HOME: home, USERPROFILE: home }, () => {
+        const args = buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic', stateRoot });
+        expect(args.join(' ')).not.toContain('enabled=false');
+      });
+      expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
+        'read role MCP servers stay on: OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account',
+      );
+    } finally {
+      rmSync(leaderHome, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
   it('OMC_RESTRICTED_SURFACE=0 keeps the read profiles without the restricted surface', () => {
     withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '0' }, () => {
       expect(
@@ -459,6 +481,76 @@ describe('read profile for roles without Write and Edit', () => {
     } finally {
       rmSync(codexHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe('probe profile: the Codex home the worker starts with', () => {
+  const POLICY = 'approval_policy = "on-request"\n';
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'worker-permissions-probe-home-'));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('reads the policy of the account home of a codex role, not the leader CODEX_HOME', () => {
+    const leaderHome = join(root, 'leader');
+    const accountHome = join(root, 'account');
+    mkdirSync(leaderHome);
+    mkdirSync(accountHome);
+    writeFileSync(join(accountHome, 'config.toml'), POLICY);
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'critic',
+      cwd: accountHome,
+      stateRoot: join(root, 'state'),
+      cliHome: accountCliHome(accountHome),
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: leaderHome },
+    });
+    expect(permission.mode).toBe('native');
+  });
+
+  it('reads the default Codex home of a codex role without an account, not the leader CODEX_HOME', () => {
+    const leaderHome = join(root, 'leader');
+    const home = join(root, 'home');
+    mkdirSync(leaderHome);
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(join(home, '.codex', 'config.toml'), POLICY);
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: leaderHome, HOME: home, USERPROFILE: home }, () => {
+      const permission = resolveWorkerPermission({ agentType: 'codex', role: 'critic', cwd: home, stateRoot: join(root, 'state') });
+      expect(permission.mode).toBe('native');
+    });
+  });
+
+  it('does not read a policy of the leader CODEX_HOME for a codex role without an account', () => {
+    const leaderHome = join(root, 'leader');
+    const home = join(root, 'home');
+    mkdirSync(leaderHome);
+    mkdirSync(home);
+    writeFileSync(join(leaderHome, 'config.toml'), POLICY);
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: leaderHome, HOME: home, USERPROFILE: home }, () => {
+      const permission = resolveWorkerPermission({ agentType: 'codex', role: 'critic', cwd: home, stateRoot: join(root, 'state') });
+      expect(permission.mode).toBe('bypass');
+    });
+  });
+
+  it('gives no bypass and logs the reason when the passthrough names CODEX_HOME and the role has no account', () => {
+    const leaderHome = join(root, 'leader');
+    const home = join(root, 'home');
+    const stateRoot = join(root, 'state');
+    mkdirSync(leaderHome);
+    mkdirSync(home);
+    writeFileSync(join(leaderHome, 'config.toml'), POLICY);
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: leaderHome, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_X, CODEX_HOME', HOME: home, USERPROFILE: home }, () => {
+      const permission = resolveWorkerPermission({ agentType: 'codex', role: 'critic', cwd: home, stateRoot });
+      expect(permission.mode).toBe('native');
+      expect(permission.flags).toEqual([]);
+    });
+    expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
+      'codex OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account',
+    );
   });
 });
 

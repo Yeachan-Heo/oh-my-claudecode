@@ -9,7 +9,6 @@ import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { CliHome, ExternalModelsDefaults } from '../shared/types.js';
 import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
-import { cliHomeEnv } from './stage-router.js';
 
 export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
 
@@ -527,7 +526,6 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
     stateRoot: config.stateRoot,
     outputFile: config.output_file,
     cliHome: config.cliHome,
-    env: { ...process.env, ...cliHomeEnv(config.cliHome) },
   });
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
 }
