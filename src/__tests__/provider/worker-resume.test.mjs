@@ -118,6 +118,28 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
   const pool = (ids) => ids.map((id) => account(id, { file: keyFile(tokenOf(id)) }));
 
+  it.each([
+    ['no free account (the only account is benched by the limit)', () => pool(['a']), 'aborted-no-account'],
+    ['no key (the account the resume takes has no key file)', () => [...pool(['a']), account('b', { file: '/nonexistent/provider-worker-b.token' })], 'aborted-no-key'],
+  ])('a resume with %s ends the wrapper with exit 3, not with the signal of the child it ended', (_, accounts, result) => {
+    const f = fixture(accounts(), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
+    expect(r.status, r.stderr).toBe(3);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === result)).toHaveLength(1);
+    expect(r.stderr).toContain('the session is not resumed');
+  });
+
+  it('a failures file that cannot be read is reported on stderr once, and the start goes on: the child runs and its exit code is passed on', () => {
+    const f = fixture(pool(['a']), 'process');
+    // A directory in place of the file: it opens, but reading it fails (EISDIR) at every check.
+    mkdirSync(join(f.state, 'failures.jsonl'), { recursive: true });
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(1);
+    expect(r.stderr.split('cannot be read or decided').length - 1).toBe(1);
+  });
+
   it('rate_limit on account a stops the live child, starts the session again with --resume on account b, and writes resumed_on', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });

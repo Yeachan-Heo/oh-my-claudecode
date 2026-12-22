@@ -227,6 +227,18 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The keys of the account gateway in an environment: the gateway address, the client token header and the markers of the account session. A child that
+// carries a leased account token takes none of them: the token would go through the gateway or to another address (the default is Anthropic).
+const GATEWAY_ENV = Object.freeze(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+
+// `env` without the gateway keys; the same object when it holds none of them.
+function withoutGatewayEnv(env) {
+  if (!GATEWAY_ENV.some((name) => name in env)) return env;
+  const copy = { ...env };
+  for (const name of GATEWAY_ENV) delete copy[name];
+  return copy;
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -244,4 +256,5 @@ module.exports = {
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  withoutGatewayEnv,
 };
