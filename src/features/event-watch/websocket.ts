@@ -179,6 +179,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
 
   const report = (text: string, output: AdapterOutput): void => {
     let eventId: string;
+    let frameKey: string | null = null;
     if (output.id !== undefined) {
       eventId = `ws:${config.name}:${output.id}`;
     } else {
@@ -189,6 +190,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
       }
       if (recentFrames.has(hash)) return;
       recentFrames.set(hash, now);
+      frameKey = hash;
       eventId = `ws:${config.name}:${hash}:${now}`;
     }
     void deps.emit({
@@ -196,9 +198,14 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
       eventId,
       projectName: config.name,
       detail: `${output.type}: ${JSON.stringify(output.payload)}`,
-    }).catch((error: unknown) => {
-      log(`[event-watch] subscription ${config.name}: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    })
+      .then((outcome) => {
+        // A frame that nothing delivered is forgotten, so the same frame inside the window is reported again.
+        if (outcome === 'undelivered' && frameKey !== null) recentFrames.delete(frameKey);
+      })
+      .catch((error: unknown) => {
+        log(`[event-watch] subscription ${config.name}: ${error instanceof Error ? error.message : String(error)}`);
+      });
   };
 
   const handleFrame = (text: string): void => {

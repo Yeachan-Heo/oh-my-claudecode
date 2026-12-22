@@ -135,7 +135,7 @@ describe('event-watch websocket subscriptions', () => {
         projection: ['/id'],
         adapter: [process.execPath, '-e', ''],
       },
-      { env: { GATE_WS_URL: 'ws://127.0.0.1:1/' }, emit: async () => true, WebSocketCtor: null },
+      { env: { GATE_WS_URL: 'ws://127.0.0.1:1/' }, emit: async (): Promise<'sent'> => 'sent', WebSocketCtor: null },
     );
     expect(subscription.state()).toBe('unsupported');
     subscription.close();
@@ -151,9 +151,9 @@ describe('event-watch websocket subscriptions', () => {
     const seenFile = join(dir, 'seen.txt');
     writeFileSync(adapterFile, ADAPTER_SOURCE);
     const events: WatchEvent[] = [];
-    const emit = async (event: WatchEvent): Promise<unknown> => {
+    const emit = async (event: WatchEvent): Promise<'sent'> => {
       events.push(event);
-      return true;
+      return 'sent';
     };
 
     const subscription = startSubscription(
@@ -184,9 +184,9 @@ describe('event-watch websocket subscriptions', () => {
     const seenFile = join(dir, 'seen.txt');
     writeFileSync(adapterFile, ADAPTER_SOURCE);
     const events: WatchEvent[] = [];
-    const emit = async (event: WatchEvent): Promise<unknown> => {
+    const emit = async (event: WatchEvent): Promise<'sent'> => {
       events.push(event);
-      return true;
+      return 'sent';
     };
     const subscription = startSubscription(
       {
@@ -203,14 +203,40 @@ describe('event-watch websocket subscriptions', () => {
     expect(events).toHaveLength(1);
   });
 
+  it('reports a repeated frame again when nothing delivered its first report', async () => {
+    const gate = JSON.stringify({ type: 'gate', id: 1 });
+    const port = await serveFrames([gate, gate]);
+    const adapterFile = join(dir, 'adapter.mjs');
+    const seenFile = join(dir, 'seen.txt');
+    writeFileSync(adapterFile, ADAPTER_SOURCE);
+    const events: WatchEvent[] = [];
+    const outcomes: Array<'sent' | 'undelivered'> = ['undelivered', 'sent'];
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      events.push(event);
+      return outcomes.shift() ?? 'sent';
+    };
+    const subscription = startSubscription(
+      {
+        name: 'gate',
+        endpointEnv: 'GATE_WS_URL',
+        filter: { pointer: '/type', value: 'gate' },
+        projection: ['/id'],
+        adapter: [process.execPath, adapterFile, seenFile],
+      },
+      { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit, WebSocketCtor: TestWebSocket },
+    );
+    await vi.waitFor(() => expect(events).toHaveLength(2), { timeout: 15_000 });
+    subscription.close();
+  });
+
   it('takes the event id from the id the adapter returns', async () => {
     const port = await serveFrames([JSON.stringify({ type: 'gate', id: 1 })]);
     const adapterFile = join(dir, 'adapter-id.mjs');
     writeFileSync(adapterFile, "process.stdout.write(JSON.stringify({ type: 'gate', payload: { id: 1 }, id: 'gate-1' }));\n");
     const events: WatchEvent[] = [];
-    const emit = async (event: WatchEvent): Promise<unknown> => {
+    const emit = async (event: WatchEvent): Promise<'sent'> => {
       events.push(event);
-      return true;
+      return 'sent';
     };
     const subscription = startSubscription(
       {
@@ -256,7 +282,7 @@ describe('event-watch websocket subscriptions', () => {
           projection: ['/id'],
           adapter: [process.execPath, '-e', ''],
         },
-        { env: { GATE_WS_URL: 'ws://127.0.0.1:1/' }, emit: async () => true, WebSocketCtor: FlakySocket, log: () => undefined },
+        { env: { GATE_WS_URL: 'ws://127.0.0.1:1/' }, emit: async (): Promise<'sent'> => 'sent', WebSocketCtor: FlakySocket, log: () => undefined },
       );
       vi.advanceTimersByTime(999);
       expect(constructions).toBe(1);

@@ -19,9 +19,9 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<unknown> } {
+function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<'sent'> } {
   const events: WatchEvent[] = [];
-  return { events, emit: async (event) => { events.push(event); return true; } };
+  return { events, emit: async (event) => { events.push(event); return 'sent'; } };
 }
 
 describe('event-watch tmux observer', () => {
@@ -75,6 +75,23 @@ describe('event-watch tmux observer', () => {
     const keyword = events.filter((event) => event.event === 'tmux-keyword');
     expect(keyword).toHaveLength(2);
     expect(keyword[0].eventId).not.toBe(keyword[1].eventId);
+  });
+
+  it('reports a keyword line again on a later sample when nothing delivered it', async () => {
+    const state = createTmuxState();
+    const events: WatchEvent[] = [];
+    let outcome: 'sent' | 'undelivered' = 'undelivered';
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      events.push(event);
+      return outcome;
+    };
+    await observeTmuxPanes(state, [{ id: '%6', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(state, [{ id: '%6', content: 'ready\ndeploy failed' }], 15_000, options, emit);
+    outcome = 'sent';
+    await observeTmuxPanes(state, [{ id: '%6', content: 'ready\ndeploy failed' }], 30_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%6', content: 'ready\ndeploy failed' }], 45_000, options, emit);
+    expect(events.map((event) => event.event)).toEqual(['tmux-keyword', 'tmux-keyword']);
+    expect(events[1].detail).toContain('deploy failed');
   });
 
   it('reports nothing for a keyword that is already in the first tail seen', async () => {

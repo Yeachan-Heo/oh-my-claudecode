@@ -3,13 +3,14 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import type { EmitOutcome } from './emit.js';
 import type { WatchEvent } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 10_000;
 const SUBJECT_MAX_CHARS = 120;
 
-export type WatchEmit = (event: WatchEvent) => Promise<unknown>;
+export type WatchEmit = (event: WatchEvent) => Promise<EmitOutcome>;
 
 export interface GitSnapshot {
   head: string;
@@ -98,29 +99,28 @@ export async function observeGitRepos(repos: readonly string[], stateFile: strin
     const changes = (previous.changes ?? 0) + (headChanged || branchChanged ? 1 : 0);
 
     const projectName = basename(repo);
-    // emit answers false both when the event was not sent (its id is released) and when its id was sent
-    // before. The stored state moves only when no event of this pass answered false, as in statuspage: an
-    // event that was not sent is observed again on the next pass.
-    let delivered = true;
+    // An event that nothing delivered (its id is released) keeps the stored state, so the next pass reports
+    // it again. A duplicate (its id was delivered before) counts as handled and moves the state on.
+    let undelivered = false;
     if (headChanged) {
-      const sent = await emit({
+      const outcome = await emit({
         event: 'git-commit',
         eventId: `git:${repo}:${snapshot.head}:${changes}`,
         projectName,
         detail: `${snapshot.shortHead} ${snapshot.subject}`,
       });
-      if (sent === false) delivered = false;
+      if (outcome === 'undelivered') undelivered = true;
     }
     if (branchChanged) {
-      const sent = await emit({
+      const outcome = await emit({
         event: 'git-branch',
         eventId: `git:${repo}:branch:${snapshot.branch}:${snapshot.head}:${changes}`,
         projectName,
         detail: `switched to ${snapshot.branch}`,
       });
-      if (sent === false) delivered = false;
+      if (outcome === 'undelivered') undelivered = true;
     }
-    if (delivered) {
+    if (!undelivered) {
       state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles, changes };
     }
   }

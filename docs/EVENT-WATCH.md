@@ -46,8 +46,10 @@ nothing is sent for it. The first successful read of a repository's pull
 request list sets the pull request baseline, and a pull request number first
 seen after that is sent as `github-pr`. Git state is kept between restarts, so
 a restart without new commits sends nothing. A repository's stored state moves
-only after its events were sent: an event that no platform sent is observed
-again on the next pass.
+past an event that a platform sent or that was delivered before (its id was
+already sent). An event that no platform sent keeps the stored state, so it is
+observed again on the next pass. The same holds for github-pr, github-run,
+github-status, ws-event and tmux events.
 
 Each event has a stable id (for example `gh:owner/repo:pr:7:MERGED`). An id is
 sent once: the polling observer and the webhook listener share the same id
@@ -61,7 +63,8 @@ re-run of a finished run is a new event. A websocket frame takes the id its
 adapter prints (`ws:<subscription>:<id>`); a frame without an id is sent once
 per identical frame within 60 seconds, and its id carries the time. Tmux keyword
 lines are every new line of the pane sample, so a line that leaves the sample
-and comes back is sent again. Token-shaped values in
+and comes back is sent again. A line that no platform sent is reported again on
+a later sample. Token-shaped values in
 tmux lines and commit subjects are masked before they leave the process.
 
 ## GitHub

@@ -23,7 +23,7 @@ let servers: Server[];
 
 const notifyFake: NotifyLike = async (event, data) => {
   calls.push({ event, data });
-  return null;
+  return { anySuccess: true };
 };
 
 function sign(body: string, secret = SECRET): string {
@@ -86,7 +86,7 @@ describe('factory listener with OMC_EVENT_WATCH=1', () => {
       { event: 'github-pr', eventId: 'gh:x/y:pr:7:MERGED', projectName: 'x/y', detail: '#7 Add thing MERGED' },
       notifyFake,
     );
-    expect(polled).toBe(false);
+    expect(polled).toBe('duplicate');
     expect(calls).toHaveLength(1);
   });
 

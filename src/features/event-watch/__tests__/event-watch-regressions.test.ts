@@ -47,9 +47,9 @@ function fakeGh(answers: GhAnswers): (args: string[]) => Promise<string> {
   };
 }
 
-function collectIds(): { ids: string[]; emit: (event: WatchEvent) => Promise<unknown> } {
+function collectIds(): { ids: string[]; emit: (event: WatchEvent) => Promise<'sent'> } {
   const ids: string[] = [];
-  return { ids, emit: async (event) => { ids.push(event.eventId); return true; } };
+  return { ids, emit: async (event) => { ids.push(event.eventId); return 'sent'; } };
 }
 
 describe('emitWatchEvent delivery', () => {
@@ -61,8 +61,8 @@ describe('emitWatchEvent delivery', () => {
       sent.push(data.eventId);
       return results.shift() ?? null;
     };
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(false);
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(true);
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('undelivered');
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('sent');
     expect(sent).toEqual([id, id]);
   });
 
@@ -70,8 +70,8 @@ describe('emitWatchEvent delivery', () => {
     const id = uniqueId('release-on-null');
     const results: unknown[] = [null, { anySuccess: true }];
     const notifyFn = async (): Promise<unknown> => results.shift() ?? null;
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(false);
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(true);
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('undelivered');
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('sent');
   });
 
   it('keeps the id claimed after a delivery, so the same transition is not sent twice', async () => {
@@ -81,8 +81,8 @@ describe('emitWatchEvent delivery', () => {
       calls += 1;
       return { anySuccess: true };
     };
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(true);
-    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe(false);
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('sent');
+    expect(await emitWatchEvent(watchEvent(id), notifyFn as never)).toBe('duplicate');
     expect(calls).toBe(1);
   });
 
@@ -156,7 +156,7 @@ describe('event ids and the GitHub observer', () => {
   });
 
   it('ends the watcher only when gh is missing or not logged in, and retries other failures', async () => {
-    const emit = async (): Promise<unknown> => true;
+    const emit = async (): Promise<'sent'> => 'sent';
     const missing = Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' });
     await expect(
       observeGithub('o/r', createGithubState(), emit, async () => {

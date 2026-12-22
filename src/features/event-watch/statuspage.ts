@@ -52,13 +52,13 @@ export async function observeGithubStatus(state: StatusState, emit: WatchEmit, f
     return;
   }
   if (current.status === state.status) return;
-  const sent = await emit({
+  const outcome = await emit({
     event: 'github-status',
     eventId: `gh-status:${current.updatedAt}:${current.status}`,
     projectName: 'githubstatus.com',
     detail: `GitHub Actions: ${current.status}`,
   });
-  // A false result means the event was not sent now and its id was released: the state stays
-  // as it was, so the next read reports the change again. A throw keeps the state too.
-  if (sent !== false) state.status = current.status;
+  // An undelivered event (its id is released) keeps the state, so the next read reports the change again.
+  // A sent event or a duplicate moves the state on. A throw keeps the state too.
+  if (outcome !== 'undelivered') state.status = current.status;
 }

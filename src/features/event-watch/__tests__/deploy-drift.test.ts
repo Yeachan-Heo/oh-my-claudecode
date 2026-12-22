@@ -36,7 +36,7 @@ function writeRegistry(entry: { version: string; gitCommitSha?: string }): void 
 }
 
 /** The sink the watcher uses: events go through the id register, then to the fake notification, which delivers them. */
-function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<unknown> } {
+function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<'sent' | 'duplicate' | 'undelivered'> } {
   const events: WatchEvent[] = [];
   const notify: NotifyLike = async (event, data) => {
     events.push({ event, eventId: data.eventId, projectName: data.projectName, detail: data.contextSummary });

@@ -18,9 +18,9 @@ describe('event-watch GitHub status observer', () => {
     const fetchFn = (async () => current.clone()) as unknown as typeof fetch;
     const state = createStatusState();
     const events: WatchEvent[] = [];
-    const emit = async (event: WatchEvent): Promise<unknown> => {
+    const emit = async (event: WatchEvent): Promise<'sent'> => {
       events.push(event);
-      return true;
+      return 'sent';
     };
 
     await observeGithubStatus(state, emit, fetchFn);
@@ -38,9 +38,9 @@ describe('event-watch GitHub status observer', () => {
     const fetchFn = (async () => current.clone()) as unknown as typeof fetch;
     const state = createStatusState();
     let calls = 0;
-    const emit = async (): Promise<unknown> => {
+    const emit = async (): Promise<'sent' | 'undelivered'> => {
       calls += 1;
-      return calls !== 1;
+      return calls === 1 ? 'undelivered' : 'sent';
     };
 
     await observeGithubStatus(state, emit, fetchFn);
@@ -55,6 +55,6 @@ describe('event-watch GitHub status observer', () => {
 
   it('rejects when the status endpoint answers with an error', async () => {
     const fetchFn = (async () => new Response('nope', { status: 503 })) as unknown as typeof fetch;
-    await expect(observeGithubStatus(createStatusState(), async () => true, fetchFn)).rejects.toThrow(/503/);
+    await expect(observeGithubStatus(createStatusState(), async (): Promise<'sent'> => 'sent', fetchFn)).rejects.toThrow(/503/);
   });
 });

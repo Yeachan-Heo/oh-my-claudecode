@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NotifyLike, WatchNotifyData } from '../emit.js';
 import { readGitSnapshot } from '../git.js';
+import { claimEventId } from '../register.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from '../loop.js';
 import type { WatchEventName } from '../types.js';
 
@@ -127,6 +128,49 @@ describe('event-watch git observer', () => {
 
     await watcher.tick(45_000);
     expect(calls).toHaveLength(2);
+    await watcher.close();
+  });
+
+  it('reports a branch change on the same HEAD again on the next read when the first send was not delivered', async () => {
+    let delivered = false;
+    const notifyOnce: NotifyLike = async (event, data) => {
+      calls.push({ event, data });
+      return delivered ? { anySuccess: true } : null;
+    };
+    const watcher = createWatcher(options(), { notify: notifyOnce, panes: () => [] });
+    await watcher.tick(0);
+
+    git(['checkout', '-q', '-b', 'x']);
+    await watcher.tick(15_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].event).toBe('git-branch');
+
+    delivered = true;
+    await watcher.tick(30_000);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].event).toBe('git-branch');
+    expect(calls[1].data.eventId).toBe(calls[0].data.eventId);
+
+    await watcher.tick(45_000);
+    expect(calls).toHaveLength(2);
+    await watcher.close();
+  });
+
+  it('moves the stored state past a commit whose id was already delivered, so the next commit gets the next count', async () => {
+    const watcher = createWatcher(options(), deps());
+    await watcher.tick(0);
+
+    commit('feature one');
+    const first = git(['rev-parse', 'HEAD']);
+    expect(claimEventId(`git:${repo}:${first}:1`)).toBe(true);
+    await watcher.tick(15_000);
+    expect(calls).toEqual([]);
+
+    commit('feature two');
+    const second = git(['rev-parse', 'HEAD']);
+    await watcher.tick(30_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].data.eventId).toBe(`git:${repo}:${second}:2`);
     await watcher.close();
   });
 

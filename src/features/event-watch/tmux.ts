@@ -77,17 +77,25 @@ export async function observeTmuxPanes(
       continue;
     }
     if (previous.hash !== hash) {
-      state.panes.set(pane.id, { hash, changedAtMs: nowMs, staleReported: false, lines: new Set(lines) });
       // Every new line counts, not only the last one: a prompt or a status bar may be drawn below the keyword.
+      // A keyword line that nothing delivered is left out of the stored lines and clears the hash, so the next
+      // sample compares against this one again and reports the line again.
+      const seen = new Set(lines);
+      let undelivered = false;
       for (const line of lines) {
         if (previous.lines.has(line) || !hasKeyword(line, options.keywords)) continue;
-        await emit({
+        const outcome = await emit({
           event: 'tmux-keyword',
           eventId: `tmux:${pane.id}:keyword:${nowMs}:${createHash('sha256').update(line).digest('hex')}`,
           projectName: 'tmux',
           detail: `pane ${pane.id}: ${redactTokens(line)}`,
         });
+        if (outcome === 'undelivered') {
+          seen.delete(line);
+          undelivered = true;
+        }
       }
+      state.panes.set(pane.id, { hash: undelivered ? '' : hash, changedAtMs: nowMs, staleReported: false, lines: seen });
       continue;
     }
     if (!previous.staleReported && nowMs - previous.changedAtMs >= options.staleMs) {

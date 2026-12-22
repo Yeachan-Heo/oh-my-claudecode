@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { emitWatchEvent, type NotifyLike } from './emit.js';
+import { emitWatchEvent, type EmitOutcome, type NotifyLike } from './emit.js';
 import type { SubscriptionConfig } from './config.js';
 import { observeGitRepos } from './git.js';
 import { DEPLOY_DRIFT_POLL_MS, observeDeployDrift } from './deploy-drift.js';
@@ -55,7 +55,7 @@ interface Collector {
 
 /** Builds the watcher. Collectors run in the order they were added, one at a time. */
 export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watcher {
-  const emit = (event: WatchEvent): Promise<boolean> => emitWatchEvent(event, deps.notify);
+  const emit = (event: WatchEvent): Promise<EmitOutcome> => emitWatchEvent(event, deps.notify);
   const log = deps.log ?? ((line: string) => console.error(line));
   const collectors: Collector[] = [];
   const closers: Array<() => Promise<void> | void> = [];

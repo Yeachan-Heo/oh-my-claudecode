@@ -36,9 +36,9 @@ function writeGh(pr: unknown, run: unknown): void {
   writeFileSync(join(fakeDir, 'run.json'), JSON.stringify(run));
 }
 
-function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<unknown> } {
+function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<'sent'> } {
   const events: WatchEvent[] = [];
-  return { events, emit: async (event) => { events.push(event); return true; } };
+  return { events, emit: async (event) => { events.push(event); return 'sent'; } };
 }
 
 beforeEach(() => {
@@ -98,6 +98,23 @@ describe('event-watch GitHub polling', () => {
     const state = createGithubState();
     const { emit } = collector();
     await expect(observeGithub('x/y', state, emit)).rejects.toBeInstanceOf(FatalWatchError);
+  });
+
+  it('reports a pull request change again on the next poll when nothing delivered it', async () => {
+    const state = createGithubState();
+    const ids: string[] = [];
+    let outcome: 'sent' | 'undelivered' = 'undelivered';
+    const emit = async (event: WatchEvent): Promise<'sent' | 'undelivered'> => {
+      ids.push(event.eventId);
+      return outcome;
+    };
+    await observeGithub('x/y', state, emit);
+    writeGh([{ number: 7, state: 'MERGED', title: 'Add thing', updatedAt: '2026-12-18T11:00:00Z' }], []);
+    await observeGithub('x/y', state, emit);
+    outcome = 'sent';
+    await observeGithub('x/y', state, emit);
+    await observeGithub('x/y', state, emit);
+    expect(ids).toEqual(['gh:x/y:pr:7:MERGED', 'gh:x/y:pr:7:MERGED']);
   });
 
   it('makes omc event-watch --gh exit with code 1 when gh is not logged in', async () => {

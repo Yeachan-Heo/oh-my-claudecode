@@ -137,9 +137,14 @@ async function noteRun(
   const startedAt = run.startedAt ?? '';
   const current = runState(run.status, run.conclusion);
   const key = `${startedAt}:${current}`;
-  runsNow.set(id, key);
   if (run.status !== 'completed') openNow.add(id);
-  if (!baseline && state.runs.get(id) !== key) await emit(runEvent(repo, id, startedAt, current));
+  let stored = key;
+  if (!baseline && state.runs.get(id) !== key) {
+    const outcome = await emit(runEvent(repo, id, startedAt, current));
+    // A run that nothing delivered keeps its stored state, so the next poll reports it again.
+    if (outcome === 'undelivered') stored = state.runs.get(id) ?? '';
+  }
+  runsNow.set(id, stored);
 }
 
 /**
@@ -166,9 +171,15 @@ export async function observeGithub(repo: string, state: GithubState, emit: Watc
   const prsNow = new Map<number, string>();
   for (const pr of prs) {
     const previous = state.prs.get(pr.number);
-    prsNow.set(pr.number, pr.state);
-    const reopenedAt = previous !== undefined && previous !== 'OPEN' && pr.state === 'OPEN' ? (pr.updatedAt ?? null) : null;
-    if (!baseline && previous !== pr.state) await emit(prEvent(repo, { ...pr, reopenedAt }));
+    // '' stands for a pull request first seen and not delivered; it is never a real state.
+    const reopenedAt = previous !== undefined && previous !== '' && previous !== 'OPEN' && pr.state === 'OPEN' ? (pr.updatedAt ?? null) : null;
+    let stored = pr.state;
+    if (!baseline && previous !== pr.state) {
+      const outcome = await emit(prEvent(repo, { ...pr, reopenedAt }));
+      // A transition that nothing delivered keeps the stored state, so the next poll reports it again.
+      if (outcome === 'undelivered') stored = previous ?? '';
+    }
+    prsNow.set(pr.number, stored);
   }
 
   const runsNow = new Map<number, string>();
