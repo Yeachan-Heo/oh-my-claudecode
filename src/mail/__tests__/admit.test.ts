@@ -1,6 +1,6 @@
 import { authenticate, type AuthenticateResult } from 'mailauth';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { admitMail, type AdmitConfig } from '../admit.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { admitMail, DmarcTemporaryError, type AdmitConfig } from '../admit.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
@@ -27,6 +27,39 @@ const config = (overrides: Partial<AdmitConfig> = {}): AdmitConfig => ({
 beforeEach(() => {
   vi.mocked(authenticate).mockReset();
   mailauthSays('none');
+});
+
+describe('admitMail without the optional mailauth package', () => {
+  async function loadWithoutMailauth(): Promise<typeof import('../admit.js')> {
+    vi.resetModules();
+    vi.doMock('mailauth', () => {
+      throw Object.assign(new Error("Cannot find package 'mailauth'"), { code: 'ERR_MODULE_NOT_FOUND' });
+    });
+    return import('../admit.js');
+  }
+
+  afterEach(() => {
+    vi.doUnmock('mailauth');
+    vi.resetModules();
+  });
+
+  it('admits from the pinned header at min asserted, without a DMARC check', async () => {
+    const { admitMail: admitWithout } = await loadWithoutMailauth();
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    await expect(admitWithout(raw, config({ authservId: 'mx.example', min: 'asserted' }), NOW)).resolves.toEqual({
+      admitted: true,
+      sender: 'szef@firma.pl',
+      level: 'asserted',
+      gate: 'list',
+    });
+  });
+
+  it('throws a configuration error at min verified instead of refusing the mail', async () => {
+    const { admitMail: admitWithout } = await loadWithoutMailauth();
+    await expect(admitWithout(mail(['From: szef@firma.pl', fresh()]), config(), NOW)).rejects.toThrow(
+      /mailauth is not installed/,
+    );
+  });
 });
 
 describe('admitMail', () => {
@@ -136,6 +169,51 @@ describe('admitMail', () => {
       admitted: false,
       reason: 'sender-not-allowed',
     });
+  });
+
+  it.each([
+    ['Date', fresh(), fresh(10)],
+    ['Subject', 'Subject: Zrób kopię', 'Subject: Inny temat'],
+    ['To', 'To: agent@example.com', 'To: obcy@example.com'],
+    ['Content-Type', 'Content-Type: text/plain', 'Content-Type: text/html'],
+    ['Content-Transfer-Encoding', 'Content-Transfer-Encoding: 7bit', 'Content-Transfer-Encoding: base64'],
+  ])('refuses a message with two %s headers', async (_name, first, second) => {
+    mailauthSays('pass');
+    const raw = mail(['From: szef@firma.pl', first, second]);
+    await expect(admitMail(raw, config(), NOW)).resolves.toEqual({ admitted: false, reason: 'duplicate-header' });
+  });
+
+  it('refuses a Date further ahead than the clock skew, and admits a small skew', async () => {
+    mailauthSays('pass');
+    const ahead = (minutes: number) => `Date: ${new Date(NOW + minutes * 60_000).toUTCString()}`;
+    await expect(admitMail(mail(['From: szef@firma.pl', ahead(24 * 60)]), config(), NOW)).resolves.toEqual({
+      admitted: false,
+      reason: 'date-in-future',
+    });
+    await expect(admitMail(mail(['From: szef@firma.pl', ahead(2)]), config(), NOW)).resolves.toMatchObject({
+      admitted: true,
+    });
+  });
+
+  it('refuses a From header that names two mailboxes, even when the first one is on the list', async () => {
+    mailauthSays('pass');
+    await expect(admitMail(mail(['From: szef@firma.pl, obcy@x.pl', fresh()]), config(), NOW)).resolves.toEqual({
+      admitted: false,
+      reason: 'invalid-from',
+    });
+    await expect(admitMail(mail(['From: "szef@firma.pl" <obcy@x.pl>', fresh()]), config(), NOW)).resolves.toEqual({
+      admitted: false,
+      reason: 'invalid-from',
+    });
+  });
+
+  it('throws a temporary error on a DMARC DNS failure instead of refusing the mail', async () => {
+    vi.mocked(authenticate).mockResolvedValue({
+      dmarc: { status: { result: 'temperror' } },
+    } as unknown as AuthenticateResult);
+    await expect(admitMail(mail(['From: szef@firma.pl', fresh()]), config(), NOW)).rejects.toBeInstanceOf(
+      DmarcTemporaryError,
+    );
   });
 
   it('does not admit by a token whose address does not match', async () => {

@@ -19,7 +19,7 @@ import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import type { NotificationPayload, NotificationResult } from '../notifications/types.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { admitMail, type AdmitConfig, type TrustLevel } from './admit.js';
+import { admitMail, mailauthInstalled, type AdmitConfig, type TrustLevel } from './admit.js';
 import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, writeCursor, writeJsonFile } from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
@@ -75,6 +75,9 @@ export function readTriggerConfig(stateDir: string, authservId: string | undefin
   const min = raw.min ?? 'verified';
   if (!TRUST_LEVELS.includes(min as TrustLevel)) {
     throw new Error('trigger.json min must be unverified, asserted or verified');
+  }
+  if (min === 'verified' && !mailauthInstalled()) {
+    throw new Error('trigger.json min verified needs the optional mailauth package, which is not installed');
   }
   if (typeof raw.maxAgeMinutes !== 'number' || !Number.isSafeInteger(raw.maxAgeMinutes) || raw.maxAgeMinutes < 1) {
     throw new Error('trigger.json maxAgeMinutes must be a whole number of minutes, at least 1');

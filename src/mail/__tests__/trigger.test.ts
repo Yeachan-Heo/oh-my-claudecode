@@ -11,6 +11,13 @@ import { cursorFile, readCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
+// Only the presence check of the optional package is replaced; the admission itself runs for real.
+const admitState = vi.hoisted(() => ({ mailauthInstalled: true }));
+vi.mock('../admit.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../admit.js')>()),
+  mailauthInstalled: () => admitState.mailauthInstalled,
+}));
+
 const ACCOUNT = 'agent@example.com';
 const TOKEN = 'ingress-token-0123456789';
 
@@ -301,6 +308,18 @@ describe('mail trigger', () => {
     });
     writeFileSync(join(trigger.stateDir, 'trigger.json'), JSON.stringify({ allowedSenders: [], min: 'trusted', maxAgeMinutes: 60 }));
     expect(() => readTriggerConfig(trigger.stateDir, undefined)).toThrow(/min/);
+  });
+
+  it('refuses min verified while mailauth is not installed, so the trigger stays off', () => {
+    mkdirSync(trigger.stateDir, { recursive: true });
+    writeFileSync(join(trigger.stateDir, 'trigger.json'), JSON.stringify({ allowedSenders: ['szef@firma.pl'], maxAgeMinutes: 60 }));
+    admitState.mailauthInstalled = false;
+    try {
+      expect(() => readTriggerConfig(trigger.stateDir, undefined)).toThrow(/optional mailauth package/);
+    } finally {
+      admitState.mailauthInstalled = true;
+    }
+    expect(readTriggerConfig(trigger.stateDir, undefined)).toMatchObject({ admit: { min: 'verified' } });
   });
 
   it('a slow run holds neither the poll nor the push route', async () => {
