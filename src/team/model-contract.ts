@@ -624,13 +624,18 @@ export function getWorkerEnv(
   }
 
   if (agentType === 'claude') {
-    const keys = env.OMC_ACCOUNT_POOL === 'anthropic'
-      ? [...CLAUDE_WORKER_ENV_ALLOWLIST, ...ACCOUNT_SESSION_ENV_ALLOWLIST]
-      : CLAUDE_WORKER_ENV_ALLOWLIST;
-    for (const key of keys) {
+    for (const key of CLAUDE_WORKER_ENV_ALLOWLIST) {
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
   }

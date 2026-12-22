@@ -229,6 +229,11 @@ function readText(path: string): string | undefined {
 // covered by the state-lock tests.
 const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-locks.db');
 
+// The usage cursor records the inode of the transcript it has read. The file system hands out the inode of each file written for a
+// sandbox, so two equivalent runs (each writing its own transcript) differ in it. The path and the offset are what the scan depends
+// on, and they stay compared.
+const withoutInode = (path: string, text: string) => (path.endsWith('.cursor.json') ? text.replace(/"inode":\d+/g, '"inode":0') : text);
+
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
@@ -243,7 +248,7 @@ function snapshot(root: string): Map<string, string> {
           continue;
         }
         const text = readText(path);
-        if (text !== undefined) files.set(rel, normalize(text, root));
+        if (text !== undefined) files.set(rel, withoutInode(rel, normalize(text, root)));
       }
     }
   };
