@@ -291,6 +291,46 @@ describe('default OMC state, team roles and worker profiles', () => {
     expect(omc.workerProfile('planner')).toBe('bypass');
   });
 
+  it('routes a role with no entry to the team default, and a role whose entry has no provider to claude', () => {
+    writeConfig({
+      team: {
+        ops: { defaultAgentType: 'gemini' },
+        roleRouting: { executor: { model: 'HIGH' }, critic: { provider: 'codex' } },
+      },
+    });
+    const omc = defaultOmcState(root);
+    expect(omc.roleRouting()).toMatchObject({ executor: 'claude', critic: 'codex', planner: 'gemini', orchestrator: 'claude' });
+    expect(omc.workerProfile('executor')).toBe('guarded');
+    expect(omc.workerProfile('planner')).toBe('bypass');
+  });
+
+  it('routes an alias entry like its canonical role, with or without a provider', () => {
+    writeConfig({ team: { ops: { defaultAgentType: 'gemini' }, roleRouting: { reviewer: { model: 'HIGH' } } } });
+    expect(defaultOmcState(root).roleRouting()['code-reviewer']).toBe('claude');
+    writeConfig({ team: { ops: { defaultAgentType: 'gemini' }, roleRouting: { reviewer: { provider: 'codex' } } } });
+    expect(defaultOmcState(root).roleRouting()['code-reviewer']).toBe('codex');
+  });
+
+  it('applies denyProviders to the provider each role is routed to, in both directions', () => {
+    writeConfig({
+      team: {
+        ops: { defaultAgentType: 'gemini' },
+        roleRouting: { executor: { model: 'HIGH' }, critic: { provider: 'codex' } },
+      },
+    });
+    const omc = defaultOmcState(root);
+    const deniedOf = (provider: string): string[] =>
+      checkPolicy({ team: { roleRouting: { denyProviders: [provider] } } }, EMPTY_EVIDENCE, { security: () => SECURITY_OFF, omc })
+        .map((finding) => finding.ocPath)
+        .sort();
+    expect(deniedOf('claude')).toEqual(['team.roleRouting.executor.provider']);
+    expect(deniedOf('gemini')).toEqual(
+      CHECKED_ROLES.filter((role) => role !== 'executor' && role !== 'critic')
+        .map((role) => `team.roleRouting.${role}.provider`)
+        .sort(),
+    );
+  });
+
   it('applies the team default provider in a team rule checked without a role', () => {
     writeConfig({ team: { ops: { defaultAgentType: 'gemini' } } });
     const findings = checkPolicy({ team: { roleRouting: { denyProviders: ['gemini'] } } }, EMPTY_EVIDENCE, {
