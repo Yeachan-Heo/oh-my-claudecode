@@ -228,6 +228,8 @@ export interface PluginConfig {
     maxFiles?: number;
     /** Maximum directory depth to scan. Default: 4 */
     maxDepth?: number;
+    /** Leave symbolic links out of the map instead of following them. Default: false */
+    skipSymlinks?: boolean;
   };
 
   // Guards configuration (factcheck + sentinel) (issue #1155)

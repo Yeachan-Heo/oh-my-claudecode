@@ -28,7 +28,8 @@ export const CONTENT_PART_TYPES = [
  */
 export const THINKING_PART_TYPES = [
   "thinking",
-  "reasoning"
+  "reasoning",
+  "redacted_thinking"
 ] as const;
 
 /**

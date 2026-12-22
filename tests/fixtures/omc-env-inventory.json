@@ -282,6 +282,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_GH_PID_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
@@ -448,6 +460,10 @@
     {
       "name": "OMC_JEV_LOG_DIR",
       "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOOP_RELEASE_TEXT",
+      "class": "internal"
     },
     {
       "name": "OMC_JEV_LOG_MAX_MB",
@@ -726,6 +742,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROMPT_PREREQUISITES_SKIP_FENCES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
       "class": "public"
     },
@@ -802,6 +826,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLAY_CYCLE_RECENT_200",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPLY_CARRY_CURSORS",
       "class": "internal"
     },
@@ -847,6 +875,10 @@
     },
     {
       "name": "OMC_ROUTING_FORCE_INHERIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RULES_FOLLOW_SYMLINKS",
       "class": "public"
     },
     {
@@ -922,6 +954,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -930,7 +966,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_STRICT_CRITIC_MATCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
       "class": "public"
     },
     {
@@ -947,6 +995,10 @@
     },
     {
       "name": "OMC_TASK_LIST_STOP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TODO_STOP_REASON_FIELDS",
       "class": "public"
     },
     {
@@ -986,6 +1038,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_LEADER_STALE_MS",
       "class": "internal"
     },
@@ -996,6 +1052,10 @@
     {
       "name": "OMC_TEAM_NO_RC",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_PHASE_STRICT_FAILURES",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_PR_FLOW",
@@ -1190,8 +1250,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_THINKING_VALIDATOR_CURRENT_FAMILIES",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
@@ -1199,6 +1267,14 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
       "class": "internal"
     },
     {
@@ -1210,11 +1286,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_UPDATE_PLUGIN_CACHE_SYNCED",
       "class": "internal"
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
       "class": "internal"
     },
     {
@@ -1235,6 +1319,10 @@
     },
     {
       "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
       "class": "public"
     },
     {
