@@ -52,6 +52,12 @@ function checkBaseUrl(value: string): string {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new Error('OMC_SEMANTIC_BASE_URL must be an http or https URL.');
   }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error('OMC_SEMANTIC_BASE_URL must not contain a username or a password: put the key in OMC_SEMANTIC_API_KEY.');
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw new Error('OMC_SEMANTIC_BASE_URL must not contain a query or a fragment.');
+  }
   if (url.protocol === 'http:' && !isLoopbackJevEndpoint(value)) {
     throw new Error(
       'OMC_SEMANTIC_BASE_URL: http only for loopback (127.0.0.1 or [::1]); use https for a remote host.',

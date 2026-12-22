@@ -63,8 +63,13 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
     const present = new Set<string>();
     let dim = meta?.dim ?? null;
     let embedded = 0;
+    // Files that are gone or now excluded leave the index before any file is embedded, so a failing embedding cannot keep them.
+    const files = listIndexableFiles(root);
+    const listed = new Set(files.map((file) => file.path));
+    const vanished = [...stored.keys()].filter((path) => !listed.has(path));
+    deleteFiles(db, vanished);
 
-    for (const file of listIndexableFiles(root)) {
+    for (const file of files) {
       const text = readIndexableText(file.absolute);
       if (text === null) continue;
       const sha256 = createHash('sha256').update(text).digest('hex');
@@ -103,13 +108,15 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
       embedded += chunks.length;
     }
 
-    const removed = [...stored.keys()].filter((path) => !present.has(path));
-    deleteFiles(db, removed);
+    // Listed files that are binary, or that the chunker cannot read, leave the index here.
+    const unreadable = [...stored.keys()].filter((path) => listed.has(path) && !present.has(path));
+    deleteFiles(db, unreadable);
+    const removed = vanished.length + unreadable.length;
     if (dim !== null || meta !== null) {
       writeMeta(db, { model: config.model, dim, lastRunAt: new Date().toISOString() });
     }
     const counts = countRows(db);
-    return { files: counts.files, chunks: counts.chunks, embedded, removed: removed.length };
+    return { files: counts.files, chunks: counts.chunks, embedded, removed };
   } finally {
     db.close();
   }
