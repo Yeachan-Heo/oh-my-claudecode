@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildReplyInjectionSteps, sanitizeReplyInput } from "../reply-listener.js";
 
 describe("reply-listener", () => {
@@ -342,8 +345,7 @@ describe("reply-listener", () => {
       expect(source).not.toContain("writeDaemonConfig");
       // Should import from config.js
       expect(source).toContain("getNotificationConfig");
-      expect(source).toContain("getReplyConfig");
-      expect(source).toContain("getReplyListenerPlatformConfig");
+      expect(source).toContain("getReplyListenerConfig");
     });
 
     it("forwards OMC_* env vars to daemon process", () => {
@@ -555,17 +557,36 @@ describe("reply-listener", () => {
       expect(source).toContain("discordMention?: string");
     });
 
-    it("buildDaemonConfig passes discordMention from notification config", () => {
-      const fs = require("fs");
-      const path = require("path");
-      const source = fs.readFileSync(
-        path.join(__dirname, "..", "reply-listener.ts"),
-        "utf-8",
-      );
-
-      // buildDaemonConfig spreads platformConfig which now includes discordMention
-      expect(source).toContain("getReplyListenerPlatformConfig");
-      expect(source).toContain("...platformConfig");
+    it("buildDaemonConfig passes discordMention from the notification config", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "reply-daemon-config-"));
+      const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      try {
+        writeFileSync(
+          join(dir, ".omc-config.json"),
+          JSON.stringify({
+            notifications: {
+              enabled: true,
+              "discord-bot": {
+                enabled: true,
+                botToken: ["bot", "x"].join("-"),
+                channelId: "c1",
+                mention: "<@123456789012345678>",
+              },
+              reply: { enabled: true, authorizedDiscordUserIds: ["123456789012345678"] },
+            },
+          }),
+        );
+        // The config file path is read when the config module loads, so the modules load again under this directory.
+        process.env.CLAUDE_CONFIG_DIR = dir;
+        vi.resetModules();
+        const { buildDaemonConfig } = await import("../reply-listener.js");
+        expect(await buildDaemonConfig()).toMatchObject({ discordMention: "<@123456789012345678>" });
+      } finally {
+        if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+        vi.resetModules();
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it("getReplyListenerPlatformConfig returns discordMention", () => {

@@ -248,6 +248,7 @@ describe("discord first start through the sources loop", () => {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     expect(urls[0]).toContain("limit=1");
+    expect(urls[0]).not.toContain("after=");
     expect(urls[1]).toContain("after=0");
     expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ discord: "950" });
     expect(buffer.after(0, 10).map((record) => record.text)).toEqual(["reply after the empty channel"]);

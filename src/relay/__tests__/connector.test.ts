@@ -237,6 +237,51 @@ describe("reply target per chat platform", () => {
   });
 });
 
+describe("concurrent retry", () => {
+  const sendWithKey = (base: string, secret: string, key: string) =>
+    fetch(`${base}/relay/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ platform: "telegram", target: "", text: "Session is idle", idempotency_key: key }),
+    });
+
+  it("answers a retry that arrives while the first send of its key still runs, without sending again", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const telegram = vi.fn(async () => {
+      await gate;
+      return { platform: "telegram", success: true, messageId: "11" };
+    });
+    const senders = { telegram, discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
+    const { base } = await start({ enrollToken: "tok", senders });
+    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
+    const first = sendWithKey(base, secret, "slow-1");
+    await vi.waitFor(() => expect(telegram).toHaveBeenCalledTimes(1));
+    // The retry comes while the platform still holds the first send.
+    const retry = sendWithKey(base, secret, "slow-1");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    expect(await (await first).json()).toMatchObject({ success: true, message_id: "11" });
+    expect(await (await retry).json()).toMatchObject({ success: true, message_id: "11" });
+    expect(telegram).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends again after a failed send of the same key", async () => {
+    const telegram = vi
+      .fn()
+      .mockResolvedValueOnce({ platform: "telegram", success: false, error: "platform refused" })
+      .mockResolvedValueOnce({ platform: "telegram", success: true, messageId: "12" });
+    const senders = { telegram, discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
+    const { base } = await start({ enrollToken: "tok", senders });
+    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
+    expect((await sendWithKey(base, secret, "retry-1")).status).toBe(502);
+    expect(await (await sendWithKey(base, secret, "retry-1")).json()).toMatchObject({ success: true, message_id: "12" });
+    expect(telegram).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("inbound", () => {
   it("returns buffered records after the given sequence number", async () => {
     const { base, connector: running } = await start({ enrollToken: "tok" });

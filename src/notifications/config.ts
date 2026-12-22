@@ -953,11 +953,13 @@ function relayInboundConfigured(notifConfig: NotificationConfig): boolean {
  *
  * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
  * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
  */
 export function getReplyListenerConfig(): (import("./types.js").ReplyConfig & ReturnType<typeof getReplyListenerPlatformConfig>) | null {
   const notifConfig = getNotificationConfig();
   const replyConfig = getReplyConfig();
   if (replyConfig) return { ...replyConfig, ...getReplyListenerPlatformConfig(notifConfig) };
+  if (process.env.OMC_REPLY_ENABLED === "false") return null;
   if (!notifConfig?.enabled || !relayInboundConfigured(notifConfig)) return null;
   const replyRaw = (readRawConfig()?.notifications as any)?.reply;
   return { ...readReplySettings(replyRaw), enabled: false, routes: [], x: undefined, relayOnly: true };
@@ -1011,7 +1013,8 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const replyRaw = (raw?.notifications as any)?.reply;
 
   // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
-  // A configured relay does not turn reply listening on: with it off, the daemon runs the relay inbound alone (see getReplyListenerConfig).
+  // A configured relay does not turn reply listening on: with it off in the file, the daemon runs the relay inbound alone.
+  // OMC_REPLY_ENABLED=false turns that off too (see getReplyListenerConfig).
   const enabled =
     process.env.OMC_REPLY_ENABLED === "false"
       ? false

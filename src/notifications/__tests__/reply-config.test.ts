@@ -105,12 +105,13 @@ describe("reply config", () => {
     expect(getReplyConfig()).toBeNull();
   });
 
-  it("lets OMC_REPLY_ENABLED=false switch off reply listening for a configured relay", async () => {
+  it("lets OMC_REPLY_ENABLED=false switch off reply listening and the relay inbound for a configured relay", async () => {
     process.env.OMC_RELAY = "1";
     process.env.OMC_REPLY_ENABLED = "false";
     mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
-    const { getReplyConfig } = await import("../config.js");
+    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
     expect(getReplyConfig()).toBeNull();
+    expect(getReplyListenerConfig()).toBeNull();
   });
 
   it("enables reply config when reply-capable platform exists only at event level", async () => {

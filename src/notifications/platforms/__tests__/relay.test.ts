@@ -216,6 +216,10 @@ describe("relay request budget", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, DISPATCH_TIMEOUT_MS + 10_000);
+
+  it("keeps the capabilities lookup and the send inside the dispatcher's overall limit", () => {
+    expect(RELAY_CAPABILITIES_TIMEOUT_MS + RELAY_SEND_TIMEOUT_MS).toBeLessThan(DISPATCH_TIMEOUT_MS);
+  });
 });
 
 describe("relay refusal", () => {

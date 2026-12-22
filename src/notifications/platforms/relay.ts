@@ -121,7 +121,7 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
   try {
     const response = await fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authorization(secret) },
+      headers: { "Content-Type": "application/json", "X-Request-ID": idempotencyKey, ...authorization(secret) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(RELAY_SEND_TIMEOUT_MS),
     });

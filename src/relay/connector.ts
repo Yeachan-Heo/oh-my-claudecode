@@ -147,7 +147,9 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const secretFile = connectorSecretFile(stateDir);
   const buffer = createInboundBuffer(join(stateDir, BUFFER_FILE));
-  const sent = new Map<string, NotificationResult>();
+  // A key maps to its send from the moment the request is taken, until the send fails. A retry that arrives while the first
+  // send still runs waits for that send instead of sending again.
+  const sends = new Map<string, Promise<NotificationResult>>();
   // A blank token is no token: enrollment stays closed rather than matching an empty presented token.
   let enrollToken = options.enrollToken?.trim() ? options.enrollToken : undefined;
   let secret = readRelaySecret(secretFile);
@@ -200,12 +202,23 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
     const body = (await readJson(req)) as Record<string, unknown>;
     const key = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
     if (key === "") throw new HttpError(400, "idempotency_key is required");
-    const repeated = sent.get(key);
-    if (repeated) return sendJson(res, 200, { success: true, message_id: repeated.messageId });
-    const result = await dispatch(body);
+    let send = sends.get(key);
+    if (send === undefined) {
+      send = dispatch(body).then(
+        (result) => {
+          if (!result.success) sends.delete(key);
+          return result;
+        },
+        (error: unknown) => {
+          sends.delete(key);
+          throw error;
+        },
+      );
+      sends.set(key, send);
+      if (sends.size > IDEMPOTENCY_LIMIT) sends.delete(sends.keys().next().value as string);
+    }
+    const result = await send;
     if (!result.success) return sendJson(res, 502, { success: false, error: result.error ?? "send failed" });
-    sent.set(key, result);
-    if (sent.size > IDEMPOTENCY_LIMIT) sent.delete(sent.keys().next().value as string);
     return sendJson(res, 200, { success: true, message_id: result.messageId });
   };
 
