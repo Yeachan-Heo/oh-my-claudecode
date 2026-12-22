@@ -153,6 +153,14 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     }
   });
 
+  it('asks nothing at the first request of a turn, though the calls of the transcript before it are there', async () => {
+    const fake = fakeDollar({ env: ON, messages: [first, ...BATCH3], complete: () => ({ isAnswered: true, text: ANSWER }) });
+    await turnStep(load(), fake, at(0));
+    await settled();
+    expect(fake.calls.complete).toEqual([]);
+    expect(fake.calls.place).toEqual([]);
+  });
+
   it('makes no request for a subagent step, and none without the switch', async () => {
     const messages = [first, ...BATCH3];
     const sub = fakeDollar({ env: ON, messages, complete: () => ({ isAnswered: true, text: ANSWER }) });
