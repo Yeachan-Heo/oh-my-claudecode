@@ -58,19 +58,20 @@ async function cancelRemote(adapter, handle) {
 }
 
 /**
- * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, retryable }; the attempt record is filled
- * in place. Only a failure of the start request is retryable: a request that was accepted is cancelled, not sent again.
+ * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, retryable, sent }; the attempt record is
+ * filled in place. Only a failure of the start request is retryable. A request that was sent (sent: true) is never handed to
+ * another provider: a failure after it ends the job.
  */
 async function runAttempt(job, name, config, attempt) {
   const adapter = ADAPTERS[name];
   const deadline = Date.now() + timeoutFor(job.kind, config);
   const env = process.env;
   // After an interrupt every failure is a cancellation, including the abort error of the request that was running.
-  const fail = (error, retryable) => {
+  const fail = (error, retryable, sent) => {
     const code = interrupted ? 'cancelled' : (error?.code ?? 'provider_error');
     attempt.status = 'failed';
     attempt.error = code;
-    return { ok: false, code, retryable, retryAfterMs: error?.retryAfterMs };
+    return { ok: false, code, retryable, retryAfterMs: error?.retryAfterMs, sent };
   };
 
   let handle;
@@ -87,7 +88,7 @@ async function runAttempt(job, name, config, attempt) {
       signal: stop.signal,
     });
   } catch (error) {
-    return fail(error, error?.retryable === true);
+    return fail(error, error?.retryable === true, error?.paid === true);
   }
 
   try {
@@ -111,7 +112,8 @@ async function runAttempt(job, name, config, attempt) {
     };
   } catch (error) {
     await cancelRemote(adapter, handle);
-    return fail(error, false);
+    // The handle exists: the provider has the request, so the job ends here.
+    return fail(error, false, true);
   }
 }
 
@@ -131,8 +133,9 @@ async function run() {
 
   updateJob(omcRoot, job.id, { status: 'running' });
   let lastCode = 'no_provider';
+  let sent = false;
   for (const name of job.candidates) {
-    if (interrupted) break;
+    if (interrupted || sent) break;
     for (let tries = 0; ; tries += 1) {
       const attempt = { provider: name, status: 'running', startedAt: Date.now(), error: null };
       attempts.push(attempt);
@@ -150,9 +153,14 @@ async function run() {
       }
       lastCode = result.code;
       updateJob(omcRoot, job.id, { attempts });
-      if (!result.retryable || interrupted || tries >= config.models[job.kind].retries) break;
-      // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
-      await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));
+      if (result.retryable && !interrupted && tries < config.models[job.kind].retries) {
+        // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
+        await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));
+        continue;
+      }
+      // A sent request ends the job here: another provider would bill a second video.
+      sent = result.sent === true;
+      break;
     }
   }
   finishWith({ status: 'failed', error: interrupted ? 'cancelled' : lastCode });

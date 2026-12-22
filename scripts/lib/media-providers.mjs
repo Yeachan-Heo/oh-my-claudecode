@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { getClaudeConfigDir } from './config-dir.mjs';
-import { lettaVideoAdapter } from './media-letta.mjs';
+import { lettaVideoAdapter, videoProviderSwitch } from './media-letta.mjs';
 
 const MIB = 1024 * 1024;
 const CONFIG_FILE_NAME = '.omc-config.json';
@@ -212,9 +212,15 @@ const falAdapter = {
   async start({ kind, prompt, config, env, signal }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
+    let reply;
+    try {
+      reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
+    } catch (error) {
+      // The POST was sent: the failure ends the job, and the worker does not hand it to another provider.
+      throw Object.assign(error, { paid: true });
+    }
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
-      throw new Error('fal reply has no status_url or response_url');
+      throw Object.assign(new Error('fal reply has no status_url or response_url'), { paid: true });
     }
     return { statusUrl: reply.status_url, responseUrl: reply.response_url };
   },
@@ -268,14 +274,22 @@ const gatewayAdapter = {
   async start({ kind, prompt, idempotencyKey, config, signal }) {
     const model = config.models[kind].gateway;
     if (!model) throw new Error(`gateway has no model for ${kind}: set media.models.${kind}.gateway`);
-    const reply = await gatewayRequest(
-      config.gatewayBaseUrl,
-      'POST',
-      'videos/generations',
-      { model, prompt, idempotency_key: idempotencyKey },
-      signal,
-    );
-    if (typeof reply.id !== 'string' || reply.id === '') throw new Error('gateway reply has no id');
+    let reply;
+    try {
+      reply = await gatewayRequest(
+        config.gatewayBaseUrl,
+        'POST',
+        'videos/generations',
+        { model, prompt, idempotency_key: idempotencyKey },
+        signal,
+      );
+    } catch (error) {
+      // The POST was sent: the failure ends the job, and the worker does not hand it to another provider.
+      throw Object.assign(error, { paid: true });
+    }
+    if (typeof reply.id !== 'string' || reply.id === '') {
+      throw Object.assign(new Error('gateway reply has no id'), { paid: true });
+    }
     return { base: config.gatewayBaseUrl, id: reply.id };
   },
   async poll(handle, { signal } = {}) {
@@ -349,14 +363,6 @@ const commandAdapter = {
 };
 
 export const ADAPTERS = { fal: falAdapter, command: commandAdapter, gateway: gatewayAdapter, letta: lettaVideoAdapter };
-
-/** The provider that OMC_VIDEO_PROVIDER names for video, or undefined when it is unset. Any other value is an error. */
-function videoProviderSwitch(env) {
-  const value = (env.OMC_VIDEO_PROVIDER ?? '').trim();
-  if (value === '') return undefined;
-  if (value !== 'letta') throw new Error(`OMC_VIDEO_PROVIDER "${value}" is not supported: use letta`);
-  return 'letta';
-}
 
 /**
  * The providers to try, in order: the requested one (the tool's model argument), then the provider OMC_VIDEO_PROVIDER names

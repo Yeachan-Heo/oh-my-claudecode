@@ -23,6 +23,7 @@ import {
   type MediaKind,
 } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
+import { checkVideoParams } from '../../../scripts/lib/media-letta.mjs';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -150,6 +151,19 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     candidates = providerChain(kind, config, process.env, model);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
+  }
+  // The video parameters are sent by letta only: with them the chain is letta alone, and a chain without letta is refused here.
+  // The values are checked against the model's list before the job exists, so a wrong value costs nothing.
+  if (params) {
+    candidates = candidates.filter((name: string) => name === 'letta');
+    if (candidates.length === 0) {
+      return fail('duration, resolution and aspect_ratio need the letta provider: set OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY.');
+    }
+    try {
+      await checkVideoParams(config, process.env, params);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
   }
   if (candidates.length === 0) {
     const letta = kind === 'video' ? ', or OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY' : '';
