@@ -6,7 +6,7 @@
  */
 
 import { lstatSync, realpathSync, statSync, type Stats } from 'fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolveToolFile } from '../tool-output.js';
 import { PatchError } from './parser.js';
@@ -20,7 +20,10 @@ import type { PatchTarget } from './plan.js';
  */
 export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarget {
   const root = realpathSync(validateWorkingDirectory());
-  const lexical = resolve(root, file);
+  const given = resolve(root, file);
+  // An absolute path may name the project through a link (a temp directory that is a link on macOS): its parent is
+  // resolved first, the file name is kept, so the check compares like with like.
+  const lexical = isAbsolute(file) ? join(realParentOf(given, file), basename(given)) : given;
   checkInside(file, root, lexical);
   const lexicalStats = lstatOrNull(lexical);
   if (lexicalStats !== null) {
@@ -39,6 +42,13 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
   return { path: real, exists: false };
 }
 
+/** The real path of the directory that holds `path`: the nearest existing directory above it, through its links. */
+function realParentOf(path: string, file: string): string {
+  let ancestor = dirname(path);
+  while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
+  return join(resolveExisting(ancestor, file), relative(ancestor, dirname(path)));
+}
+
 /** The real path of an existing path inside the project. A dangling link or a link loop names the patch path it came from. */
 function resolveExisting(path: string, file: string): string {
   try {
@@ -55,9 +65,19 @@ function checkInside(file: string, root: string, abs: string): void {
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new PatchError(`Path is outside the project root: ${file}`);
   }
-  if (rel.split(sep).some((part) => part.toLowerCase() === '.git')) {
+  if (rel.split(sep).some(namesGitDirectory)) {
     throw new PatchError(`Path is inside .git, which the patch and text tools do not edit: ${file}`);
   }
+}
+
+/**
+ * True for a path part that Windows resolves to `.git`: `.git` in any letter case, with trailing dots or spaces (which
+ * Windows drops), with a stream after a colon (`.git::$INDEX_ALLOCATION`), or the 8.3 short name (`GIT~1`). The check is
+ * by name on every platform, so a directory of that name is refused on Linux too.
+ */
+function namesGitDirectory(part: string): boolean {
+  const name = part.toLowerCase().split(':')[0].replace(/[. ]+$/, '');
+  return name === '.git' || /^git~\d+$/.test(name);
 }
 
 function lstatOrNull(path: string): Stats | null {

@@ -162,9 +162,19 @@ describe('text_read', () => {
 });
 
 describe('text_edit', () => {
-  it('replaces the text and keeps every other byte of a detected Shift_JIS file, including CRLF', async () => {
-    const path = fileWith(sjis('これは日本語のテキストです。\r\nabc\r\n'));
+  it('refuses to write a Shift_JIS file whose encoding was only guessed, and leaves its bytes unchanged', async () => {
+    const original = sjis('これは日本語のテキストです。\r\nabc\r\n');
+    const path = fileWith(original);
     const result = await edit({ path, old_string: 'abc', new_string: 'xyz' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('guessed as Shift_JIS');
+    expect(result.content[0].text).toContain('pass encoding: Shift_JIS');
+    expect(readFileSync(path).equals(original)).toBe(true);
+  });
+
+  it('replaces the text and keeps every other byte of a Shift_JIS file named by encoding, including CRLF', async () => {
+    const path = fileWith(sjis('これは日本語のテキストです。\r\nabc\r\n'));
+    const result = await edit({ path, old_string: 'abc', new_string: 'xyz', encoding: 'shift_jis' });
     expect(result.isError).toBeFalsy();
     expect(readFileSync(path).equals(sjis('これは日本語のテキストです。\r\nxyz\r\n'))).toBe(true);
   });
@@ -345,6 +355,19 @@ describe('text_read edges', () => {
     const result = await read({ path: fileWith(bomUtf8('x')), encoding: 'shift_jis' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('byte order mark, but encoding shift_jis was given');
+  });
+
+  it('gives the range of lines it shows, so the next offset continues after them', async () => {
+    const line = `${'x'.repeat(999)}\n`;
+    const path = fileWith(Buffer.from(line.repeat(400), 'utf8'));
+    const first = await read({ path, encoding: 'utf8' });
+    const header = first.content[0].text.split('\n')[0];
+    const last = Number(/lines=1-(\d+) of 400/.exec(header)?.[1]);
+    expect(last).toBeGreaterThan(0);
+    expect(last).toBeLessThan(400);
+    expect(first.content[0].text.split('\n').slice(-1)[0]).toBe(`${last}\t${'x'.repeat(999)}`);
+    const next = await read({ path, encoding: 'utf8', offset: last + 1, limit: 1 });
+    expect(next.content[0].text.split('\n')[1]).toBe(`${last + 1}\t${'x'.repeat(999)}`);
   });
 
   it('caps the text it returns at 100000 bytes', async () => {

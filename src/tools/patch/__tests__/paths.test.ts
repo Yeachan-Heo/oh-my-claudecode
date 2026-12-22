@@ -64,9 +64,36 @@ describe('resolvePatchTarget', () => {
     expect(() => resolvePatchTarget(join(outside, 'new.txt'), false)).toThrow('outside the project root');
   });
 
+  it('resolves an absolute path that names the project through a link, and still refuses .git through it', () => {
+    symlinkSync(sandbox.root, join(base, 'alias'));
+    expect(resolvePatchTarget(join(base, 'alias', 'inside.txt'), true)).toEqual({
+      path: join(sandbox.root, 'inside.txt'),
+      exists: true,
+    });
+    expect(() => resolvePatchTarget(join(base, 'alias', '.git', 'config'), false)).toThrow('inside .git');
+  });
+
   it('refuses .git/config, also with another letter case', () => {
     expect(() => resolvePatchTarget('.git/config', false)).toThrow('inside .git');
     expect(() => resolvePatchTarget('.GIT/config', false)).toThrow('inside .git');
+  });
+
+  it('refuses the 8.3 short name of .git, which Windows resolves to it', () => {
+    expect(() => resolvePatchTarget('GIT~1/config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('git~2/hooks/pre-commit', false)).toThrow('inside .git');
+  });
+
+  it('refuses .git with a stream name, or with a trailing dot or space that Windows drops', () => {
+    expect(() => resolvePatchTarget('.git::$INDEX_ALLOCATION/config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('.git./config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('.git /config', false)).toThrow('inside .git');
+  });
+
+  it('allows names that only start like .git', () => {
+    expect(resolvePatchTarget('.github/x.txt', false)).toEqual({
+      path: join(sandbox.root, '.github', 'x.txt'),
+      exists: false,
+    });
   });
 
   it('refuses the project root itself', () => {
