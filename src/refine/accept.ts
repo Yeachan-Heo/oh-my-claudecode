@@ -165,11 +165,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   // The scores are read against the rubric the run froze; a rubric edited by hand is refused, and only a correction changes it.
   assertRubricUnchanged(runDir, loadRunRubric(runDir));
   if (assessment.judges.length !== 2) throw new RefineError('judges', 'two judge responses are required');
-  // The pair must be the two providers the run pinned: a hand-made assessment from other providers would bypass the pair the run was set up with.
-  const pinned = [...run.judges].sort().join(',');
-  if (assessment.judges.map((judge) => judge.provider).sort().join(',') !== pinned) {
-    throw new RefineError('judges', `the assessment must come from the run's judges: ${run.judges.join(', ')}`);
-  }
+  // A judge result must be an object before its provider is read: a null entry is an invalid assessment, not a TypeError.
   for (const judge of assessment.judges) {
     if (typeof judge?.ok !== 'boolean' || (judge.ok && (!Array.isArray(judge.criteria) || !Array.isArray(judge.blockers)))) {
       throw invalid('a judge result has no criteria or blockers');
@@ -177,6 +173,11 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
     if (judge.ok && judge.criteria.some((criterion) => typeof criterion !== 'object' || criterion === null)) {
       throw invalid('a criterion entry is not an object');
     }
+  }
+  // The pair must be the two providers the run pinned: a hand-made assessment from other providers would bypass the pair the run was set up with.
+  const pinned = [...run.judges].sort().join(',');
+  if (assessment.judges.map((judge) => judge.provider).sort().join(',') !== pinned) {
+    throw new RefineError('judges', `the assessment must come from the run's judges: ${run.judges.join(', ')}`);
   }
   // Only a pair that beginPair reserved is scored, once: the call budget and the secret scan were paid for it.
   if (!isPairReserved(runDir, assessment.pairId)) throw new RefineError('invalid-assessment', `pair ${assessment.pairId} was not reserved`);

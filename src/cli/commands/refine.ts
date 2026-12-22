@@ -223,7 +223,7 @@ export function refineCommand(program: Command): Command {
   cmd
     .command('borda-open <run-id>')
     .description('Draw the presentation order of the next Borda round and write it before the panel judges; repeating it shows the open round')
-    .option('--seed <n>', 'seed for the presentation order (random when omitted; ignored when a round is already open)')
+    .option('--seed <n>', 'seed for the presentation order (random when omitted; refused when it differs from the seed of the open round)')
     .action((runId: string, options: { seed?: string }) =>
       guarded(() => {
         const row = openBordaRound({

@@ -69,6 +69,10 @@ describe('secret patterns', () => {
     ['after a quote', `"sk-${body}"`],
     ['after an underscore', `API_sk-${body}`],
     ['at the start', `sk-${body}`],
+    ['after a literal \\n escape', `\\nsk-${body}`],
+    ['after a literal \\r escape', `\\rsk-${body}`],
+    ['after a literal \\t escape', `\\tsk-${body}`],
+    ['after a percent-encoded =', `api_key%3Dsk-${body}`],
   ])('refuses an sk- key %s', (_label, text) => {
     expect(codeOf(() => scanForSecrets(text))).toBe('secret');
   });

@@ -142,6 +142,21 @@ describe('recording an assessment', () => {
     ).toThrow(/two judge/);
   });
 
+  it('refuses a null judge result as invalid-assessment, not as a TypeError', () => {
+    const withNull: Assessment = {
+      pairId: 'p1',
+      sha256: sha(candidate),
+      judges: [null, { provider: 'codex', ok: true, criteria: allScores(4), blockers: [] }] as unknown as JudgeAssessment[],
+    };
+    let code: string | undefined;
+    try {
+      record({ runDir, round: 1, candidatePath: candidate, assessment: withNull, guardsPassed: true });
+    } catch (error) {
+      code = (error as { code?: string }).code;
+    }
+    expect(code).toBe('invalid-assessment');
+  });
+
   it('rejects an assessment whose sha256 does not match the candidate bytes', () => {
     const two: Assessment = {
       pairId: 'p1',

@@ -45,12 +45,13 @@ function criterionTable(dir: string, pairId: string): string[] {
   return [header, rule, ...rows];
 }
 
-// The rubric a round was scored under: its version and the first sha256 digits. A round under an older rubric is marked, since the rescore is still due.
+// The rubric a round was scored under: its version and the first sha256 digits. A round scored under another rubric than the frozen one is marked
+// (older rubric). Whether a rescore is due is said only by the run's rescoreRequired line.
 function rubricCell(row: IterationRow, run: RunRecord): string {
   if (row.rubricSha256 === undefined) return '-';
   const version = row.rubricVersion === undefined ? '' : `v${row.rubricVersion} `;
-  const stale = row.rubricSha256 === run.rubricSha256 ? '' : ' (rescore needed)';
-  return `${version}${row.rubricSha256.slice(0, 8)}${stale}`;
+  const older = row.rubricSha256 === run.rubricSha256 ? '' : ' (older rubric)';
+  return `${version}${row.rubricSha256.slice(0, 8)}${older}`;
 }
 
 function summaryRow(row: IterationRow, run: RunRecord): string {
@@ -75,7 +76,7 @@ export function writeReport(runDir: string): { reportPath: string; trajectoryPat
     `- Judges: ${run.judges.join(', ')}`,
     `- Stop reason: ${run.stop ? run.stop.reason : 'none yet'}`,
     ...(run.rescoreRequired.length > 0
-      ? [`- Rescore required: ${run.rescoreRequired.join(', ')}. Rows marked "rescore needed" were scored under an older rubric version; that rescore is due before the run goes on.`]
+      ? [`- Rescore required: ${run.rescoreRequired.join(', ')}.`]
       : []),
     `- Run directory: ${runDir}`,
     '',

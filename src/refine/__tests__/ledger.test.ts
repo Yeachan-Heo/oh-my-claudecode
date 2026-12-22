@@ -105,6 +105,14 @@ describe('refine run ledger', () => {
     expect(codeOf(() => assertRubricUnchanged(run.dir, changed))).toBe('rubric-changed');
   });
 
+  it('refuses a run whose run.json rubric hash disagrees with rubric.lock', () => {
+    const run = start();
+    const runJsonPath = join(run.dir, 'run.json');
+    const saved = JSON.parse(readFileSync(runJsonPath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(runJsonPath, JSON.stringify({ ...saved, rubricSha256: '0'.repeat(64) }));
+    expect(codeOf(() => assertRubricUnchanged(run.dir, loadRunRubric(run.dir)))).toBe('rubric-changed');
+  });
+
   it('requires the previous sha256 for a correction and keeps the old rubric version', () => {
     const run = start();
     const current = loadRunRubric(run.dir);
