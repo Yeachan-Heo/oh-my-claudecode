@@ -354,6 +354,86 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     expect(searchClaims(tempDir, 'login limit', 'route-question').subjects).toEqual([]);
   });
 
+  it('a contradiction stays visible after the claim it contradicts is withdrawn', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [contraId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'contradicts',
+      assertionOrigin: 'source',
+      text: 'The login limit is 500 requests per minute.',
+      evidence: [evidenceId()],
+    }));
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'wrong' });
+    // listLiveClaims keeps the contradiction (its own lifecycle is active); the withdrawn claim is gone from the hits.
+    expect(searchClaims(tempDir, 'login limit', 'raw-claim').claims.map(hit => hit.matchedClaimId)).toEqual([contraId]);
+  });
+
+  it('re-adding the statement of an update or of a contradiction reuses that claim, not a second one', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [updatedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'updates',
+      assertionOrigin: 'source',
+      text: 'The login limit is 60 requests per minute.',
+      evidence: [evidenceId()],
+    }));
+    expect(runClaimWrite(tempDir, addInput({ text: 'The login limit is 60 requests per minute.' })))
+      .toEqual({ status: 'reused', id: updatedId });
+
+    const [contraId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'contradicts',
+      assertionOrigin: 'source',
+      text: 'The login limit is 500 requests per minute.',
+      evidence: [evidenceId()],
+    }));
+    expect(runClaimWrite(tempDir, addInput({ text: 'The login limit is 500 requests per minute.' })))
+      .toEqual({ status: 'reused', id: contraId });
+    expect(searchClaims(tempDir, 'login limit', 'raw-claim').claims.map(hit => hit.matchedClaimId).sort())
+      .toEqual([updatedId, contraId].sort());
+  });
+
+  it('a correction keeps the link of a confirmation or a contradiction, and refuses a new statement for a confirmation', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [reaffirmId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', assertionOrigin: 'source', evidence: [evidenceId()],
+    }));
+    const [contraId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'contradicts',
+      assertionOrigin: 'source',
+      text: 'The login limit is 500 requests per minute.',
+      evidence: [evidenceId()],
+    }));
+
+    expect(() => runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: reaffirmId, text: 'Something else.', expectedRevision: 1, reason: 'new statement',
+    })).toThrow(/reaffirms keeps the statement/);
+    const [renewedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: reaffirmId, text: 'The login limit is 100 requests per minute.', expectedRevision: 1, reason: 'renewed',
+    }));
+    expect(readClaim(tempDir, reaffirmId)?.frontmatter.lifecycle).toBe('superseded');
+    expect(readClaim(tempDir, renewedId)?.frontmatter)
+      .toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms', supersedes: [reaffirmId] });
+
+    const [fixedContraId] = claimIds(runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: contraId, text: 'The login limit is 400 requests per minute.', expectedRevision: 1, reason: 'typo',
+    }));
+    expect(readClaim(tempDir, fixedContraId)?.frontmatter)
+      .toMatchObject({ lifecycle: 'active', annotates: id, relation: 'contradicts', supersedes: [contraId] });
+    expect(() => runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: fixedContraId, text: 'The login limit is 400 requests per minute.', expectedRevision: 1, reason: 'relation', to: 'other.md',
+    })).toThrow(/does not change to or relationType/);
+  });
+
   it('an annotation takes no author, confidence or date from the claim it annotates', () => {
     const [id] = claimIds(runClaimWrite(tempDir, addInput({
       text: 'The login limit is 100.',
@@ -424,6 +504,25 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
       action: 'correct', requestId: rid(), id, text: 'The login limit is 60.', expectedRevision: 1, reason: 'number',
     })).toThrow(/ontology_fingerprint_required/);
     expect(() => runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'gone' })).not.toThrow();
+  });
+
+  it('refuses a claim whose attribution or recall fields are blacklisted, and writes nothing', () => {
+    const blacklist = path.join(tempDir, '.omc', 'memory', 'blacklist.json');
+    fs.mkdirSync(path.dirname(blacklist), { recursive: true });
+    fs.writeFileSync(blacklist, JSON.stringify([{
+      id: 'bl-claim002', pattern: 'api_key=', kind: 'substring', reason: 'secret', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runClaimWrite(tempDir, addInput({ attribution: 'api_key=abc' }))).toThrow(/BLACKLISTED:bl-claim002/);
+      expect(() => runClaimWrite(tempDir, addInput({ recallSummary: 'api_key=abc' }))).toThrow(/BLACKLISTED:bl-claim002/);
+      expect(() => runClaimWrite(tempDir, addInput({ recallTriggers: ['api_key=abc'] }))).toThrow(/BLACKLISTED:bl-claim002/);
+      expect(listClaims(tempDir)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
   });
 
   it('refuses a claim whose text is blacklisted while the guard is on, and writes nothing', () => {
