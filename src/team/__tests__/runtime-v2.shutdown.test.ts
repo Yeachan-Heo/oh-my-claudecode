@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createWorkerWorktree } from '../git-worktree.js';
@@ -35,6 +35,12 @@ async function reserveFixtureInstance(teamName: string, cwd: string, instanceId 
 
 function fixtureTeamRoot(cwd: string, teamName: string): string {
   return teamStateRoot(cwd, teamName);
+}
+
+/** The files of the agent pool that hold a team spend reservation: the pool the usage ledger keeps under the OMC root. */
+function reservedTeamSpendFiles(cwd: string): string[] {
+  const folder = join(getOmcRoot(cwd), 'state', 'jev', 'pool-agents');
+  return existsSync(folder) ? readdirSync(folder) : [];
 }
 
 const tmuxMocks = vi.hoisted(() => {
@@ -292,6 +298,79 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(existsSync(worktree.path)).toBe(false);
     expect(existsSync(teamRoot)).toBe(false);
   });
+  describe('team spend reservation at shutdown', () => {
+    const SPEND_KEYS = ['OMC_SPEND_CEILING_TOKENS', 'OMC_SPEND_LAUNCH_BOUND_TOKENS'] as const;
+    let previousSpend: Record<(typeof SPEND_KEYS)[number], string | undefined>;
+
+    beforeEach(() => {
+      previousSpend = {
+        OMC_SPEND_CEILING_TOKENS: process.env.OMC_SPEND_CEILING_TOKENS,
+        OMC_SPEND_LAUNCH_BOUND_TOKENS: process.env.OMC_SPEND_LAUNCH_BOUND_TOKENS,
+      };
+      process.env.OMC_SPEND_CEILING_TOKENS = '1000000000000';
+      process.env.OMC_SPEND_LAUNCH_BOUND_TOKENS = '10000';
+    });
+
+    afterEach(() => {
+      for (const key of SPEND_KEYS) {
+        const value = previousSpend[key];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+
+    async function reserveTeamSpend(teamName: string): Promise<void> {
+      const { admitTeamStartOf } = await import('../../features/usage-ledger/index.js');
+      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName });
+      expect(admission.ok).toBe(true);
+      expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
+    }
+
+    it('releases the team spend reservation when shutdown cleans the team', async () => {
+      const teamName = 'shutdown-spend-cleaned';
+      await reserveFixtureInstance(teamName, repoDir);
+      const teamRoot = fixtureTeamRoot(repoDir, teamName);
+      mkdirSync(teamRoot, { recursive: true });
+      writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+        name: teamName,
+        instance_id: TEAM_INSTANCE_ID,
+        tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+        task: 'demo',
+        agent_type: 'claude',
+        worker_launch_mode: 'interactive',
+        worker_count: 0,
+        max_workers: 20,
+        workers: [],
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        leader_pane_id: null,
+        hud_pane_id: null,
+        resize_hook_name: null,
+        resize_hook_target: null,
+        next_task_id: 1,
+      }, null, 2), 'utf-8');
+      await reserveTeamSpend(teamName);
+
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+
+      expect(reservedTeamSpendFiles(repoDir)).toEqual([]);
+    });
+
+    it('keeps the team spend reservation when shutdown preserves the team state', async () => {
+      const teamName = 'shutdown-spend-preserved';
+      mkdirSync(fixtureTeamRoot(repoDir, teamName), { recursive: true });
+      await reserveTeamSpend(teamName);
+
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0 })).resolves.toEqual({
+        outcome: 'preserved', reason: 'config_missing_cleanup_evidence', workers: [],
+      });
+
+      expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
+    });
+  });
+
   it('keeps team state when dirty worktrees are preserved during shutdown', async () => {
     const teamName = 'shutdown-dirty-team';
     await reserveFixtureInstance(teamName, repoDir);
