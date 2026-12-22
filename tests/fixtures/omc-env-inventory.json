@@ -202,6 +202,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -508,6 +516,10 @@
     {
       "name": "OMC_JOB_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_KEYWORD_QUESTION_GATE",
+      "class": "public"
     },
     {
       "name": "OMC_KNOWLEDGE_MODE",
@@ -915,6 +927,10 @@
     },
     {
       "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_STRICT_FUZZY",
       "class": "public"
     },
     {
