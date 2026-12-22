@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { register } from '../../hooks/jev-compaction.mjs';
+import { afterSessionStart } from '../../scripts/lib/jev-compaction-state.mjs';
 import { shakeModeOf, shakeSelection } from '../../scripts/lib/jev-shake.mjs';
-import { fakeDollar, STATE } from './jev-compaction-tail-harness.mjs';
+import { fakeDollar, SPOOL, STATE } from './jev-compaction-tail-harness.mjs';
 
 const ARCHIVE = `${STATE}/compaction-archive/sess-1/`;
 const SHAKE_ENV = { OMC_SHAKE: '1', OMC_JEV_COMPACT_TARGET: '0.1', HOME: '/home/u' };
@@ -86,7 +91,7 @@ describe('/omc-shake: the command, its plan and the compaction', () => {
       await start({ ...fake.$, command: { register: (spec) => calls.push(spec) } }, { cwd: '/work' }, (e) => e);
       return calls.filter((spec) => spec.name === 'omc-shake');
     };
-    expect(await registered({ OMC_SHAKE: '1', HOME: '/home/u' })).toEqual([{ name: 'omc-shake', argumentHint: '[elide|images|thinking]' }]);
+    expect(await registered({ OMC_SHAKE: '1', HOME: '/home/u' })).toEqual([{ name: 'omc-shake', description: 'Shape the next /compact: elide, images or thinking', argumentHint: '[elide|images|thinking]' }]);
     expect(await registered({ HOME: '/home/u' })).toEqual([]);
   });
 
@@ -188,5 +193,75 @@ describe('/omc-shake: the command, its plan and the compaction', () => {
     expect(out.messages.filter((m) => (m.toolResults || []).length)).toHaveLength(10);
     expect(archivedIn(fake.files)).toHaveLength(0);
     expect(fake.calls.fetch).toHaveLength(0);
+  });
+
+  it('the command is ours only with OMC_SHAKE=1 and its own name: anything else goes to the next hook', async () => {
+    const hooks = hooksOf();
+    const command = hookOf(hooks, 'command.run', 'omc-shake');
+    const off = fakeDollar({ env: { HOME: '/home/u' }, messages: bashConversation() });
+    const on = fakeDollar({ env: SHAKE_ENV, messages: bashConversation() });
+    const seen = [];
+    const next = async (e) => { seen.push(e); return { text: 'next' }; };
+    expect(await command(off.$, { command: 'omc-shake', args: 'elide' }, next)).toEqual({ text: 'next' });
+    expect(await command(on.$, { command: 'cut', args: 'list' }, next)).toEqual({ text: 'next' });
+    expect(seen.map((e) => e.command)).toEqual(['omc-shake', 'cut']);
+    // Nothing was planned: the manual compaction is the host's, and no file is written.
+    const passed = [];
+    await hookOf(hooks, 'session.compact')(on.$, Object.freeze({ trigger: 'manual', messages: bashConversation() }), async (e) => { passed.push(e); return {}; });
+    expect(passed).toHaveLength(1);
+    expect(archivedIn(on.files)).toHaveLength(0);
+  });
+
+  it('a plan made in another session is dropped, not taken', async () => {
+    const hooks = hooksOf();
+    const fake = fakeDollar({ env: SHAKE_ENV, messages: bashConversation() });
+    await hookOf(hooks, 'command.run', 'omc-shake')(fake.$, { command: 'omc-shake', args: 'elide' }, async () => ({}));
+    const elsewhere = { ...fake.$, session: { ...fake.$.session, id: async () => 'sess-2' } };
+    const next = [];
+    await hookOf(hooks, 'session.compact')(elsewhere, Object.freeze({ trigger: 'manual', messages: bashConversation() }), async (e) => { next.push(e); return {}; });
+    expect(next).toHaveLength(1);
+    expect(archivedIn(fake.files)).toHaveLength(0);
+    // The plan is gone: the next manual compaction of the first session is the host's too.
+    await hookOf(hooks, 'session.compact')(fake.$, Object.freeze({ trigger: 'manual', messages: bashConversation() }), async (e) => { next.push(e); return {}; });
+    expect(next).toHaveLength(2);
+    expect(archivedIn(fake.files)).toHaveLength(0);
+  });
+
+  it('a conversation the plan cannot serve goes to the module compaction when the point is on, not to the host summary', async () => {
+    const hooks = hooksOf();
+    const short = [{ role: 'user', text: TASK, toolUses: [] }, { role: 'assistant', text: 'Hi.', toolUses: [] }, { role: 'user', text: 'Thanks.', toolUses: [] }];
+    const fake = fakeDollar({ env: { ...SHAKE_ENV, OMC_JEV: 'compaction:active' }, messages: short });
+    await hookOf(hooks, 'command.run', 'omc-shake')(fake.$, { command: 'omc-shake', args: 'elide' }, async () => ({}));
+    await hookOf(hooks, 'session.compact')(fake.$, Object.freeze({ trigger: 'manual', messages: short }), async () => ({ messages: [] }));
+    const events = [...fake.files.entries()].filter(([p]) => p.startsWith(SPOOL)).map(([, text]) => JSON.parse(text));
+    expect(events.some((r) => r.event === 'compact' && r.trigger === 'manual')).toBe(true);
+    expect(events.some((r) => r.event === 'shake')).toBe(false);
+  });
+
+  it('writes a shake record to the spool only while the compaction point is on', async () => {
+    const hooks = hooksOf();
+    const spoolEvents = (fake) => [...fake.files.entries()].filter(([p]) => p.startsWith(SPOOL)).map(([, text]) => JSON.parse(text).event);
+    for (const [env, want] of [[SHAKE_ENV, []], [{ ...SHAKE_ENV, OMC_JEV: 'compaction:active' }, ['shake']]]) {
+      const messages = bashConversation();
+      const fake = fakeDollar({ env, messages });
+      await hookOf(hooks, 'command.run', 'omc-shake')(fake.$, { command: 'omc-shake', args: 'elide' }, async () => ({}));
+      await hookOf(hooks, 'session.compact')(fake.$, Object.freeze({ trigger: 'manual', messages }), async () => ({}));
+      expect(spoolEvents(fake)).toEqual(want);
+    }
+  });
+});
+
+describe('/omc-shake: the SessionStart after it', () => {
+  it('claims its shake record like a /cut: no module_missing, no message, no registry', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-shake-start-'));
+    const env = { OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(dir, 'jev') };
+    const spool = join(dir, 'jev', 'compaction-spool');
+    mkdirSync(spool, { recursive: true });
+    const sid = 'sess-shake';
+    writeFileSync(join(spool, `${sid}--${Date.now()}-abc123.json`), JSON.stringify({ ts: new Date().toISOString(), point: 'compaction', event: 'shake', session_id: sid, agent_id: null, trigger: 'manual', mode: 'elide', result: 'shaken', traced: 3 }));
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
+    const rows = readFileSync(join(dir, 'jev', 'compaction.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.map((r) => r.event)).toEqual(['shake']);
+    expect(readdirSync(spool)).toEqual([]);
   });
 });

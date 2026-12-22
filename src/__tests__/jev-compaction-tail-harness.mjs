@@ -111,7 +111,7 @@ export function load(mod) {
     // Several command hooks share the event `command.run` (each names its command in its matcher): the event goes to the hook of the command it carries.
     if (b && a?.command !== undefined) {
       byCommand.set(a.command, b);
-      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? (() => undefined))(ctx, e, next);
+      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? ((_$, ev, nx) => nx(ev)))(ctx, e, next);
     }
   });
   return handlers;

@@ -131,7 +131,7 @@ function load() {
     handlers[event] = hook;
     if (matcher?.command !== undefined) {
       byCommand.set(matcher.command, hook);
-      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? (() => undefined))(ctx, e, next);
+      handlers[event] = (ctx, e, next) => (byCommand.get(e?.command) ?? ((_$, ev, nx) => nx(ev)))(ctx, e, next);
     }
   });
   return handlers;
