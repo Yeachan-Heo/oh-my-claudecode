@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'path';
 
 import {
   extractClaudeMcpRegistry,
+  getClaudeMcpConfigPath,
   readUnifiedMcpRegistryStrict,
   syncUnifiedMcpRegistryTargets,
   writeUnifiedMcpRegistry,
@@ -71,10 +72,11 @@ interface FileRecord {
   modeBefore?: number | null;
 }
 
+/** The entry before apply. A project server is kept as the raw JSON the file held, so rollback restores it unchanged. */
 interface EntryBefore {
   scope: MigrationScope;
   name: string;
-  entry: UnifiedMcpRegistryEntry | null;
+  entry: unknown;
 }
 
 interface Manifest {
@@ -165,13 +167,24 @@ function toApplied(item: MigrationItem, reason?: string): AppliedItem {
   };
 }
 
-function beforeEntryOf(entriesBefore: EntryBefore[], scope: MigrationScope, name: string): UnifiedMcpRegistryEntry | null {
+function beforeEntryOf(entriesBefore: EntryBefore[], scope: MigrationScope, name: string): unknown {
   return entriesBefore.find(entry => entry.scope === scope && entry.name === name)?.entry ?? null;
 }
 
 /** The entry under this name, own keys only: a server named `constructor` must not read Object.prototype. */
 function ownEntry(registry: UnifiedMcpRegistry | null, name: string): UnifiedMcpRegistryEntry | null {
   return registry && Object.hasOwn(registry, name) ? registry[name] : null;
+}
+
+/** The user-scope entry a name had before apply: the registry's, else the one ~/.claude.json holds. */
+function userEntryBefore(registry: UnifiedMcpRegistry, claude: UnifiedMcpRegistry, name: string): UnifiedMcpRegistryEntry | null {
+  return ownEntry(registry, name) ?? ownEntry(claude, name);
+}
+
+/** The servers ~/.claude.json holds, read strictly: an unreadable file throws rather than read as none. */
+function readClaudeUserServersStrict(): UnifiedMcpRegistry {
+  const path = getClaudeMcpConfigPath();
+  return existsSync(path) ? extractClaudeMcpRegistry(readJsonObjectStrict(path)) : {};
 }
 
 /** Stores an entry as an own key, never through an inherited property. */
@@ -209,15 +222,19 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     const before = readBytesOrNull(path);
     const doc = before ? readJsonObjectStrict(path) : {};
     const beforeEntries = extractClaudeMcpRegistry(doc);
+    const rawServers: Record<string, unknown> = isRecord(doc.mcpServers) ? doc.mcpServers : {};
     for (const item of projectItems) {
-      entriesBefore.push({ scope: 'project', name: item.name ?? '', entry: ownEntry(beforeEntries, item.name ?? '') });
+      const name = item.name ?? '';
+      entriesBefore.push({ scope: 'project', name, entry: Object.hasOwn(rawServers, name) ? rawServers[name] : null });
     }
     projectTarget = { path, before, mode: modeOf(path), doc, beforeEntries };
   }
 
   const userBefore = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
+  const claudeUserBefore = userItems.length > 0 ? readClaudeUserServersStrict() : {};
   for (const item of userItems) {
-    entriesBefore.push({ scope: 'user', name: item.name ?? '', entry: ownEntry(userBefore, item.name ?? '') });
+    const name = item.name ?? '';
+    entriesBefore.push({ scope: 'user', name, entry: userEntryBefore(userBefore ?? {}, claudeUserBefore, name) });
   }
 
   const fileBefore = new Map<string, Buffer | null>();
@@ -291,7 +308,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       for (const item of userItems) {
         const name = item.name ?? '';
         setOwnEntry(next, name, item.entry);
-        const before = ownEntry(userBefore, name);
+        const before = userEntryBefore(userBefore, claudeUserBefore, name);
         servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       writeUnifiedMcpRegistry(next);

@@ -49,6 +49,38 @@ describe('config migration user scope', () => {
     expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
   });
 
+  it('marks a user server that ~/.claude.json holds with other content as a conflict, and apply without overwrite leaves it', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    writeFileSync(join(testRoot, '.claude.json'), JSON.stringify({ mcpServers: { alpha: { command: 'own-alpha' } } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const alpha = plan.items.find(item => item.name === 'alpha');
+    expect(alpha?.action).toBe('conflict');
+    expect(alpha?.reason).toMatch(/differs/);
+
+    applyMigrationPlan(plan, { overwrite: false });
+
+    expect(JSON.parse(readFileSync(join(testRoot, '.claude.json'), 'utf-8')).mcpServers).toEqual({ alpha: { command: 'own-alpha' } });
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
+  });
+
+  it('reverts a user server that only ~/.claude.json held to its own entry on rollback, and does not remove it', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    writeFileSync(join(testRoot, '.claude.json'), JSON.stringify({ mcpServers: { alpha: { command: 'own-alpha' } } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+    const claudePath = join(testRoot, '.claude.json');
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toMatchObject({ command: 'alpha-bin' });
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(result.removed).toEqual([]);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toMatchObject({ command: 'own-alpha' });
+  });
+
   it('refuses to plan a user-scope import over a registry file that is not valid JSON, and leaves the file as it was', () => {
     const corrupt = '{ "beta": { "command": "beta-bin" },, }\n';
     writeFileSync(registryPath, corrupt);
