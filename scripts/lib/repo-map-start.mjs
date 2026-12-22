@@ -77,13 +77,15 @@ let globalRootCache;
 const NPM_ROOT_MAX_MS = 1000;
 const NPM_ROOT_MIN_MS = 100;
 
-// '' when npm is not available, or when fewer than NPM_ROOT_MIN_MS are left for it (that answer is not kept, so a later call may ask again).
+// '' when npm has no global root (npm missing or failing); null when npm did not answer in time, or when fewer than NPM_ROOT_MIN_MS
+// are left for it. A null answer is not kept, so a later call may ask again.
 export function npmGlobalRoot(timeoutMs = NPM_ROOT_MAX_MS) {
   if (globalRootCache !== undefined) return globalRootCache;
-  if (!(timeoutMs >= NPM_ROOT_MIN_MS)) return '';
+  if (!(timeoutMs >= NPM_ROOT_MIN_MS)) return null;
   try {
     globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: Math.min(timeoutMs, NPM_ROOT_MAX_MS), windowsHide: true }).trim();
-  } catch {
+  } catch (error) {
+    if (error?.code === 'ETIMEDOUT') return null;
     globalRootCache = '';
   }
   return globalRootCache;
@@ -100,7 +102,9 @@ export function astGrepResolves(runtimeBase, { env = process.env, globalRoot = n
   }
   const hasNapi = (dir) => dir !== '' && existsSync(join(dir, '@ast-grep', 'napi', 'package.json'));
   if ((env.NODE_PATH ?? '').split(delimiter).some(hasNapi)) return true;
-  return hasNapi(globalRoot());
+  // null while the global root is unknown: the caller then neither starts a refresh nor reports that the refresh is off.
+  const root = globalRoot();
+  return root === null ? null : hasNapi(root);
 }
 
 // One refresh child per folder at a time. False while a lock younger than REFRESH_LOCK_MS is held.

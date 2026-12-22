@@ -237,6 +237,8 @@ export interface WalkLimit {
   deadline: number;
   maxEntries: number;
   seen: number;
+  /** Set when the walk stopped at the limit, so the listing is incomplete. */
+  stopped?: boolean;
 }
 
 /**
@@ -248,25 +250,42 @@ export function getFilesForLanguage(
   maxFiles = 1000,
   limit?: WalkLimit,
 ): string[] {
-  const files: string[] = [];
-  const extensions = Object.entries(EXT_TO_LANG)
-    .filter(([_, lang]) => lang === language)
-    .map(([ext]) => ext);
+  return getFilesForLanguages(dirPath, [language], maxFiles, limit).get(language) ?? [];
+}
 
-  // The walk stops at the limit: checked before each directory is read and before each entry.
-  const limitReached = (): boolean => {
-    if (!limit) return false;
-    return limit.seen > limit.maxEntries || Date.now() > limit.deadline;
+/**
+ * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
+ */
+export function getFilesForLanguages(
+  dirPath: string,
+  languages: readonly string[],
+  maxFiles = 1000,
+  limit?: WalkLimit,
+): Map<string, string[]> {
+  const files = new Map<string, string[]>(languages.map((lang) => [lang, []]));
+  const langOf = new Map<string, string>();
+  for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
+    if (files.has(lang)) langOf.set(ext, lang);
+  }
+
+  // The walk stops when every language is full or at the limit: checked before each directory is read and before each entry.
+  const done = (): boolean => {
+    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+      limit.stopped = true;
+      return true;
+    }
+    return [...files.values()].every((list) => list.length >= maxFiles);
   };
 
   function walk(dir: string) {
-    if (files.length >= maxFiles || limitReached()) return;
+    if (done()) return;
 
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (limit) limit.seen += 1;
-        if (files.length >= maxFiles || limitReached()) return;
+        if (done()) return;
 
         const fullPath = join(dir, entry.name);
 
@@ -286,10 +305,8 @@ export function getFilesForLanguage(
             walk(fullPath);
           }
         } else if (entry.isFile()) {
-          const ext = extname(entry.name).toLowerCase();
-          if (extensions.includes(ext)) {
-            files.push(fullPath);
-          }
+          const lang = langOf.get(extname(entry.name).toLowerCase());
+          if (lang !== undefined) files.get(lang)?.push(fullPath);
         }
       }
     } catch {
@@ -308,7 +325,8 @@ export function getFilesForLanguage(
   }
 
   if (stat.isFile()) {
-    return [resolvedPath];
+    for (const lang of languages) files.set(lang, [resolvedPath]);
+    return files;
   }
 
   walk(resolvedPath);

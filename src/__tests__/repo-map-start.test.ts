@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   cutRepoMapBlock,
+  astGrepResolves,
   refreshableFolder,
   refreshRepoMapInBackground,
   repoMapCachePath,
   repoMapStartBlock,
 } from '../../scripts/lib/repo-map-start.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
-import { repoMapTool } from '../tools/repo-map-tools.js';
+import { refreshRepoMap, repoMapTool } from '../tools/repo-map-tools.js';
 
 const roots: string[] = [];
 
@@ -96,6 +97,30 @@ function inheritedEnv(): NodeJS.ProcessEnv {
   delete env.OMC_HOOK_BACKGROUND_CHILD;
   return env;
 }
+
+describe('the global npm root unknown', () => {
+  it('answers null from astGrepResolves when npm did not answer in time', () => {
+    expect(astGrepResolves(pluginRoot({ packages: false }), { env: {}, globalRoot: () => null })).toBeNull();
+  });
+
+  it('answers false from astGrepResolves when npm answered with no global root', () => {
+    expect(astGrepResolves(pluginRoot({ packages: false }), { env: {}, globalRoot: () => '' })).toBe(false);
+  });
+
+  it('starts no refresh while the global root is unknown', () => {
+    const { calls, spawnFn } = recordingSpawn();
+
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
+      env: {},
+      spawnFn,
+      stateRoot: tempRoot(),
+      globalRoot: () => null,
+    });
+
+    expect(started).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+});
 
 describe('refreshRepoMapInBackground', () => {
   it('starts exactly one detached child: the refresh bundle, with the directory and the lock', () => {
@@ -294,6 +319,53 @@ describe('repo map block from the cache', () => {
 
     expect(block).toContain('kept.ts');
     expect(block).not.toContain('edited.ts');
+  }, 20_000);
+
+  it('ignores a cache written in version 1', async () => {
+    const { workspace, stateRoot } = await mapped({ 'kept.ts': 'export function kept(): number {\n  return 1;\n}\n' });
+    expect(repoMapStartBlock(workspace, stateRoot)?.full ?? '').toContain('kept.ts');
+
+    const file = repoMapCachePath(stateRoot, workspace);
+    const cache = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...cache, version: 1 }));
+
+    expect(repoMapStartBlock(workspace, stateRoot)).toBeNull();
+  }, 20_000);
+
+  it('masks a secret that the 120-character cut would split, before the cache is written', async () => {
+    const secret = `Tajne-${'Z'.repeat(80)}`;
+    const { workspace, stateRoot } = await mapped({
+      'db.ts': `export const DATABASE_URL = "postgres://app:${secret}@db.internal:5432/main";\n`,
+    });
+
+    const cache = readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8');
+    expect(cache).toContain('DATABASE_URL');
+    expect(cache).not.toContain(secret.slice(0, 20));
+  }, 20_000);
+
+  it('keeps the cached files that a listing cut at the limit did not reach', async () => {
+    const root = tempRoot();
+    const workspace = join(root, 'work');
+    const stateDir = join(root, 'omc-state');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 1;\n}\n');
+    writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 1\n');
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      await repoMapTool.handler({ path: workspace });
+      // Both files change size, so whichever file the cut listing reaches is parsed again.
+      writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 22;\n}\n');
+      writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 22\n');
+      await refreshRepoMap(workspace, 1);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+
+    const stateRoot = getOmcRoot(workspace, { ...process.env, OMC_STATE_DIR: stateDir }, () => {});
+    const cache = JSON.parse(readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8')) as { files: Record<string, unknown> };
+    expect(Object.keys(cache.files).sort()).toEqual(['kept.ts', 'other.py']);
   }, 20_000);
 
   it('masks a secret in a signature before the block is built', async () => {

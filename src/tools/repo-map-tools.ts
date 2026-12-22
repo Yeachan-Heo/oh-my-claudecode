@@ -27,7 +27,7 @@ import {
 } from "../../scripts/lib/repo-map-config.mjs";
 import {
   AST_GREP_RECOVERY_GUIDANCE,
-  getFilesForLanguage,
+  getFilesForLanguages,
   getSgModule,
   validateToolPath,
   type WalkLimit,
@@ -93,9 +93,9 @@ function selectSourceFiles(
   priority: Set<string>,
   limit?: WalkLimit,
 ): { selected: string[]; available: number; counts: [string, number][] } {
-  const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
-    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY, limit).sort(),
-  );
+  // One walk for every language: the limit counts each entry once, so the languages share it.
+  const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, Number.POSITIVE_INFINITY, limit);
+  const perLanguage = SYMBOL_LANGUAGES.map((lang) => (listed.get(lang) ?? []).sort());
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
 
   const selected = new Set<string>();
@@ -237,8 +237,10 @@ async function mapFolder(
         ...recentGitFiles(root),
       ]);
       const { selected, available, counts } = selectSourceFiles(root, personal, limit);
-      const scan = await scanFolder(root, selected, readCache(cacheFile));
-      if (scan.changed) writeCache(cacheFile, scan.cache);
+      const previous = readCache(cacheFile);
+      const scan = await scanFolder(root, selected, previous);
+      // A listing cut at the limit did not reach every file: the cached entries it did not reach stay in the cache.
+      if (scan.changed) writeCache(cacheFile, limit?.stopped ? { ...previous, ...scan.cache } : scan.cache);
 
       const ranked = orderByRank(scan.scanned, personal);
 
@@ -266,7 +268,7 @@ async function mapFolder(
     }
 }
 
-/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and REFRESH_MAX_ENTRIES. */
-export function refreshRepoMap(directory: string) {
-  return mapFolder({ path: directory }, { deadline: Date.now() + REFRESH_LIST_MS, maxEntries: REFRESH_MAX_ENTRIES, seen: 0 });
+/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and maxEntries (REFRESH_MAX_ENTRIES unless a test passes less). */
+export function refreshRepoMap(directory: string, maxEntries = REFRESH_MAX_ENTRIES) {
+  return mapFolder({ path: directory }, { deadline: Date.now() + REFRESH_LIST_MS, maxEntries, seen: 0 });
 }

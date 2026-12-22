@@ -1787,7 +1787,9 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       const runtimeBase = getRuntimeBaseDir();
       const globalRoot = () => npmGlobalRoot(npmRootTimeoutMs());
       refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot, globalRoot });
-      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase, { globalRoot }));
+      // null: the global npm root is not known yet, so the user is not told that the refresh is off.
+      const resolved = astGrepResolves(runtimeBase, { globalRoot });
+      refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap, beads] = await Promise.all([

@@ -5,7 +5,7 @@
 /** Bytes per token of the map budget. */
 export const BYTES_PER_TOKEN = 4;
 /** The cache file format. The tool writes it and the block reads it; bump it when the format changes. */
-export const CACHE_VERSION = 1;
+export const CACHE_VERSION = 2;
 export const DEFAULT_BUDGET_TOKENS = 1024;
 export const MAX_BUDGET_TOKENS = 4096;
 /** The `<repo-map>` tags and the line breaks around the body. */
