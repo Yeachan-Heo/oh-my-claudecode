@@ -1,13 +1,14 @@
 /**
  * Telnyx Call Control: the REST calls that place and steer a call, and the webhook of its events. A webhook is signed with
  * Ed25519 over `<telnyx-timestamp>|<raw body>`; the signature and the timestamp are checked before the event is read, and a
- * timestamp more than five minutes off is refused. The receiver answers Telnyx with 200.
+ * timestamp more than five minutes off is refused. The receiver answers Telnyx with 200 at once: the opening turn runs in the
+ * background and its line follows over the call control API.
  * Outbound speech only: the answer line is spoken and later lines are spoken with `say`. Callee speech is not captured.
  * Reference: https://developers.telnyx.com/docs/development/api-fundamentals/webhooks/receiving-webhooks.md
  */
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import { withTurnBudget, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
+import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_SKEW_SECONDS = 300;
@@ -104,8 +105,9 @@ export interface TelnyxWebhookDeps {
 }
 
 /**
- * The Call Control webhook. `call.answered` speaks the opening line; `call.hangup` marks the call completed. Other events
- * are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
+ * The Call Control webhook. `call.answered` starts the opening turn and answers Telnyx at once; the finished line is spoken
+ * over the call control API when the turn ends. `call.hangup` marks the call completed. Other events are accepted and
+ * ignored. A wrong or stale signature is refused with 403, before the body is read.
  */
 export async function handleTelnyxWebhook(
   deps: TelnyxWebhookDeps,
@@ -133,18 +135,25 @@ export async function handleTelnyxWebhook(
   if (record.providerCallId !== event.callControlId) return { status: 404 };
   if (event.eventType === 'call.answered' && (record.state === 'initiated' || record.state === 'ringing')) {
     deps.manager.setState(callId, 'answered');
-    try {
-      const spoken = await withTurnBudget(deps.manager.hear(callId, null));
-      if (spoken !== '') await deps.manager.sayOnCall(callId, spoken);
-    } catch (error) {
-      // The leg is up but cannot carry the call: hang it up so it is not billed in silence, then mark it failed.
-      await deps.provider.hangup({ callId, providerCallId: event.callControlId }).catch(() => undefined);
-      deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
-    }
+    // The answer is acknowledged at once; the line follows over the call control API when the turn ends.
+    void deps.manager.startTurn(callId, null).then(() => speakTurn(deps, callId, event.callControlId));
   } else if (event.eventType === 'call.hangup') {
     deps.manager.setState(callId, 'completed');
   }
   return { status: 200 };
+}
+
+/** Speaks the finished line of the call's turn once, or hangs the leg up and marks the call failed when the turn failed. */
+async function speakTurn(deps: TelnyxWebhookDeps, callId: string, callControlId: string): Promise<void> {
+  const turn = await deps.manager.takeTurn(callId);
+  try {
+    if (turn.state === 'failed') throw new Error(turn.error);
+    if (turn.state === 'ready' && turn.spoken !== '') await deps.manager.sayOnCall(callId, turn.spoken);
+  } catch (error) {
+    // The leg is up but cannot carry the call: hang it up so it is not billed in silence, then mark it failed.
+    await deps.provider.hangup({ callId, providerCallId: callControlId }).catch(() => undefined);
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+  }
 }
 
 function parseEvent(rawBody: string): { eventType: string; callControlId: string } | undefined {

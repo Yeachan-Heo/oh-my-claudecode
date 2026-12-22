@@ -7,11 +7,13 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import { withTurnBudget, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
+import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 /** Gathers in a row with no speech before the call ends. */
 const MAX_SILENT_ROUNDS = 3;
+/** Seconds the call is held by a pause while its turn runs. A redirect then asks this address again. */
+const POLL_PAUSE_SECONDS = 1;
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -135,12 +137,16 @@ export interface TwilioWebhookDeps {
   authToken: string;
   publicBaseUrl: string;
   language: string;
+  /** How long the webhook waits for its turn before it answers with a pause. Defaults to WEBHOOK_WAIT_MS. */
+  waitMs?: number;
 }
 
 /**
  * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
- * keeps listening without a new turn. A turn that fails ends the call with failed:turn.
+ * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
+ * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. A turn that fails ends
+ * the call with failed:turn.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -171,28 +177,34 @@ export async function handleTwilioWebhook(
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
+  const waitMs = deps.waitMs ?? WEBHOOK_WAIT_MS;
   const speech = (params.SpeechResult ?? '').trim();
   const firstHit = record.state === 'initiated' || record.state === 'ringing';
-  // null opens the conversation; a string is the callee's words; undefined is a silent gather after the call began.
-  const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
-  if (heard === undefined) {
-    // A gather with no speech keeps the call open until the silent rounds run out.
-    if (deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
-      deps.manager.setState(callId, 'completed');
-      return xml(hangupTwiml());
+  let turn = await deps.manager.takeTurn(callId, waitMs);
+  if (turn.state === 'none') {
+    // No turn in flight. A gather with no speech after the call began is a silent round and starts no turn.
+    if (speech === '' && !firstHit) {
+      if (deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
+        deps.manager.setState(callId, 'completed');
+        return xml(hangupTwiml());
+      }
+      return xml(gatherTwiml(action, deps.language, ''));
     }
-  } else {
-    deps.manager.silence(callId, true);
-  }
-  let spoken = '';
-  try {
     if (firstHit) deps.manager.setState(callId, 'answered');
-    if (heard !== undefined) spoken = await withTurnBudget(deps.manager.hear(callId, heard));
-  } catch (error) {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+    deps.manager.silence(callId, true);
+    void deps.manager.startTurn(callId, speech === '' ? null : speech);
+    turn = await deps.manager.takeTurn(callId, waitMs);
+  }
+  if (turn.state === 'failed') {
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}` });
     return xml(hangupTwiml());
   }
-  return xml(gatherTwiml(action, deps.language, spoken));
+  if (turn.state === 'running') {
+    // The turn runs past the webhook wait: the call is held, and this address is asked again.
+    return xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect>`));
+  }
+  // A ready turn is spoken once: it was taken above. A turn taken by another webhook leaves the gather silent.
+  return xml(gatherTwiml(action, deps.language, turn.state === 'ready' ? turn.spoken : ''));
 }
 
 function xml(body: string): IngressResult {
@@ -202,8 +214,3 @@ function xml(body: string): IngressResult {
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-

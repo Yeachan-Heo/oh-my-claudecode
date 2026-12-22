@@ -94,19 +94,37 @@ export interface CallManagerOptions {
   from?: string;
   defaultPolicy: CallPolicy;
   staleCallReaperSeconds: number;
+  /** The longest one turn may run before the call ends as failed:turn. Defaults to TURN_LIMIT_MS. */
+  turnLimitMs?: number;
   /** Writes the next spoken line of the agent. Runs only when the policy allows the agent to answer on its own. */
   consult: (input: ConsultInput) => Promise<string>;
   now?: () => number;
   newId?: () => string;
 }
 
+/** A turn in flight for a call. It runs in the background until a webhook or the reply side takes its outcome. */
+interface Turn {
+  done: Promise<void>;
+  outcome?: { spoken: string } | { error: string };
+}
+
+/** What a webhook finds of a call's turn. A ready or failed turn is taken once, so its line is spoken once. */
+export type TurnState =
+  | { state: 'none' }
+  | { state: 'running' }
+  | { state: 'ready'; spoken: string }
+  | { state: 'failed'; error: string };
+
 export class CallManager {
   private readonly now: () => number;
   private readonly newId: () => string;
+  private readonly turnLimitMs: number;
+  private readonly turns = new Map<string, Turn>();
 
   constructor(private readonly options: CallManagerOptions) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? (() => randomUUID());
+    this.turnLimitMs = options.turnLimitMs ?? TURN_LIMIT_MS;
   }
 
   async initiate(input: { to: string; task: string; policy?: CallPolicy; mode?: CallMode }): Promise<CallRecord> {
@@ -184,13 +202,48 @@ export class CallManager {
       opening,
       policy: record.policy,
     });
-    this.append(this.get(callId), 'agent', spoken);
+    // The call may have ended while the agent wrote the line; a line is not added to a finished call.
+    const current = this.get(callId);
+    if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
+    this.append(current, 'agent', spoken);
     return spoken;
   }
 
   /** The next line of an open call when the callee has said nothing new. */
   continueCall(callId: string): Promise<string> {
     return this.hear(callId, null, false);
+  }
+
+  /**
+   * Starts the call's turn in the background, unless one is already running or waiting to be taken: a repeated webhook starts
+   * no second turn. The promise settles once the turn has an outcome and never rejects.
+   */
+  startTurn(callId: string, heard: string | null): Promise<void> {
+    const current = this.turns.get(callId);
+    if (current !== undefined) return current.done;
+    const turn: Turn = { done: Promise.resolve() };
+    turn.done = withTurnLimit(this.hear(callId, heard), this.turnLimitMs).then(
+      (spoken) => {
+        turn.outcome = { spoken };
+      },
+      (error: unknown) => {
+        turn.outcome = { error: reason(error) };
+      },
+    );
+    this.turns.set(callId, turn);
+    return turn.done;
+  }
+
+  /** Waits up to waitMs for the call's turn, then takes its outcome if it has one. A taken outcome is gone, so a line is spoken once. */
+  async takeTurn(callId: string, waitMs = 0): Promise<TurnState> {
+    const turn = this.turns.get(callId);
+    if (turn === undefined) return { state: 'none' };
+    if (turn.outcome === undefined) await settleWithin(turn.done, waitMs);
+    if (turn.outcome === undefined) return { state: 'running' };
+    this.turns.delete(callId);
+    return 'error' in turn.outcome
+      ? { state: 'failed', error: turn.outcome.error }
+      : { state: 'ready', spoken: turn.outcome.spoken };
   }
 
   /** Counts the gathers in a row that heard nothing, or clears the count when the callee spoke. Returns the count. */
@@ -290,17 +343,33 @@ export function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The longest a telephony webhook may wait for a turn. Twilio answers at 15 s; the turn gets less. */
-export const TURN_BUDGET_MS = 10_000;
+/** How long a telephony webhook waits for its turn before it answers with a pause and asks again. Twilio times out at 15 s. */
+export const WEBHOOK_WAIT_MS = 10_000;
 
-/** Waits for a turn no longer than the budget. Past it the wait rejects, and the caller ends the call. */
-export async function withTurnBudget<T>(work: Promise<T>, budgetMs: number = TURN_BUDGET_MS): Promise<T> {
+/** The longest one turn may run. Past it the call ends as failed:turn, with this limit as the reason. */
+export const TURN_LIMIT_MS = 120_000;
+
+/** Rejects when the work runs past the limit. The timer is cleared when the work settles. */
+async function withTurnLimit<T>(work: Promise<T>, limitMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`the reply took longer than ${budgetMs / 1000} s`)), budgetMs);
+    timer = setTimeout(() => reject(new Error(`the turn took longer than ${limitMs / 1000} s`)), limitMs);
   });
   try {
     return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Resolves when the work settles or after ms, whichever comes first. Never rejects. */
+async function settleWithin(work: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([work, limit]);
   } finally {
     clearTimeout(timer);
   }
