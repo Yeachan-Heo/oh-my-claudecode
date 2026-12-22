@@ -76,6 +76,8 @@ const LABELS = {
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
 };
+// The refusal of a push that an alias or a shell text runs under the team PR flow. Only the push written as the command is exempt (destructiveLabel).
+const PUSH_BY_ALIAS = 'git push that an alias or a shell text runs (write the push as a plain command)';
 
 // The cap on candidate shell text and option suffixes a command may expand to while its shell options are read.
 // Text beyond it is refused, not parsed.
@@ -1660,6 +1662,13 @@ async function main() {
   const target = destructiveCommandLabel(command, directory);
   if (!target) process.exit(0);
   const { label } = target;
+
+  // Under the team PR flow a push left here is not the written worker push (destructiveLabel exempts only that one): an alias or a shell text
+  // runs it. It is refused whatever OMC_GIT_GUARDRAILS says.
+  if (activePrFlow && label === LABELS.push) {
+    process.stderr.write(`${prFlowMessage(PUSH_BY_ALIAS)}\n`);
+    process.exit(2);
+  }
 
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';

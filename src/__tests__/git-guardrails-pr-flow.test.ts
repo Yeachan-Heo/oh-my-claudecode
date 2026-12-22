@@ -93,6 +93,23 @@ describe('git guardrails under the PR flow', () => {
     setBranch(WORKER_BRANCH);
     const command = `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push origin ${WORKER_BRANCH}' git p`;
     expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(2);
+  });
+
+  // A git -c alias is refused by the PR flow reading of the command: its alias key is a remote or alias setting (REMOTE_CONFIG_KEY).
+  it('refuses a push of the worker branch that a git -c alias runs, guard on or off', () => {
+    setBranch(WORKER_BRANCH);
+    const command = `git -c alias.p='push origin ${WORKER_BRANCH}' p`;
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(2);
+  });
+
+  // An alias from the environment that names a harmless subcommand runs no push: it is allowed under the PR flow.
+  it('allows a harmless alias from the environment under the PR flow', () => {
+    setBranch(WORKER_BRANCH);
+    const command = 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.s GIT_CONFIG_VALUE_0=status git s';
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(0);
   });
 
   it('blocks a push from a branch other than the worker branch', () => {
