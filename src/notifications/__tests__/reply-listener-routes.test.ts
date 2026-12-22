@@ -127,7 +127,9 @@ describe("a Telegram photo caption on a route", () => {
     vi.mocked(sendToPane).mockClear();
     telegram.updates.push(captionUpdate);
 
-    await pollTelegram(daemonConfig(), daemonState(), rateLimiter);
+    const state = daemonState();
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
     expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(false);
   });
@@ -138,7 +140,9 @@ describe("a Telegram photo caption on a route", () => {
       vi.mocked(sendToPane).mockClear();
       telegram.updates.push(captionUpdate);
 
-      await pollTelegram(daemonConfig(), daemonState(), rateLimiter);
+      const state = daemonState();
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
       expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(true);
     } finally {
