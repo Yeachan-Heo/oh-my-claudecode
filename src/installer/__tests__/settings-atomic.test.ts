@@ -115,33 +115,35 @@ describe('install() settings.json atomic write with backup', () => {
     expect(readdirSync(claudeConfigDir).filter((name) => name.startsWith('.settings.json.tmp.'))).toEqual([]);
   });
 
-  it('leaves settings.json unchanged and warns when the rename is refused', async () => {
+  it('leaves settings.json unchanged and warns with the reason when the rename is refused', async () => {
     const original = JSON.stringify({ theme: 'dark' }, null, 2);
     writeFileSync(settingsPath, original);
     atomicState.failSettingsRename = true;
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     const installer = await loadInstaller();
-    const result = installer.install({ skipClaudeCheck: true, skipHud: true, verbose: true });
+    const result = installer.install({ skipClaudeCheck: true, skipHud: true });
 
-    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    const warned = warnSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
     expect(readFileSync(settingsPath, 'utf-8')).toBe(original);
-    expect(logged).toContain('Could not configure settings.json');
+    expect(warned).toContain('Could not configure settings.json');
+    expect(warned).toContain('EBUSY: resource busy or locked');
     expect(result.hooksConfigured).toBe(false);
   });
 
-  it('refuses to replace settings.json that has a second hard link and warns', async () => {
+  it('refuses to replace settings.json that has a second hard link and warns with the reason', async () => {
     const original = JSON.stringify({ theme: 'dark' }, null, 2);
     writeFileSync(settingsPath, original);
     linkSync(settingsPath, join(homeDir, 'settings-alias.json'));
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     const installer = await loadInstaller();
-    const result = installer.install({ skipClaudeCheck: true, skipHud: true, verbose: true });
+    const result = installer.install({ skipClaudeCheck: true, skipHud: true });
 
-    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    const warned = warnSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
     expect(readFileSync(settingsPath, 'utf-8')).toBe(original);
-    expect(logged).toContain('Could not configure settings.json');
+    expect(warned).toContain('Could not configure settings.json');
+    expect(warned).toContain('hard links');
     expect(result.hooksConfigured).toBe(false);
   });
 

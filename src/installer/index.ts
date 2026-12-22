@@ -2913,8 +2913,9 @@ export function install(options: InstallOptions = {}): InstallResult {
         writeSettingsFileSync(existingSettings, settingsRead);
       }
       log('  settings.json updated');
-    } catch (_e) {
-      log('  Warning: Could not configure settings.json (non-fatal)');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`  Warning: Could not configure settings.json (non-fatal): ${message}`);
       result.hooksConfigured = false;
     }
 
