@@ -604,22 +604,30 @@ function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
   return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
 }
 
-/** Platforms whose bot identity read is failing; a platform leaves the set on its next successful read. */
-const identityOutage = new Set<string>();
+/** The wait before the first retry of a failed identity read; each further failure doubles it, up to the maximum. */
+const IDENTITY_RETRY_MIN_MS = 30_000;
+const IDENTITY_RETRY_MAX_MS = 600_000;
+
+/** Platforms whose bot identity read is failing: the current wait and the time of the next read. A successful read removes the platform. */
+const identityOutage = new Map<string, { waitMs: number; retryAt: number }>();
 
 /**
  * Read the bot identity that chat routes and the mention check need. A failed read returns null, so the poll goes on
- * without the routes and replies to sessions are not affected. The failure is logged once per outage; the next poll
- * reads the identity again.
+ * without the routes and replies to sessions are not affected. After a failure the identity is not read again until the
+ * wait has passed; the wait doubles with each failure up to IDENTITY_RETRY_MAX_MS, so a hanging request costs one wait
+ * instead of a delay on every poll. The failure is logged once per outage.
  */
 async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promise<T | null> {
+  const outage = identityOutage.get(platform);
+  if (outage !== undefined && Date.now() < outage.retryAt) return null;
   try {
     const identity = await read();
     identityOutage.delete(platform);
     return identity;
   } catch (error) {
-    if (!identityOutage.has(platform)) {
-      identityOutage.add(platform);
+    const waitMs = outage === undefined ? IDENTITY_RETRY_MIN_MS : Math.min(outage.waitMs * 2, IDENTITY_RETRY_MAX_MS);
+    identityOutage.set(platform, { waitMs, retryAt: Date.now() + waitMs });
+    if (outage === undefined) {
       log(
         `WARN: ${platform} bot identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
       );

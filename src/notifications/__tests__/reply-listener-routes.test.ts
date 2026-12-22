@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite
 import { mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { hostname } from "os";
+import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
@@ -159,6 +160,15 @@ describe("chat routes in the reply listener", () => {
     expect(sendToPane).not.toHaveBeenCalled();
   });
 
+  it("does not read getMe while no route is configured", async () => {
+    telegram.updates.push(update(40, 506, "run tests", 42));
+    const config: ReplyListenerDaemonConfig = { ...daemonConfig(), routes: [] };
+
+    await pollTelegram(config, daemonState(), rateLimiter);
+
+    expect(getMeCalls()).toBe(0);
+  });
+
   it("does not route anything while OMC_REPLY_ROUTES is off", async () => {
     delete process.env.OMC_REPLY_ROUTES;
     telegram.updates.push(update(3, 502, "run tests", 42));
@@ -285,6 +295,11 @@ function withFields(base: ReturnType<typeof update>, fields: Record<string, unkn
   return { ...base, message: { ...base.message, ...fields } };
 }
 
+/** The Telegram getMe requests the listener has sent since the mocks were cleared. */
+function getMeCalls(): number {
+  return vi.mocked(httpsRequest).mock.calls.filter(([options]) => String((options as { path?: unknown }).path).endsWith("/getMe")).length;
+}
+
 function mentionRoute(chat: string, pane: string): ReplyListenerDaemonConfig {
   return {
     ...daemonConfig(),
@@ -359,7 +374,17 @@ describe("bot identity failures", () => {
     }
   };
 
+  // The wait before a retry is read from Date.now, so the tests move the clock by hand.
+  let clock = 0;
+  let restoreNow: (() => void) | undefined;
+  beforeEach(() => {
+    clock = Date.now();
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    restoreNow = () => spy.mockRestore();
+  });
+
   afterEach(() => {
+    restoreNow?.();
     vi.unstubAllGlobals();
   });
 
@@ -385,6 +410,7 @@ describe("bot identity failures", () => {
     expect(state.telegramLastUpdateId).toBe(21);
     expect(outageLines() - before).toBe(1);
 
+    clock += 30_000;
     telegram.meFails = false;
     telegram.updates.push(update(22, 532, "run tests", 42));
     await pollTelegram(config, state, rateLimiter);
@@ -392,6 +418,43 @@ describe("bot identity failures", () => {
 
     expect(sendToPane).toHaveBeenCalledWith("%70", expect.stringContaining("run tests"), expect.anything());
     expect(outageLines() - before).toBe(1);
+  });
+
+  it("reads getMe again only after the wait, and keeps replies to sessions flowing until then", async () => {
+    telegram.meFails = true;
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%80" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    registerSession("telegram", "5300", "%81");
+    registerSession("telegram", "5301", "%82");
+    const state = daemonState();
+
+    telegram.updates.push(
+      withFields(update(40, 540, "first answer", 42, -1), { reply_to_message: { message_id: 5300, from: BOT_ACCOUNT, text: "question" } }),
+    );
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(getMeCalls()).toBe(1);
+
+    // Within the 30 s wait getMe is not read again, and the reply to a session still arrives.
+    clock += 10_000;
+    telegram.updates.push(
+      withFields(update(41, 541, "second answer", 42, -1), { reply_to_message: { message_id: 5301, from: BOT_ACCOUNT, text: "question" } }),
+    );
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(getMeCalls()).toBe(1);
+    expect(sendToPane).toHaveBeenCalledWith("%82", expect.stringContaining("second answer"), expect.anything());
+
+    // After the wait getMe is read again; it succeeds, and the route gets its message.
+    clock += 20_000;
+    telegram.meFails = false;
+    telegram.updates.push(update(42, 542, "run tests", 42));
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(getMeCalls()).toBe(2);
+    expect(sendToPane).toHaveBeenCalledWith("%80", expect.stringContaining("run tests"), expect.anything());
   });
 
   it("keeps replies to sessions flowing on Discord while users/@me fails", async () => {
