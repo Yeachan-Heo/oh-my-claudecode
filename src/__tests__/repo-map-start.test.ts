@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { execFileSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   cutRepoMapBlock,
   astGrepResolves,
@@ -14,6 +14,12 @@ import {
 } from '../../scripts/lib/repo-map-start.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { refreshRepoMap, repoMapTool } from '../tools/repo-map-tools.js';
+
+// The global npm root runs `npm root -g` through execSync: the tests make it time out and count the calls.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, execSync: vi.fn(actual.execSync) };
+});
 
 const roots: string[] = [];
 
@@ -105,6 +111,27 @@ describe('the global npm root unknown', () => {
 
   it('answers false from astGrepResolves when npm answered with no global root', () => {
     expect(astGrepResolves(pluginRoot({ packages: false }), { env: {}, globalRoot: () => '' })).toBe(false);
+  });
+
+  it('asks npm once when it timed out, and answers null for the rest of the process', async () => {
+    // A fresh module instance: the global root is cached per module, and the other tests of this file use it too.
+    vi.resetModules();
+    const childProcess = await import('node:child_process');
+    const { astGrepResolves: resolvesFresh, npmGlobalRoot } = await import('../../scripts/lib/repo-map-start.mjs');
+    const execSync = vi.mocked(childProcess.execSync);
+    execSync.mockClear();
+    execSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('spawnSync /bin/sh ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    });
+    const plugin = pluginRoot({ packages: false });
+
+    // Less budget than the minimum: null, and npm is not asked.
+    expect(npmGlobalRoot(50)).toBeNull();
+    expect(execSync).not.toHaveBeenCalled();
+
+    expect(resolvesFresh(plugin, { env: {} })).toBeNull();
+    expect(resolvesFresh(plugin, { env: {} })).toBeNull();
+    expect(execSync).toHaveBeenCalledTimes(1);
   });
 
   it('starts no refresh while the global root is unknown', () => {
@@ -355,6 +382,33 @@ describe('repo map block from the cache', () => {
     try {
       await repoMapTool.handler({ path: workspace });
       // Both files change size, so whichever file the cut listing reaches is parsed again.
+      writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 22;\n}\n');
+      writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 22\n');
+      await refreshRepoMap(workspace, 1);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+
+    const stateRoot = getOmcRoot(workspace, { ...process.env, OMC_STATE_DIR: stateDir }, () => {});
+    const cache = JSON.parse(readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8')) as { files: Record<string, unknown> };
+    expect(Object.keys(cache.files).sort()).toEqual(['kept.ts', 'other.py']);
+  }, 20_000);
+
+  it('drops the cached files that are gone when a listing cut at the limit is merged', async () => {
+    const root = tempRoot();
+    const workspace = join(root, 'work');
+    const stateDir = join(root, 'omc-state');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 1;\n}\n');
+    writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 1\n');
+    writeFileSync(join(workspace, 'gone.ts'), 'export function gone(): number {\n  return 1;\n}\n');
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      await repoMapTool.handler({ path: workspace });
+      // gone.ts is deleted; the two files that stay change size, so whichever one the cut listing reaches is parsed again.
+      rmSync(join(workspace, 'gone.ts'));
       writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 22;\n}\n');
       writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 22\n');
       await refreshRepoMap(workspace, 1);

@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
 import { dirname, join, relative, resolve } from "path";
 import { z } from "zod";
 import { getOmcRoot } from "../lib/worktree-paths.js";
@@ -55,6 +55,11 @@ interface ScannedFile {
 
 function text(message: string) {
   return { content: [{ type: "text" as const, text: message }] };
+}
+
+/** The cached entries whose file is still in the folder: a listing cut at the limit keeps these, never the entries of deleted files. */
+function keepExisting(root: string, files: Record<string, CachedFile>): Record<string, CachedFile> {
+  return Object.fromEntries(Object.entries(files).filter(([rel]) => existsSync(join(root, rel))));
 }
 
 /** One cache file per scanned folder, under the OMC state directory. */
@@ -239,8 +244,8 @@ async function mapFolder(
       const { selected, available, counts } = selectSourceFiles(root, personal, limit);
       const previous = readCache(cacheFile);
       const scan = await scanFolder(root, selected, previous);
-      // A listing cut at the limit did not reach every file: the cached entries it did not reach stay in the cache.
-      if (scan.changed) writeCache(cacheFile, limit?.stopped ? { ...previous, ...scan.cache } : scan.cache);
+      // A listing cut at the limit did not reach every file: the cached entries it did not reach stay in the cache, unless their file is gone.
+      if (scan.changed) writeCache(cacheFile, limit?.stopped ? { ...keepExisting(root, previous), ...scan.cache } : scan.cache);
 
       const ranked = orderByRank(scan.scanned, personal);
 

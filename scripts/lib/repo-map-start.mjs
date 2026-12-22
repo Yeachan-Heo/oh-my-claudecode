@@ -71,22 +71,22 @@ export function cutRepoMapBlock(full, maxChars) {
   return lines.length > 1 ? [...lines, close].join('\n') : null;
 }
 
-// The global npm root, read once per process the way the bundle's banner reads it. '' when npm is not available.
+// The global npm root, read once per process the way the bundle's banner reads it: '' when npm is not available, null once npm timed
+// out (the hook then waits for npm at most once).
 let globalRootCache;
 // npm root -g runs in the hook process: it gets at most NPM_ROOT_MAX_MS, and never more than the caller says is left of the budget.
 const NPM_ROOT_MAX_MS = 1000;
 const NPM_ROOT_MIN_MS = 100;
 
-// '' when npm has no global root (npm missing or failing); null when npm did not answer in time, or when fewer than NPM_ROOT_MIN_MS
-// are left for it. A null answer is not kept, so a later call may ask again.
+// '' when npm has no global root (npm missing or failing); null when npm did not answer in time. That timeout answer is kept for the
+// process. null also when fewer than NPM_ROOT_MIN_MS are left for npm: that answer is not kept, so a later call with more budget may ask.
 export function npmGlobalRoot(timeoutMs = NPM_ROOT_MAX_MS) {
   if (globalRootCache !== undefined) return globalRootCache;
   if (!(timeoutMs >= NPM_ROOT_MIN_MS)) return null;
   try {
     globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: Math.min(timeoutMs, NPM_ROOT_MAX_MS), windowsHide: true }).trim();
   } catch (error) {
-    if (error?.code === 'ETIMEDOUT') return null;
-    globalRootCache = '';
+    globalRootCache = error?.code === 'ETIMEDOUT' ? null : '';
   }
   return globalRootCache;
 }
