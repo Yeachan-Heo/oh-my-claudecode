@@ -17,14 +17,16 @@
  */
 
 import { spawnSync } from 'child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, readFileSync } from 'fs';
 import { dirname, join, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
 import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 const LINT_OUTPUT_LINES = 40;
@@ -32,6 +34,8 @@ const CONTEXT_BYTES = 1800;
 const TEST_OUTPUT_LINES = 60;
 const TEST_REASON_BYTES = 6000;
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+// Package managers that Windows starts through a `.cmd` shim, which spawnSync cannot start without a shell.
+const WINDOWS_SHIMS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
 
 function emit(output) {
   console.log(JSON.stringify(output));
@@ -41,17 +45,32 @@ function emitContinue() {
   emit({ continue: true, suppressOutput: true });
 }
 
-// The non-empty parts are joined into one PostToolUse context; with no part the hook continues silently.
+// The non-empty parts are joined into one PostToolUse context; with no part the hook continues silently. The caller keeps the
+// total within CONTEXT_BYTES.
 function emitNotes(parts) {
   const text = parts.filter(Boolean).join('\n');
   if (text === '') return emitContinue();
-  emit({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: boundedBytes(text, CONTEXT_BYTES) } });
+  emit({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
 }
 
 // The text is cut at a byte count; a character cut in two is written as the replacement character.
 function boundedBytes(text, bytes) {
   const buffer = Buffer.from(text, 'utf-8');
   return buffer.length <= bytes ? text : `${buffer.subarray(0, bytes).toString('utf-8')} ...`;
+}
+
+// The output is cut from its start, so the last lines (the summary and the failing names) survive.
+function tailBytes(output, bytes) {
+  const buffer = Buffer.from(output, 'utf-8');
+  if (buffer.length <= bytes) return output;
+  const kept = Math.max(0, bytes - Buffer.byteLength('... ', 'utf-8'));
+  return `... ${buffer.subarray(buffer.length - kept).toString('utf-8')}`;
+}
+
+// The header stays whole; the output after it is the newest part that fits the byte count.
+function headedOutput(header, output, bytes) {
+  const room = bytes - Buffer.byteLength(header, 'utf-8') - 1;
+  return `${header}\n${tailBytes(output, Math.max(0, room))}`;
 }
 
 function lastLines(text, count) {
@@ -68,8 +87,11 @@ function runArgv(argv, cwd, timeout) {
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
   });
-  if (result.error?.code === 'ENOENT') return { unavailable: true, output: `command not found: ${argv[0]}` };
-  if (result.error?.code === 'ETIMEDOUT') return { unavailable: true, output: `timed out after ${timeout} ms: ${argv[0]}` };
+  if (result.error?.code === 'ENOENT') {
+    const shim = process.platform === 'win32' && WINDOWS_SHIMS.has(argv[0]) ? ' (on Windows this is a .cmd shim, which a hook cannot start)' : '';
+    return { unavailable: true, output: `command not found: ${argv[0]}${shim}` };
+  }
+  if (result.error?.code === 'ETIMEDOUT') return { unavailable: true, timedOut: true, output: `timed out after ${timeout} ms: ${argv[0]}` };
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   if (result.error) return { failed: true, output: `${output}\n${result.error.message}` };
   return { failed: result.status !== 0, output };
@@ -90,7 +112,8 @@ function readState(path) {
   };
 }
 
-// A tool that cannot run is noted once per session under its key; the note carries no fix round and no Stop block.
+// A tool that cannot start, or a preset whose tool the project lacks, is noted once per session under its key; the note carries
+// no fix round and no Stop block.
 function toolNote(state, key, text) {
   if (state.noted[key]) return '';
   state.noted[key] = true;
@@ -100,7 +123,7 @@ function toolNote(state, key, text) {
 function writeState(path, state) {
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(state));
+    atomicWriteFileSync(path, JSON.stringify(state));
   } catch {
     // The state is best effort: a lost count only makes the next round a fresh one.
   }
@@ -145,21 +168,33 @@ async function postToolUse(data) {
   const formatter = await formatEdited(cwd, file);
   const formatNote = formatter ? `[AUTO CHECK] ${name} was formatted by ${formatter}. Read it before an edit that depends on its contents.` : '';
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
+
+  // The lint command runs before the state is read: it can take LINT_TIMEOUT_MS, and a concurrent hook may write the state meanwhile.
+  const config = readAutoCheckConfig();
+  const command = lintArgvFor(config, file, cwd);
+  if (command?.skip) {
+    const state = readState(statePath);
+    state.dirty = true;
+    const note = toolNote(state, `lint:${command.argv[0]}`, `${command.skip}: the lint step does not run here; this note is shown once per session.`);
+    writeState(statePath, state);
+    return emitNotes([formatNote, note]);
+  }
+  const lint = command ? runArgv(command.argv, command.cwd, LINT_TIMEOUT_MS) : null;
   const state = readState(statePath);
   state.dirty = true;
 
-  const config = readAutoCheckConfig();
-  const argv = lintArgvFor(config, file);
-  if (!argv) {
+  if (!lint) {
     writeState(statePath, state);
     const { syntaxReport } = await import('./lib/syntax-context.mjs');
     const report = await syntaxReport(file, { pluginRoot: process.env.CLAUDE_PLUGIN_ROOT || join(SCRIPT_DIR, '..'), cwd }).catch(() => null);
-    return emitNotes([formatNote, report]);
+    return emitNotes([formatNote, report && boundedBytes(report, CONTEXT_BYTES)]);
   }
 
-  const lint = runArgv(argv, cwd, LINT_TIMEOUT_MS);
   if (lint.unavailable) {
-    const note = toolNote(state, `lint:${argv[0]}`, `${lint.output}: the lint step is skipped for this session.`);
+    // A timeout has no result, so it is reported on every edit; a command that cannot start is noted once per session.
+    const note = lint.timedOut
+      ? `[AUTO CHECK] ${lint.output}: the lint result is unknown.`
+      : toolNote(state, `lint:${command.argv[0]}`, `${lint.output}: the lint command could not start; this note is shown once per session.`);
     writeState(statePath, state);
     return emitNotes([formatNote, note]);
   }
@@ -176,23 +211,32 @@ async function postToolUse(data) {
   if (rounds === config.maxFixRounds + 1) {
     return emitNotes([formatNote, `[AUTO CHECK] ${name} still fails lint after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining problems.`]);
   }
-  const text = `[AUTO CHECK] Lint failed for ${name} (fix round ${rounds} of ${config.maxFixRounds}). Fix the problems below, then edit the file again.\n${lastLines(lint.output, LINT_OUTPUT_LINES)}`;
-  return emitNotes([formatNote, text]);
+  const header = `[AUTO CHECK] Lint failed for ${name} (fix round ${rounds} of ${config.maxFixRounds}). Fix the problems below, then edit the file again.`;
+  const budget = CONTEXT_BYTES - Buffer.byteLength(formatNote, 'utf-8') - 1;
+  return emitNotes([formatNote, headedOutput(header, lastLines(lint.output, LINT_OUTPUT_LINES), budget)]);
 }
 
 // The test step on Stop: one run of autoCheck.test after an edit since the last run. A failure blocks the Stop with the last
 // 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
 async function stop(data) {
+  // A Stop that no hook may block passes before any state is read or written: blocking it would hold the compaction or the re-auth.
+  if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) return emitContinue();
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
-  const state = readState(statePath);
   const config = readAutoCheckConfig();
-  if (!config.test || !state.dirty) return emitContinue();
+  const before = readState(statePath);
+  if (!config.test || !before.dirty) return emitContinue();
 
-  state.dirty = false;
+  // Cleared before the command runs: an edit made meanwhile sets it again, so the next Stop runs the tests.
+  before.dirty = false;
+  writeState(statePath, before);
   const run = runArgv(config.test, cwd, config.testTimeoutMs);
+  // Read again after the run: only this Stop's result is written on top of the current state.
+  const state = readState(statePath);
   if (run.unavailable) {
-    const note = toolNote(state, `test:${config.test[0]}`, `${run.output}: the test step is skipped for this session.`);
+    const note = run.timedOut
+      ? `[AUTO CHECK] ${run.output}: the test result is unknown.`
+      : toolNote(state, `test:${config.test[0]}`, `${run.output}: the test command could not start; this note is shown once per session.`);
     writeState(statePath, state);
     return note ? emit({ continue: true, systemMessage: note }) : emitContinue();
   }
@@ -210,8 +254,8 @@ async function stop(data) {
     emit({ continue: true, systemMessage: `[AUTO CHECK] The tests still fail after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining failures.` });
     return;
   }
-  const reason = `[AUTO CHECK] The tests fail after your last edit (fix round ${rounds} of ${config.maxFixRounds}). Fix the failures below, then stop again.\n${lastLines(run.output, TEST_OUTPUT_LINES)}`;
-  emit({ decision: 'block', reason: boundedBytes(reason, TEST_REASON_BYTES) });
+  const header = `[AUTO CHECK] The tests fail after your last edit (fix round ${rounds} of ${config.maxFixRounds}). Fix the failures below, then stop again.`;
+  emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
 }
 
 async function main() {
