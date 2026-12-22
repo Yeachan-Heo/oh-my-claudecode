@@ -59,11 +59,14 @@ const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['::', 96], // IPv4-compatible, includes ::
   ['::ffff:0:0', 96], // IPv4-mapped
   ['64:ff9b::', 96], // NAT64
+  ['64:ff9b:1::', 48], // NAT64 local-use (RFC 8215)
   ['100::', 64], // discard
+  ['2001::', 32], // Teredo, embeds an IPv4 address
   ['2001:db8::', 32], // documentation
   ['2002::', 16], // 6to4
   ['fc00::', 7], // unique local
   ['fe80::', 10], // link-local
+  ['fec0::', 10], // deprecated site-local
   ['ff00::', 8], // multicast
 ];
 /** The dotted IPv4 text as a number, for a value that isIP has already accepted as IPv4. */
