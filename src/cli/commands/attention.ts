@@ -3,6 +3,7 @@
  */
 import {
   collectAttention,
+  sessionHostState,
   writeAttentionCache,
   type AttentionItem,
   type AttentionResult,
@@ -67,12 +68,26 @@ export async function attentionReply(
   if (env.OMC_ATTENTION !== '1') return { code: 1, stdout: OFF_NOTICE };
   if (text.trim() === '') return { code: 1, stdout: 'The reply is empty; nothing was sent.' };
 
-  const mapping = loadAllMappings().find((entry) => entry.sessionId === sessionId && !!entry.tmuxPaneId);
+  // The newest mapping: the registry appends, and one session has several (session-start, session-idle, questions).
+  const mapping = loadAllMappings().findLast((entry) => entry.sessionId === sessionId && !!entry.tmuxPaneId);
   if (!mapping) {
-    return { code: 1, stdout: `No panel is known for session ${sessionId}. Answer in its terminal: claude attach ${sessionId}` };
+    const { attachId } = await sessionHostState(sessionId, env);
+    const where = attachId !== null ? `claude attach ${attachId}` : 'its terminal';
+    return { code: 1, stdout: `No panel is known for session ${sessionId}. Answer in its terminal: ${where}` };
   }
 
-  const { buildDaemonConfig, injectReply } = await import('../../notifications/reply-listener.js');
+  const { buildDaemonConfig, handleApprovalReply, injectReply } = await import('../../notifications/reply-listener.js');
+  if (mapping.approvalRef) {
+    // An approval gate is resolved by its decision, never by text typed into the pane.
+    const decision = handleApprovalReply(mapping.approvalRef, text, 'attention');
+    return decision !== null
+      ? { code: 0, stdout: `Recorded ${decision} for session ${sessionId}.` }
+      : { code: 1, stdout: `Nothing was recorded: the reply is not a decision for session ${sessionId}.` };
+  }
+
+  const { refusal } = await sessionHostState(sessionId, env);
+  if (refusal !== null) return { code: 1, stdout: `Nothing was sent: ${refusal}. Answer in its terminal.` };
+
   const config = await buildDaemonConfig();
   if (!config) {
     return { code: 1, stdout: 'Replies are not configured: enable a reply-capable notification platform first.' };

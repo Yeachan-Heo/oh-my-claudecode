@@ -1,0 +1,26 @@
+# omc attention
+
+`omc attention` lists the sessions and OMC items that wait for a person. It is opt-in: set `OMC_ATTENTION=1`.
+
+## Queue
+
+- Host sessions come from `claude agents --json --all`. A session is listed while its `status` is `waiting` or its `state` is `blocked`.
+- OMC items come from the current directory: ultragoal goals in `review_blocked` or `failed`, and blocked missions.
+- A blocked mission is listed only while the host lists its session. A session that has ended drops out of the queue. While the host does not answer, no mission is listed; the output names the host status.
+- `--all` keeps the host sessions of every directory. OMC items stay those of the current directory.
+- Sorted by severity (high, medium, low), then by start time.
+
+## Recommended action
+
+- `omc attention reply <session-id> <text>` only for a session that waits for an input (`input needed`) or a worker request (`worker request`) and has a notification panel.
+- Permission prompts, sandbox requests, dialogs and blocked sessions without a known wait are answered in the session terminal.
+- `claude attach <id>` for a background session, with the short `id` the host lists. The full `sessionId` is not an attach target.
+
+## Reply
+
+`omc attention reply <session-id> <text>`:
+
+- Uses the newest notification mapping of the session. The registry appends, so the first match may be a stale event.
+- Refuses, sends nothing, and exits 1 when the host does not answer or the session waits for anything a reply cannot answer (consent above all).
+- Records an approval gate by its decision (`approve` or `deny`) and never types the text into the pane.
+- Exits 1 when no panel is known for the session; the message names `claude attach`.
