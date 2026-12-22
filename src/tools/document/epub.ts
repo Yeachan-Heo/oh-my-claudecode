@@ -48,8 +48,22 @@ const ROW_GROUPS: ReadonlySet<string> = new Set(['thead', 'tbody', 'tfoot']);
 /** The most characters of one text unit. A longer text is split, so that every part of it has an offset of its own. */
 const MAX_UNIT_CHARS = 8192;
 
-/** The most columns of a table grid. A span that reaches past it is cut there, so that a huge colspan takes no memory. */
+/**
+ * The most columns of a table grid. A span that reaches past it is cut there, so that one cell takes at most this many fields
+ * of its row.
+ */
 const MAX_GRID_COLUMNS = 1024;
+
+/**
+ * The most fields in the rows of all the tables of a document, the empty fields of spans included. A table that goes over it
+ * is refused.
+ */
+const MAX_GRID_FIELDS = 1_000_000;
+
+/** The fields that the rows of the tables of one document have written so far. */
+interface GridBudget {
+  fields: number;
+}
 
 /** The units of an epub package. The package must be a zip, opened by the caller. */
 export async function readEpub(archive: OpenArchive): Promise<Document> {
@@ -60,12 +74,13 @@ export async function readEpub(archive: OpenArchive): Promise<Document> {
   const packageDocument = await requirePart(load, packagePath, 'epub');
   const manifest = manifestOf(packageDocument, packagePath);
   const out = newDocument();
+  const grid: GridBudget = { fields: 0 };
   for (const [index, ref] of descendants(packageDocument, 'itemref').entries()) {
     const idref = ref.attrs.get('idref') ?? '';
     const chapterPath = manifest.get(idref);
     if (chapterPath === undefined) throw new Error(`Not an epub file: spine item ${idref} is not in the manifest`);
     addText(out, `## Chapter ${index + 1}`);
-    await readChapter(load, chapterPath, out);
+    await readChapter(load, chapterPath, out, grid);
   }
   return out;
 }
@@ -91,16 +106,16 @@ function decodeHref(href: string, packagePath: string): string {
   }
 }
 
-async function readChapter(load: PartLoader, chapterPath: string, out: Document): Promise<void> {
+async function readChapter(load: PartLoader, chapterPath: string, out: Document, grid: GridBudget): Promise<void> {
   const root = await requirePart(load, chapterPath, 'epub');
-  readBlocks(descendants(root, 'body')[0] ?? root, out);
+  readBlocks(descendants(root, 'body')[0] ?? root, out, grid);
 }
 
 /**
  * The blocks of an element, in order. Text that is not in a block (text and inline elements between blocks) is one
  * text unit of its own.
  */
-function readBlocks(el: XmlElement, out: Document): void {
+function readBlocks(el: XmlElement, out: Document, grid: GridBudget): void {
   let inline = '';
   for (const child of el.children) {
     if (typeof child === 'string') {
@@ -114,8 +129,8 @@ function readBlocks(el: XmlElement, out: Document): void {
     }
     addInline(out, inline);
     inline = '';
-    if (child.name === 'table' && !isLayoutTable(child)) addDataTable(out, child);
-    else if (elements(child).some(holdsBlock)) readBlocks(child, out);
+    if (child.name === 'table' && !isLayoutTable(child)) addDataTable(out, child, grid);
+    else if (elements(child).some(holdsBlock)) readBlocks(child, out, grid);
     else addBlock(out, child);
   }
   addInline(out, inline);
@@ -140,46 +155,61 @@ function isLayoutTable(table: XmlElement): boolean {
 }
 
 /** A table: its caption is a text unit before its rows, which are row units. The blocks of a cell make one text. */
-function addDataTable(out: Document, table: XmlElement): void {
+function addDataTable(out: Document, table: XmlElement, grid: GridBudget): void {
   for (const caption of elements(table)) {
     if (caption.name === 'caption') addBlock(out, caption);
   }
-  addTable(out, tableRows(table));
+  addTable(out, tableRows(table, grid));
 }
 
 /**
  * The rows of a table, in order, each as the text of its cells on the table grid. A cell takes the first column of its row
  * that no span of an earlier row covers, and a column that a span covers is empty. A rowspan stays in its row group, and a
- * span is cut at MAX_GRID_COLUMNS. A row without cells of its own adds no row.
+ * span is cut at MAX_GRID_COLUMNS. A row ends at its last cell with text: the columns after it are not written. A row
+ * without cells of its own adds no row.
  */
-function tableRows(table: XmlElement): string[][] {
+function tableRows(table: XmlElement, grid: GridBudget): string[][] {
   const rows: string[][] = [];
   for (const group of rowGroups(table)) {
-    // coveredUntil[column]: the index in the group of the first row in which the column is free again.
+    // coveredUntil[column]: the index in the group of the first row after which the column is free again.
     const coveredUntil: number[] = [];
     for (const [index, tr] of group.entries()) {
       const cells = cellsOf(tr);
+      if (cells.length === 0) continue;
       const row: string[] = [];
       let column = 0;
       for (const cell of cells) {
-        while (coveredUntil[column] > index) row[column++] = '';
+        while (coveredUntil[column] > index) column++;
         const colspan = wholeNumber(cell.attrs.get('colspan'));
         const rowspan = wholeNumber(cell.attrs.get('rowspan'));
         const width = column < MAX_GRID_COLUMNS ? Math.min(colspan >= 1 ? colspan : 1, MAX_GRID_COLUMNS - column) : 1;
         // A rowspan of 0 runs to the end of the row group.
         const span = rowspan === 0 ? group.length - index : rowspan >= 1 ? rowspan : 1;
         const until = Math.min(index + span, group.length);
-        const text = finalLines(inlineText(cell));
         for (let covered = column; covered < column + width; covered++) {
-          coveredUntil[covered] = until;
-          row[covered] = covered === column ? text : '';
+          coveredUntil[covered] = Math.max(coveredUntil[covered] ?? 0, until);
+        }
+        const text = finalLines(inlineText(cell));
+        if (text !== '') {
+          while (row.length < column) row.push('');
+          row.push(text);
         }
         column += width;
       }
-      if (cells.length > 0) rows.push(row);
+      // A row of empty cells keeps one field, so that it stays a row.
+      if (row.length === 0) row.push('');
+      grid.fields += row.length;
+      if (grid.fields > MAX_GRID_FIELDS) throw tooManyGridFields();
+      rows.push(row);
     }
   }
   return rows;
+}
+
+function tooManyGridFields(): Error {
+  return new Error(
+    `The tables of the document have more than ${MAX_GRID_FIELDS} fields. Extract a part of it with a dedicated tool.`,
+  );
 }
 
 /** A colspan or rowspan attribute as a whole number, or NaN when its value is not one. */
@@ -203,10 +233,19 @@ function rowGroups(table: XmlElement): XmlElement[][] {
       loose.push(child);
     } else if (ROW_GROUPS.has(child.name)) {
       loose = undefined;
-      groups.push(elements(child, 'tr'));
+      groups.push(groupRows(child));
     }
   }
   return groups;
+}
+
+/** The tr elements of a row group, in order. Nested row groups are entered, nested tables are not. */
+function groupRows(el: XmlElement, rows: XmlElement[] = []): XmlElement[] {
+  for (const child of elements(el)) {
+    if (child.name === 'tr') rows.push(child);
+    else if (ROW_GROUPS.has(child.name)) groupRows(child, rows);
+  }
+  return rows;
 }
 
 /** The td and th elements of a row. */

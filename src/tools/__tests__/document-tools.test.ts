@@ -963,6 +963,35 @@ describe('document_read on epub files', () => {
     expect(result.text).toContain('- column 1025: Dawka');
   });
 
+  it('writes no field after the last cell with text of a row, and refuses the tables of a document over the field budget', async () => {
+    const trailing = xhtml('<table><tr><th>Lek</th><th>Dawka</th></tr><tr><td colspan="1024">x</td></tr></table>');
+    const padded = await readTool(epubOf('colspan-trailing.epub', trailing));
+    expect(padded.isError).toBe(false);
+    expect(padded.text).toContain('| Lek | Dawka |\n| --- | --- |\n| x |  |');
+
+    const header = '<tr><th colspan="1024" rowspan="0">Lek</th><th>Dawka</th></tr>';
+    const empty = await readTool(epubOf('grid-empty.epub', xhtml(`<table>${header}${'<tr><td></td></tr>'.repeat(1000)}</table>`)));
+    expect(empty.isError).toBe(false);
+
+    const filled = await readTool(epubOf('grid-filled.epub', xhtml(`<table>${header}${'<tr><td>x</td></tr>'.repeat(1000)}</table>`)));
+    expect(filled.isError).toBe(true);
+    expect(filled.text).toContain('more than 1000000 fields');
+  });
+
+  it('keeps a span that a later row overlaps from ending early, so that a cell after it stays in its column', async () => {
+    const chapter = xhtml('<table><tr><th>H1</th><th>H2</th><th>H3</th></tr><tr><td>A</td><td rowspan="3">B</td><td>c</td></tr><tr><td colspan="3">X</td></tr><tr><td>a</td><td>c</td></tr></table>');
+    const result = await readTool(epubOf('overlap.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| a |  | c |');
+  });
+
+  it('reads the rows of a row group nested in another row group', async () => {
+    const chapter = xhtml('<table><tr><th>Lek</th><th>Dawka</th></tr><tbody><tbody><tr><td>Ibuprofen</td><td>200</td></tr></tbody></tbody></table>');
+    const result = await readTool(epubOf('nested-groups.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Lek | Dawka |\n| --- | --- |\n| Ibuprofen | 200 |');
+  });
+
   it('reads the caption of a table before its rows', async () => {
     const chapter = xhtml('<table><caption>Tabela 1. Dawki w mg</caption><tr><th>Lek</th><th>Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
     const result = await readTool(epubOf('caption.epub', chapter));
