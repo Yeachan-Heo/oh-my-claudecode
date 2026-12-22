@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -549,16 +549,16 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
 
   it("finds a checkpoint of a turn by its label, and fails when the turn has none", () => {
     const dir = makeRepo();
-    const id = createCheckpoint(dir, "auto t2 s1/main: task");
+    const id = recordTurnPoint(dir, "s1", 2, "auto t2 s1/main: task");
     expect(checkpointIdForTurn(dir, 2)).toBe(id);
     expect(() => checkpointIdForTurn(dir, 9)).toThrow(CheckpointError);
   });
 
   it("refuses a turn that two sessions have, lists them, and picks one with the session option", () => {
     const dir = makeRepo();
-    const older = createCheckpoint(dir, "auto t1 s-old/main: task");
+    const older = recordTurnPoint(dir, "s-old", 1, "auto t1 s-old/main: task");
     writeFileSync(join(dir, "base.txt"), "v2\n");
-    const newer = createCheckpoint(dir, "auto t1 s-new/main: task");
+    const newer = recordTurnPoint(dir, "s-new", 1, "auto t1 s-new/main: task");
 
     expect(() => checkpointIdForTurn(dir, 1)).toThrow(/--session[\s\S]*s-old[\s\S]*s-new/);
     expect(checkpointIdForTurn(dir, 1, { session: "s-new" })).toBe(newer);
@@ -596,5 +596,126 @@ describe("rollback of .omc files and of paths", () => {
 
     expect(readFileSync(join(dir, "pkg", "a.txt"), "utf8")).toBe("v1\n");
     expect(existsSync(join(dir, "pkg", "new.txt"))).toBe(false);
+  });
+
+  it("keeps the tracked .omc files of a directory that a path rollback restores", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "pkg", ".omc", "skills"), { recursive: true });
+    writeFileSync(join(dir, "pkg", "a.txt"), "v1\n");
+    writeFileSync(join(dir, "pkg", ".omc", "skills", "x.md"), "kept\n");
+    git(dir, ["add", "-f", "pkg"]);
+    commit(dir, "add pkg with tracked .omc");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "pkg", "a.txt"), "v2\n");
+    writeFileSync(join(dir, "pkg", ".omc", "skills", "x.md"), "edited\n");
+
+    rollbackToCheckpoint(dir, id, false, { paths: ["pkg"] });
+
+    expect(readFileSync(join(dir, "pkg", "a.txt"), "utf8")).toBe("v1\n");
+    expect(readFileSync(join(dir, "pkg", ".omc", "skills", "x.md"), "utf8")).toBe("edited\n");
+    expect(git(dir, ["ls-files", "pkg/.omc"])).toBe("pkg/.omc/skills/x.md");
+  });
+
+  it("removes no ignored, nested, linked, .git or .omc path when a path rollback names it", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "ignored.txt"), "ignored before\n");
+    git(dir, ["init", "-q", "nested"]);
+    git(join(dir, "nested"), ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "nested"]);
+    writeFileSync(join(dir, "nested", "work.txt"), "nested work\n");
+    const outside = mkdtempSync(join(tmpdir(), "omc-checkpoint-outside-"));
+    tempDirs.push(outside);
+    writeFileSync(join(outside, "victim.txt"), "outside\n");
+    symlinkSync(outside, join(dir, "link"));
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "ignored.txt"), "agent overwrite\n");
+
+    for (const path of ["ignored.txt", "nested", "link/victim.txt", ".git"]) {
+      expect(() => rollbackToCheckpoint(dir, id, false, { paths: [path] })).toThrow(CheckpointError);
+    }
+
+    expect(readFileSync(join(dir, "ignored.txt"), "utf8")).toBe("agent overwrite\n");
+    expect(readFileSync(join(dir, "nested", "work.txt"), "utf8")).toBe("nested work\n");
+    expect(existsSync(join(dir, "nested", ".git"))).toBe(true);
+    expect(readFileSync(join(outside, "victim.txt"), "utf8")).toBe("outside\n");
+    expect(existsSync(join(dir, "link"))).toBe(true);
+    expect(existsSync(join(dir, ".git"))).toBe(true);
+  });
+
+  it("refuses the whole repository for --path . and reads a glob path literally", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "before changes");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["."] })).toThrow(/whole repository/);
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["*"] })).toThrow(/neither the checkpoint nor the worktree snapshot/);
+    expect(git(dir, ["ls-files", "base.txt"])).toBe("base.txt");
+  });
+});
+
+describe("snapshots of directories outside the tracked tree", () => {
+  it("leaves out a repository inside an untracked directory, and keeps a directory whose .git git does not accept", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "vendor", "foo"), { recursive: true });
+    git(join(dir, "vendor", "foo"), ["init", "-q"]);
+    writeFileSync(join(dir, "vendor", "foo", "x.txt"), "x\n");
+    mkdirSync(join(dir, "broken", ".git"), { recursive: true });
+    writeFileSync(join(dir, "broken", "x.txt"), "kept\n");
+
+    const id = createCheckpoint(dir, "nested in untracked parent");
+    const files = git(dir, ["ls-tree", "-r", "--name-only", id]).split("\n");
+    expect(files).toContain("broken/x.txt");
+    expect(files.some((file) => file.startsWith("vendor/"))).toBe(false);
+
+    rollbackToCheckpoint(dir, id, true);
+    expect(existsSync(join(dir, "vendor", "foo", ".git"))).toBe(true);
+  });
+});
+
+describe("shadow repositories of directories outside git", () => {
+  /** Runs `run` with OMC_HOME pointed at a fresh state home, and restores the previous value afterwards. */
+  function withStateHome(run: (stateHome: string) => void): void {
+    const stateHome = mkdtempSync(join(tmpdir(), "omc-checkpoint-home-"));
+    tempDirs.push(stateHome);
+    const previous = process.env.OMC_HOME;
+    process.env.OMC_HOME = stateHome;
+    try {
+      run(stateHome);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = previous;
+    }
+  }
+
+  it("keeps the points of two directories under one .omc-workspace marker apart", () => {
+    withStateHome(() => {
+      const parent = mkdtempSync(join(tmpdir(), "omc-checkpoint-workspace-"));
+      tempDirs.push(parent);
+      writeFileSync(join(parent, ".omc-workspace"), "{}");
+      const first = join(parent, "first");
+      const second = join(parent, "second");
+      mkdirSync(first);
+      mkdirSync(second);
+      createCheckpoint(first, "point of first", { shadowFallback: true });
+      createCheckpoint(second, "point of second", { shadowFallback: true });
+
+      expect(listCheckpoints(first, { shadowFallback: true }).map((entry) => entry.label)).toEqual(["point of first"]);
+      expect(listCheckpoints(second, { shadowFallback: true }).map((entry) => entry.label)).toEqual(["point of second"]);
+    });
+  });
+
+  it("keeps an object written just before a prune when the prune frees the shadow repository", () => {
+    withStateHome((stateHome) => {
+      const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-plain-"));
+      tempDirs.push(dir);
+      createCheckpoint(dir, "auto t1 s1/main: one", { shadowFallback: true });
+      writeFileSync(join(dir, "f.txt"), "two\n");
+      createCheckpoint(dir, "auto t2 s1/main: two", { shadowFallback: true });
+      const [shadowName = ""] = readdirSync(join(stateHome, "state", "checkpoints"));
+      const shadow = join(stateHome, "state", "checkpoints", shadowName);
+      // An object another process has written but not referenced yet: the prune must keep it.
+      const blob = execFileSync("git", ["--git-dir", shadow, "hash-object", "-w", "--stdin"], { input: "pending\n", encoding: "utf8" }).trim();
+
+      expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 1, maxAgeMs: Number.MAX_SAFE_INTEGER, shadowFallback: true })).toBe(1);
+      expect(() => execFileSync("git", ["--git-dir", shadow, "cat-file", "-e", blob])).not.toThrow();
+    });
   });
 });

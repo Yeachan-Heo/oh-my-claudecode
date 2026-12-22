@@ -23,7 +23,7 @@
 
 import { createHash } from "crypto";
 import { execFileSync } from "child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -305,15 +305,45 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
 }
 
 /**
- * Untracked directories that hold a repository of their own (a `.git` entry inside). The snapshot leaves them out and the
- * rollback never removes them: `git clean -fd` keeps nested repositories, which need `-ff`.
+ * Nested repositories: untracked directories that git itself takes for a repository root, at any depth below an untracked
+ * directory. The snapshot leaves them out and the rollback never removes them: `git clean -fd` keeps nested repositories,
+ * which need `-ff`.
  */
 function nestedRepositories(repo: Repo): string[] {
-  return gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"])
-    .toString("utf8")
-    .split("\0")
-    .filter((path) => path.endsWith("/") && existsSync(join(repo.cwd, path, ".git")))
-    .map((path) => path.slice(0, -1));
+  const nested: string[] = [];
+  const visit = (dir: string): void => {
+    // A `.git` entry is only a candidate: git decides whether it makes a repository root.
+    if (existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir)) {
+      nested.push(dir);
+      return;
+    }
+    for (const entry of readdirSync(join(repo.cwd, dir), { withFileTypes: true })) {
+      if (entry.isDirectory()) visit(`${dir}/${entry.name}`);
+    }
+  };
+  for (const path of gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"]).toString("utf8").split("\0")) {
+    if (path.endsWith("/")) visit(path.slice(0, -1));
+  }
+  return nested;
+}
+
+/**
+ * Whether git takes `dir` (relative to the worktree) for a repository root, which means its own toplevel is that directory.
+ * A `.git` entry git does not accept (an empty directory, a file pointing nowhere) leaves the directory plain files.
+ */
+function isRepositoryRoot(worktree: string, dir: string): boolean {
+  const target = join(worktree, dir);
+  // The variables of the snapshot's own repository must not steer discovery from the candidate directory.
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    const toplevel = git({ cwd: target, env, shadow: false }, ["rev-parse", "--show-toplevel"]);
+    return realpathSync(toplevel) === realpathSync(target);
+  } catch {
+    return false;
+  }
 }
 
 interface RefEntry {
@@ -545,25 +575,101 @@ export function diffCheckpoint(cwd: string, checkpointId: string, options: { sha
   return changes;
 }
 
+/** A path the user typed for a path rollback, and the repository-relative spec it names. */
+interface PathTarget {
+  readonly path: string;
+  readonly spec: string;
+}
+
+/** What a path rollback does, worked out before anything is written. */
+interface PathPlan {
+  /** Repository-relative paths the checkpoint holds: restored from it. */
+  readonly restore: readonly string[];
+  /** Files the worktree snapshot holds and the checkpoint lacks: each removed on its own. */
+  readonly remove: readonly string[];
+}
+
 /**
- * Restore the listed paths from a checkpoint. A path is read relative to `cwd`, as the user typed it, and taken from the
- * repository toplevel. A path the checkpoint does not hold is removed from the worktree and the index, since the checkpoint
- * has no version of it to restore.
+ * The repository-relative spec of each path the user typed, as seen from `cwd`. A spec is read literally by git (`:(literal)`),
+ * never as a pattern, and a path that names the whole repository or lies in .omc/ or .git/ is refused.
  */
-function restorePaths(repo: Repo, cwd: string, full: string, paths: readonly string[]): void {
-  const specs = paths.map((path) => {
+function pathTargets(repo: Repo, cwd: string, paths: readonly string[]): PathTarget[] {
+  return paths.map((path) => {
     const spec = relative(repo.cwd, resolve(cwd, path)).split(sep).join("/");
-    if (spec === "" || spec === ".." || spec.startsWith("../") || isAbsolute(spec) || spec.split("/").includes(".omc")) {
-      throw new CheckpointError(`path "${path}" is outside the repository or in .omc/ and cannot be restored`);
+    if (spec === "") {
+      throw new CheckpointError(`path "${path}" is the whole repository; roll back without --path to restore all of it`);
     }
-    return spec;
+    if (spec === ".." || spec.startsWith("../") || isAbsolute(spec)) {
+      throw new CheckpointError(`path "${path}" is outside the repository and cannot be restored`);
+    }
+    const parts = spec.split("/");
+    if (parts.includes(".omc") || parts.includes(".git")) {
+      throw new CheckpointError(`path "${path}" is in .omc/ or .git/ and cannot be restored`);
+    }
+    return { path, spec };
   });
-  const inCheckpoint = git(repo, ["ls-tree", "-r", "-z", "--name-only", full, "--", ...specs]).split("\0").filter(Boolean);
-  const present = specs.filter((spec) => inCheckpoint.some((file) => file === spec || file.startsWith(`${spec}/`)));
-  if (present.length > 0) git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...present]);
-  for (const spec of specs.filter((item) => !present.includes(item))) {
-    git(repo, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", spec]);
-    rmSync(join(repo.cwd, spec), { recursive: true, force: true });
+}
+
+/** Whether `file` is `spec` or lies under it. */
+function within(spec: string, file: string): boolean {
+  return file === spec || file.startsWith(`${spec}/`);
+}
+
+/**
+ * Plan a path rollback. A path must be in the checkpoint or in the worktree snapshot; one in neither (an ignored file, a
+ * nested repository, a path that does not exist) is refused. The snapshot holds only what the rollback may touch, so the
+ * only files removed are those it holds and the checkpoint lacks. Every refusal is raised here, before any change.
+ */
+function planPathRestore(repo: Repo, full: string, preTree: string, targets: readonly PathTarget[]): PathPlan {
+  const checkpointFiles = gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", full]).toString("utf8").split("\0").filter(Boolean);
+  const remove = gitBytes(repo, [
+    "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
+    ...targets.map((target) => `:(literal)${target.spec}`),
+  ])
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean);
+  const restore: string[] = [];
+  for (const target of targets) {
+    const inCheckpoint = checkpointFiles.some((file) => within(target.spec, file));
+    if (!inCheckpoint && !remove.some((file) => within(target.spec, file))) {
+      throw new CheckpointError(
+        `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
+      );
+    }
+    if (inCheckpoint) restore.push(target.spec);
+  }
+  for (const file of remove) {
+    if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
+      throw new CheckpointError(`"${file}" is in .omc/ or .git/ and cannot be removed; nothing was changed`);
+    }
+    if (ancestorReplaced(repo.cwd, Buffer.from(file))) {
+      throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; nothing was changed`);
+    }
+    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CheckpointError(`"${file}" is a directory in the worktree, not a file; nothing was changed`);
+    }
+  }
+  return { restore, remove };
+}
+
+/**
+ * Carry out a planned path rollback: restore the checkpoint's versions, then remove the files the checkpoint lacks. The
+ * `.omc` exclude keeps every OMC state file out of the restore, at any depth below the restored paths.
+ */
+function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
+  if (plan.restore.length > 0) {
+    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
+  }
+  if (plan.remove.length > 0) {
+    gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
+      input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
+    });
+    for (const file of plan.remove) {
+      const abs = join(repo.cwd, file);
+      // unlink never follows a link: a symlink is removed itself and its target stays.
+      if (lstatSync(abs, { throwIfNoEntry: false })) unlinkSync(abs);
+    }
   }
 }
 
@@ -597,12 +703,17 @@ export function rollbackToCheckpoint(
     );
   }
 
-  snapshotCommit(repo, `pre-rollback ${checkpointId}`);
-
   if (paths.length > 0) {
-    restorePaths(repo, cwd, full, paths);
+    // Every refusal of a path rollback is decided on the snapshot tree first: a refused rollback writes no point and changes nothing.
+    const targets = pathTargets(repo, cwd, paths);
+    const preTree = snapshotTree(repo);
+    const plan = planPathRestore(repo, full, preTree, targets);
+    snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
+    applyPathRestore(repo, full, plan);
     return;
   }
+
+  snapshotCommit(repo, `pre-rollback ${checkpointId}`);
   // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
   // keeps every .omc path, tracked or not, out of the restore.
   git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE]);
@@ -611,8 +722,9 @@ export function rollbackToCheckpoint(
 
 /**
  * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. A shadow
- * repository holds nothing but checkpoints, so `gc --prune=now` frees their space at once. A user's repository is left to
- * its own gc: its objects are not ours to prune.
+ * repository holds nothing but checkpoints, so its garbage is ours to collect. Objects younger than an hour are kept:
+ * another process may have written them and not yet pointed a ref at them (the window between `git add` and `update-ref`).
+ * A user's repository is left to its own gc: its objects are not ours to prune.
  */
 function dropDanglingAliases(repo: Repo): void {
   const live = new Set(listRefs(repo).map((entry) => entry.sha));
@@ -620,7 +732,7 @@ function dropDanglingAliases(repo: Repo): void {
     const [ref, sha] = line.split("\t");
     if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
   }
-  if (repo.shadow) git(repo, ["gc", "--prune=now", "--quiet"]);
+  if (repo.shadow) git(repo, ["gc", "--prune=1.hour.ago", "--quiet"]);
 }
 
 export interface PruneOptions {
