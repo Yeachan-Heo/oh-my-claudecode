@@ -50,6 +50,18 @@ function requestSignal(signal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+/**
+ * fetch for a media request. A request that got no reply (a refused, reset or timed-out connection) is marked transient: a status
+ * poll or a download may send it again. The message names the error kind only.
+ */
+async function sendRequest(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    throw Object.assign(new Error(`media request got no reply: ${error?.name ?? 'error'}`), { transient: true });
+  }
+}
+
 function isLoopbackHost(hostname) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
@@ -165,7 +177,8 @@ function falKeyOf(env) {
 }
 
 /**
- * An HTTP failure with its status. The caller says whether the same request may be sent again. A Retry-After in seconds
+ * An HTTP failure with its status. The caller says whether the same request may be sent again at the start (`retryable`).
+ * `transient` marks a status that a status poll or a download may repeat: 408, 429 and every 5xx. A Retry-After in seconds
  * becomes retryAfterMs; an HTTP date is ignored. The message carries the status only.
  */
 function httpError(message, response, retryable) {
@@ -173,17 +186,19 @@ function httpError(message, response, retryable) {
   return Object.assign(new Error(message), {
     status: response.status,
     retryable,
+    transient: response.status === 408 || response.status === 429 || response.status >= 500,
     retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
   });
 }
 
 /**
- * One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. Only a 429 may be
- * sent again: a 5xx can come after fal accepted the request, and a repeat would bill the render twice.
+ * One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. At the start only a
+ * 429 may be sent again: a 5xx can come after fal accepted the request, and a repeat would bill the render twice. A status poll
+ * or a download repeats a 5xx as transient (see httpError).
  */
 async function falRequest(url, key, body, signal) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
-  const response = await fetch(url, {
+  const response = await sendRequest(url, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body,
@@ -237,7 +252,7 @@ function videoPath(id) {
  * against a live gateway.
  */
 async function gatewayRequest(base, method, path, body, signal) {
-  const response = await fetch(`${base}/${path}`, {
+  const response = await sendRequest(`${base}/${path}`, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),

@@ -403,11 +403,18 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
 });
 
 /** A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`. */
-async function falQueueServer(options: { startStatus?: number; statuses?: string[]; fileBytes?: Buffer }): Promise<string> {
+async function falQueueServer(options: {
+  startStatus?: number;
+  statuses?: string[];
+  fileBytes?: Buffer;
+  statusFailures?: number;
+}): Promise<string> {
   const ref = { base: '' };
   const statuses = options.statuses ?? ['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED'];
   const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 1);
   let polls = 0;
+  // The first `statusFailures` status requests answer 502, the way a queue can drop one reply.
+  let statusFailures = options.statusFailures ?? 0;
   ref.base = await localServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.method === 'POST' && req.url === '/fal-ai/t') {
@@ -417,6 +424,11 @@ async function falQueueServer(options: { startStatus?: number; statuses?: string
       }
       res.end(JSON.stringify({ status_url: `${ref.base}/s`, response_url: `${ref.base}/r` }));
     } else if (req.url === '/s') {
+      if (statusFailures > 0) {
+        statusFailures -= 1;
+        res.writeHead(502).end('{}');
+        return;
+      }
       res.end(JSON.stringify({ status: statuses[Math.min(polls, statuses.length - 1)] }));
       polls += 1;
     } else if (req.url === '/r') {
@@ -535,14 +547,23 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
  * the body of each start request.
  */
 async function gatewayServer(
-  options: { startStatus?: number; pollStatus?: string; pollErrors?: number; fileStatus?: number; fileBytes?: Buffer } = {},
+  options: {
+    startStatus?: number;
+    pollStatus?: string;
+    pollErrors?: number;
+    pollDrops?: number;
+    fileStatus?: number;
+    fileBytes?: Buffer;
+  } = {},
 ) {
   const ref = { base: '' };
   const requests: string[] = [];
   const bodies: Array<Record<string, unknown>> = [];
   const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 5);
-  // The first `pollErrors` status requests answer 503, the way a gateway can drop one reply.
+  // The first `pollErrors` status requests answer 503, the way a gateway can drop one reply; the first `pollDrops` close the
+  // connection without a reply.
   let pollErrors = options.pollErrors ?? 0;
+  let pollDrops = options.pollDrops ?? 0;
   ref.base = await localServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
     let raw = '';
@@ -557,6 +578,11 @@ async function gatewayServer(
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ id: 'v1' }));
       } else if (req.method === 'GET' && req.url === '/videos/v1') {
+        if (pollDrops > 0) {
+          pollDrops -= 1;
+          req.socket.destroy();
+          return;
+        }
         if (pollErrors > 0) {
           pollErrors -= 1;
           res.writeHead(503).end('{}');
@@ -665,6 +691,33 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
 
     expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'gateway' });
     expect(gateway.requests).not.toContain('DELETE /videos/v1');
+  });
+
+  it('a dropped connection on a status poll is polled again: one start, no cancel at the provider', async () => {
+    const gateway = await gatewayServer({ pollDrops: 1 });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'c', candidates: ['gateway'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'gateway' });
+    expect(readJob(omcRoot, job.id)?.attempts).toHaveLength(1);
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(gateway.requests).not.toContain('DELETE /videos/v1');
+  });
+
+  it('a 502 on a fal status poll is polled again: one start, and the job is not handed to the next provider', async () => {
+    const base = await falQueueServer({ statusFailures: 1, statuses: ['COMPLETED'] });
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'f', candidates: ['fal'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({
+      status: 'succeeded',
+      provider: 'fal',
+      attempts: [{ provider: 'fal', status: 'succeeded' }],
+    });
   });
 
   it('a failed download of a finished request is not cancelled at the provider', async () => {

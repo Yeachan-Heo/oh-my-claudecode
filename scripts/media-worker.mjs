@@ -90,8 +90,9 @@ async function runAttempt(job, name, config, attempt) {
     return fail(error, error?.retryable === true);
   }
 
-  // The request is accepted. A transient poll error (retryable) is polled again until the deadline. The request is cancelled at the
-  // provider on an interrupt, a timeout or an error that ends the poll, but not when the provider itself reports the job failed.
+  // The request is accepted. A transient poll error (no reply, a timeout, 408, 429 or 5xx) is polled again until the deadline. The
+  // request is cancelled at the provider on an interrupt, a timeout or an error that ends the poll, but not when the provider itself
+  // reports the job failed. A poll sends no new request, so a repeat does not bill the job twice.
   try {
     for (;;) {
       if (interrupted) throw failure('cancelled', 'The job was cancelled.');
@@ -99,7 +100,7 @@ async function runAttempt(job, name, config, attempt) {
       try {
         reply = await adapter.poll(handle, { env, signal: stop.signal });
       } catch (error) {
-        if (error?.retryable === true && !interrupted && Date.now() < deadline) {
+        if (error?.transient === true && !interrupted && Date.now() < deadline) {
           await sleep(POLL_INTERVAL_MS);
           continue;
         }
@@ -124,7 +125,7 @@ async function runAttempt(job, name, config, attempt) {
         download = await adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal });
         break;
       } catch (error) {
-        if (error?.retryable !== true || interrupted || Date.now() >= deadline) throw error;
+        if (error?.transient !== true || interrupted || Date.now() >= deadline) throw error;
         await sleep(POLL_INTERVAL_MS);
       }
     }
