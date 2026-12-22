@@ -21,8 +21,9 @@ const INDEX_KEY_LENGTH = 24;
 
 const ROLE_ASSIGNMENT_OPENING = /^(You are (the|a|an|one|on|in) |Task: |Branch: )/;
 const MEMORY_TAG_BLOCK = /<(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)>[\s\S]*?<\/\1>/g;
-// Records the host or another agent writes as user text, not the owner: task and teammate messages, interrupts, local command output.
-const HOST_RECORD_PREFIXES = ['<task-notification', '<teammate-message', '<agent-message', '<cross-session-message', '<system-reminder', '<local-command-stdout', '<local-command-stderr', '[Request interrupted by user', 'Another Claude session sent a message:'];
+// Records the host, the desktop app or another agent writes as user text, not the owner: task and teammate messages, interrupts, local command
+// output, side-session, CI and scheduled-task events.
+const HOST_RECORD_PREFIXES = ['<task-notification', '<teammate-message', '<agent-message', '<cross-session-message', '<system-reminder', '<local-command-stdout', '<local-command-stderr', '[Request interrupted by user', 'Another Claude session sent a message:', '<side-sessions-event', '<ci-monitor-event', '<scheduled-task'];
 const COMMAND_RECORD_PREFIXES = ['<command-name>', '<command-message>'];
 const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 
@@ -42,7 +43,7 @@ export function isOwnerTyped(entry, entrypoints = OWNER_ENTRYPOINTS) {
   if (entry.kind !== 'user' || entry.isSidechain || entry.isMeta) return false;
   if (entry.origin && typeof entry.origin.kind === 'string' && entry.origin.kind !== 'human') return false;
   if (entry.entrypoint !== null && !entrypoints.includes(entry.entrypoint)) return false;
-  return ownerTextOf(entry.text ?? '') !== null;
+  return ownerTextOf(stripMemoryTags(entry.text ?? '')) !== null;
 }
 
 // The text of a user record the owner typed, or null when the record is host or agent text. A slash command carries the owner's text only in
@@ -118,9 +119,14 @@ function readCodexSession(file) {
   const meta = parseLine(lines[0] ?? '')?.payload ?? {};
   const interactive = CODEX_INTERACTIVE_SOURCES.includes(meta.source) && meta.originator !== 'codex_exec';
   const records = lines.slice(1).map(parseLine).filter((record) => record && record.timestamp);
-  // The owner's messages are the user_message events when the session has them. The response items carry the same messages beside injected
-  // context (instructions, environment, shell commands, skills), so they are read only from a session without the events.
-  const hasEvents = records.some((record) => record.type === 'event_msg' && record.payload?.type === 'user_message');
+  // The owner's messages are the user_message events and the user response items. A response item that repeats an event's text is the event's
+  // mirror and counts once: each event consumes one matching response item. Injected context among the response items is dropped by prefix.
+  const eventCounts = new Map();
+  for (const record of records) {
+    if (record.type !== 'event_msg' || record.payload?.type !== 'user_message' || typeof record.payload.message !== 'string') continue;
+    const key = stripMemoryTags(record.payload.message);
+    eventCounts.set(key, (eventCounts.get(key) ?? 0) + 1);
+  }
   const prompts = [];
   const chunks = [];
   const addPrompt = (epoch, text) => {
@@ -135,12 +141,13 @@ function readCodexSession(file) {
       if (payload.type === 'user_message') addPrompt(epoch, typeof payload.message === 'string' ? payload.message : '');
     } else if (record.type === 'response_item') {
       if (payload.role === 'user') {
-        if (!hasEvents) {
-          addPrompt(epoch, (Array.isArray(payload.content) ? payload.content : [])
-            .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
-            .map((block) => block.text)
-            .join('\n'));
-        }
+        const text = (Array.isArray(payload.content) ? payload.content : [])
+          .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
+          .map((block) => block.text)
+          .join('\n');
+        const key = stripMemoryTags(text);
+        if ((eventCounts.get(key) ?? 0) > 0) eventCounts.set(key, eventCounts.get(key) - 1);
+        else addPrompt(epoch, text);
       } else if (payload.type === 'message' && payload.role === 'assistant') {
         const text = (Array.isArray(payload.content) ? payload.content : []).map((block) => (block && block.text) || '').join(' ');
         chunks.push({ epoch, text: normalizeText(text) });
@@ -165,7 +172,7 @@ async function readClaudeTranscript(file) {
     const epoch = Date.parse(entry.ts ?? '');
     if (!Number.isFinite(epoch)) continue;
     if (entry.kind === 'user' && isOwnerTyped(entry)) {
-      const text = stripMemoryTags(ownerTextOf(entry.text ?? '') ?? '');
+      const text = ownerTextOf(stripMemoryTags(entry.text ?? '')) ?? '';
       if (text) prompts.push({ epoch, tool: 'claude', project, cwd, session: entry.sessionId ?? basename(file, '.jsonl'), text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
       const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
