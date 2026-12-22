@@ -5,7 +5,7 @@
 // replaced; labels such as "Bearer" or "sk-" stay so the message is still readable.
 // Order matters: narrower patterns run before the generic long-token pattern.
 
-const SECRET_PATTERNS = [
+const SPECIFIC_SECRET_PATTERNS = [
   [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
   [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g, '$1[REDACTED]'],
@@ -21,13 +21,26 @@ const SECRET_PATTERNS = [
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],
   // Headers and credential parameters written inline (x-api-key:, api_key=, Authorization: with or without Bearer).
   [/\b((?:x-api-key|api-key|api_key|apikey|authorization)\s*[:=]\s*(?:Bearer\s+)?)[^\s"']+/gi, '$1[REDACTED]'],
-  [/(?<![A-Za-z0-9_=-])[A-Za-z0-9_=-]{40,}(?![A-Za-z0-9_=-])/g, '[REDACTED]'],
 ];
 
-function mask(text) {
+// The generic pattern: any run of 40 or more [A-Za-z0-9_=-] characters. It also matches commit SHAs and long identifiers, so text kept for later reading
+// (maskSpecific) leaves it out.
+const GENERIC_TOKEN_PATTERN = [/(?<![A-Za-z0-9_=-])[A-Za-z0-9_=-]{40,}(?![A-Za-z0-9_=-])/g, '[REDACTED]'];
+const SECRET_PATTERNS = [...SPECIFIC_SECRET_PATTERNS, GENERIC_TOKEN_PATTERN];
+
+const applyPatterns = (text, patterns) => {
   let s = String(text ?? '');
-  for (const [re, replacement] of SECRET_PATTERNS) s = s.replace(re, replacement);
+  for (const [re, replacement] of patterns) s = s.replace(re, replacement);
   return s;
+};
+
+function mask(text) {
+  return applyPatterns(text, SECRET_PATTERNS);
 }
 
-module.exports = { mask, SECRET_PATTERNS };
+// The credential patterns only: a known key shape is masked, a commit SHA or an identifier is not.
+function maskSpecific(text) {
+  return applyPatterns(text, SPECIFIC_SECRET_PATTERNS);
+}
+
+module.exports = { mask, maskSpecific, SECRET_PATTERNS };

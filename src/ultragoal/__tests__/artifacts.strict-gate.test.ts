@@ -124,6 +124,102 @@ function commitTracked(cwd: string, message: string): void {
   git(cwd, 'commit', '-q', '-am', message);
 }
 
+/** The critic records its verdict as `VERDICT:`; the SubagentStop record carries APPROVE from that line. */
+const CRITIC = 'oh-my-claudecode:critic';
+const CRITIC_APPROVE = '## Critique\nThe plan holds on every criterion.\n\n**VERDICT: APPROVE**';
+
+function reviewCriticThroughHooks(cwd: string): void {
+  const base = { session_id: SESSION, transcript_path: '', cwd, permission_mode: 'default' };
+  processSubagentStart({ ...base, hook_event_name: 'SubagentStart', agent_id: 'ag-critic', agent_type: CRITIC, prompt: 'review' });
+  processSubagentStop({ ...base, hook_event_name: 'SubagentStop', agent_id: 'ag-critic', agent_type: CRITIC, last_assistant_message: CRITIC_APPROVE });
+  flushPendingWrites();
+}
+
+describe('ultragoal strict reviewer list and boundary review', () => {
+  const THREE_GOALS = {
+    brief: 'brief',
+    goals: [
+      { title: 'First', objective: 'Complete first milestone.' },
+      { title: 'Second', objective: 'Complete second milestone.' },
+      { title: 'Third', objective: 'Complete third milestone.' },
+    ],
+  };
+
+  it('OMC_ULTRAGOAL_STRICT_REVIEWERS with critic refuses the strict gate without a critic record', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      const final = await startFinalGoal(cwd);
+      reviewThroughHooks(cwd);
+      await withEnv({ OMC_ULTRAGOAL_STRICT_GATE: '1', OMC_ULTRAGOAL_STRICT_REVIEWERS: 'code-reviewer,architect,critic' }, async () => {
+        await expect(finalCheckpoint(cwd, final)).rejects.toThrow(/critic \(APPROVE\)/);
+      });
+    });
+  });
+
+  it('OMC_ULTRAGOAL_STRICT_REVIEWERS with critic accepts the strict gate once a critic record binds to the tree', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      const final = await startFinalGoal(cwd);
+      reviewThroughHooks(cwd);
+      reviewCriticThroughHooks(cwd);
+      await withEnv({ OMC_ULTRAGOAL_STRICT_GATE: '1', OMC_ULTRAGOAL_STRICT_REVIEWERS: 'code-reviewer,architect,critic' }, () => finalCheckpoint(cwd, final));
+      expect((await readUltragoalPlan(cwd)).goals.at(-1)?.status).toBe('complete');
+    });
+  });
+
+  it('refuses an unknown role in OMC_ULTRAGOAL_STRICT_REVIEWERS and names the variable', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      const final = await startFinalGoal(cwd);
+      await withEnv({ OMC_ULTRAGOAL_STRICT_GATE: '1', OMC_ULTRAGOAL_STRICT_REVIEWERS: 'code-reviewer,tester' }, async () => {
+        await expect(finalCheckpoint(cwd, final)).rejects.toThrow(/OMC_ULTRAGOAL_STRICT_REVIEWERS names tester/);
+      });
+    });
+  });
+
+  it('boundary review refuses a middle checkpoint without a reviewer record and names the role', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      await createUltragoalPlan(cwd, THREE_GOALS);
+      const first = await startNextUltragoal(cwd);
+      const checkpoint = () => checkpointUltragoal(cwd, {
+        goalId: first.goal!.id,
+        status: 'complete',
+        evidence: 'first audit passed',
+        claudeGoal: { goal: { objective: first.plan.claudeObjective!, status: 'active' } },
+      });
+      await withEnv({ OMC_ULTRAGOAL_BOUNDARY_REVIEW: '1' }, async () => {
+        await expect(checkpoint()).rejects.toThrow(/code-reviewer/);
+      });
+    });
+  });
+
+  it('boundary review accepts the middle checkpoint once the reviewers bind to the tree', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      await createUltragoalPlan(cwd, THREE_GOALS);
+      const first = await startNextUltragoal(cwd);
+      reviewThroughHooks(cwd);
+      await withEnv({ OMC_ULTRAGOAL_BOUNDARY_REVIEW: '1' }, () => checkpointUltragoal(cwd, {
+        goalId: first.goal!.id,
+        status: 'complete',
+        evidence: 'first audit passed',
+        claudeGoal: { goal: { objective: first.plan.claudeObjective!, status: 'active' } },
+      }));
+      expect((await readUltragoalPlan(cwd)).goals[0]?.status).toBe('complete');
+    });
+  });
+
+  it('a middle checkpoint passes without the switch, as before', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      await createUltragoalPlan(cwd, THREE_GOALS);
+      const first = await startNextUltragoal(cwd);
+      await withEnv({ OMC_ULTRAGOAL_BOUNDARY_REVIEW: undefined }, () => checkpointUltragoal(cwd, {
+        goalId: first.goal!.id,
+        status: 'complete',
+        evidence: 'first audit passed',
+        claudeGoal: { goal: { objective: first.plan.claudeObjective!, status: 'active' } },
+      }));
+      expect((await readUltragoalPlan(cwd)).goals[0]?.status).toBe('complete');
+    });
+  });
+});
+
 describe('ultragoal final gate bound to the commit and the tree', () => {
   it('records the bound head on a non-strict final checkpoint', async () => {
     await withRepo({ git: true }, async (cwd) => {
@@ -253,6 +349,26 @@ describe('ultragoal final gate bound to the commit and the tree', () => {
         expect(instruction).toContain('voids its records');
         expect(instruction).toContain('verdict section of its role');
       });
+    });
+  });
+
+  it('refuses an allowActiveFinalClaudeGoal final checkpoint without review records under the strict gate', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      await createUltragoalPlan(cwd, {
+        brief: 'b',
+        claudeGoalMode: 'per_story',
+        goals: [{ title: 'Only', objective: 'Do work' }],
+      });
+      const started = await startNextUltragoal(cwd);
+      await expect(checkpointUltragoal(cwd, {
+        goalId: started.goal!.id,
+        status: 'complete',
+        evidence: 'final audit passed',
+        claudeGoal: { goal: { objective: 'Do work', status: 'complete' } },
+        qualityGate: cleanQualityGate(),
+        allowActiveFinalClaudeGoal: true,
+        strict: true,
+      })).rejects.toThrow(/Strict final gate: no valid review record/);
     });
   });
 });

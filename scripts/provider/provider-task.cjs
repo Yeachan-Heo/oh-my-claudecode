@@ -16,7 +16,7 @@
 // through slugifyTask (a copy of the function of the `omc team` command); the task text starts with `ptask-<id> `.
 // The task file is <stateDir>/tasks/<id>.json. Every read, change and write of it goes under the lock
 // <id>.json.lock: a dead owner is taken over, retries every 50 ms up to 10 s, the write is atomic (temp file in the
-// same directory and rename), the lock is removed in finally only when it holds this pid. A lock with unreadable
+// same directory and rename) and owner-only (mode 0600), the lock is removed in finally only when it holds this pid. A lock with unreadable
 // content has its age from the mtime of the lock file and is taken over after 60 s.
 // Exit codes of the lifecycle subcommands: 0 ok; 2 bad configuration, bad arguments or usage; 3 no free session
 // slot; 4 quota gate refusal; 1 a failed run (also a lock held longer than the limit).
@@ -106,13 +106,17 @@ const { createHash, randomUUID } = require('node:crypto');
 const { dirname, join, resolve } = require('node:path');
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
-const { mask } = require('./lib/redact.cjs');
+const { mask, maskSpecific } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = require('./lib/slots.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
+const localService = require('./lib/local-service.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const fail = (code, text) => { console.error(`provider-task: ${mask(text)}`); process.exit(code); }; // messages go through the redaction
 const argv = process.argv.slice(2);
@@ -176,14 +180,14 @@ async function listTeamStates(z) {
   try { return { root, entries: readdirSync(root) }; } catch (err) { return err && err.code === 'ENOENT' ? { root, entries: [] } : { unknown: true }; }
 }
 // Free team name: the pattern of resolveAvailableTeamName of src/cli/commands/team.ts over the team state directory;
-// the first free candidate: the base slug, then the base with -2..-99 appended.
-// Mirrors src/cli/commands/team.ts
+// the first free candidate: the base slug, then the base with -2..-99 appended; null when the listing is unknown (no name
+// can be proven free, so the caller starts nothing). Mirrors src/cli/commands/team.ts
 async function freeTeamName(text, cwd) {
   const base = slugifyTask(text);
+  const states = await listTeamStates({ cwd });
+  if (states.unknown) return null;
   const taken = new Set();
-  let entries = [];
-  try { entries = readdirSync(await teamStateDir(cwd)); } catch { entries = []; }
-  for (const name of entries) if (/^[a-z0-9][a-z0-9-]*$/.test(name)) taken.add(name);
+  for (const name of states.entries) if (/^[a-z0-9][a-z0-9-]*$/.test(name)) taken.add(name);
   if (!taken.has(base)) return base;
   for (let s = 2; s <= 99; s++) {
     const ending = `-${s}`;
@@ -213,6 +217,19 @@ const ownedState = (dir, subject) => {
 };
 // Names of the team states of one task: the predicted name and the suffixed names the runtime resolves for it.
 const taskTeamPattern = (id) => new RegExp(`^ptask-${id}(?:-|$)`);
+// Names under the state root that may hold a team of this task, other than the recorded one: the task pattern, and a
+// state whose task text proves another task is no state of this task (a foreign team can take the predicted name). An
+// undecided state counts only while the record carries the predicted name, as before the suffixed-name check.
+const taskStateNames = (z, states) => {
+  const re = taskTeamPattern(z.id);
+  const subject = taskSubject(z.id);
+  const predicted = typeof z.text === 'string' && z.team === slugifyTask(z.text);
+  return states.entries.filter((w) => {
+    if (w === z.team || !re.test(w)) return false;
+    const owner = ownedState(join(states.root, w), subject);
+    return owner === true || (owner === null && predicted);
+  });
+};
 // Why a shutdown by the recorded name would hit the wrong team, or null when it would not: the state under that
 // name provably belongs to another task, or the record still carries the predicted name, its state does not prove
 // this task's ownership (absent, or undecided) and a state of this task exists under another name (the runtime
@@ -229,17 +246,17 @@ const wrongTeamTarget = async (z) => {
   if (other.unknown) return `the team states of this task cannot be listed; the recorded name ${z.team} does not prove this task's ownership`;
   return `the state of this task is ${other.names[0]}; the recorded name ${z.team} does not prove this task's ownership`;
 };
-// A state of this task under another name than the recorded one, for a record that still carries the predicted name
-// whose own state does not prove this task's ownership (`own` is not true): { root, names } when one is there, null when
-// none is (or the record does not fall in that case), with every such name in `names` and the state root in `root`,
+// A state of this task under another name than the recorded one, for a record whose own state does not prove this task's
+// ownership (`own` is not true): { root, names } when one is there, null when none is (or the record has no task text),
+// with every such name in `names` and the state root in `root`,
 // { unknown: true } when the names cannot be listed - the
 // absence of a suffixed state is not proven, so no caller may read it as none (listTeamStates).
 async function suffixedTeamState(z, own) {
-  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
+  // A recorded name that already carries a suffix is checked too: its own state may be absent while another suffixed state of this task stands.
+  if (own === true || typeof z.text !== 'string') return null;
   const states = await listTeamStates(z);
   if (states.unknown) return { unknown: true };
-  const re = taskTeamPattern(z.id);
-  const names = states.entries.filter((w) => w !== z.team && re.test(w));
+  const names = taskStateNames(z, states);
   return names.length > 0 ? { root: states.root, names } : null;
 }
 
@@ -319,6 +336,15 @@ function readTask(id, e) {
     return text === null ? null : parseTaskFile(id, text);
   });
 }
+// The task file can carry a saved report, so it is private to its owner: the temp file is written with mode 0600 and
+// chmodded after the write (a stricter umask of the caller cannot make it unreadable for its owner), also when the state
+// directory is traversable by other local users.
+const writeTaskFile = (file, data) => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, file);
+};
 // Write of the task file under the lock: read, change(data) returns the new object (or null for no write), atomic write
 // (temp file and rename) with all keys kept. Returns the written object, or null when nothing was written (also when a
 // parallel process had already written the verdict), so that `result` can recognize being overtaken.
@@ -331,9 +357,7 @@ function changeTask(id, e, change) {
     const data = text === null ? {} : parseTaskFile(id, text);
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }
@@ -350,9 +374,7 @@ function completeTask(id, e, change) {
     if (!data || typeof data !== 'object' || !data.id) return null;
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }
@@ -432,7 +454,7 @@ function moduleFile(kind, e) {
 // ===== doctor =====
 // Alias of the worker model -> the id of the profile (with the context suffix), or the value itself.
 const modelId = (profile, alias) => (profile.models[alias] && profile.models[alias].id) || alias;
-function doctor() {
+async function doctor() {
   const profile = profileOf();
   const alias = profile.worker.model;
   const effort = profile.worker.effort;
@@ -473,8 +495,20 @@ function doctor() {
   // The environment of the child is built from the allow-list of the executor; the key goes in explicitly: a process with the provider key does not get the rest of the environment of the lead.
   const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: read.key }, profile });
   const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  // The managed local model service of the profile must answer before claude starts, as in provider-launch and the provider worker: the lease
+  // is given back once claude has ended, or before the doctor fails on the service.
+  let leased = false;
+  if (profile.localService) {
+    const service = await localService.acquire(profile, env);
+    if (!service.ok) {
+      localService.release(profile, env);
+      fail(EXIT.FAILURE, `${service.reason}; the smoke test is aborted`);
+    }
+    leased = true;
+  }
   const begin = Date.now();
   const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  if (leased) localService.release(profile, env);
   const took = ((Date.now() - begin) / 1000).toFixed(1);
   const output = `${w.stdout || ''}\n${w.stderr || ''}`;
   if (w.error) fail(EXIT.NO_BINARY, `cannot start claude: ${w.error.code || w.error.message}`);
@@ -569,6 +603,7 @@ async function startCommand(rest) {
   // The team field is the real team name: start derives it with slugifyTask and a numeric suffix over the team state directory, and _start
   // confirms it from that directory after the start (poll OMC_PROVIDER_TASK_POLL_MS, 2000 ms by default).
   const team = await freeTeamName(fullText, o.cwd);
+  if (!team) fail(EXIT.FAILURE, `start: the team states under ${o.cwd} cannot be listed, so no free team name can be proven; nothing started`);
   const startIso = new Date().toISOString();
   changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, brief: o.brief, text: fullText, max_tool_calls: maxToolCalls, ...(o.model ? { model: String(o.model) } : {}) }));
   // Detached process: the internal `_start` runs provider-team, confirms the team name and after provider-team ends records start_exit_code and start_error.
@@ -954,18 +989,44 @@ function humanOutput(out, z, verdict) {
   return out;
 }
 
+// The report of a result is kept in the task file next to the verdict (result_saved, never inside the verdict): the opportunistic sweep that follows the first
+// result removes the OMC task with its result, and a repeated result prints the report from here. Masked with the credential patterns (maskSpecific: a commit
+// SHA or an identifier stays readable), capped at SAVED_REPORT_CHARS code points; a cut report is marked (result_saved_truncated).
+const SAVED_REPORT_CHARS = 262144;
+const savedReport = (text) => {
+  if (typeof text !== 'string') return { result_saved: null };
+  const masked = maskSpecific(text);
+  if (masked.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  // Array.from counts code points: the cut never splits a surrogate pair.
+  const chars = Array.from(masked);
+  if (chars.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  return { result_saved: chars.slice(0, SAVED_REPORT_CHARS).join(''), result_saved_truncated: true };
+};
+
+// The result line is written to fd 1 synchronously and the process ends after it: process.exit right after a large console.log to a pipe cuts the line short
+// (219264 characters on Linux), and a cut result line is not JSON. A full pipe (EAGAIN) is waited out.
+const PIPE_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const exitWithLine = (value) => {
+  const buf = Buffer.from(`${JSON.stringify(value)}\n`);
+  for (let off = 0; off < buf.length;) {
+    try { off += writeSync(1, buf, off, buf.length - off); } catch (err) { if (err.code !== 'EAGAIN') break; Atomics.wait(PIPE_WAIT, 0, 0, 2); } // a reader that is gone ends the write
+  }
+  process.exit(EXIT.OK);
+};
+
 // Printing of the saved verdict (the saved one wins: a second result call after a parallel one does not evaluate again).
-// result_raw comes from the OMC task, header from the task journal; killed after the verdict wins in the output.
+// result_raw comes from the OMC task while it exists, else from the report kept in the task file; header from the task journal; killed after the verdict wins in the output.
 function printSavedVerdict(z, id, e) {
   if (!z) { console.log(JSON.stringify({ id, team: null, status: STATUSES.UNKNOWN, errors: ['the task file vanished'] })); process.exit(EXIT.OK); }
   const { task } = readOmcTask(z, e);
   const header = taskHeader(id, e);
-  const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? null };
+  const live = (task && task.result) ?? null;
+  const out = { id, team: z.team, ...z.verdict, result_raw: live ?? z.result_saved ?? null };
+  if (live === null && z.result_saved_truncated) out.result_saved_truncated = true;
   humanOutput(out, z, z.verdict);
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(e);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // A saved verdict is final, with one exception: an integrity failure of the worker that became known only after the verdict was written (the worker posts its
@@ -1013,9 +1074,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env); // the header AFTER the write: the status of the verdict of this call
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     if (error) {
       console.error(`provider-task: ${error}; evaluation deferred, state in_progress`);
@@ -1032,9 +1092,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env);
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     console.log(JSON.stringify({ id, team: z.team, status: STATUSES.IN_PROGRESS, cause: null, handoff: false, errors: [] }));
     process.exit(EXIT.OK);
@@ -1059,14 +1118,13 @@ function resultCommand(rest) {
   const evaluated = { ...out };
   delete evaluated.result_raw;
   // The write only when a parallel result call has not written a verdict earlier; when overtaken, the saved one is printed (not this one).
-  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString() })) : null;
+  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString(), ...savedReport(out.result_raw) })) : null;
   if (written === null && !inProgress) printSavedVerdict(readTask(id, env), id, env);
   if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(env);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // ===== kill =====
@@ -1318,9 +1376,12 @@ async function teamStateGone(z) {
   let root;
   try { root = await teamRootOf(z); } catch { return false; }
   try { statSync(join(root, z.team)); return false; } catch (err) { if (!(err && err.code === 'ENOENT')) return false; }
-  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed: a
-  // late team may hold a suffixed name of this task, and a failed listing cannot rule it out (an unknown is never a removal).
-  return !(await listTeamStates(z)).unknown;
+  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed and
+  // none of them is a suffixed state of this task: a late team may hold such a name, and a failed listing cannot rule it
+  // out (an unknown is never a removal).
+  const states = await listTeamStates(z);
+  if (states.unknown) return false;
+  return taskStateNames(z, states).length === 0;
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
@@ -1586,7 +1647,7 @@ const USAGE = `Usage: provider-task <subcommand>
 // A corrupt task file ends the command that needed it as a failed run (exit 1) that names the task; the file stays.
 const taskFileFailure = (err) => { if (err instanceof TaskFileError) fail(EXIT.FAILURE, err.message); throw err; };
 switch (argv[0]) {
-  case 'doctor': doctor(); break;
+  case 'doctor': doctor().catch((err) => fail(EXIT.FAILURE, `doctor failed: ${(err && err.message) || err}`)); break;
   case 'start': startCommand(argv.slice(1)); break;
   case '_start': startInternal(argv[1]).catch(taskFileFailure); break;
   case '_sweep': sweepInternal(); break;

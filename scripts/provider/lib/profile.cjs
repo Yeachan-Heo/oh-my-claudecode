@@ -6,7 +6,8 @@
 
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -18,8 +19,9 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch', 'provider-local-service']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -79,6 +81,8 @@ const PROFILE_DEFAULTS = Object.freeze({
     stopGraceMs: 2000,
     logMaxBytes: 8 * 1024 * 1024,
   }),
+  // Managed local model service (see lib/local-service.cjs). null: no service; the health URL defaults to baseUrl + /models.
+  localService: null,
   guard: Object.freeze({
     blockedCommands: Object.freeze([...GUARD_BLOCKED]),
     allowedCommands: Object.freeze(['provider-advisor']),
@@ -107,6 +111,17 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
+});
+
+// Defaults of a localService section; the health URL has no fixed default (see localServiceOf).
+const LOCAL_SERVICE_DEFAULTS = Object.freeze({
+  args: Object.freeze([]),
+  cwd: null,
+  env: Object.freeze({}),
+  readyTimeoutMs: 120000,
+  idleStopMs: 0,
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -130,6 +145,25 @@ const rule = {
     // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
     if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
     return v;
+  },
+  // An absolute path: a relative command would depend on the working directory of the launcher.
+  absPath: (v, p) => {
+    if (typeof v !== 'string' || !isAbsolute(v)) fail(p, 'an absolute path');
+    return v;
+  },
+  // A loopback URL (any scheme): the local service and its health check never leave this host.
+  loopbackUrl: (v, p) => {
+    if (typeof v !== 'string') fail(p, 'a loopback URL string');
+    let parsed;
+    try { parsed = new URL(v); } catch { fail(p, 'a loopback URL string'); }
+    if (!LOOPBACK_HOSTS.includes(parsed.hostname)) fail(p, 'a URL of a loopback host (127.0.0.1, localhost or [::1])');
+    return v;
+  },
+  envMap: (v, p) => {
+    if (!isPlain(v) || Object.entries(v).some(([name, value]) => !ENV_NAME.test(name) || typeof value !== 'string')) {
+      fail(p, 'an object of environment variable names to string values');
+    }
+    return { ...v };
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
     if (!Number.isInteger(v) || v < min || v > max) fail(p, `an integer from ${min} to ${max}`);
@@ -326,6 +360,15 @@ const SCHEMA = {
     threshold: rule.int(0),
     advisorLimit: rule.int(0),
   },
+  localService: {
+    command: rule.absPath,
+    args: rule.strs,
+    cwd: rule.nullableStr,
+    env: rule.envMap,
+    healthUrl: rule.loopbackUrl,
+    readyTimeoutMs: rule.int(1),
+    idleStopMs: rule.int(0),
+  },
   accountPool: {
     enabled: rule.bool,
     transport: rule.oneOf('gateway'),
@@ -338,6 +381,13 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
+  },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -505,6 +555,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -522,6 +579,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
   profile.name = chosen;
   profile.file = path;
@@ -538,9 +596,24 @@ function singleAccount(key) {
   return { id: 'default', label: 'default', type: 'api-key', key };
 }
 
+// The localService section with its defaults. The health URL defaults to the base URL with /models; either one must be a loopback URL.
+function localServiceOf(input, baseUrl, name) {
+  if (input.command === undefined) throw new ProfileError('bad_field', `provider profile "${name}" lacks required field localService.command`);
+  const service = { ...LOCAL_SERVICE_DEFAULTS, ...input };
+  service.healthUrl = rule.loopbackUrl(service.healthUrl ?? `${baseUrl.replace(/\/+$/, '')}/models`, 'localService.healthUrl');
+  service.cwd = service.cwd ? resolve(expandHome(service.cwd)) : null;
+  return service;
+}
+
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -592,6 +665,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

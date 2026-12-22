@@ -146,7 +146,7 @@ function isAllowedLoopbackProxyUrl(urlString: string, port: number | undefined):
   if (parsed.protocol !== 'http:') return false;
   const hostname = parsed.hostname.toLowerCase();
   if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
-  if (parsed.port !== String(port)) return false;
+  if ((parsed.port || '80') !== String(port)) return false; // protocol is http here: an empty port is the default 80
   if (parsed.username || parsed.password) return false;
   const pathLower = parsed.pathname.toLowerCase();
   return !DANGEROUS_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
@@ -185,4 +185,30 @@ export function validateAnthropicBaseUrl(
   }
 
   return { allowed: true };
+}
+
+export interface ServiceUrlOptions {
+  /** Accept plain http:// only when the host is localhost, 127.0.0.1 or ::1. */
+  allowLoopbackHttp?: boolean;
+}
+
+const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+
+/**
+ * Validate the base URL of a service the operator configures (for example a memory server). https:// is accepted for
+ * any host. http:// is accepted only for a loopback host, and only with `allowLoopbackHttp`. Other schemes are refused.
+ */
+export function validateServiceUrl(urlString: string, options: ServiceUrlOptions = {}): SSRFValidationResult {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return { allowed: false, reason: 'is not a valid URL' };
+  }
+  if (parsed.protocol === 'https:') return { allowed: true };
+  if (parsed.protocol !== 'http:') {
+    return { allowed: false, reason: 'must start with https:// (or http:// for a loopback host)' };
+  }
+  if (options.allowLoopbackHttp && LOOPBACK_HOSTS.includes(parsed.hostname)) return { allowed: true };
+  return { allowed: false, reason: 'must use https:// unless the host is localhost, 127.0.0.1 or ::1' };
 }

@@ -90,6 +90,7 @@ vi.mock('../model-contract.js', () => ({
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getContract: modelContractMocks.getContract,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,

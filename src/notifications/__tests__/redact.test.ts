@@ -329,6 +329,24 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
       it('does not let a backslash escape a line break', () => {
         expect(redactTokens(['PASSWORD="abc\\', 'TOKEN="canary"'].join('\n'))).toBe('PASSWORD="****\nTOKEN="****"');
       });
+
+      it('masks the value after an operator with a blank before it (:=, =>, ==, ===)', () => {
+        expect(redactTokens('PASSWORD := abc')).toBe('PASSWORD := ****');
+        expect(redactTokens('PASSWORD => abc')).toBe('PASSWORD => ****');
+        expect(redactTokens('PASSWORD == abc')).toBe('PASSWORD == ****');
+        expect(redactTokens('PASSWORD === abc')).toBe('PASSWORD === ****');
+        expect(redactTokens('PASSWORD=> "abc def"')).toBe('PASSWORD=> "****"');
+      });
+
+      it('masks a value written as \\"value\\" inside a JSON string; an empty one stays as it is', () => {
+        expect(redactTokens('x {\\"password\\":\\"hunter2\\"} y')).toBe('x {\\"password\\":\\"****\\"} y');
+        expect(redactTokens('x {\\"password\\":\\"\\"} y')).toBe('x {\\"password\\":\\"\\"} y');
+      });
+
+      it('masks a value nested in two JSON strings (\\\\"value\\\\"); an empty one stays as it is', () => {
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"hunter2\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"****\\\\"} y');
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"\\\\"} y');
+      });
     });
 
     // A value can end at a quote that really opens the next value, so that the next assignment's name is

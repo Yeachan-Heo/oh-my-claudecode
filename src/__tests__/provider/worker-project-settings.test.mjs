@@ -607,6 +607,56 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.stderr).toContain('is not JSON; fix the JSON or remove the file');
     expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null, reason: expect.stringContaining('is not JSON') });
   });
+  it('(PS-18b) a Read rule of a managed drop-in (managed-settings.d) keeps the pre-read from reading an import it covers, and a drop-in that cannot be read refuses the start', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'docs', 'private'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'private', 'plan.md'), 'MARKER-PS18B-PLAN\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS18B-CHAIN\n@docs/private/plan.md\n');
+    // The base managed file is missing: the only managed Read rule sits in a drop-in next to it.
+    const managed = join(f.dir, 'managed-settings.json');
+    const dropIns = join(f.dir, 'managed-settings.d');
+    mkdirSync(dropIns, { recursive: true });
+    const dropIn = join(dropIns, '00-security.json');
+    writeFileSync(dropIn, JSON.stringify({ permissions: { deny: ['Read(./docs/private/**)'] } }));
+    const runEnv = () => ({ ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+    const r = f.run(runEnv(), [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const text = appended(r);
+    expect(text).not.toContain('MARKER-PS18B-PLAN');
+    expect(text).toContain('MARKER-PS18B-CHAIN');
+    expect(r.stderr).toContain('a Read deny or ask rule is configured');
+    mkdirSync(join(dropIns, '01-broken.json')); // a directory named like a fragment: listed by the drop-in scan, not readable as a settings file
+    rmSync(join(f.home, 'fake.argv'), { force: true }); // the argv of the first run must not read as a call of this one
+    const r2 = f.run(runEnv(), [], { cwd: repo });
+    expect(r2.status).toBe(2);
+    expect(r2.called).toBe(false);
+    expect(r2.stderr).toContain(join(dropIns, '01-broken.json'));
+    expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null });
+  });
+  it('(PS-18c) a hidden managed drop-in is ignored as the host ignores it: an unparseable one does not refuse the start, and a Read rule in one does not keep an import out', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'docs', 'private'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'private', 'plan.md'), 'MARKER-PS18C-PLAN\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS18C-CHAIN\n@docs/private/plan.md\n');
+    const managed = join(f.dir, 'managed-settings.json');
+    const dropIns = join(f.dir, 'managed-settings.d');
+    mkdirSync(dropIns, { recursive: true });
+    writeFileSync(join(dropIns, '.50-platform.json'), '{,');
+    const runEnv = () => ({ ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+    const r = f.run(runEnv(), [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).not.toContain('a Read deny or ask rule is configured');
+    expect(appended(r)).toContain('MARKER-PS18C-PLAN');
+    expect(appended(r)).toContain('MARKER-PS18C-CHAIN');
+    writeFileSync(join(dropIns, '.50-platform.json'), JSON.stringify({ permissions: { deny: ['Read(./docs/private/**)'] } }));
+    rmSync(join(f.home, 'fake.argv'), { force: true });
+    const r2 = f.run(runEnv(), [], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(r2.stderr).not.toContain('a Read deny or ask rule is configured');
+    expect(appended(r2)).toContain('MARKER-PS18C-PLAN');
+  });
   it('(PS-23) a settings file that is not a regular file or is too large refuses the start without a hang: a FIFO and a link to a character device for the project files and the user file, a file over the size bound, while a link to a regular file is read', () => {
     const f = fixture();
     const repo = f.writeProject(null);

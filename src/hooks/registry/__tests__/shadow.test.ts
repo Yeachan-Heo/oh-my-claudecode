@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   appendShadowRecord,
   clearShadowLog,
@@ -13,6 +16,7 @@ import {
   SHADOW_LOG_MAX_RECORDS,
   type ShadowComparisonRecord,
 } from '../index.js';
+import { findPluginHooksJson } from '../shadow.js';
 import { processHook } from '../../bridge.js';
 
 const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC'] as const;
@@ -173,5 +177,83 @@ describe('shadow mode — no behavior change through the bridge (#3707)', () => 
     process.env.OMC_HOOK_SHADOW = '1';
     const output = await processHook('code-simplifier', { directory: '/tmp/omc-shadow-test' } as never);
     expect(output.continue).not.toBe(false);
+  });
+});
+
+describe('shadow observation — dispatch input, hook-type mapping, plugin root (#106)', () => {
+  it('selects a matcher-scoped hook by a synthesized input instead of flagging it divergent', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const result = await runShadowObservation('setup-init', { continue: true }, 3);
+    expect(result?.registryEntryIds).toEqual(['SessionStart:init:setup-init.mjs']);
+    expect(result?.verdict).toBe('deferred');
+  });
+
+  it('maps bridge hook types whose entrypoint is not named after the hook type', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const registry = getShadowRegistry();
+
+    const preToolUse = compareShadowExecution('pre-tool-use', registry, { continue: true }, 1, 1);
+    expect(preToolUse.event).toBe('PreToolUse');
+    expect(preToolUse.registryEntryIds).toEqual(['PreToolUse:*:pre-tool-enforcer.mjs']);
+    expect(preToolUse.verdict).toBe('deferred');
+
+    const permissionRequest = compareShadowExecution('permission-request', registry, { continue: true }, 1, 1);
+    expect(permissionRequest.event).toBe('PermissionRequest');
+    expect(permissionRequest.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    const permissionObserved = await runShadowObservation('permission-request', { continue: true }, 3);
+    expect(permissionObserved?.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionObserved?.verdict).toBe('deferred');
+
+    const postToolUse = compareShadowExecution('post-tool-use', registry, { continue: true }, 1, 1);
+    expect(postToolUse.event).toBe('PostToolUse');
+    expect(postToolUse.registryEntryIds).toEqual(['PostToolUse:*:post-tool-verifier.mjs']);
+    expect(postToolUse.verdict).toBe('deferred');
+
+    const subagentStart = compareShadowExecution('subagent-start', registry, { continue: true }, 1, 1);
+    expect(subagentStart.event).toBe('SubagentStart');
+    expect(subagentStart.registryEntryIds).toEqual(['SubagentStart:*:subagent-tracker.mjs:start']);
+
+    const subagentStop = compareShadowExecution('subagent-stop', registry, { continue: true }, 1, 1);
+    expect(subagentStop.event).toBe('SubagentStop');
+    expect(subagentStop.registryEntryIds).toEqual(['SubagentStop:*:subagent-tracker.mjs:stop']);
+  });
+
+  it('finds the plugin hooks.json by searching up from the module directory, so a bundle in bridge/ reaches the root', () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-shadow-root-'));
+    try {
+      mkdirSync(join(pluginRoot, 'hooks'));
+      writeFileSync(join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify({ hooks: {} }));
+      mkdirSync(join(pluginRoot, 'bridge'));
+      expect(findPluginHooksJson(join(pluginRoot, 'bridge'))).toBe(join(pluginRoot, 'hooks', 'hooks.json'));
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reads hooks/hooks.json from the installed plugin, not from the working directory', () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'omc-shadow-cwd-'));
+    const savedCwd = process.cwd();
+    try {
+      mkdirSync(join(projectDir, 'hooks'));
+      writeFileSync(
+        join(projectDir, 'hooks', 'hooks.json'),
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              { matcher: '*', hooks: [{ type: 'command', command: 'node $CLAUDE_PLUGIN_ROOT/scripts/planted-hook.mjs' }] },
+            ],
+          },
+        }),
+      );
+      process.chdir(projectDir);
+      resetShadowRegistryCache();
+      const entrypoints = getShadowRegistry().map((e) => e.entrypoint);
+      expect(entrypoints).toContain('keyword-detector.mjs');
+      expect(entrypoints).not.toContain('planted-hook.mjs');
+    } finally {
+      process.chdir(savedCwd);
+      resetShadowRegistryCache();
+      rmSync(projectDir, { recursive: true, force: true });
+    }
   });
 });

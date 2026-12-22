@@ -1,0 +1,69 @@
+# Video Brief — {{TITLE}}
+
+> Slug: `{{SLUG}}` · Team: `{{TEAM}}` · Workspace: `.omc/video/{{SLUG}}/`
+
+## 0. Requirements
+
+Checked by `scripts/check-requirements.mjs` before the team starts. List names only; never write values here.
+
+```yaml
+requires:
+  env: [{{REQUIRED_ENV}}]
+  bin: [{{REQUIRED_BIN}}]
+```
+
+## 1. Concept
+
+**One-line pitch.** {{ONE_LINE_PITCH}}
+
+**Emotional north star.** {{EMOTIONAL_NORTH_STAR}} (what should the viewer feel at the end?)
+
+## 2. Scope
+
+| | |
+|---|---|
+| Duration | {{DURATION_S}} seconds |
+| Aspect ratio | {{ASPECT}} |
+| Resolution | {{RESOLUTION}} |
+| Frame rate | {{FPS}} fps |
+| Target platforms | {{PLATFORMS}} |
+| Deadline | {{DEADLINE}} |
+| Quality bar | {{QUALITY_BAR}} (rough draft, polished, archival) |
+
+## 3. Style
+
+**Visual references.** {{VISUAL_REFS}}
+
+**Tone.** {{TONE}}
+
+**Brand constraints.** {{BRAND_CONSTRAINTS}} (colors, typography, motion language, or "n/a")
+
+## 4. Scenes
+
+| # | Time | Content | Renderer role | Audio | Notes |
+|---|------|---------|---------------|-------|-------|
+| 1 | 0:00-0:00 | {{SCENE_1_CONTENT}} | {{SCENE_1_ROLE}} | {{SCENE_1_AUDIO}} | {{SCENE_1_NOTES}} |
+
+## 5. Audio
+
+**Approach.** {{AUDIO_APPROACH}} (narration, music only, synced to a track, silent, mixed)
+
+**Voiceover.** {{VO_DETAILS}} (provider, voice, language, script source, or "n/a")
+
+**Music and SFX.** {{MUSIC_DETAILS}} (provided file path, commissioned, license-free, or "n/a")
+
+## 6. Deliverables
+
+| Format | Resolution | Notes |
+|--------|-----------|-------|
+| {{PRIMARY_FORMAT}} | {{PRIMARY_RES}} | Main output: `output/final.mp4` |
+
+## 7. Roles
+
+| Role | Scenes or tasks | Output files |
+|------|-----------------|--------------|
+| {{ROLE_1}} | {{ROLE_1_SCOPE}} | {{ROLE_1_OUTPUTS}} |
+
+---
+
+The brief is the contract. Every task and role file refers to it. If the brief changes, start the affected phase again; do not edit a running team's scope in place.

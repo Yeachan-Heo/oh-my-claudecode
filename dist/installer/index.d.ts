@@ -164,9 +164,14 @@ export declare function validatePluginCachePayload(root: string): {
     valid: boolean;
     errors: string[];
 };
+/**
+ * `totalBytes` counts every compacted shim; `contextBytes` counts only the shims
+ * of model-invocable skills, which are the ones that enter model context.
+ */
 export declare function compactPluginSkillPayload(targetRoot: string): {
     compacted: number;
     totalBytes: number;
+    contextBytes: number;
     errors: string[];
 };
 export declare function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[]): {

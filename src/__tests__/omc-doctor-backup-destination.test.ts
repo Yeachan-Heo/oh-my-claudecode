@@ -721,7 +721,7 @@ describe.skipIf(!posix)('omc-doctor: the shell blocks that move a file aside', {
     expect(guideSection('cache-guard')).toContain('The backup directory is settled before the first move.');
     expect(guideSection('cache-guard')).toContain('every `installPath` of the registry');
     expect(guideSection('cache-guard')).toContain('with no link involved (a plugin root that is the configuration directory itself), is no reason to refuse');
-    expect(skillAndGuide).toContain('The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link');
+    expect(guideSection('fix-missing-claude-md')).toContain('backs up an existing file before it changes it');
     expect(skillAndGuide).toContain('If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads');
     expect(defs).toContain('[ ! -L "$C/$N" ]');
   });
