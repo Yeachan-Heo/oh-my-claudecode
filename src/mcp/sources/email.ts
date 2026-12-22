@@ -23,10 +23,12 @@ import {
   headerValue,
   messageIdOf,
   parseEnvelopeList,
+  parseItemErrors,
   parseMessage,
   replyMessage,
   replySubject,
   senderAddress,
+  type UnlistedEntry,
 } from './email-message.js';
 
 const DEFAULT_POLL_SECONDS = 15;
@@ -58,6 +60,8 @@ class ReadFailed extends Error {}
 /** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
 const readFailures = new Map<number, number>();
 const MAX_READ_FAILURES = 3;
+/** Entries that himalaya could not list, by id and code, already logged in this session. */
+const reportedUnlisted = new Set<string>();
 
 export interface EmailConfig {
   /** The agent's own address, lowercase. Mail from it is never sent to the session. */
@@ -92,6 +96,16 @@ export function readEmailConfig(env: NodeJS.ProcessEnv): EmailConfig {
   };
 }
 
+/** A himalaya command that printed its result and exited 3: some of its items failed. `stdout` is the printed result. */
+export class HimalayaPartial extends Error {
+  constructor(
+    readonly command: string,
+    readonly stdout: string,
+  ) {
+    super(`himalaya ${command} exited 3: some items failed`);
+  }
+}
+
 /** Runs himalaya with the arguments as a list, without a shell, and writes `stdin` to it when given. */
 export function runHimalaya(args: readonly string[], stdin?: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -105,8 +119,14 @@ export function runHimalaya(args: readonly string[], stdin?: string): Promise<st
             reject(new Error('himalaya is not installed or not on PATH'));
             return;
           }
+          const command = args.slice(0, 2).join(' ');
+          // Exit 3: the command printed its result and some of its items failed. The printed result is still taken.
+          if ((error as { code?: unknown }).code === 3) {
+            reject(new HimalayaPartial(command, stdout));
+            return;
+          }
           const detail = redactTokens(stderr.split('\n')[0]?.trim() ?? '');
-          reject(new Error(`himalaya ${args.slice(0, 2).join(' ')} failed${detail ? `: ${detail}` : ''}`));
+          reject(new Error(`himalaya ${command} failed${detail ? `: ${detail}` : ''}`));
           return;
         }
         resolve(stdout);
@@ -133,6 +153,13 @@ export interface MailboxPoll {
   log: (line: string) => void;
 }
 
+/** One page of the listing: its envelopes, the cursor of the next page, and the entries himalaya could not list. */
+interface ListedPage {
+  envelopes: EmailEnvelope[];
+  nextPage: string | undefined;
+  unlisted: UnlistedEntry[];
+}
+
 interface EmailState {
   /** Id of the newest envelope already handled. */
   lastId: number;
@@ -147,8 +174,8 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const statePath = join(poll.mailboxDir, 'state.json');
   const state = readState(statePath);
   if (state === undefined) {
-    const { envelopes } = parseEnvelopeList(await poll.run(listCommand(undefined)));
-    writeJson(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
+    const listing = await listPage(poll, undefined);
+    writeJson(statePath, { lastId: Math.max(0, ...listingIds(listing)) });
     return;
   }
   const fresh = await newEnvelopes(poll, state.lastId);
@@ -200,19 +227,68 @@ function listCommand(page: string | undefined): string[] {
 }
 
 /**
- * The envelopes above the cursor, oldest first. The listing runs newest first, one page at a time, and the walk stops at the
- * first page whose oldest id is not above the cursor plus one: every envelope below that page is already handled.
+ * The envelopes above the cursor, oldest first. Himalaya numbers the pages by position, so a mail deleted between two pages
+ * can move another mail across a page boundary that was already read. The walk is therefore repeated until one walk brings
+ * no envelope that an earlier one did not bring.
  */
 async function newEnvelopes(poll: MailboxPoll, lastId: number): Promise<EmailEnvelope[]> {
   const found = new Map<number, EmailEnvelope>();
+  for (;;) {
+    let fresh = false;
+    for (const envelope of await walkAbove(poll, lastId)) {
+      if (found.has(envelope.id)) continue;
+      found.set(envelope.id, envelope);
+      fresh = true;
+    }
+    if (!fresh) break;
+  }
+  return [...found.values()].sort((a, b) => a.id - b.id);
+}
+
+/**
+ * One walk of the listing: the envelopes above the cursor, page by page, down to the first page whose oldest entry is not above
+ * the cursor plus one. Every older page is already handled.
+ */
+async function walkAbove(poll: MailboxPoll, lastId: number): Promise<EmailEnvelope[]> {
+  const above: EmailEnvelope[] = [];
   let page: string | undefined;
   do {
-    const listing = parseEnvelopeList(await poll.run(listCommand(page)));
-    for (const envelope of listing.envelopes) found.set(envelope.id, envelope);
-    const oldest = listing.envelopes.reduce((min, envelope) => Math.min(min, envelope.id), Number.POSITIVE_INFINITY);
-    page = listing.envelopes.length > 0 && oldest > lastId + 1 ? listing.nextPage : undefined;
+    const listing = await listPage(poll, page);
+    above.push(...listing.envelopes.filter((envelope) => envelope.id > lastId));
+    const oldest = Math.min(Number.POSITIVE_INFINITY, ...listingIds(listing));
+    page = listing.nextPage !== undefined && oldest > lastId + 1 ? listing.nextPage : undefined;
   } while (page !== undefined);
-  return [...found.values()].filter((envelope) => envelope.id > lastId).sort((a, b) => a.id - b.id);
+  return above;
+}
+
+/**
+ * One page of the listing. Exit 3 is taken when its `errors` name the entries that could not be listed. Those entries are logged
+ * by id and code only, never with their content; any other failure stays an error.
+ */
+async function listPage(poll: MailboxPoll, page: string | undefined): Promise<ListedPage> {
+  let text: string;
+  try {
+    text = await poll.run(listCommand(page));
+  } catch (error) {
+    if (!(error instanceof HimalayaPartial) || parseItemErrors(error.stdout).length === 0) throw error;
+    text = error.stdout;
+  }
+  const unlisted = parseItemErrors(text);
+  for (const entry of unlisted) {
+    const key = `${entry.id ?? 'unknown'} ${entry.code ?? 'unknown'}`;
+    if (reportedUnlisted.has(key)) continue;
+    reportedUnlisted.add(key);
+    poll.log(`email ${entry.id ?? 'unknown'} not listed by himalaya: ${entry.code ?? 'no code'}`);
+  }
+  return { ...parseEnvelopeList(text), unlisted };
+}
+
+/** The ids of one page: those of its envelopes and those of the entries that could not be listed. */
+function listingIds(listing: ListedPage): number[] {
+  return [
+    ...listing.envelopes.map((envelope) => envelope.id),
+    ...listing.unlisted.flatMap((entry) => (entry.id === undefined ? [] : [entry.id])),
+  ];
 }
 
 async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promise<void> {
@@ -294,17 +370,21 @@ async function replyToEmail(chatId: string, text: string): Promise<string> {
     throw new Error(`no mail thread for chat_id ${chatId} in this session`);
   }
   const references = [thread.references, thread.messageId].filter((value) => value !== '').join(' ');
-  await runHimalaya(
-    ['message', 'send'],
-    replyMessage({
+  const outgoing = replyMessage({
       from: ownAddress,
       to: thread.to,
       subject: replySubject(thread.subject),
       inReplyTo: thread.messageId,
       references,
       body: text,
-    }),
-  );
+    });
+  try {
+    await runHimalaya(['message', 'send'], outgoing);
+  } catch (error) {
+    // Exit 3: the message went out and something after the send failed (the copy, a flag). Sending again would send twice.
+    if (!(error instanceof HimalayaPartial)) throw error;
+    return 'sent, but himalaya reported a failure after the send: do not send this reply again';
+  }
   return 'sent';
 }
 
@@ -323,7 +403,7 @@ async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Prom
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
   ownAddress = config.address;
-  const dir = getGlobalOmcStatePath('email', encodeURIComponent(config.address));
+  const dir = mailboxDirOf(config.address);
   mailboxDir = dir;
   checkHimalaya(runHimalaya)
     .then(() => {
@@ -386,6 +466,16 @@ function startMailbox(ctx: ChannelSourceContext, config: EmailConfig, dir: strin
   );
 }
 
+/** The global state directory of the mailbox at `address`: the cursor, the threads, the pending events and the lease. */
+function mailboxDirOf(address: string): string {
+  return getGlobalOmcStatePath('email', encodeURIComponent(address));
+}
+
+/** The state directory the environment names. It does not throw: a missing address fails in the factory, not here. */
+function mailboxStateDir(): string {
+  return mailboxDirOf((process.env.OMC_EMAIL_ADDRESS ?? '').trim().toLowerCase());
+}
+
 /** True when OMC_EMAIL=1 asks for the mailbox source. The server registers it only then. */
 export function emailSourceEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_EMAIL === '1';
@@ -393,7 +483,7 @@ export function emailSourceEnabled(env: NodeJS.ProcessEnv): boolean {
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
 export function registerEmailSource(): void {
-  registerChannelSource('email', emailSource, { singleton: true, durable: true });
+  registerChannelSource('email', emailSource, { singleton: true, durable: true, stateDir: mailboxStateDir });
   registerSourceReply('email', replyToEmail);
 }
 

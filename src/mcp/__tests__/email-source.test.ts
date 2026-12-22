@@ -47,9 +47,9 @@ dir="$FAKE_HIMALAYA_DIR"
 printf '%s\\n' "$*" >> "$dir/calls.log"
 case "$*" in
   --version) echo "himalaya 3.0.0" ;;
-  "envelope list --page-size 100 --has-attachment --json") cat "$dir/envelopes.json" ;;
+  "envelope list --page-size 100 --has-attachment --json") cat "$dir/envelopes.json"; if [ -f "$dir/list-status" ]; then exit "$(cat "$dir/list-status")"; fi ;;
   "message read "*" --raw") cat "$dir/message-$3.eml" ;;
-  "message send") cat > "$dir/last-send.eml" ;;
+  "message send") cat > "$dir/last-send.eml"; if [ -f "$dir/send-status" ]; then echo "Message sent, but saving a copy failed"; exit "$(cat "$dir/send-status")"; fi ;;
   "attachment download "*" --dir "*) mkdir -p "$5" && printf 'file' > "$5/report.txt" ;;
   *) echo "himalaya 3.0.0 has no such command: $*" >&2; exit 2 ;;
 esac
@@ -280,8 +280,8 @@ describe('email source in the omc-channel runtime', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function writeEnvelopes(envelopes: unknown[]): void {
-    writeFileSync(join(fake, 'envelopes.json'), JSON.stringify({ envelopes, nextPage: null }));
+  function writeEnvelopes(envelopes: unknown[], errors: unknown[] = []): void {
+    writeFileSync(join(fake, 'envelopes.json'), JSON.stringify({ envelopes, nextPage: null, errors }));
   }
 
   function writeMessage(id: number, headers: string[], body: string): void {
@@ -455,16 +455,70 @@ describe('email source in the omc-channel runtime', () => {
     expect(existsSync(join(omcRoot, 'email', '2'))).toBe(false);
   });
 
-  it('polls a mailbox in one session for all projects: the other project logs and stays idle', async () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  it('polls a mailbox in one session for all projects: the other project does not start the source', async () => {
+    writeEnvelopes([]);
+    await startEmail('email:alice@example.com');
+    const other = planChannelSources(['email'], {
+      omcRoot: join(root, 'project-b'),
+      owner: { pid: 202, now: () => 0, isAlive: () => true },
+    });
+    expect(other.heldElsewhere).toEqual(['email']);
+  });
+
+  it('keeps an unacknowledged mail in the mailbox: the next session in another project redelivers it', async () => {
+    writeEnvelopes([]);
+    const first = await startEmail('email:alice@example.com', join(root, 'project-a'));
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'hello from alice');
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'hi', hasAttachment: false }]);
+    await waitFor(() => first.received.length === 1);
+    await first.runtime.close();
+    const second = await startEmail('email:alice@example.com', join(root, 'project-b'));
+    await waitFor(() => second.received.length === 1);
+    const params = second.received[0].params as { content: string; meta: Record<string, unknown> };
+    expect(params.content).toContain('hello from alice');
+    expect(params.meta.redelivery).toBe('1');
+  });
+
+  it('takes a listing that exits 3: the mail after an unlisted entry arrives, and the entry is logged without its content', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
-      writeEnvelopes([]);
-      await startEmail('email:alice@example.com');
-      await startEmail('email:alice@example.com', join(root, 'project-b'));
-      await waitFor(() => errors.mock.calls.some((args) => String(args[0]).includes('is polled by another session')));
+      const unlisted = [{ id: '77', code: 'message-unreadable', error: 'private subject text', sources: [] }];
+      writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }], unlisted);
+      writeFileSync(join(fake, 'list-status'), '3');
+      const { received } = await startEmail('email:alice@example.com');
+      writeMessage(78, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'after the unlisted entry');
+      writeEnvelopes(
+        [
+          { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+          { id: '78', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+        ],
+        unlisted,
+      );
+      await waitFor(() => readState().lastId === 78);
+      await waitFor(() => received.length === 1);
+      expect((received[0].params as { content: string }).content).toContain('after the unlisted entry');
+      expect(logs.mock.calls.some((args) => String(args[0]).includes('email 77 not listed by himalaya: message-unreadable'))).toBe(true);
+      expect(JSON.stringify(logs.mock.calls)).not.toContain('private subject text');
     } finally {
-      errors.mockRestore();
+      logs.mockRestore();
     }
+  });
+
+  it('reports a reply as sent when himalaya exits 3 after the send, so the reply is not sent twice', async () => {
+    const mailbox = getGlobalOmcStatePath('email', encodeURIComponent('agent@example.org'));
+    mkdirSync(mailbox, { recursive: true });
+    writeFileSync(
+      join(mailbox, 'threads.json'),
+      JSON.stringify({ '<thread@example.com>': { to: 'alice@example.com', subject: 'x', messageId: '<thread@example.com>', references: '' } }),
+    );
+    writeEnvelopes([]);
+    writeFileSync(join(fake, 'send-status'), '3');
+    await startEmail('email:alice@example.com');
+    await runChannelAction(
+      { action: 'send', channel: 'email', chat_id: '<thread@example.com>', message: 'Thanks' },
+      { config: null, http: unusedHttp },
+    );
+    expect(calls()).toContain('message send');
   });
 
   it('replies to a redelivered mail: the thread is on disk and the chat is registered again', async () => {
@@ -476,9 +530,8 @@ describe('email source in the omc-channel runtime', () => {
         '<redelivered@example.com>': { to: 'alice@example.com', subject: 'x', messageId: '<redelivered@example.com>', references: '' },
       }),
     );
-    mkdirSync(join(omcRoot, 'state', 'channel', 'email'), { recursive: true });
     writeFileSync(
-      join(omcRoot, 'state', 'channel', 'email', 'pending.jsonl'),
+      join(mailbox, 'pending.jsonl'),
       `${JSON.stringify({ eventId: 'email:email-9', content: 'Subject: x\n\nold', meta: { chat_id: '<redelivered@example.com>', email_id: 9 }, redeliveries: 0 })}\n`,
     );
     writeEnvelopes([]);

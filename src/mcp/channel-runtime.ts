@@ -55,7 +55,7 @@ export function planChannelSources(
       continue;
     }
     if (source.singleton) {
-      const path = join(options.omcRoot, 'state', 'channel', `${name}.lease`);
+      const path = join(source.stateDir?.() ?? join(options.omcRoot, 'state', 'channel'), `${name}.lease`);
       if (!acquireLease(path, owner)) {
         heldElsewhere.push(name);
         continue;
@@ -106,7 +106,7 @@ export function startChannelSources(
     const controller = new AbortController();
     controllers.set(source.name, controller);
     const store = source.durable
-      ? new PendingChannelStore(join(plan.omcRoot, 'state', 'channel', source.name))
+      ? new PendingChannelStore(source.stateDir?.() ?? join(plan.omcRoot, 'state', 'channel', source.name))
       : undefined;
     if (store) stores.push(store);
     const ctx: ChannelSourceContext = {

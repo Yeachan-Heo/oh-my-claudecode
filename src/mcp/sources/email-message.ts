@@ -100,6 +100,26 @@ export function parseEnvelopeList(text: string): EnvelopeListPage {
   };
 }
 
+/** An entry of `errors` in a himalaya listing: one envelope the listing could not list. The id is the message id, when the backend gave one. */
+export interface UnlistedEntry {
+  id: number | undefined;
+  code: string | undefined;
+}
+
+/** The `errors` of a himalaya listing: the entries it could not list. A listing without the array has none. */
+export function parseItemErrors(text: string): UnlistedEntry[] {
+  const list = JSON.parse(text) as { errors?: unknown } | null;
+  if (typeof list !== 'object' || list === null || !Array.isArray(list.errors)) return [];
+  return list.errors.map((item: unknown) => {
+    const record = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>;
+    const id = typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : Number.NaN;
+    return {
+      id: Number.isSafeInteger(id) ? id : undefined,
+      code: typeof record.code === 'string' ? record.code : undefined,
+    };
+  });
+}
+
 function parseEnvelope(item: unknown): EmailEnvelope {
   if (typeof item !== 'object' || item === null) throw new Error('himalaya envelope list has a non-object entry');
   const record = item as Record<string, unknown>;

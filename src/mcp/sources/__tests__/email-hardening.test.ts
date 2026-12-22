@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelEvent } from '../../channel-sources.js';
 import { replyMessage } from '../email-message.js';
-import { checkHimalaya, type EmailConfig, emailSourceEnabled, type HimalayaRunner, pollMailbox } from '../email.js';
+import { checkHimalaya, type EmailConfig, emailSourceEnabled, HimalayaPartial, type HimalayaRunner, pollMailbox } from '../email.js';
 
 const AGENT = 'agent@example.org';
 const SENDER = 'sender@example.org';
@@ -125,7 +125,7 @@ describe('himalaya is checked at start and the listing is read page by page', ()
     ).rejects.toThrow(/himalaya 3\.x is required: himalaya is not installed/);
   });
 
-  it('reads 250 envelopes above the cursor over three pages, each once, and stops at the cursor', async () => {
+  it('reads 250 envelopes above the cursor over three pages, each once, and repeats the walk until it brings nothing new', async () => {
     setCursor(20);
     const newestFirst = Array.from({ length: 250 }, (_, index) => 250 - index);
     const run = vi.fn(async (args: readonly string[]) => {
@@ -143,11 +143,86 @@ describe('himalaya is checked at start and the listing is read page by page', ()
     expect(emitted.map((event) => event.eventId)).toEqual(Array.from({ length: 230 }, (_, index) => `email-${index + 21}`));
     expect(cursor()).toBe(250);
     const listings = run.mock.calls.filter(([args]) => args[0] === 'envelope');
-    expect(listings.map(([args]) => args)).toEqual([
+    const walk = [
       ['envelope', 'list', '--page-size', '100', '--has-attachment', '--json'],
       ['envelope', 'list', '--page-size', '100', '--has-attachment', '--page-token', '2', '--json'],
       ['envelope', 'list', '--page-size', '100', '--has-attachment', '--page-token', '3', '--json'],
-    ]);
+    ];
+    // The walk is repeated once: the second one brings nothing new.
+    expect(listings.map(([args]) => args)).toEqual([...walk, ...walk]);
+  });
+});
+
+describe('a listing with an entry it cannot list, and a mail deleted while the pages are read', () => {
+  it('takes a listing that exits 3: the mail above the cursor arrives and the unlisted entry is not sent', async () => {
+    setCursor(40);
+    const run = vi.fn(async (args: readonly string[]) => {
+      if (args[0] === 'envelope') {
+        throw new HimalayaPartial(
+          'envelope list',
+          JSON.stringify({
+            envelopes: [{ id: '42', from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false }],
+            nextPage: null,
+            errors: [{ id: '41', code: 'message-unreadable', error: 'Cannot decode the FETCH response', sources: [] }],
+          }),
+        );
+      }
+      return mail('');
+    });
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), run, emitted);
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-42']);
+    expect(cursor()).toBe(42);
+  });
+
+  it('sets the cursor at the first start from a listing that exits 3, past the unlisted entry', async () => {
+    const run = vi.fn(async () => {
+      throw new HimalayaPartial(
+        'envelope list',
+        JSON.stringify({
+          envelopes: [{ id: '7', from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false }],
+          nextPage: null,
+          errors: [{ id: '9', code: 'message-unreadable', error: 'Cannot decode', sources: [] }],
+        }),
+      );
+    });
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), run, emitted);
+    expect(cursor()).toBe(9);
+    expect(emitted).toHaveLength(0);
+  });
+
+  it('a mail deleted between two pages does not hide the mail that moved into the page already read', async () => {
+    setCursor(20);
+    const ids = Array.from({ length: 250 }, (_, index) => 250 - index);
+    let listings = 0;
+    const run = vi.fn(async (args: readonly string[]) => {
+      if (args[0] !== 'envelope') return mail('');
+      listings += 1;
+      // One mail is deleted after the first page was read.
+      if (listings === 2) ids.splice(ids.indexOf(200), 1);
+      const at = args.indexOf('--page-token');
+      const token = at === -1 ? 1 : Number(args[at + 1]);
+      return JSON.stringify({
+        envelopes: ids
+          .slice((token - 1) * 100, token * 100)
+          .map((id) => ({ id: String(id), from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false })),
+        nextPage: token * 100 < ids.length ? String(token + 1) : null,
+      });
+    });
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), run, emitted);
+    expect(emitted.map((event) => event.eventId)).toEqual(Array.from({ length: 230 }, (_, index) => `email-${index + 21}`));
+    expect(cursor()).toBe(250);
+  });
+
+  it('a listing that fails without exit 3 keeps the cursor and stops the poll', async () => {
+    setCursor(50);
+    const run = vi.fn(async () => {
+      throw new Error('himalaya envelope list failed: connection refused');
+    });
+    await expect(poll(config({ trustFrom: true }), run, [])).rejects.toThrow(/connection refused/);
+    expect(cursor()).toBe(50);
   });
 });
 
