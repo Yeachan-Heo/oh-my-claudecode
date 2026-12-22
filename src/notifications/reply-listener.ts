@@ -702,12 +702,13 @@ async function handleAdapterMessage(
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
     case "route":
-      if (routeInbound(message, config)) {
-        disposition = routeDisposition(decision.match);
-      } else {
+      if (!routeInbound(message, config)) {
         log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
         outcome = "failed";
+        break;
       }
+      // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
+      if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);
       break;
     case "reply": {
       const { mapping } = decision;

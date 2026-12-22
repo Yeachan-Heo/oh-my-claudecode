@@ -7,9 +7,9 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { InboundMessage } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { pairingPaths } from "../platforms/pairing.js";
-import { registerPlatform } from "../platforms/registry.js";
+import { registerPlatform, type InboundDisposition, type InboundHandler } from "../platforms/registry.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
 const stateHome = await vi.hoisted(async () => {
@@ -247,6 +247,78 @@ describe("the daemon records its own start identity", () => {
 
     expect(existsSync(PID_FILE)).toBe(false);
     expect(existsSync(STATE_FILE)).toBe(false);
+  });
+});
+
+const FAKE_ID = "fakechat";
+
+/** A message of the fake chat adapter, from sender 42 unless `overrides` says otherwise. */
+const fakeMessage = (overrides: Partial<InboundMessage>): InboundMessage => ({
+  platform: FAKE_ID,
+  chat: "room-1",
+  senderId: "42",
+  sender: "alice",
+  messageId: "m-1",
+  text: "hello",
+  ...overrides,
+});
+
+/** The environment of the fake chat adapter, its sender and the routes switch, for the tests of one describe. */
+function useFakeChatEnv(): void {
+  beforeEach(() => {
+    process.env.OMC_FAKECHAT = "1";
+    process.env.OMC_FAKECHAT_ALLOWED_USERS = "42";
+    process.env.OMC_REPLY_ROUTES = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_FAKECHAT;
+    delete process.env.OMC_FAKECHAT_ALLOWED_USERS;
+    delete process.env.OMC_REPLY_ROUTES;
+  });
+}
+
+/**
+ * Starts the daemon's inbound loop (startAdapterInbound with its default handler) over a fake chat adapter that takes
+ * input, and returns the function that delivers one message to that adapter.
+ */
+function startDaemonInbound(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+): (message: InboundMessage) => Promise<InboundDisposition> {
+  const started: { handler?: InboundHandler } = {};
+  registerPlatform({
+    id: FAKE_ID,
+    send: () => Promise.reject(new Error("the fake adapter does not send")),
+    startInbound: async (onMessage) => {
+      started.handler = onMessage;
+    },
+  });
+  startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {});
+  const onMessage = started.handler;
+  if (onMessage === undefined) throw new Error("the fake adapter did not start its inbound loop");
+  return async (message) => (await onMessage(message)) as InboundDisposition;
+}
+
+describe("a routed message is accepted only when its conversation's activation injects it", () => {
+  useFakeChatEnv();
+  const config = {
+    routes: parseReplyRoutes([
+      { platform: FAKE_ID, chat: "room-1", target: { pane: "%61" }, allowFrom: ["42"], activation: "mention", mentionPatterns: ["@omc"] },
+    ]),
+  } as unknown as ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  it("a message without a mention is kept as context and accepts nothing, so the chat gets no waiting entry", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ messageId: "route-1", text: "no mention here" }))).resolves.toEqual({ accepted: false });
+  });
+
+  it("a message with a mention is accepted into the route's pane", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ messageId: "route-2", text: "@omc run the tests" }))).resolves.toEqual({
+      accepted: true,
+      paneId: "%61",
+    });
   });
 });
 
