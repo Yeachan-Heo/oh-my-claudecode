@@ -1,12 +1,14 @@
 import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import {
   LINE_WEBHOOK_PORT,
+  lineAdapter,
   lineSettings,
+  lineStatePath,
   runLineInbound,
   sendLine,
   splitForLine,
@@ -17,6 +19,7 @@ import type { NotificationPayload } from "../../types.js";
 
 const SECRET = "channel-secret";
 const EXPIRED_TEXT = "That request has expired. Send your message again.";
+const ALREADY_REPLIED_TEXT = "Already replied.";
 const TOKEN = "tk_line";
 const OWNER = "Uowner";
 
@@ -261,6 +264,44 @@ describe("LINE webhook", () => {
     expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.m3.state).toBe("DELIVERED");
   });
 
+  it("pushes a shown-button answer that nobody tapped once the retention window closes", async () => {
+    const t0 = 1_000_000;
+    const { line, stateFile } = await start({ now: () => t0 + 2 * 60 * 60 * 1000 });
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ entries: { m7: { to: OWNER, createdAt: t0, updatedAt: t0, state: "READY", buttonShown: true, answer: "late answer" } } }),
+    );
+    await until(() => line.calls.some((call) => textOf(call) === "late answer"));
+    const push = line.calls.find((call) => textOf(call) === "late answer");
+    expect(push?.path).toBe("/v2/bot/message/push");
+    expect(push?.body.to).toBe(OWNER);
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.m7.state).toBe("DELIVERED");
+  });
+
+  it("delivers a READY answer once when two Get answer taps arrive", async () => {
+    const fake = fakeLine();
+    let releaseReply: () => void = () => {};
+    const replyHeld = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(init?.body).includes('"the answer"')) await replyHeld;
+      return fake.fetchImpl(url, init);
+    }) as typeof fetch;
+    const { received, stateFile, post } = await start({ fetchImpl, tickMs: 60000 });
+    await post([userMessage("m8", "rt8")]);
+    await until(() => received.length === 1);
+    await sendLine(answer, env, fake.fetchImpl, stateFile);
+    await post([postback("m8", "rt9")]);
+    await until(() => JSON.parse(readFileSync(stateFile, "utf-8")).entries.m8.state === "DELIVERING");
+    await post([postback("m8", "rt10")]);
+    await until(() => fake.calls.some((call) => call.body.replyToken === "rt10"));
+    releaseReply();
+    await until(() => JSON.parse(readFileSync(stateFile, "utf-8")).entries.m8.state === "DELIVERED");
+    expect(fake.calls.filter((call) => textOf(call) === "the answer")).toHaveLength(1);
+    expect(textOf(fake.calls.find((call) => call.body.replyToken === "rt10")!)).toBe(ALREADY_REPLIED_TEXT);
+  });
+
   it("does not answer a postback from another chat", async () => {
     // Every sender passes the allow check here, so only the chat comparison can refuse the foreign postback.
     const { line, received, stateFile, post } = await start({ tickMs: 60000, senderAllowed: () => true });
@@ -353,7 +394,82 @@ describe("sendLine", () => {
     expect(JSON.parse(readFileSync(file, "utf-8")).entries.m6.state).toBe("DELIVERED");
   });
 
+  it.each([false, true])("does not hand an answer to a waiting message older than the retention window (button shown: %s)", async (buttonShown) => {
+    const line = fakeLine();
+    const file = join(dir, "e.json");
+    const t0 = 1_000_000;
+    writeFileSync(file, JSON.stringify({ entries: { m10: { to: OWNER, createdAt: t0, updatedAt: t0, state: "PENDING", buttonShown } } }));
+    const result = await sendLine(answer, env, line.fetchImpl, file, () => t0 + 2 * 60 * 60 * 1000);
+    expect(result).toEqual({ platform: "line", success: true });
+    expect(line.calls).toHaveLength(1);
+    expect(line.calls[0].path).toBe("/v2/bot/message/push");
+    expect(line.calls[0].body.to).toBe("Uhome");
+    expect(JSON.parse(readFileSync(file, "utf-8")).entries.m10.state).toBe("PENDING");
+  });
+
   it("uses the default webhook port 8646", () => {
     expect(LINE_WEBHOOK_PORT).toBe(8646);
+  });
+});
+
+describe("lineAdapter.startInbound", () => {
+  const KEYS = ["HOME", "XDG_STATE_HOME", "OMC_LINE_CHANNEL_ACCESS_TOKEN", "OMC_LINE_CHANNEL_SECRET", "OMC_LINE_ALLOWED_USERS"];
+  let saved: Record<string, string | undefined>;
+  let home: string;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key): [string, string | undefined] => [key, process.env[key]]));
+    // The state root follows HOME and XDG_STATE_HOME at call time; both point into a throwaway directory under the home directory.
+    home = mkdtempSync(join(homedir(), "omc-line-adapter-"));
+    Object.assign(process.env, {
+      HOME: home,
+      XDG_STATE_HOME: join(home, "state"),
+      OMC_LINE_CHANNEL_ACCESS_TOKEN: TOKEN,
+      OMC_LINE_CHANNEL_SECRET: SECRET,
+      OMC_LINE_ALLOWED_USERS: OWNER,
+    });
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      const value = saved[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("keeps a waiting message only from a sender on OMC_LINE_ALLOWED_USERS", async () => {
+    const logs: string[] = [];
+    const received: InboundMessage[] = [];
+    const controller = new AbortController();
+    const running = lineAdapter.startInbound!(
+      (message) => received.push(message),
+      controller.signal,
+      (message) => logs.push(message),
+    );
+    try {
+      await until(() => logs.some((message) => message.startsWith("LINE webhook listening")));
+      const post = async (event: unknown) => {
+        const { body, signature } = signed([event]);
+        await fetch(`http://127.0.0.1:${LINE_WEBHOOK_PORT}/line/webhook`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Line-Signature": signature },
+          body,
+        });
+      };
+      await post(userMessage("m-owner", "rt-owner"));
+      await post({
+        type: "message",
+        replyToken: "rt-stranger",
+        source: { type: "user", userId: "Ustranger" },
+        message: { id: "m-stranger", type: "text", text: "hi" },
+      });
+      await until(() => received.length === 2);
+      expect(Object.keys(JSON.parse(readFileSync(lineStatePath(), "utf-8")).entries)).toEqual(["m-owner"]);
+    } finally {
+      controller.abort();
+      await running;
+    }
   });
 });
