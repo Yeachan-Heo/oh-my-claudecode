@@ -2,7 +2,7 @@
  * Headless mode for a channel route: each event runs `claude --print` once. The first event of a route starts a session
  * with a random uuid and records it together with the directory it ran in; later events in that directory resume it.
  * Nobody answers a permission prompt in this mode, so prompts are refused. The run gets only the tools it is given:
- * no MCP servers and no user-level settings are loaded.
+ * no MCP servers and no user-level settings are loaded. File attachments are off, so an `@path` in a prompt is text.
  */
 
 import { execFile } from "child_process";
@@ -104,7 +104,14 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     execFile(
       options.claudeCommand,
       args,
-      { cwd, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: CLAUDE_MAX_BUFFER, signal: options.signal },
+      {
+        cwd,
+        timeout: CLAUDE_TIMEOUT_MS,
+        maxBuffer: CLAUDE_MAX_BUFFER,
+        signal: options.signal,
+        // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
+        env: { ...process.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
+      },
       (error, stdout, stderr) => {
         if (!error) {
           if (resumed === undefined) {

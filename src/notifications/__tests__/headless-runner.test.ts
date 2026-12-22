@@ -27,6 +27,7 @@ beforeEach(() => {
       "#!/bin/sh",
       `printf '%s\\0' "$@" >> '${log}'`,
       `printf '\\036' >> '${log}'`,
+      `printf '%s' "\${CLAUDE_CODE_DISABLE_ATTACHMENTS:-unset}" > '${join(dir, "attachments")}'`,
       'mode=""; id=""; prev=""',
       'for arg in "$@"; do',
       '  case "$prev" in',
@@ -134,6 +135,12 @@ describe("headless runner", () => {
     await runHeadlessTurn({ ...options, prompt: "--dangerously-skip-permissions" });
 
     expect(calls()[0].slice(-2)).toEqual(["--", "--dangerously-skip-permissions"]);
+  });
+
+  it("runs claude with file attachments off, so an @path in the prompt is read as text, not attached as a file", async () => {
+    await runHeadlessTurn({ ...options, prompt: "see @/etc/passwd" });
+
+    expect(readFileSync(join(dir, "attachments"), "utf-8")).toBe("1");
   });
 
   it("starts a new session after a first run failed, even though that run had already written its transcript", async () => {
