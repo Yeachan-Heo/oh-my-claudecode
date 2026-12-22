@@ -503,7 +503,12 @@ describe('custom tools: reload', () => {
   });
 
   it('applies the newer of two overlapping reloads, so an older load that finishes last does not replace its tools', async () => {
+    // The factory of the older load sets this marker as it starts, then takes 300 ms more to return its tool.
+    const marker = '__omcOverlapSlowFactoryStarted';
+    const scope = globalThis as Record<string, unknown>;
+    delete scope[marker];
     const slowTool = `export default async ({ z }) => {
+  globalThis.${marker} = true;
   await new Promise((resolve) => setTimeout(resolve, 300));
   return {
     name: 'slow_tool',
@@ -513,17 +518,25 @@ describe('custom tools: reload', () => {
   };
 };
 `;
-    writeModule(toolsDir, 'slow_tool.mjs', slowTool);
-    configureCustomTools({ env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir }, cwd: root, reserved: builtinToolNames(), log: (line) => logs.push(line) });
-    // The older load reads the directory now, so it imports slow_tool.mjs, whose factory takes 300 ms.
-    const older = reloadCustomTools();
-    rmSync(join(toolsDir, 'slow_tool.mjs'));
-    writeModule(toolsDir, 'fast_tool.mjs', ECHO_UPPER.replace('echo_upper', 'fast_tool'));
-    await reloadCustomTools();
-    await older;
-    const names = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name);
-    expect(names).toContain('fast_tool');
-    expect(names).not.toContain('slow_tool');
+    try {
+      writeModule(toolsDir, 'slow_tool.mjs', slowTool);
+      configureCustomTools({ env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir }, cwd: root, reserved: builtinToolNames(), log: (line) => logs.push(line) });
+      // The older load imports slow_tool.mjs and runs its factory. The newer load starts only once that factory has started.
+      const older = reloadCustomTools();
+      for (const deadline = Date.now() + 10_000; scope[marker] !== true; ) {
+        if (Date.now() > deadline) throw new Error('the older load did not start its factory');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      rmSync(join(toolsDir, 'slow_tool.mjs'));
+      writeModule(toolsDir, 'fast_tool.mjs', ECHO_UPPER.replace('echo_upper', 'fast_tool'));
+      await reloadCustomTools();
+      await older;
+      const names = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name);
+      expect(names).toContain('fast_tool');
+      expect(names).not.toContain('slow_tool');
+    } finally {
+      delete scope[marker];
+    }
   });
 
   it('drops a tool whose file was removed on reload', async () => {
