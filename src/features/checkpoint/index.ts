@@ -121,8 +121,8 @@ function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}):
     // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
     const script =
       'setsid git "$@" & g=$!; ' +
-      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null || kill -KILL "$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
-      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null; exit $r';
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
     const result = spawnSync("sh", ["-c", script, "sh", ...args], {
       cwd: options.cwd ?? process.cwd(),
       env: { ...(options.env ?? process.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
