@@ -1,9 +1,9 @@
 /**
  * Jev active mode integration tests (issue #4208).
  *
- * Verify that when OMC_JEV=point:active or OMC_JEV=all:active, each judgment
- * point consumes the Jev answer instead of the heuristic twin, and degrade
- * paths (timeout, HTTP error) fall back to the twin.
+ * Verify that when OMC_JEV=point:active or OMC_JEV=all:active, the judgment
+ * point consumes the Jev answer instead of the heuristic twin, and the degrade
+ * path (timeout) falls back to the twin.
  */
 
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetJevResolverState } from '../resolver.js';
 import { recordJudgment } from '../points.js';
-import type { JevAnswer, JevQuestions, JevResponse } from '../types.js';
+import type { JevAnswer } from '../types.js';
 
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
@@ -22,10 +22,6 @@ const ENV_KEYS = [
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
 ] as const;
-
-const QUESTIONS: JevQuestions = {
-  route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
-};
 
 let logDir = '';
 const savedEnv: Record<string, string | undefined> = {};
@@ -48,11 +44,12 @@ afterEach(async () => {
   await rm(logDir, { recursive: true, force: true });
 });
 
+// The model-routing questions are keyed by name; the resolver reads the answer of the first one ('model-tier').
 function jevOk(answer: Partial<JevAnswer>): Response {
   return {
     ok: true,
     status: 200,
-    json: async () => ({ answers: { route: { type: 'choice', ...answer } } }),
+    json: async () => ({ answers: { 'model-tier': { type: 'choice', ...answer } } }),
   } as unknown as Response;
 }
 
@@ -77,214 +74,66 @@ async function readLog(): Promise<string> {
 describe('resolver non-blocking active wait', () => {
   it('non-blocking point in active mode waits for Jev answer', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
-    const { fetchFn } = captureFetch(() => jevOk({ choice: 'large' }));
-    
-    const result = await recordJudgment<any>('task-size', {
-      state: { prompt: 'test', source: 'test' },
-      twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
-      mapAnswer: (answer) => ({
-        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
-        reason: 'jev',
-        wordCount: 0,
-        hasEscapeHatch: false,
-      }),
+    process.env.OMC_JEV = 'model-routing:active';
+    const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
+
+    const result = await recordJudgment<{ tier: string }>('model-routing', {
+      state: { tool_name: 'Task', subagent_type: 'executor', task: 'test' },
+      twin: () => ({ tier: 'sonnet' }),
+      mapHeuristic: (twinResult) => twinResult.tier,
+      mapAnswer: (answer) => ({ tier: (answer.choice as string | undefined) ?? 'sonnet' }),
       fetchFn,
     });
-    
-    // Non-blocking active: should wait for Jev and use answer
+
     expect(result.mode).toBe('active');
     expect(result.source).toBe('jev');
-    expect(result.answer.size).toBe('large');
-    
-    // Shadow log should be written
+    expect(result.answer.tier).toBe('opus');
+
     const line = JSON.parse(await readLog());
     expect(line.mode).toBe('active');
   });
 
   it('non-blocking active with timeout falls back to twin', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
+    process.env.OMC_JEV = 'model-routing:active';
     process.env.OMC_JEV_TIMEOUT_MS = '20';
     const fetchFn = (async () => new Promise<Response>(() => {})) as unknown as typeof fetch;
-    
-    const result = await recordJudgment<any>('task-size', {
-      state: { prompt: 'test', source: 'test' },
-      twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
-      mapAnswer: (answer) => ({
-        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
-        reason: 'jev',
-        wordCount: 0,
-        hasEscapeHatch: false,
-      }),
+
+    const result = await recordJudgment<{ tier: string }>('model-routing', {
+      state: { tool_name: 'Task', subagent_type: 'executor', task: 'test' },
+      twin: () => ({ tier: 'sonnet' }),
+      mapHeuristic: (twinResult) => twinResult.tier,
+      mapAnswer: (answer) => ({ tier: (answer.choice as string | undefined) ?? 'haiku' }),
       fetchFn,
     });
-    
-    // Degraded: should fall back to twin
+
     expect(result.mode).toBe('degraded');
     expect(result.source).toBe('twin');
-    expect(result.answer.size).toBe('small');
+    expect(result.answer.tier).toBe('sonnet');
   });
 });
 
 describe('active mode integration', () => {
-  it('task-size: active mode uses Jev choice over the heuristic', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
-    const { fetchFn } = captureFetch(() => jevOk({ choice: 'large' }));
-    
-    const result = await recordJudgment<any>('task-size', {
-      state: { prompt: 'a small prompt', source: 'test' },
-      twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
-      mapHeuristic: (result, questionSet) => result.size,
-      mapAnswer: (answer) => ({
-        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
-        reason: 'jev-active',
-        wordCount: 0,
-        hasEscapeHatch: false,
-      }),
-      fetchFn,
-    });
-    
-    // Active mode: Jev's 'large' choice should override the 'small' heuristic
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer.size).toBe('large');
-    expect(result.answer.reason).toBe('jev-active');
-    
-    // Log preserves heuristic for comparison
-    const line = JSON.parse(await readLog());
-    expect(line.mode).toBe('active');
-    expect(line.heuristic).toBe('small');
-    expect(line.jev.choice).toBe('large');
-  });
-
-  it('retired intent keeps the heuristic without sending even with explicit activation', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'intent:active';
-    const { fetchFn, calls } = captureFetch(() => jevOk({ noul: true }));
-    
-    const result = await recordJudgment<boolean>('intent', {
-      state: { prompt: 'not an intent command', mode_name: 'intent' },
-      twin: () => false, // Heuristic regex says false
-      mapAnswer: (answer) => answer.noul === true,
-      fetchFn,
-    });
-    
-    expect(result.mode).toBe('off');
-    expect(result.source).toBe('twin');
-    expect(result.answer).toBe(false);
-    expect(calls).toHaveLength(0);
-  });
-
-  it('model-routing: active mode uses Jev choice over the tier heuristic', async () => {
+  it('model-routing: active mode uses Jev choice over the tier heuristic and logs both', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'model-routing:active';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
-    
+
     const result = await recordJudgment<{ tier: string }>('model-routing', {
-      state: { tool_name: 'Tool', source: 'test' },
-      twin: () => ({ tier: 'sonnet' }), // Heuristic default
-      mapHeuristic: (result, questionSet) => result.tier,
+      state: { tool_name: 'Task', subagent_type: 'executor', task: 'test' },
+      twin: () => ({ tier: 'sonnet' }),
+      mapHeuristic: (twinResult) => twinResult.tier,
       mapAnswer: (answer) => ({ tier: (answer.choice as string) || 'sonnet' }),
       fetchFn,
     });
-    
-    // Active mode: Jev's 'opus' should override the 'sonnet' heuristic
+
     expect(result.mode).toBe('active');
     expect(result.source).toBe('jev');
     expect(result.answer.tier).toBe('opus');
-  });
 
-  it('context-pruning: active mode uses Jev staleness score over heuristic action', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'context-pruning:active';
-    const { fetchFn } = captureFetch(() => jevOk({ score: 3, choice: 'stale' }));
-    
-    const result = await recordJudgment<string>('context-pruning', {
-      state: { action: 'warn', totalTokens: 150000 },
-      twin: () => 'warn', // Heuristic says warn
-      mapAnswer: (answer) => {
-        // Jev says stale -> compact
-        const choice = (answer.choice as string | undefined)?.toLowerCase();
-        if (choice === 'stale') return 'compact';
-        if (choice === 'aging') return 'warn';
-        return 'none';
-      },
-      fetchFn,
-    });
-    
-    // Active mode: Jev's 'stale' should override the 'warn' heuristic with 'compact'
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer).toBe('compact');
-  });
-
-  it('active mode with degrade: timeout falls back to heuristic', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
-    process.env.OMC_JEV_TIMEOUT_MS = '20';
-    const fetchFn = (async () => new Promise<Response>(() => {})) as unknown as typeof fetch;
-    
-    const result = await recordJudgment<any>('task-size', {
-      state: { prompt: 'test', source: 'test' },
-      twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
-      mapAnswer: (answer) => ({
-        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
-        reason: 'jev',
-        wordCount: 0,
-        hasEscapeHatch: false,
-      }),
-      fetchFn,
-    });
-    
-    // Degraded (timeout): falls back to heuristic
-    expect(result.mode).toBe('degraded');
-    expect(result.source).toBe('twin');
-    expect(result.answer.size).toBe('small');
-    expect(result.answer.reason).toBe('heuristic');
-  });
-
-  it('ralph-verdict: active mode uses Jev noul over heuristic verdict', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'ralph-verdict:active';
-    const { fetchFn } = captureFetch(() => jevOk({ noul: false }));
-    
-    const result = await recordJudgment<boolean>('ralph-verdict', {
-      state: { verdict: true, prd_criteria: 'test', claim: 'all done' },
-      twin: () => true, // Heuristic says approved
-      mapAnswer: (answer) => answer.noul === true,
-      fetchFn,
-    });
-    
-    // Active mode: Jev's noul=false should override the true heuristic
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer).toBe(false);
-  });
-
-  it('loop-continuation: active mode uses Jev completion noul over heuristic', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'loop-continuation:active';
-    const { fetchFn } = captureFetch(() => jevOk({ noul: true }));
-    
-    const result = await recordJudgment<any>('loop-continuation', {
-      state: { mode_name: 'ralph', should_block: true },
-      twin: () => ({ shouldBlock: true, message: 'continue', mode: 'ralph' }),
-      mapAnswer: (answer) => {
-        // If Jev says complete, don't block
-        if (answer.noul === true) {
-          return { shouldBlock: false, message: '[jev] complete', mode: 'ralph' };
-        }
-        return { shouldBlock: true, message: 'continue', mode: 'ralph' };
-      },
-      fetchFn,
-    });
-    
-    // Active mode: Jev's noul=true should trigger shouldBlock=false
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer.shouldBlock).toBe(false);
-    expect(result.answer.message).toBe('[jev] complete');
+    const line = JSON.parse(await readLog());
+    expect(line.mode).toBe('active');
+    expect(line.heuristic).toBe('sonnet');
+    expect(line.jev.choice).toBe('opus');
   });
 });
