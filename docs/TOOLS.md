@@ -1413,7 +1413,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `mermaid` | `render_mermaid` |
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
-| `github` | `github_view`, `github_publish`, `github_identity_status` |
+| `github` | `github_view`, `github_identity_status` |
+| `github-write` | `github_publish` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
