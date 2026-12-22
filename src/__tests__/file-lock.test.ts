@@ -115,7 +115,7 @@ describe('file-lock', () => {
       rmSync(lockPath, { force: true });
     });
 
-    it('should take over a lock whose live PID now has another start identity', () => {
+    it.skipIf(process.platform === 'win32')('should take over a lock whose live PID now has another start identity', () => {
       const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
       try {
         const lockPath = join(testDir, 'test.lock');
@@ -174,7 +174,7 @@ describe('file-lock', () => {
       }
     });
 
-    it('should record the own start identity in the lock payload', () => {
+    it.skipIf(process.platform === 'win32')('should record the own start identity in the lock payload', () => {
       const lockPath = join(testDir, 'test.lock');
       const handle = acquireFileLockSync(lockPath);
       expect(handle).not.toBeNull();
@@ -184,7 +184,7 @@ describe('file-lock', () => {
       releaseFileLockSync(handle!);
     });
 
-    it('should read the own start identity at most once per process', () => {
+    it.skipIf(process.platform === 'win32')('should read the own start identity at most once per process', () => {
       const lockPath = join(testDir, 'test.lock');
       releaseFileLockSync(acquireFileLockSync(lockPath)!);
 
@@ -198,6 +198,54 @@ describe('file-lock', () => {
         expect(spy).not.toHaveBeenCalled();
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    it('should neither record nor trust a start identity on win32', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const handle = acquireFileLockSync(lockPath);
+        expect(handle).not.toBeNull();
+        expect(JSON.parse(readFileSync(lockPath, 'utf-8')).start).toBeUndefined();
+        releaseFileLockSync(handle!);
+
+        // A legacy payload with a start identity still holds the lock while its live PID is alive.
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'original-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should read the own start identity before creating the lock file', async () => {
+      const lockPath = join(testDir, 'order.lock');
+      const probes: boolean[] = [];
+      // A fresh module instance has an empty per-process identity cache, so the first lock must probe.
+      vi.resetModules();
+      vi.doMock('../platform/index.js', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../platform/index.js')>()),
+        getProcessStartIdentitySync: () => {
+          probes.push(existsSync(lockPath));
+          return 'ticks:9';
+        },
+      }));
+      try {
+        const fresh = await import('../lib/file-lock.js');
+        const handle = fresh.acquireFileLockSync(lockPath);
+        expect(handle).not.toBeNull();
+        expect(probes).toEqual([false]);
+        expect(JSON.parse(readFileSync(lockPath, 'utf-8')).start).toBe('ticks:9');
+        fresh.releaseFileLockSync(handle!);
+      } finally {
+        vi.doUnmock('../platform/index.js');
+        vi.resetModules();
       }
     });
 

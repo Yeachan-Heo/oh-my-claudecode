@@ -84,9 +84,17 @@ function isLiveProcess(pid: number): boolean {
 let ownStartIdentity: { pid: number; identity: string | null } | null = null;
 
 /**
+ * Lock payloads record and trust a start identity on every platform except Windows, where its PowerShell probe (3 s timeout) would run in every short-lived hook process.
+ */
+function recordsStartIdentity(): boolean {
+  return process.platform !== 'win32';
+}
+
+/**
  * Start identity of this process. Read once per process and reused for every lock it writes.
  */
 function ownProcessStartIdentity(): string | null {
+  if (!recordsStartIdentity()) return null;
   if (ownStartIdentity === null || ownStartIdentity.pid !== process.pid) {
     ownStartIdentity = { pid: process.pid, identity: getProcessStartIdentitySync(process.pid) };
   }
@@ -240,7 +248,7 @@ function isLockStale(
       const raw = readRegularFile(lockPath);
       const payload = JSON.parse(raw) as { pid?: number; start?: unknown } | null;
       if (payload && typeof payload.pid === "number" && payload.pid > 0) ownerPid = payload.pid;
-      if (payload && typeof payload.start === "string" && payload.start.length > 0) ownerStart = payload.start;
+      if (recordsStartIdentity() && payload && typeof payload.start === "string" && payload.start.length > 0) ownerStart = payload.start;
     } catch {
       // Incomplete, unreadable, or non-regular payload -- fall through to the grace period.
     }
@@ -291,13 +299,14 @@ function tryAcquireSync(
   if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return null;
 
   const createLock = (): FileLockHandle | null => {
+    // Read the identity before O_EXCL creates the file, so the lock file is never observable empty.
+    const start = ownProcessStartIdentity();
     const fd = openSync(
       lockPath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       0o600,
     );
     try {
-      const start = ownProcessStartIdentity();
       const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now(), ...(start ? { start } : {}) });
       writeSync(fd, payload, null, "utf-8");
     } catch (writeErr) {
