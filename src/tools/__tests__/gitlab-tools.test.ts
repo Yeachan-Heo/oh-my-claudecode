@@ -471,6 +471,8 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     setRoutes([{ re: '^mr create', out: 'https://gitlab.com/other/repo/-/merge_requests/4\n' }]);
     const result = await tool.handler({ op: 'mr_create', project: 'g/s/p', title: 'Add login', body: 'text' });
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('merge request !4');
+    expect(textOf(result)).toContain('do not create it again');
     expect(glabArgs().some((args) => args.includes('--method'))).toBe(false);
   });
 
@@ -1002,6 +1004,45 @@ describe('gitlab_view, the host of a request', () => {
     expect(glabArgs()).toEqual([]);
   });
 
+  it('never sends the token to an origin on another forge, though the request names its host', async () => {
+    process.env.GITLAB_TOKEN = 'token-one';
+    process.env.FAKE_GIT_REMOTE = 'git@github.com:g/s/p.git';
+    noGlabConfig();
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5, host: 'github.com' });
+    expect(result.isError).toBe(true);
+    expect(glabArgs()).toEqual([]);
+  });
+
+  it('never sends the token to an unknown server of the origin, though the request names its host', async () => {
+    process.env.GITLAB_TOKEN = 'token-one';
+    process.env.FAKE_GIT_REMOTE = 'git@git.firma.example:g/s/p.git';
+    noGlabConfig();
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5, host: 'git.firma.example' });
+    expect(result.isError).toBe(true);
+    expect(glabArgs()).toEqual([]);
+  });
+
+  it('keeps gitlab.com for a request with no host when the origin is on another forge', async () => {
+    process.env.GITLAB_TOKEN = 'token-one';
+    process.env.FAKE_GIT_REMOTE = 'git@github.com:g/s/p.git';
+    noGlabConfig();
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.com');
+  });
+
+  it('names GITLAB_HOST when a request with no host is refused, and names no other host', async () => {
+    process.env.GITLAB_TOKEN = 'token-one';
+    process.env.FAKE_GIT_REMOTE = 'git@git.firma.example:g/s/p.git';
+    noGlabConfig();
+    const result = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('GITLAB_HOST');
+    expect(textOf(result)).not.toContain('git.firma.example');
+    expect(glabArgs()).toEqual([]);
+  });
+
   it('refuses gitlab.com for the token when the environment names another host', async () => {
     process.env.GITLAB_HOST = 'gitlab.corp.example';
     noGlabConfig();
@@ -1013,6 +1054,7 @@ describe('gitlab_view, the host of a request', () => {
   it('reads the default host of a config.yml, and none from a nested host key', () => {
     expect(configDefaultHost('host: git.corp.example\nhosts:\n    gitlab.com:\n        token: y\n')).toBe('git.corp.example');
     expect(configDefaultHost('hosts:\n    git.corp.example:\n        host: nested\n')).toBeUndefined();
+    expect(configDefaultHost('host:\nhosts:\n    git.corp.example:\n        token: x\n')).toBeUndefined();
   });
 });
 

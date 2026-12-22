@@ -9,6 +9,7 @@ import { readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { redactTokens } from '../../notifications/redact.js';
+import { detectProvider } from '../../providers/index.js';
 import { GitLabProvider } from '../../providers/gitlab.js';
 
 export const GLAB_TIMEOUT_MS = 30_000;
@@ -195,7 +196,7 @@ export function configHosts(text: string): string[] {
 
 /** The default host of glab's config.yml: its top-level `host:` key; undefined when there is none. */
 export function configDefaultHost(text: string): string | undefined {
-  const match = /^host:\s*["']?([^\s"'#]+)/m.exec(text);
+  const match = /^host:[ \t]*["']?([^\s"'#]+)/m.exec(text);
   return match ? match[1].toLowerCase() : undefined;
 }
 
@@ -217,27 +218,24 @@ function glabConfig(): { hosts: string[]; defaultHost?: string } {
 }
 
 /**
- * With a GitLab token in the environment, a request goes only to a host that the environment, glab's config or the origin
- * remote names. gitlab.com is trusted only when no other host is named. Without a token nothing is checked: glab sends the
- * token only to the host it is configured for.
+ * With a GitLab token in the environment, a request goes only to a trusted host: one that the environment, glab's config or a
+ * GitLab origin remote names, or gitlab.com when no other host is named. An origin on another forge is not named. Without a
+ * token nothing is checked: glab sends the token only to the host it is configured for.
  */
-export function assertHostTrusted(host: string, named: string[]): void {
+export function assertHostTrusted(host: string, trusted: string[], named: string[]): void {
   if (!TOKEN_VARIABLES.some((name) => process.env[name])) return;
   const target = host.toLowerCase();
   const otherNamed = named.some((name) => name !== 'gitlab.com');
-  if (named.includes(target) || (target === 'gitlab.com' && !otherNamed)) return;
+  if (trusted.includes(target) || (target === 'gitlab.com' && !otherNamed)) return;
   throw new Error(
-    `host ${host} is not named by the environment, glab's config or the origin remote; the GitLab token is not sent to it`,
+    `host ${host} is not trusted with the GitLab token: only the hosts of GITLAB_HOST, glab's config and a GitLab origin remote are; set GITLAB_HOST to ${host} to use it`,
   );
 }
 
-/** The host of a request that names none: gitlab.com, but only when nothing names another host. */
+/** The host of a request that names none: gitlab.com, but only when no other host is named. */
 function defaultHost(named: string[]): string {
-  const others = [...new Set(named.filter((name) => name !== 'gitlab.com'))];
-  if (others.length > 0) {
-    throw new Error(
-      `no GitLab host is chosen: the environment, glab's config or the origin remote names ${others.join(', ')}; pass host`,
-    );
+  if (named.some((name) => name !== 'gitlab.com')) {
+    throw new Error('no GitLab host is chosen for this request: set GITLAB_HOST to its host, or pass host');
   }
   return 'gitlab.com';
 }
@@ -283,12 +281,20 @@ export async function resolveTarget(
     throw new Error('project is not given and the origin remote is not a GitLab project; pass project as group/project');
   }
   const project = input.project ?? remote?.project ?? '';
-  // The hosts named by the environment, glab's config and the origin remote: the only hosts a token may go to.
-  const named = [
+  // The hosts a token may go to: the environment's, glab's config's and a GitLab origin's.
+  const trusted = [
     ...environmentHosts(),
     ...config.hosts,
     ...(config.defaultHost === undefined ? [] : [config.defaultHost]),
-    ...(origin === undefined ? [] : [origin.host]),
+    ...(remote === undefined ? [] : [remote.host]),
+  ];
+  // The hosts a default host must not pass over: the trusted ones, and the origin when no forge knows its URL. An origin on
+  // github.com or another known forge names no GitLab host.
+  const named = [
+    ...trusted,
+    ...(url !== undefined && origin !== undefined && remote === undefined && detectProvider(url) === 'unknown'
+      ? [origin.host]
+      : []),
   ];
   // The host is fixed here, once: the request's own host; else the origin remote when the project is taken from it (a search
   // over all projects takes none, so it goes to the environment first); else the environment; else the origin remote when
@@ -302,6 +308,6 @@ export async function resolveTarget(
     config.defaultHost ??
     defaultHost(named)
   ).toLowerCase();
-  assertHostTrusted(host, named);
+  assertHostTrusted(host, trusted, named);
   return { project, host };
 }
