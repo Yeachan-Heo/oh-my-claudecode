@@ -16,6 +16,8 @@ import { capToolText, frameUntrusted } from './tool-output.js';
 const TOOL_NAME = 'voice_call';
 const FRAME_META = { tool: TOOL_NAME, source: 'voice-call' };
 const RESULT_CAP_BYTES = 4000;
+/** The secrets helper runs with the timeout of its config, not the hook budget: this server lives as long as the session. */
+const HELPER_BUDGET_MS = Number.POSITIVE_INFINITY;
 const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8');
 
 const voiceCallSchema = {
@@ -69,7 +71,7 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
       if (args.to === undefined || args.task === undefined) throw new Error('initiate_call needs to and task.');
       if (args.mode === 'realtime') {
         if (runtime.config.provider !== 'twilio') throw new Error('realtime mode needs the twilio provider.');
-        if (!realtimeKeyConfigured(secretsEnvironment())) {
+        if (!realtimeKeyConfigured(secretsEnvironment(HELPER_BUDGET_MS))) {
           throw new Error('realtime mode needs OMC_VOICE_REALTIME_API_KEY in the environment.');
         }
         if ((args.policy ?? runtime.config.defaultPolicy) === 'none') {
@@ -102,14 +104,12 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
     }
     case 'end_call': {
       if (args.callId === undefined) throw new Error('end_call needs callId.');
-      const before = manager.get(args.callId);
       const record = await manager.end(args.callId);
-      // A repeated end_call (a client retry) finds the call already final: its report went out with the first one.
-      if (before.state === 'completed' || before.state === 'failed') {
-        return `Call ${record.callId} ${record.state}. The report was given when it ended.`;
-      }
-      const notes = await runtime.report(record, args.pane);
-      return [`Call ${record.callId} ${record.state}.`, ...notes].join('\n');
+      // The report goes out once, however the call ended: a repeated end_call finds it given and gives nothing again.
+      if (record.reportedAt !== undefined) return `Call ${record.callId} ${record.state}. The report was given already.`;
+      const delivery = await runtime.report(record, args.pane);
+      if (delivery.delivered) manager.markReported(record.callId);
+      return [`Call ${record.callId} ${record.state}.`, ...delivery.notes].join('\n');
     }
     case 'get_status': {
       if (args.callId === undefined) throw new Error('get_status needs callId.');
@@ -122,7 +122,7 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
 let serverRuntime: VoiceRuntime | undefined;
 
 function serverRuntimeOrThrow(): VoiceRuntime {
-  serverRuntime ??= createVoiceRuntime({ config: readCallsConfig(), env: secretsEnvironment() });
+  serverRuntime ??= createVoiceRuntime({ config: readCallsConfig(), env: secretsEnvironment(HELPER_BUDGET_MS) });
   return serverRuntime;
 }
 

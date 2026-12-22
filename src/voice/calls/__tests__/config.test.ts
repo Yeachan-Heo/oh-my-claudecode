@@ -54,6 +54,20 @@ describe('calls.json', () => {
     expect(() => readCallsConfig(file)).toThrow(/staleCallReaperSeconds/);
   });
 
+  it('defaults the Twilio voice of a pl-PL call to a Standard Polish voice, and keeps a voice the file names', async () => {
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const file = join(mkdtempSync(join(tmpdir(), 'omc-calls-voice-')), 'calls.json');
+    const twilio = { provider: 'twilio', publicBaseUrl: 'https://voice.example.com', from: '+48500000000', language: 'pl-PL' };
+    writeFileSync(file, JSON.stringify(twilio));
+    expect(readCallsConfig(file).voice).toBe('Polly.Ewa');
+    writeFileSync(file, JSON.stringify({ ...twilio, voice: 'Polly.Jacek' }));
+    expect(readCallsConfig(file).voice).toBe('Polly.Jacek');
+    writeFileSync(file, JSON.stringify({ provider: 'mock' }));
+    expect(readCallsConfig(file).voice).toBeUndefined();
+  });
+
   it('turns voice calls on only with OMC_VOICE_CALL=1', () => {
     expect(voiceCallEnabled({ OMC_VOICE_CALL: '1' })).toBe(true);
     expect(voiceCallEnabled({ OMC_VOICE_CALL: 'true' })).toBe(false);

@@ -37,6 +37,8 @@ export interface CallRecord {
   transcript: Utterance[];
   /** Gathers in a row that heard nothing on a classic call. */
   silentRounds?: number;
+  /** Set when the owner's pane got the report. A call with this mark gets no second report. */
+  reportedAt?: string;
 }
 
 const TERMINAL: readonly CallState[] = ['completed', 'failed'];
@@ -176,6 +178,11 @@ export class CallManager {
     });
   }
 
+  /** Records that the owner's pane got the report of the call. */
+  markReported(callId: string): void {
+    this.write({ ...this.get(callId), reportedAt: this.stamp() });
+  }
+
   /** Adds the owner's steering note; later turns read it with the brief. */
   steer(callId: string, note: string): CallRecord {
     const record = this.get(callId);
@@ -234,7 +241,7 @@ export class CallManager {
     const current = this.turns.get(callId);
     if (current !== undefined) return current.done;
     const turn: Turn = { done: Promise.resolve() };
-    turn.done = withTurnLimit(this.hear(callId, heard), this.turnLimitMs).then(
+    turn.done = withTurnLimit(this.draft(callId, heard, heard === null), this.turnLimitMs).then(
       (spoken) => {
         turn.outcome = { spoken };
       },
@@ -251,11 +258,17 @@ export class CallManager {
     const turn = this.turns.get(callId);
     if (turn === undefined) return { state: 'none' };
     if (turn.outcome === undefined) await settleWithin(turn.done, waitMs);
+    // The turn was taken or dropped while this webhook waited: it is no longer this call's turn.
+    if (this.turns.get(callId) !== turn) return { state: 'none' };
     if (turn.outcome === undefined) return { state: 'running' };
     this.turns.delete(callId);
-    return 'error' in turn.outcome
-      ? { state: 'failed', error: turn.outcome.error }
-      : { state: 'ready', spoken: turn.outcome.spoken };
+    if ('error' in turn.outcome) return { state: 'failed', error: turn.outcome.error };
+    const { spoken } = turn.outcome;
+    const current = this.get(callId);
+    if (TERMINAL.includes(current.state)) return { state: 'failed', error: `call is ${current.state}` };
+    // The agent line is written when a webhook takes it, so a turn dropped by owner speech leaves no line behind.
+    if (spoken !== '') this.append(current, 'agent', spoken);
+    return { state: 'ready', spoken };
   }
 
   /** Counts the gathers in a row that heard nothing, or clears the count when the callee spoke. Returns the count. */
@@ -290,6 +303,9 @@ export class CallManager {
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
     if (record.providerCallId === undefined) throw new Error(`call ${callId} is not connected yet`);
     await this.options.provider.say({ callId, providerCallId: record.providerCallId }, text);
+    // The line replaced the call's TwiML: a turn still in flight is dropped with its line, and the silent rounds start again.
+    this.turns.delete(callId);
+    this.write({ ...this.get(callId), silentRounds: 0 });
   }
 
   /** Speaks the agent's line on the call. The transcript gets the line only after the provider accepted it. */
