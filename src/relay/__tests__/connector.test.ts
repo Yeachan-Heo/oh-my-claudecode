@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { createRelayConnector, type ConnectorSenders, type RelayConnector } from "../connector.js";
+import { createRelayConnector, type ConnectorPlatforms, type ConnectorSenders, type RelayConnector } from "../connector.js";
 
 const TELEGRAM = { enabled: true, botToken: "111:secret-token", chatId: "42" };
 
@@ -39,10 +39,10 @@ function fakeSenders() {
   return { senders, telegram };
 }
 
-async function start(options: { enrollToken?: string; senders?: ConnectorSenders } = {}) {
+async function start(options: { enrollToken?: string; senders?: ConnectorSenders; platforms?: ConnectorPlatforms } = {}) {
   const { senders } = fakeSenders();
   connector = await createRelayConnector({
-    platforms: { telegram: TELEGRAM },
+    platforms: options.platforms ?? { telegram: TELEGRAM },
     stateDir: dir,
     enrollToken: options.enrollToken,
     senders: options.senders ?? senders,
@@ -182,6 +182,58 @@ describe("reply target", () => {
     const own = await send("42", "key-own");
     expect(own.status).toBe(200);
     expect(telegram).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("reply target per chat platform", () => {
+  const sendTo = (base: string, secret: string, platform: string, target: string, key: string) =>
+    fetch(`${base}/relay/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ platform, target, text: "hi", idempotency_key: key }),
+    });
+  const chatSenders = () => {
+    const discord = vi.fn(async () => ({ platform: "discord-bot", success: true, messageId: "5" }));
+    const slack = vi.fn(async () => ({ platform: "slack-bot", success: true, messageId: "6" }));
+    return { discord, slack, senders: { telegram: vi.fn(), discord, slack } as unknown as ConnectorSenders };
+  };
+
+  it("sends to the connector's own Discord or Slack channel and refuses another channel before any send", async () => {
+    const { discord, slack, senders } = chatSenders();
+    const { base } = await start({
+      enrollToken: "tok",
+      senders,
+      platforms: {
+        discord: { enabled: true, botToken: ["bot", "x"].join("-"), channelId: "c1" },
+        slack: { enabled: true, botToken: ["xoxb", "x"].join("-"), channelId: "C1" },
+      },
+    });
+    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
+    expect((await sendTo(base, secret, "discord", "999", "d-other")).status).toBe(400);
+    expect((await sendTo(base, secret, "slack", "C9", "s-other")).status).toBe(400);
+    expect(discord).not.toHaveBeenCalled();
+    expect(slack).not.toHaveBeenCalled();
+    expect((await sendTo(base, secret, "discord", "c1", "d-own")).status).toBe(200);
+    expect((await sendTo(base, secret, "slack", "", "s-own")).status).toBe(200);
+    expect(discord).toHaveBeenCalledTimes(1);
+    expect(slack).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a Discord or Slack send when the connector has no channel set", async () => {
+    const { discord, slack, senders } = chatSenders();
+    const { base } = await start({
+      enrollToken: "tok",
+      senders,
+      platforms: {
+        discord: { enabled: true, botToken: ["bot", "x"].join("-") },
+        slack: { enabled: true, botToken: ["xoxb", "x"].join("-") },
+      },
+    });
+    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
+    expect((await sendTo(base, secret, "discord", "", "d-none")).status).toBe(400);
+    expect((await sendTo(base, secret, "slack", "", "s-none")).status).toBe(400);
+    expect(discord).not.toHaveBeenCalled();
+    expect(slack).not.toHaveBeenCalled();
   });
 });
 

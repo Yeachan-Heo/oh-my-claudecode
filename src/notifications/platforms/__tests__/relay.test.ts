@@ -14,7 +14,15 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { relaySecretFile, writeRelaySecret } from "../../../relay/secret-file.js";
 import { drainOutbox, outboxStatus } from "../../outbox.js";
-import { RELAY_PLATFORM_ID, runRelayInbound, sendConfiguredRelay, sendRelay } from "../relay.js";
+import { MessageDeduper } from "../inbound.js";
+import {
+  RELAY_CAPABILITIES_TIMEOUT_MS,
+  RELAY_PLATFORM_ID,
+  RELAY_SEND_TIMEOUT_MS,
+  runRelayInbound,
+  sendConfiguredRelay,
+  sendRelay,
+} from "../relay.js";
 
 const notificationConfig = vi.hoisted(() => ({ current: null as unknown }));
 vi.mock("../../config.js", async (importOriginal) => {
@@ -201,13 +209,85 @@ describe("relay request budget", () => {
       expect(result.success).toBe(false);
       expect(result.error).toMatch(/timeout/i);
       expect(requests).toEqual(["/relay/capabilities", "/relay/send"]);
-      // Capabilities 5 s plus send 10 s, which is the dispatcher's 15 s; one second of slack for scheduling.
-      expect(elapsed).toBeLessThan(DISPATCH_TIMEOUT_MS + 1_000);
+      // The capabilities lookup and the send, and one second of slack for scheduling.
+      expect(elapsed).toBeLessThan(RELAY_CAPABILITIES_TIMEOUT_MS + RELAY_SEND_TIMEOUT_MS + 1_000);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, DISPATCH_TIMEOUT_MS + 10_000);
+});
+
+describe("relay refusal", () => {
+  const saved = { home: process.env.OMC_HOME, outbox: process.env.OMC_NOTIFY_OUTBOX };
+
+  beforeEach(() => {
+    process.env.OMC_HOME = dir;
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+  });
+
+  afterEach(() => {
+    if (saved.home === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = saved.home;
+    if (saved.outbox === undefined) delete process.env.OMC_NOTIFY_OUTBOX;
+    else process.env.OMC_NOTIFY_OUTBOX = saved.outbox;
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the connector's reason for a 400 and does not queue the send for retry", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(400, { success: false, error: "target 999 is not the telegram chat of this connector; replies there would not be read" }),
+      ),
+    );
+    // The secret file is given, so a queued send would be in the outbox: a 400 must not be there.
+    const result = await sendRelay(payload(), {
+      config: { url: BASE, platform: "telegram", target: "999" },
+      secret: SECRET,
+      idempotencyKey: "refused-1",
+      secretFile: join(dir, "secret.json"),
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("is not the telegram chat of this connector");
+    expect(result.error).not.toContain("queued for retry");
+    expect(outboxStatus().queued).toBe(0);
+  });
+});
+
+describe("relay inbound message ids", () => {
+  it("keeps a reply from a new buffer whose sequence number an earlier buffer already used", async () => {
+    const responses: Array<{ buffer: string; messages: Array<Record<string, unknown>> }> = [
+      { buffer: "old", messages: [{ seq: 1, platform: "telegram", chat: "42", sender: "alice", sender_id: "7", text: "from the old buffer" }] },
+      { buffer: "new", messages: [] },
+      { buffer: "new", messages: [{ seq: 1, platform: "telegram", chat: "42", sender: "alice", sender_id: "7", text: "from the new buffer" }] },
+    ];
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      const next = responses.shift();
+      if (next === undefined) {
+        controller.abort();
+        return jsonResponse(200, { messages: [], buffer: "new" });
+      }
+      return jsonResponse(200, next);
+    });
+    // The reply listener keys its deduper by platform and message id, for 20 minutes.
+    const deduper = new MessageDeduper();
+    const accepted: string[] = [];
+    await runRelayInbound({
+      config: { url: BASE },
+      secret: SECRET,
+      onMessage: (message) => {
+        if (deduper.firstSeen(`${message.platform}:${message.messageId}`)) accepted.push(message.text);
+      },
+      signal: controller.signal,
+      log: () => {},
+      cursorFile: join(dir, "dedupe-cursor.json"),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+    });
+    expect(accepted).toEqual(["from the old buffer", "from the new buffer"]);
+  });
 });
 
 describe("relay inbound", () => {

@@ -218,6 +218,42 @@ describe("discord first start", () => {
   });
 });
 
+describe("discord first start through the sources loop", () => {
+  it("saves the cursor of an empty channel, so the first reply after it is read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-discord-empty-"));
+    const cursorFile = join(dir, "source-cursors.json");
+    const urls: string[] = [];
+    const controller = new AbortController();
+    const reply = {
+      id: "950",
+      channel_id: "c1",
+      content: "reply after the empty channel",
+      author: { id: "u1", username: "bob" },
+      message_reference: { message_id: "700" },
+    };
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      // The first start finds the channel empty; the next poll reads from the saved cursor and gets the reply.
+      if (urls.length === 1) return new Response("[]", { status: 200 });
+      controller.abort();
+      return new Response(JSON.stringify([reply]), { status: 200 });
+    });
+    const buffer = createInboundBuffer(join(dir, "inbound.jsonl"));
+    await runPlatformSources({
+      discord: { enabled: true, botToken: "bot-token", channelId: "c1" } as DiscordBotNotificationConfig,
+      buffer,
+      cursorFile,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(urls[0]).toContain("limit=1");
+    expect(urls[1]).toContain("after=0");
+    expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ discord: "950" });
+    expect(buffer.after(0, 10).map((record) => record.text)).toEqual(["reply after the empty channel"]);
+  }, 15_000);
+});
+
 describe("slack socket loop", () => {
   afterEach(() => {
     vi.useRealTimers();
