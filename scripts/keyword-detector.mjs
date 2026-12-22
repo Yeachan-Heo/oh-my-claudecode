@@ -3025,7 +3025,9 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      // This branch ends the prompt before the claim below, so the PR watch events are claimed here too.
+      const watchText = await prWatchInboxText(data);
+      const notes = [watchText, listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
@@ -3085,7 +3087,7 @@ async function main() {
       }
     }
 
-    // PR watch events pending for this session go first; they are claimed here, where every output below is built.
+    // PR watch events pending for this session go first. A prompt with no keyword returned above, with its own claim.
     const prWatchText = await prWatchInboxText(data);
     const additionalContextParts = [prWatchText, listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {

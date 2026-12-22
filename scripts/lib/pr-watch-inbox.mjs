@@ -1,13 +1,17 @@
-/* global process */
+/* global Buffer, process */
 // PR watch inbox for the hooks: the pending events of the PRs bound to this session, as text for additionalContext.
 // The events carry titles and comments from GitHub, so the text is framed as untrusted data (scripts/lib/context-text-sanitize.mjs).
 // Everything here is fail-open: a hook never fails because the watch failed.
+// A hook that shows events claims them, so no other hook or wake shows them again. A claim takes only whole events within
+// INBOX_BYTES, so the text it returns is the text the session receives. SessionStart peeks and confirms instead (see below).
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadEnvelope } from './context-text-loader.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// Bytes of event summaries that one hook call shows. Events beyond it stay pending for the next claim.
+const INBOX_BYTES = 4000;
 
 async function watchStore() {
   try {
@@ -17,27 +21,94 @@ async function watchStore() {
   }
 }
 
-/** The text to add to the hook output for the events pending in this directory and session; '' when there are none. */
+function sessionOf(data) {
+  return data.session_id || data.sessionId || '';
+}
+
+function cwdOf(data) {
+  return data.cwd || data.directory || process.cwd();
+}
+
+/** The framed text of the given event summaries. It ends with a blank line, so the next block does not join onto it. */
+async function framedText(summaries) {
+  const body = `[omc pr-watch]\n${summaries.join('\n')}`;
+  const envelope = await loadEnvelope();
+  const text = (envelope && envelope.untrustedEnvelope(body, 'process-output')) || body;
+  return `${text}\n\n`;
+}
+
+/** The text to add to the hook output for the events this hook claims; '' when there are none. */
 export async function prWatchInboxText(data) {
   if (process.env.OMC_PR_WATCH !== '1') return '';
   try {
     const store = await watchStore();
     if (!store) return '';
-    const cwd = data.cwd || data.directory || process.cwd();
-    const events = store.claimPending(cwd, data.session_id || data.sessionId || '');
+    const events = store.claimPending(cwdOf(data), sessionOf(data), undefined, INBOX_BYTES);
     if (events.length === 0) return '';
-    const body = `[omc pr-watch]\n${events.map((event) => event.summary).join('\n')}`;
-    const envelope = await loadEnvelope();
-    if (!envelope) return body;
-    return envelope.untrustedEnvelope(body, 'process-output') || body;
+    return await framedText(events.map((event) => event.summary));
   } catch {
     return '';
   }
 }
 
-/** Remembers the comment keys of the links that a `gh` command printed, so the watch skips the session's own comments. */
+/**
+ * The events pending for this directory and session, for SessionStart. Nothing is claimed here: the caller confirms the ids
+ * of this text once the text is part of the final context. Only whole events within INBOX_BYTES are offered, in order.
+ */
+export async function prWatchPeek(data) {
+  const none = { ids: [], text: '' };
+  if (process.env.OMC_PR_WATCH !== '1') return none;
+  try {
+    const store = await watchStore();
+    if (!store) return none;
+    const picked = [];
+    let used = 0;
+    for (const item of store.peekPending(cwdOf(data), sessionOf(data))) {
+      const size = Buffer.byteLength(item.event.summary);
+      if (used + size > INBOX_BYTES) break;
+      used += size;
+      picked.push(item);
+    }
+    if (picked.length === 0) return none;
+    return { ids: picked.map((item) => item.id), text: await framedText(picked.map((item) => item.event.summary)) };
+  } catch {
+    return none;
+  }
+}
+
+/** Marks the events of prWatchPeek as shown. Ids that are no longer pending are ignored by the store. */
+export async function prWatchConfirm(ids) {
+  if (ids.length === 0) return;
+  try {
+    const store = await watchStore();
+    if (store) store.confirmPending(ids);
+  } catch {
+    // Not confirmed means shown again at the next claim: a duplicate, never a loss.
+  }
+}
+
+// A gh command that creates a comment or review. Its output links the session's own comment.
+const CREATES_COMMENT = /\bgh\s+(?:pr|issue)\s+(?:comment|review)\b/;
+const API_CALL = /\bgh\s+api\b/;
+const API_METHOD = /(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)/i;
+const API_FIELD = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/;
+
+/** True for a command that creates a comment: a comment or review command, or a gh api call that sends a POST body. */
+function createsComment(command) {
+  if (typeof command !== 'string') return false;
+  if (CREATES_COMMENT.test(command)) return true;
+  if (!API_CALL.test(command)) return false;
+  const method = API_METHOD.exec(command);
+  if (method) return method[1].toUpperCase() === 'POST';
+  return API_FIELD.test(command);
+}
+
+/**
+ * Remembers the comment keys of the links that a command printed, so the watch skips the session's own comments. Only a
+ * command that creates a comment has such links of its own: a read (gh pr view --json comments) prints other people's.
+ */
 export async function prWatchRecordOwnComments(data) {
-  if (process.env.OMC_PR_WATCH !== '1' || data.tool_name !== 'Bash') return;
+  if (process.env.OMC_PR_WATCH !== '1' || data.tool_name !== 'Bash' || !createsComment(data.tool_input?.command)) return;
   try {
     const store = await watchStore();
     if (!store) return;

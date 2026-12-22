@@ -25,7 +25,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintLine } from './lib/presence-hint.mjs';
-import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
+import { prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2639,13 +2639,14 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
-    const prWatchText = await prWatchInboxText(data);
-    if (prWatchText) {
-      // An untrusted-data envelope is never cut (see buildSessionStartAdditionalContext).
-      if (envelopeText) indivisibleMessages.add(prWatchText);
-      messages = [...messages, prWatchText];
+    // They are only peeked. The block is kept whole or left out, so the ids confirmed below are exactly the events in the context.
+    const prWatch = await prWatchPeek(data);
+    if (prWatch.text) {
+      indivisibleMessages.add(prWatch.text);
+      messages = [...messages, prWatch.text];
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
+    const prWatchShown = prWatch.text !== '' && additionalContext.includes(prWatch.text);
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
@@ -2657,6 +2658,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
     }
+    if (prWatchShown) await prWatchConfirm(prWatch.ids);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {

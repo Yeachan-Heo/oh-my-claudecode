@@ -1581,9 +1581,10 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    // PR watch: remember the session's own comment links, then add the events pending for this session. A subagent shares
+    // the session id with its parent, so its PostToolUse leaves the events for the parent session.
     await prWatchRecordOwnComments(data);
-    const prWatchText = await prWatchInboxText(data);
+    const prWatchText = data.agent_id || data.agentId ? '' : await prWatchInboxText(data);
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const baseMessage = combineMessages(

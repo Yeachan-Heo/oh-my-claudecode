@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global Buffer, process, setTimeout */
+/* global process, setTimeout */
 // PR watch wake: a Stop hook with asyncRewake. It waits in the background; when a watched PR bound to this session has
 // a pending event it writes the event to stderr and exits with 2, which wakes the idle session (the host passes stderr
 // to Claude as a system reminder). Off unless OMC_PR_WATCH=1. Exits 0 at its time limit, or when a newer waiter of the
@@ -15,6 +15,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const POLL_MS = 5_000;
 // At most one wake per session per minute; events that arrive sooner wait for the next claim.
 const WAKE_GAP_MS = 60_000;
+// Bytes of event summaries that one wake claims and writes. Events beyond it stay pending for the next claim.
 const SUMMARY_BYTES = 600;
 
 function readWaiter(file) {
@@ -24,15 +25,6 @@ function readWaiter(file) {
   } catch {
     return undefined;
   }
-}
-
-function clipBytes(text, maxBytes) {
-  let out = '';
-  for (const ch of text) {
-    if (Buffer.byteLength(out + ch) > maxBytes) break;
-    out += ch;
-  }
-  return out;
 }
 
 async function frame(body) {
@@ -71,9 +63,10 @@ async function run() {
     if (!current || current.pid !== me.pid || current.startMs !== me.startMs) return 0;
     if (Date.now() >= deadline) return 0;
     if (Date.now() - me.lastWakeMs >= WAKE_GAP_MS) {
-      const events = store.claimPending(cwd, sessionId, root);
+      // Only the events that fit SUMMARY_BYTES are claimed, and all of them are written: a claimed event always reaches the session.
+      const events = store.claimPending(cwd, sessionId, root, SUMMARY_BYTES);
       if (events.length > 0) {
-        const summary = clipBytes(events.map((event) => event.summary).join('\n'), SUMMARY_BYTES);
+        const summary = events.map((event) => event.summary).join('\n');
         process.stderr.write(`${await frame(`[omc pr-watch]\n${summary}`)}\n`);
         writeFileSync(waiterFile, JSON.stringify({ ...me, lastWakeMs: Date.now() }), { mode: 0o600 });
         return 2;
