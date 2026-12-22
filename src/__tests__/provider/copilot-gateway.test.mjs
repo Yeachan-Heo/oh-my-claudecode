@@ -540,8 +540,23 @@ describeUnix('gateway: profile merge, start and stop', () => {
     s.script({ login: [LOGIN_OK, SIGNED_IN] });
     expect(runNode(GATEWAY, ['login', '--allow-plaintext'], { env: s.env }).status).toBe(0);
     const after = rawProfiles(s).profiles.copilot;
-    expect(after.proxy).toEqual({ maxConcurrency: 7 });
+    expect(after.proxy).toEqual({ maxConcurrency: 7, retryMaxAttempts: 3 });
     expect(after.baseUrl).toBe('http://127.0.0.1:40003/v1');
+    s.t.cleanup();
+  });
+
+  it('login gives the copilot profile a finite proxy.retryMaxAttempts, and keeps the limit the profile sets, 0 included', () => {
+    const s = setup();
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '40006'], { env: s.env }).status).toBe(0);
+    expect(rawProfiles(s).profiles.copilot.proxy).toEqual({ retryMaxAttempts: 3 });
+    expect(loadProfile(s.env, { name: 'copilot' }).profile.proxy.retryMaxAttempts).toBe(3);
+    const doc = rawProfiles(s);
+    doc.profiles.copilot.proxy = { retryMaxAttempts: 0, maxConcurrency: 7 };
+    writeRawProfiles(s, doc);
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext'], { env: s.env }).status).toBe(0);
+    expect(rawProfiles(s).profiles.copilot.proxy).toEqual({ retryMaxAttempts: 0, maxConcurrency: 7 });
     s.t.cleanup();
   });
 
@@ -653,6 +668,25 @@ describeUnix('gateway: profile merge, start and stop', () => {
     } finally {
       runNode(GATEWAY, ['stop'], { env: s.env });
       stopProxy(s);
+      s.t.cleanup();
+    }
+  }, 120000);
+
+  it('start on a port that another service holds fails, and the copilot profile keeps its port', async () => {
+    const s = setup();
+    const loginPort = await freePort();
+    const busy = net.createServer();
+    await new Promise((done) => busy.listen(0, '127.0.0.1', done));
+    try {
+      s.script({ login: [LOGIN_OK, SIGNED_IN] });
+      expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', String(loginPort), '--opus', 'gpt-x'], { env: s.env }).status).toBe(0);
+      const before = rawProfiles(s).profiles.copilot;
+      const started = runNode(GATEWAY, ['start', '--port', String(busy.address().port)], { env: s.env, timeoutMs: 60000 });
+      expect(started.status).toBe(1);
+      expect(started.stderr).toContain('the gateway did not start');
+      expect(rawProfiles(s).profiles.copilot).toEqual(before);
+    } finally {
+      busy.close();
       s.t.cleanup();
     }
   }, 120000);

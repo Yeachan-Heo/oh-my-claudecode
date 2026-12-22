@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 
 const require = createRequire(import.meta.url);
-const { loadProfile, profilesFilePath, stateDirOf } = require('./lib/profile.cjs');
+const { loadProfile, profilesFilePath, readDocument, stateDirOf } = require('./lib/profile.cjs');
 const { writeProfile } = require('./provider-import.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
@@ -260,6 +260,24 @@ const gatewayBaseUrl = (port) => `http://127.0.0.1:${port}/v1`;
 
 const chatTier = (id) => ({ id, wireApi: 'chat-completions' });
 
+// A permanent adapter error is answered with 502, and the proxy retries a 502 until proxy.retryMaxAttempts is used up (0
+// means no limit). Login gives the copilot profile this limit unless the profile sets its own value, 0 included.
+const COPILOT_RETRY_MAX_ATTEMPTS = 3;
+
+// The entry members that set proxy.retryMaxAttempts, or none when the profile already has one. The proxy section that
+// the file has keeps its other members.
+function retryEntryOf(env) {
+  let own = null;
+  try {
+    own = readDocument(profilesFilePath(env))?.profiles?.[PROFILE_NAME]?.proxy ?? null;
+  } catch {
+    // A profiles file that does not read is reported by the write that follows.
+  }
+  const kept = own !== null && typeof own === 'object' && !Array.isArray(own) ? own : {};
+  if (kept.retryMaxAttempts !== undefined) return {};
+  return { proxy: { ...kept, retryMaxAttempts: COPILOT_RETRY_MAX_ATTEMPTS } };
+}
+
 async function askYes(stdin, stdout, question) {
   const rl = createInterface({ input: stdin, output: stdout });
   const answer = await new Promise((resolve) => rl.question(question, resolve));
@@ -302,6 +320,7 @@ async function commandLogin({ env, stdin, stdout, stderr, flags }) {
     baseUrl: gatewayBaseUrl(port),
     apiKey: { file: join(dir, 'client-token') },
     models: { opus: chatTier(tiers.opus), sonnet: chatTier(tiers.sonnet), haiku: chatTier(tiers.haiku) },
+    ...retryEntryOf(env),
   }, { pinDefault: true });
   stdout.write(`signed in as ${answer.login}; profile ${PROFILE_NAME} points at 127.0.0.1:${port}\n`);
   return EXIT.OK;
@@ -605,8 +624,6 @@ async function waitUntil(check, ms) {
 async function commandStart({ env, stdout, stderr, flags }) {
   const previous = currentCopilotProfile(env);
   const port = portOf(flags, savedPortOf(previous));
-  // The proxy takes the gateway address from the profile, so a port that differs from the profile is written before the proxy starts.
-  if (previous && port !== savedPortOf(previous)) await writeCopilotProfile(env, { baseUrl: gatewayBaseUrl(port) });
   if (await gatewayListening(port)) {
     stdout.write(`gateway already running on 127.0.0.1:${port}\n`);
   } else {
@@ -617,6 +634,9 @@ async function commandStart({ env, stdout, stderr, flags }) {
     }
     stdout.write(`gateway started on 127.0.0.1:${port}\n`);
   }
+  // The proxy takes the gateway address from the profile. A port that differs from the profile is written once the gateway
+  // answers on it, so a port that does not start leaves the profile as it was.
+  if (previous && port !== savedPortOf(previous)) await writeCopilotProfile(env, { baseUrl: gatewayBaseUrl(port) });
   const proxy = spawnSync(process.execPath, [PROXY, 'start', '--profile', PROFILE_NAME], { env, stdio: 'inherit' });
   if (proxy.status !== 0) {
     stderr.write('provider-copilot: provider-proxy did not start on the copilot profile\n');
