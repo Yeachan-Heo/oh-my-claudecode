@@ -25,6 +25,7 @@ const KEYS = [
   'OMC_DISABLE_TOOLS',
   'OMC_ENABLE_TOOLS',
   'OMC_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ID',
   'OMC_STATE_DIR',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_CUSTOM_HEADERS',
@@ -49,6 +50,13 @@ afterEach(() => {
   }
   rmSync(stateRoot, { recursive: true, force: true });
 });
+
+/** Writes the record the PreToolUse hook writes for a session (scripts/pre-tool-enforcer.mjs). */
+function recordMode(sessionId: string, mode: string): void {
+  const file = resolveSessionStatePaths('permission', sessionId, undefined, { fileName: 'permission-mode.json' }).sessionScoped;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ permission_mode: mode }));
+}
 
 async function report(args: Record<string, unknown> = {}): Promise<string> {
   const { omcInfoTool } = await import('../info-tools.js');
@@ -120,18 +128,26 @@ describe('omc_info report', () => {
     expect(text).not.toContain('pw987');
   });
 
-  it('reports the permission mode that the hook recorded for the session', async () => {
-    process.env.OMC_SESSION_ID = 'info-sid-recorded';
-    const file = resolveSessionStatePaths('permission', 'info-sid-recorded', undefined, {
-      fileName: 'permission-mode.json',
-    }).sessionScoped;
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ permission_mode: 'plan' }));
-    expect(await report({ section: 'permission' })).toContain('permission_mode: plan');
+  it('reads the permission mode of the session named by CLAUDE_CODE_SESSION_ID, not OMC_SESSION_ID', async () => {
+    recordMode('info-sid-server', 'plan');
+    recordMode('info-sid-cli', 'default');
+    process.env.CLAUDE_CODE_SESSION_ID = 'info-sid-server';
+    process.env.OMC_SESSION_ID = 'info-sid-cli';
+    const text = await report({ section: 'permission' });
+    expect(text).toContain('permission_mode: plan (session info-sid-server');
+    expect(text).not.toContain('default');
   });
 
-  it('reports the permission mode as unknown when no mode was recorded', async () => {
-    process.env.OMC_SESSION_ID = 'info-sid-missing';
-    expect(await report({ section: 'permission' })).toContain('permission_mode: unknown');
+  it('reports the permission mode as unknown when CLAUDE_CODE_SESSION_ID is not set', async () => {
+    recordMode('info-sid-cli', 'plan');
+    process.env.OMC_SESSION_ID = 'info-sid-cli';
+    const text = await report({ section: 'permission' });
+    expect(text).toContain('permission_mode: unknown (no session id)');
+    expect(text).not.toContain('plan');
+  });
+
+  it('reports the permission mode as unknown when no mode was recorded for the session', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'info-sid-missing';
+    expect(await report({ section: 'permission' })).toContain('permission_mode: unknown (session info-sid-missing');
   });
 });

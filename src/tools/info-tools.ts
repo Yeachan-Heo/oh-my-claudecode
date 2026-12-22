@@ -14,7 +14,6 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
-import { resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import { getCustomTools } from './custom/state.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -49,9 +48,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function readPermissionMode(): string {
-  const sessionId = resolveSessionId({ context: 'cli' });
-  if (!sessionId) return 'unknown (no session id)';
+/**
+ * The session of this MCP server: CLAUDE_CODE_SESSION_ID, the same source agent_result reads. The server keeps the id it started with,
+ * so after /clear the mode shown belongs to that earlier session; the report names the session. Without the variable the session is
+ * unknown: the hook records its mode under the host's session_id, which the server cannot otherwise see.
+ */
+function serverSessionId(): string | undefined {
+  const value = process.env.CLAUDE_CODE_SESSION_ID?.trim();
+  return value ? value : undefined;
+}
+
+function readPermissionMode(sessionId: string): string {
   try {
     const file = resolveSessionStatePaths('permission', sessionId, undefined, { fileName: PERMISSION_FILE }).sessionScoped;
     const record = JSON.parse(readFileSync(file, 'utf8')) as { permission_mode?: unknown };
@@ -66,7 +73,7 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
   version: async () => `oh-my-claudecode ${getRuntimePackageVersion()}\nhost: ${process.platform} ${process.arch}, node ${process.version}`,
 
   paths: async () => {
-    const sessionId = resolveSessionId({ context: 'cli' });
+    const sessionId = serverSessionId();
     let root: string;
     try {
       root = getOmcRoot();
@@ -76,7 +83,7 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     return [
       `omc root: ${root}`,
       `state: ${join(root, 'state')}`,
-      `session: ${sessionId ?? 'none (OMC_SESSION_ID is unset)'}`,
+      `session: ${sessionId ?? 'none (CLAUDE_CODE_SESSION_ID is unset)'}`,
     ].join('\n');
   },
 
@@ -115,7 +122,11 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     ].join('\n');
   },
 
-  permission: async () => `permission_mode: ${readPermissionMode()}`,
+  permission: async () => {
+    const sessionId = serverSessionId();
+    if (!sessionId) return 'permission_mode: unknown (no session id)';
+    return `permission_mode: ${readPermissionMode(sessionId)} (session ${sessionId}, the one the MCP server started with)`;
+  },
 
   modes: async () => {
     const { stateListActiveTool } = await import('./state-tools.js');
