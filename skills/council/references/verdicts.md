@@ -38,11 +38,11 @@ Exit codes: 0 ok, 1 no quorum or an invalid summary, 2 input error, 3 one family
 | Every voter approved | `act` | The panel supports the change. |
 | Approve majority, some dissent (a `COMMENT`, `REJECT` or `REVISE` voter) | `act-with-note` | The change is supported; quote the dissent next to it. |
 | Reject majority | `do-not-act` | The panel does not support the change. |
-| No majority, no quorum, no vote, a status other than `ok`, or every voter approved but a veto stands | `inconclusive` | No decision. Settle the disputed fact, or find a second model family, and run again. |
+| No majority, no quorum, no vote, a status other than `ok`, or an approve majority (`act` or `act-with-note`) with a veto standing | `inconclusive` | No decision. Settle the disputed fact, or find a second model family, and run again. |
 
 A recommendation applies only when the summary's `quorum.met` is true and the status is `ok`. Without quorum the status is `no_quorum`; with voters from one family or from an unknown family the status is `invalid_panel` or `unverified_panel`. In each of these cases the recommendation is `inconclusive`.
 
-A non-empty `vetoes[]` keeps the recommendation from being `act`: a unanimous approve becomes `inconclusive`, and the host lists each veto for the user at gate A. `act-with-note` and `do-not-act` stay as the counts give them, with the veto in `warnings`. A veto role in `unratified` (verdict `none`) is only a warning: the host reports that the role gave no verdict.
+A non-empty `vetoes[]` keeps the recommendation from being `act` or `act-with-note`: an approve count becomes `inconclusive`, and the host lists each veto for the user at gate A. `do-not-act` stays as the counts give it, with the veto in `warnings`. A veto role in `unratified` (verdict `none`) is only a warning: the host reports that the role gave no verdict.
 
 ## Limits
 

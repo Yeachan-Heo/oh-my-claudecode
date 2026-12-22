@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,8 @@ import { clearSecurityConfigCache } from '../../src/lib/security-config.js';
 const script = fileURLToPath(new URL('../../scripts/debate-tally.mjs', import.meta.url));
 
 // Stub provider CLI for the chain test: one argued paragraph and a VERDICT line. The provider named in CHAIN_REJECT_BIN
-// answers REJECT. Newlines come from String.fromCharCode so the source holds no escapes.
+// answers REJECT. The provider named in CHAIN_BLIND_BIN quotes a function that does not exist, so the run marks it blind.
+// Newlines come from String.fromCharCode so the source holds no escapes.
 const STUB_PROVIDER = [
   '#!/usr/bin/env node',
   "const path = require('path');",
@@ -20,7 +21,8 @@ const STUB_PROVIDER = [
   "process.stdin.on('data', () => {});",
   "process.stdin.on('end', () => {",
   "  const verdict = name === process.env.CHAIN_REJECT_BIN ? 'REJECT' : 'APPROVE';",
-  "  const body = Array(74).fill('argument').join(' ') + ' Doradca 2 raises a point [1].';",
+  "  const blinded = name === process.env.CHAIN_BLIND_BIN;",
+  "  const body = blinded ? 'Seat says `function nieistnieje()` exists.' : Array(74).fill('argument').join(' ') + ' Doradca 2 raises a point [1].';",
   '  const nl = String.fromCharCode(10);',
   "  process.stdout.write(body + nl + 'VERDICT: ' + verdict + nl);",
   '  process.exit(0);',
@@ -349,6 +351,34 @@ describe('debate-tally verdict script', () => {
       expect(vetoed.json.warnings.join(' ')).toContain('veto by seat C (security)');
     });
 
+    it('does not recommend act-with-note while a veto stands, and keeps the veto in the warnings', () => {
+      const seats = [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')];
+      const quorum = { met: true, valid: 3, blind_seats: [] };
+      const answers = {
+        'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+        'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+        'rounds/r002_C.md': 'Ship it, with a guard on the cache key.\nVERDICT: REJECT\n',
+      };
+      const noted = summaryRun({ ...base, quorum, seats, vetoes: [] }, answers);
+      expect(noted.status, noted.stderr).toBe(0);
+      expect(noted.json.recommendation).toBe('act-with-note');
+      const vetoed = summaryRun(
+        {
+          ...base,
+          quorum,
+          seats,
+          vetoes: [{ seat: 'C', persona: 'security', reason: 'Unsupported claim in the synthesis.' }],
+          ratified: [{ seat: 'C', persona: 'security', verdict: 'reject', chair: false, blind: false }],
+        },
+        answers,
+      );
+      expect(vetoed.status, vetoed.stderr).toBe(0);
+      expect(vetoed.json.recommendation).toBe('inconclusive');
+      expect(vetoed.json.strongest_dissent).toBeNull();
+      expect(vetoed.json.warnings).toContain('veto by seat C (security): Unsupported claim in the synthesis.');
+      expect(vetoed.json.warnings).toContain('a veto blocks act and act-with-note');
+    });
+
     it('does not count the vote of a blind seat and does not quote its answer', () => {
       const run = summaryRun(
         {
@@ -538,8 +568,11 @@ describe('debate-tally verdict script', () => {
   });
 });
 
-describe('debate run to tally', () => {
-  it('tallies the summary.json of a debate run on stub providers with the expected counts', async () => {
+describe('council run to tally', () => {
+  // Runs one council round on the stub providers codex, gemini and claude in a temporary project, then returns the
+  // summary.json and the tally of it. CHAIN_REJECT_BIN answers REJECT; CHAIN_BLIND_BIN answers a quote of a function that
+  // does not exist, so the runner marks that seat blind.
+  async function runChain(flags: Parameters<typeof startCouncilRun>[0]['flags'], stubs: Record<string, string>) {
     const project = mkdtempSync(join(homedir(), 'omc-debate-chain-'));
     const binDir = join(project, 'bin');
     mkdirSync(binDir, { recursive: true });
@@ -557,7 +590,7 @@ describe('debate run to tally', () => {
         PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
         OMC_COUNCIL: '1',
         OMC_COUNCIL_ROSTER: 'codex,gemini,claude',
-        CHAIN_REJECT_BIN: 'claude',
+        ...stubs,
       };
       const start = await startCouncilRun({
         cwd: project,
@@ -565,27 +598,44 @@ describe('debate run to tally', () => {
         task: 'Should the cache ship?',
         contextFiles: [],
         argv: ['council', 'run'],
-        flags: { mode: 'debate', rounds: 1 },
+        flags,
       });
       expect(start.exitCode, start.message).toBe(0);
       const runDir = start.runDir as string;
       expect((await waitCouncilRun({ runDir, timeoutSec: 60, pollMs: 100 })).exitCode).toBe(0);
-
+      const summary = JSON.parse(readFileSync(join(runDir, 'summary.json'), 'utf8'));
       const run = spawnSync(process.execPath, [script, '--summary', join(runDir, 'summary.json')], { encoding: 'utf8', timeout: 15000 });
-      expect(run.status, run.stderr).toBe(0);
-      const json = JSON.parse(run.stdout);
-      expect(json.counts).toMatchObject({ APPROVE: 2, REJECT: 1, ABSTAIN: 0 });
-      expect(json.line).toBe('APPROVE 2, REJECT 1, ABSTAIN 0');
-      expect(json.quorum).toMatchObject({ met: true });
-      expect(json.status).toBe('ok');
-      expect(json.recommendation).toBe('act-with-note');
-      expect(json.strongest_dissent).toContain('Doradca 2 raises a point [1].');
-      expect(json.strongest_dissent).not.toContain('VERDICT');
+      return { summary, run };
     } finally {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
       clearSecurityConfigCache();
       rmSync(project, { recursive: true, force: true });
     }
+  }
+
+  it('tallies the summary.json of a debate run on stub providers with the expected counts', async () => {
+    const { run } = await runChain({ mode: 'debate', rounds: 1 }, { CHAIN_REJECT_BIN: 'claude' });
+    expect(run.status, run.stderr).toBe(0);
+    const json = JSON.parse(run.stdout);
+    expect(json.counts).toMatchObject({ APPROVE: 2, REJECT: 1, ABSTAIN: 0 });
+    expect(json.line).toBe('APPROVE 2, REJECT 1, ABSTAIN 0');
+    expect(json.quorum).toMatchObject({ met: true });
+    expect(json.status).toBe('ok');
+    expect(json.recommendation).toBe('act-with-note');
+    expect(json.strongest_dissent).toContain('Doradca 2 raises a point [1].');
+    expect(json.strongest_dissent).not.toContain('VERDICT');
+  });
+
+  it('keeps a blind seat out of the count even when its answer says REJECT, and names it in the warnings', async () => {
+    // The runner's seat record for a blind seat carries status and blind, which debate-tally reads as seats[].blind.
+    const { summary, run } = await runChain({ depth: 'quick', members: 3 }, { CHAIN_REJECT_BIN: 'gemini', CHAIN_BLIND_BIN: 'gemini' });
+    expect(summary.seats[1]).toMatchObject({ seat: 'B', provider: 'gemini', status: 'blind', blind: true });
+    expect(run.status, run.stderr).toBe(0);
+    const json = JSON.parse(run.stdout);
+    expect(json.counts).toMatchObject({ APPROVE: 2, REJECT: 0, ABSTAIN: 1 });
+    expect(json.recommendation).toBe('act');
+    expect(json.strongest_dissent).toBeNull();
+    expect(json.warnings).toContain('seat B: blind; its vote is not counted');
   });
 });

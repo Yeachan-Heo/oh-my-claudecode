@@ -10,7 +10,7 @@
 // summary.json: the summary of a council debate or panel run. Each seat with an answer file contributes the verdict of
 // the last VERDICT: line of that answer; a missing or malformed line is ABSTAIN and an answer without a line adds a
 // warning. A blind seat (seats[].blind true) does not vote and its answer is not read. A non-empty vetoes[] keeps the
-// recommendation from being act. A veto role with verdict none in ratified[] is a warning. The result adds a tally
+// recommendation from being act or act-with-note. A veto role with verdict none in ratified[] is a warning. The result adds a tally
 // line, a recommendation and the strongest dissenting sentence, quoted verbatim.
 // The verdict never changes code.
 //
@@ -211,14 +211,14 @@ export function tallyDebateSummary(summary, runDir) {
   const tally = tallyDebate(seats);
   const quorumMet = summary.quorum.met === true;
   const status = quorumMet ? tally.status : 'no_quorum';
-  // A veto in vetoes[] keeps act out of the result. A veto role whose ratification gave no verdict is only a warning.
+  // A veto in vetoes[] keeps act and act-with-note out of the result. A veto role whose ratification gave no verdict is only a warning.
   const vetoes = Array.isArray(summary.vetoes) ? summary.vetoes : [];
   const unratified = (Array.isArray(summary.ratified) ? summary.ratified : []).filter((entry) => (
     entry && entry.chair !== true && entry.blind !== true && entry.verdict === 'none'
   ));
   // Only a tally with quorum from known families, at least two of them, supports a recommendation.
   const counted = recommend(tally.counts, tally.voting, status === 'ok');
-  const recommendation = vetoes.length > 0 && counted === 'act' ? 'inconclusive' : counted;
+  const recommendation = vetoes.length > 0 && (counted === 'act' || counted === 'act-with-note') ? 'inconclusive' : counted;
   const line = VERDICTS.filter((verdict) => !OPTIONAL_VERDICTS.has(verdict) || tally.counts[verdict] > 0)
     .map((verdict) => `${verdict} ${tally.counts[verdict]}`)
     .join(', ');
@@ -229,7 +229,7 @@ export function tallyDebateSummary(summary, runDir) {
     ...vetoes.map((veto) => `veto by seat ${veto.seat} (${veto.persona}): ${veto.reason}`),
     ...unratified.map((entry) => `veto role seat ${entry.seat} (${entry.persona}) gave no verdict in the ratification`),
   ];
-  if (vetoes.length > 0) warnings.push('a veto blocks act: the recommendation is not act');
+  if (vetoes.length > 0) warnings.push('a veto blocks act and act-with-note');
   return {
     ...tally,
     status,
