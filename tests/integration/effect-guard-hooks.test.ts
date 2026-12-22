@@ -428,6 +428,17 @@ describe('effect acceptance guard through the production hook entry', () => {
       'timeout -s KILL 5 rm -rf "$OTHER/state"',
       'timeout -k 5 60 rm -rf "$OTHER/state"',
       'sudo -s rm -rf "$OTHER/state"',
+      'sudo -nu root rm -rf "$OTHER/state"',
+      'sudo -Eu root rm -rf "$OTHER/state"',
+      'sudo --user root rm -rf "$OTHER/state"',
+      'sudo --user=root rm -rf "$OTHER/state"',
+      'env --unset HOME rm -rf "$OTHER/state"',
+      'timeout --signal KILL 5 rm -rf "$OTHER/state"',
+      'timeout --kill-after 5 60 rm -rf "$OTHER/state"',
+      'timeout -vs KILL 5 rm -rf "$OTHER/state"',
+      'sudo -R /srv rm -rf "$OTHER/state"',
+      'sudo -D "$OTHER" rm -rf state',
+      'env -C "$OTHER" rm -rf state',
     ]) {
       const run = runHook(BASH(command));
       expect(run.status, run.detail).toBe(0);
@@ -441,6 +452,9 @@ describe('effect acceptance guard through the production hook entry', () => {
     const read = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location $x; Get-Content .omc\\a.json 2>$null' } });
     expect(read.status, read.detail).toBe(0);
     expect(read.denied).toBe(false);
+    const nullRead = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location $x; Get-Content .omc\\a.json 2>$NULL' } });
+    expect(nullRead.status, nullRead.detail).toBe(0);
+    expect(nullRead.denied).toBe(false);
     const write = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location $x; Set-Content .omc\\a.json "{}" 2>$null' } });
     expect(write.status, write.detail).toBe(0);
     expect(write.denied).toBe(true);
@@ -531,6 +545,47 @@ describe('effect acceptance guard through the production hook entry', () => {
     const run = runHook(BASH("echo '{\"state\":\"committed\"}' > inner/.omc/state/effects/release/abc.json"));
     expect(run.status, run.detail).toBe(0);
     expect(run.denied).toBe(false);
+  });
+
+  it('refuses a journal write that a script, a here-document, a substitution or a wrapper carries, with or without effect state', () => {
+    const journal = '.omc/state/effects/release/forged.json';
+    for (const withState of [false, true]) {
+      if (withState) writeRules([RELEASE_RULE]);
+      for (const command of [
+        `bash -lc "echo '{}' > ${journal}"`,
+        `sudo bash -lc 'echo {} > ${journal}'`,
+        `bash -ec 'echo {} > ${journal}'`,
+        `bash <<EOF\necho '{}' > ${journal}\nEOF`,
+        `ssh localhost "echo {} > ${journal}"`,
+        `su -c "echo {} > ${journal}"`,
+        `flock /tmp/lock -c "echo {} > ${journal}"`,
+        `find . -maxdepth 0 -exec sh -c 'echo {} > ${journal}' \\;`,
+        `echo {} | xargs -I@ sh -c 'echo @ > ${journal}'`,
+        `docker run --rm img sh -c 'echo {} > ${journal}'`,
+        `trap 'echo {} > ${journal}' EXIT`,
+        `alias w='echo {} > ${journal}'; w`,
+        `awk 'BEGIN { print "{}" > "${journal}" }'`,
+        `cat <<EOF\n$(echo {} > ${journal})\nEOF`,
+        `bash -lc "echo '{}' -> ${journal}"`,
+        `git -c alias.w='!echo {} -> ${journal}' w`,
+      ]) {
+        const run = runHook(BASH(command));
+        expect(run.status, run.detail).toBe(0);
+        expect(run.denied, command).toBe(true);
+        expect(run.reason, command).toContain('journal');
+      }
+      for (const command of [
+        `pwsh -Command "'{}' > ${journal}"`,
+        `powershell -Command "'{}' > ${journal}"`,
+        `Invoke-Expression "'{}' > ${journal}"`,
+        `$a = '{}' <# it's #> ; $a > ${journal}`,
+      ]) {
+        const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+        expect(run.status, run.detail).toBe(0);
+        expect(run.denied, command).toBe(true);
+        expect(run.reason, command).toContain('journal');
+      }
+    }
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {
