@@ -37,7 +37,7 @@ import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
-import { renderAccountPool } from "./accounts-pool.js";
+import { noticeCommandOf, renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -704,5 +704,7 @@ export async function render(
         )
       : limitedLines;
 
-  return finalLines.join("\n");
+  // The resume command goes out whole, on a line of its own after the other lines: the width limit above does not cut it.
+  const notice = enabledElements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
+  return [...finalLines, ...(notice ? [notice] : [])].join("\n");
 }

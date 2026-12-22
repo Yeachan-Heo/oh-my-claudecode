@@ -155,14 +155,14 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   return row;
 }
 
-// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless it is benched already (a longer bench of the account stays). Takes the
+// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless a whole-account bench of the account already lasts NOTICE_BENCH_MS or more (a longer bench stays). Takes the
 // pool lock, so it runs after the terminal sequence is printed.
 function benchLimited(accounts, env, notice, session, now) {
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
   if (!profileName || notice.account === null) return;
   const { profile } = loadProfile(env, { name: profileName });
   const found = accounts.status(profile, env, { now }).accounts.find((item) => item.id === notice.account);
-  if (found && found.benched.length > 0) return;
+  if (found && found.benched.some((bench) => bench.model === null && bench.reset >= now + NOTICE_BENCH_MS)) return;
   accounts.markFailure(profile, env, { session, account: notice.account, reason: ACCOUNT_REASONS.RATE_LIMIT, resetAt: now + NOTICE_BENCH_MS, now });
 }
 

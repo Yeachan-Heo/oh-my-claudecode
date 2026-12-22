@@ -730,6 +730,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (!next.ok) {
       record({ ...baseRow, session_id: row.session_id, result: next.result, reason: next.message, error, account });
       console.error(`provider-worker: ${error} on account ${account}; the session is not resumed: ${next.message}`);
+      // The child goes on under its account: a later limit row of it is decided again.
+      pendingFailure = null;
       return;
     }
     pendingFailure = { row, resume: true, next: next.lease };

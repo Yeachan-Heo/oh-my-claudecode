@@ -660,6 +660,29 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
+    it('(14a) process transport with a foreign ANTHROPIC_BASE_URL in the env block of a --settings file: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const file = join(f.home, 'extra-settings.json');
+      writeFileSync(file, json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', file, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/--settings file sets ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14b) process transport with a foreign ANTHROPIC_BASE_URL in the project settings of the working directory: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      const work = join(f.home, 'work');
+      mkdirSync(join(work, '.claude'), { recursive: true });
+      writeFileSync(join(work, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: work, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json/);
+      expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
     it('(15) process transport with ANTHROPIC_AUTH_TOKEN in the environment, or an apiKeyHelper in the user settings: exit 2, claude not called', () => {
       const f = fixture({ transport: 'process' });
       const token = f.run(['--resume-on', 'main', '--session', 'sess-1'], { ANTHROPIC_AUTH_TOKEN: 'x-auth' });
