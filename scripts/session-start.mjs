@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
@@ -1829,13 +1830,11 @@ async function runAbsorbedStep(step, options) {
   }
 }
 
-// Stale-run, run-reconciliation and unreported media-job advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
 async function absorbedAdvisoryMessages(location, sessionId) {
   const results = await Promise.allSettled([
     runAbsorbedStep('stale', { ...location, sessionId }),
     runAbsorbedStep('reconcile', location),
-    // The media step forks its own process, so it runs only with the media group on: the default path forks nothing extra.
-    ...(isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS) ? [runAbsorbedStep('media', location)] : []),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
@@ -2651,6 +2650,24 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
+    // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
+    const mediaStep = isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
+      ? await settledStep(runAbsorbedStep('media', { stateRoot: omcRoot, directory }))
+      : null;
+    const mediaBlock = mediaStep
+      ? {
+          id: 'media',
+          full: envelopeText ? envelopeText.untrustedEnvelopeAround(mediaStep.text, 'file-content') : mediaStep.text,
+          commit: () => markMediaJobsDelivered(omcRoot, mediaStep.jobIds),
+        }
+      : null;
+    const mediaDelivered = mediaBlock ? fitStartBlocks(messages, [mediaBlock], resolveSessionStartContextBudget()) : [];
+    if (mediaDelivered.length > 0) {
+      messages = [...messages, ...mediaDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
     // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
     // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
@@ -2683,6 +2700,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    if (mediaDelivered.length > 0) {
+      commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
     }
     // The audit pointer is consumed only when its complete block is still present in the final context.
     if (auditBlock && additionalContext.includes(auditBlock.block)) {
