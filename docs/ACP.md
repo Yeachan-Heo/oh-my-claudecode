@@ -108,7 +108,7 @@ Chat and responses requests:
 - `Idempotency-Key` on a request that is not streamed returns the stored answer of the first request with that
   key, and starts no new run. The same key on a request with another body or session answers 422. Up to 1000 keys are kept.
 - Without the key, a client that disconnects stops its turn. With the key, the turn runs on, so a retry reads its answer.
-- Every HTTP session offers only `Read`, `Grep` and `Glob`, and no MCP server. A PreToolUse hook refuses any other tool, and any path that leaves the session directory: an absolute path, one with `..` or `~`, or a symlink that points out. A glob with an absolute path, `~` or `..` is refused too. A refused use is final and the client is not asked, so no tool of these sessions reaches an approval.
+- Every HTTP session offers only `Read`, `Grep` and `Glob`, and no MCP server (strict MCP config, so no server from the user's settings either). A PreToolUse hook refuses any other tool, and any path that leaves the session directory: an absolute path, one with `..` or `~`, or a symlink that points out. A glob with an absolute path, `~` or `..` is refused too. Paths and globs are trimmed before the check. Attachments are off, and client text gets a space after each `@`, so an `@path` in a prompt is not read. A refused use is final and the client is not asked, so no tool of these sessions reaches an approval.
 - `Read`, `Grep` and `Glob` run without asking; every other tool is denied without asking the client. A run (`/v1/runs`) asks the client for every other tool through the approval flow. In a stream each tool use is sent as
   `omc.tool.progress` with its name, unless `tool_progress_events` is `false`. A keep-alive comment goes out every
   10 seconds.

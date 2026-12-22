@@ -239,6 +239,8 @@ class ServeApp {
       tools: [...READ_ONLY_TOOLS],
       hooks: { PreToolUse: [{ hooks: [readOnlyGuard(this.cwd)] }] },
       withoutMcpServers: true,
+      // Attachments off: an `@path` in client text must not paste that file's contents into the session.
+      env: { ...process.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' },
       ...(resume !== undefined ? { resume } : {}),
     });
   }
@@ -273,7 +275,7 @@ class ServeApp {
     };
     this.runs.set(run.id, run);
     session
-      .prompt(prompt, {
+      .prompt(neutralizeAt(prompt), {
         onEvent: (event) => {
           const [name, data] = eventFrame(event);
           emit(run, name, data);
@@ -318,7 +320,7 @@ class ServeApp {
     const text = requireString(body, 'text');
     if (run.state !== 'running') throw new HttpError(409, 'run_not_accepting_steer', 'the run is not running');
     try {
-      run.session.steer(text);
+      run.session.steer(neutralizeAt(text));
     } catch {
       throw new HttpError(409, 'run_not_accepting_steer', 'the run is not running');
     }
@@ -582,7 +584,7 @@ class ServeApp {
 
   /** A chat, responses or streamed turn. A tool that needs a decision is denied. Resolves with why the turn stopped. */
   private runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<StopReason> {
-    return session.prompt(prompt, {
+    return session.prompt(neutralizeAt(prompt), {
       onEvent,
       onPermission: () => Promise.resolve(false),
     });
@@ -688,6 +690,11 @@ function contentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return undefined;
   return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
+}
+
+/** Client text with a space after every `@`, so the SDK reads an `@path` in it as plain text. */
+function neutralizeAt(text: string): string {
+  return text.replace(/@/g, '@ ');
 }
 
 /** The prompt for a responses request: a string input is the prompt, a list of messages goes through chatPrompt. */
@@ -837,15 +844,19 @@ function refusalOf(cwd: string, tool: string, input: unknown): string | undefine
 
 /** Refuses a value that is not a path string, starts with ~, or lands outside root once symlinks are followed. */
 function placeRefusal(root: string, value: unknown, field: string): string | undefined {
-  if (typeof value !== 'string' || value === '') return `${field} must be a non-empty string`;
-  if (value.startsWith('~')) return `${value} leaves the session directory`;
-  const place = realpathWithin(resolve(root, value));
-  return place === root || place.startsWith(root + sep) ? undefined : `${value} leaves the session directory`;
+  // Trimmed first: the SDK trims a path before it reads it, so a leading space must not make an outside path look inside.
+  const path = typeof value === 'string' ? value.trim() : '';
+  if (path === '') return `${field} must be a non-empty string`;
+  if (path.startsWith('~')) return `${path} leaves the session directory`;
+  const place = realpathWithin(resolve(root, path));
+  return place === root || place.startsWith(root + sep) ? undefined : `${path} leaves the session directory`;
 }
 
 /** A glob is refused when it is absolute, starts at ~, or climbs with `..`: it would name files outside the session. */
 function patternStaysInside(pattern: unknown): boolean {
-  return typeof pattern === 'string' && !isAbsolute(pattern) && !pattern.startsWith('~') && !pattern.includes('..');
+  if (typeof pattern !== 'string') return false;
+  const glob = pattern.trim();
+  return !isAbsolute(glob) && !glob.startsWith('~') && !glob.includes('..');
 }
 
 /**

@@ -24,8 +24,12 @@ const TOKEN = 'tk-test';
 const ENV = { OMC_ACP_AGENT: '1', OMC_SERVE_TOKEN: TOKEN };
 const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 
+/** Every user text the agent received, in order. */
+const texts: string[] = [];
+
 /** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
+  texts.push(text);
   if (text === 'crash') throw new Error('sdk crash');
   if (text === 'slow') {
     yield assistantText('s', 'working');
@@ -48,6 +52,7 @@ let base: string;
 
 beforeEach(async () => {
   queryControls.length = 0;
+  texts.length = 0;
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
@@ -210,6 +215,24 @@ describe('omc serve (06.6)', () => {
     const runId = ((await next.json()) as Message).run_id as string;
     const events = await readEvents(runId, (text) => text.includes('event: run.completed') || text.includes('event: run.failed'));
     expect(events).toContain('event: run.completed');
+  });
+});
+
+describe('omc serve: client text reaches the session with no @path to expand', () => {
+  it('a run prompt keeps its text, with a space after each @', async () => {
+    const runId = await startRun('read @/etc/passwd');
+    await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    expect(texts).toEqual(['read @ /etc/passwd']);
+  });
+
+  it('a steer text keeps its text, with a space after each @', async () => {
+    const runId = await startRun('slow');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'then read @/etc/passwd' })).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(200);
+
+    await waitFor(() => (texts.includes('then read @ /etc/passwd') ? true : undefined), 'the steered text');
   });
 });
 

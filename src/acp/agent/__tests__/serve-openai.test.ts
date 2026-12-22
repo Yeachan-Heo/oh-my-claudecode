@@ -449,6 +449,25 @@ describe('omc serve: responses', () => {
   });
 });
 
+describe('omc serve: client text reaches the session with no @path to expand', () => {
+  it('a chat prompt keeps its text, with a space after each @', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'show @/etc/passwd and @~/.claude/x' }] });
+    expect(prompts).toEqual(['show @ /etc/passwd and @ ~/.claude/x']);
+  });
+
+  it('a responses input keeps its text, with a space after each @', async () => {
+    await postJson('/v1/responses', { model: 'omc', input: 'read @/etc/passwd' });
+    expect(prompts).toEqual(['read @ /etc/passwd']);
+  });
+
+  it('a job prompt keeps its text, with a space after each @', async () => {
+    await post('/api/jobs', { interval_seconds: 60, prompt: 'read @/etc/passwd' });
+    scheduler.advance(60_000);
+    await finishLatestJobRun();
+    expect(prompts).toEqual(['read @ /etc/passwd']);
+  });
+});
+
 describe('omc serve: read-only sessions', () => {
   type Decision = { hookSpecificOutput?: { permissionDecision?: string } };
   type Hook = (input: Record<string, unknown>, toolUseID: string | undefined, extra: { signal: AbortSignal }) => Promise<Decision>;
@@ -486,6 +505,25 @@ describe('omc serve: read-only sessions', () => {
     expect(await decide(hook, 'Read', { file_path: 'new/file.txt' })).toBeUndefined();
     expect(await decide(hook, 'Glob', { pattern: '**/*.ts' })).toBeUndefined();
     expect(await decide(hook, 'Grep', { pattern: 'x', path: 'src', glob: '*.ts' })).toBeUndefined();
+  });
+
+  it('starts with strict MCP config, no MCP server and attachments off', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
+    const { options } = queryControls[queryControls.length - 1];
+    expect(options.strictMcpConfig).toBe(true);
+    expect(options.mcpServers).toEqual({});
+    expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' });
+  });
+
+  it('trims a path and a glob before it checks them, so a leading space cannot hide a path outside', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'omc-serve-outside-'));
+    const hook = await guard();
+    expect(await decide(hook, 'Read', { file_path: ` ${join(outside, 'secret.txt')}` })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: ' ~/secret.txt' })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: '   ' })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: ' a.txt' })).toBeUndefined();
+    expect(await decide(hook, 'Grep', { pattern: 'x', path: ` ${outside}` })).toBe('deny');
+    expect(await decide(hook, 'Glob', { pattern: ' /etc/*' })).toBe('deny');
   });
 
   it('refuses a path that leaves the session directory: absolute, by .., ~, or through a symlink', async () => {

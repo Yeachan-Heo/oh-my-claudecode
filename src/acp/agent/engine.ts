@@ -45,6 +45,8 @@ export interface AgentSessionOptions {
   tools?: readonly string[];
   /** Hooks the SDK runs before each tool use; a hook can refuse the use. */
   hooks?: Options['hooks'];
+  /** Environment of the SDK child process. Unset keeps the SDK's default. */
+  env?: Record<string, string | undefined>;
   /** Starts with no MCP servers at all: neither the OMC ones nor those in mcpServers. */
   withoutMcpServers?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
@@ -95,6 +97,8 @@ export class AgentSession {
       mcpServers: options.withoutMcpServers ? {} : { ...base.mcpServers, ...options.mcpServers },
       ...(options.tools !== undefined ? { tools: [...options.tools] } : {}),
       ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.withoutMcpServers ? { strictMcpConfig: true } : {}),
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });
