@@ -4,6 +4,7 @@ import { homedir } from "os";
 import { join } from "path";
 import { larkDocsReplyCommand, larkDocsSyncCommand, larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand, larkKanbanSyncCommand } from "../lark.js";
 import { teamStateRoot } from "../../../team/state-paths.js";
+import { readItem, replyUuid } from "../../../notifications/lark-inbox.js";
 
 const paths = vi.hoisted(() => ({ stateRoot: "" }));
 vi.mock("../../../utils/paths.js", async (importOriginal) => ({
@@ -18,13 +19,13 @@ function json(body: unknown): Response {
 }
 
 /** Fake Lark: the token endpoint answers a tenant token; every other call is answered by `answer`. */
-function stubLark(answer: (url: string) => unknown = () => ({ code: 0, msg: "ok", data: {} })): void {
+function stubLark(answer: (url: string, init?: RequestInit) => unknown = () => ({ code: 0, msg: "ok", data: {} })): void {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: string | URL) => {
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/auth/v3/tenant_access_token")) return json({ code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 });
-      return json(answer(url));
+      return json(answer(url, init));
     }),
   );
 }
@@ -53,7 +54,15 @@ describe("omc lark switch and commands", () => {
     mkdirSync(join(teamRoot, "tasks"), { recursive: true });
     writeFileSync(
       join(teamRoot, "tasks", "task-1.json"),
-      JSON.stringify({ id: "1", subject: "Write parser", status: "pending", owner: "worker-1", description: "private notes", result: "private result" }),
+      JSON.stringify({
+        id: "1",
+        subject: "Write parser",
+        status: "pending",
+        owner: "worker-1",
+        description: "private notes",
+        result: "private result",
+        created_at: "2026-12-20T09:00:00.000Z",
+      }),
     );
     vi.spyOn(process, "cwd").mockReturnValue(project);
   });
@@ -152,5 +161,101 @@ describe("omc lark switch and commands", () => {
 
     expect(await larkInboxListCommand("project")).toBe(1);
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("catches a message up, replies to it and acks it through the inbox commands", async () => {
+    providerOn();
+    process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS = "ou_owner";
+    const posts: Array<{ url: string; body: unknown }> = [];
+    stubLark((url, init) => {
+      if (init?.method === "POST") posts.push({ url, body: JSON.parse(String(init.body)) });
+      if (url.includes("/im/v1/messages?")) {
+        return {
+          code: 0,
+          msg: "ok",
+          data: {
+            has_more: false,
+            items: [
+              {
+                message_id: "om_1",
+                msg_type: "text",
+                create_time: "1785542400000",
+                chat_id: "oc_group",
+                sender: { id: "ou_owner", sender_type: "user" },
+                body: { content: JSON.stringify({ text: "status?" }) },
+              },
+            ],
+          },
+        };
+      }
+      if (url.endsWith("/im/v1/messages/om_1/reply")) return { code: 0, msg: "ok", data: { message_id: "om_reply_1" } };
+      if (url.endsWith("/im/v1/messages/om_reply_1")) {
+        return { code: 0, msg: "ok", data: { items: [{ message_id: "om_reply_1", sender: { id: "cli_assistant" }, mentions: [] }] } };
+      }
+      return { code: 0, msg: "ok", data: {} };
+    });
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const printed = () => stdout.mock.calls.map(([text]) => String(text)).join("");
+
+    expect(await larkInboxCatchUpCommand({ chat: "oc_group", start: "2026-08-01T00:00:00Z", execute: true })).toBe(0);
+    expect(JSON.parse(printed())).toMatchObject({ route: "cli_assistant-oc_group", execute: true, captured: 1, newMessageIds: ["om_1"] });
+    stdout.mockClear();
+
+    expect(await larkInboxReplyCommand({ route: "cli_assistant-oc_group", message: "om_1", text: "ok" })).toBe(0);
+    expect(printed()).toBe("om_1 acked\n");
+    expect(posts).toEqual([
+      {
+        url: expect.stringMatching(/\/im\/v1\/messages\/om_1\/reply$/),
+        body: { msg_type: "text", content: JSON.stringify({ text: "ok" }), uuid: replyUuid("om_1") },
+      },
+    ]);
+    stdout.mockClear();
+
+    expect(await larkInboxAckCommand({ route: "cli_assistant-oc_group", message: "om_1" })).toBe(0);
+    expect(printed()).toBe("om_1 acked\n");
+    expect(posts).toHaveLength(1);
+    expect(readItem(paths.stateRoot, "cli_assistant-oc_group", "om_1")?.state).toBe("acked");
+  });
+
+  it("syncs a reply to a document comment and answers it through the docs commands", async () => {
+    providerOn();
+    process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS = "ou_owner";
+    let answered = false;
+    const posts: Array<{ url: string; body: unknown }> = [];
+    const reply = (replyId: string, userId: string, text: string) => ({
+      reply_id: replyId,
+      user_id: userId,
+      create_time: "1785542400",
+      content: { elements: [{ type: "text_run", text_run: { text } }] },
+    });
+    stubLark((url, init) => {
+      if (init?.method === "POST") posts.push({ url, body: JSON.parse(String(init.body)) });
+      if (url.includes("/drive/v1/files/doccn1/comments?")) {
+        const replies = [reply("r1", "ou_owner", "please check")];
+        if (answered) replies.push(reply("r-new", "cli_assistant", "ok"));
+        return { code: 0, msg: "ok", data: { has_more: false, items: [{ comment_id: "c1", user_id: "ou_owner", has_more: false, reply_list: { replies } }] } };
+      }
+      if (url.includes("/drive/v1/files/doccn1/comments/c1/replies?")) {
+        answered = true;
+        return { code: 0, msg: "ok", data: { reply_id: "r-new" } };
+      }
+      return { code: 0, msg: "ok", data: {} };
+    });
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const printed = () => stdout.mock.calls.map(([text]) => String(text)).join("");
+
+    expect(await larkDocsSyncCommand({ route: "docs", fileToken: "doccn1" })).toBe(0);
+    expect(printed()).toBe("1 new comment reply(ies) in docs\n");
+    stdout.mockClear();
+
+    expect(await larkDocsReplyCommand({ route: "docs", message: "doc-r1", text: "ok" })).toBe(0);
+    expect(printed()).toBe("doc-r1 acked\n");
+    expect(posts).toEqual([
+      {
+        url: expect.stringContaining("/drive/v1/files/doccn1/comments/c1/replies?file_type=docx"),
+        body: { content: { elements: [{ type: "text_run", text_run: { text: "ok" } }] } },
+      },
+    ]);
+    expect(readItem(paths.stateRoot, "docs", "doc-r1")?.state).toBe("acked");
   });
 });
