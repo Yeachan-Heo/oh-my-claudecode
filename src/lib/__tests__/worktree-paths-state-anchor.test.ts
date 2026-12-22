@@ -1,6 +1,7 @@
 /**
  * resolveSessionStateAnchor: a git subdirectory anchors project state at its worktree root (or at the literal git
- * toplevel under OMC_STATE_DIR), while a directory outside git keeps its own path.
+ * toplevel under OMC_STATE_DIR), while a directory outside git keeps its own path. The session state helpers
+ * anchor their directory argument the same way.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -8,7 +9,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { taskListEnv } from '../task-list-read.js';
-import { clearWorktreeCache, getOmcRoot, resolveSessionStateAnchor } from '../worktree-paths.js';
+import {
+  clearWorktreeCache,
+  getOmcRoot,
+  getSessionStateDir,
+  listSessionIds,
+  resolveSessionStatePaths,
+  resolveSessionStateAnchor,
+} from '../worktree-paths.js';
 
 describe('resolveSessionStateAnchor', () => {
   let tmp: string;
@@ -58,5 +66,20 @@ describe('resolveSessionStateAnchor', () => {
 
   it('resolves the task list log directory of a git subdirectory to the git root', () => {
     expect(taskListEnv(subdir, {}, {}).OMC_TASK_LIST_LOG_DIR).toBe(join(repo, '.omc', 'state', 'task-list'));
+  });
+
+  it('resolves session state paths of a git subdirectory under the git root', () => {
+    const expected = join(repo, '.omc', 'state', 'sessions', 'sess-1', 'mission-state.json');
+    const fromSubdir = resolveSessionStatePaths('mission', 'sess-1', subdir);
+    expect(fromSubdir.sessionScoped).toBe(expected);
+    expect(fromSubdir.effectiveWrite).toBe(expected);
+    expect(resolveSessionStatePaths('mission', 'sess-1', repo).sessionScoped).toBe(expected);
+  });
+
+  it('finds the session state directory and the session ids of a git subdirectory under the git root', () => {
+    const sessionDir = join(repo, '.omc', 'state', 'sessions', 'sess-1');
+    mkdirSync(sessionDir, { recursive: true });
+    expect(getSessionStateDir('sess-1', subdir)).toBe(sessionDir);
+    expect(listSessionIds(subdir)).toEqual(['sess-1']);
   });
 });
