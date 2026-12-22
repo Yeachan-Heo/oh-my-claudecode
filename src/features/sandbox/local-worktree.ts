@@ -563,29 +563,46 @@ function descendantWorktrees(root: string, parent: string): string[] {
 }
 
 /**
- * The registry a branch's own provider holds its snapshots in, when it holds any: deleting the branch would strand their
- * refs. A provider that runs inside the branch keys its registry by the branch path and writes it where resolveOmcPath
- * places it for that root (the branch's .omc/, OMC_STATE_DIR, or a workspace marker), so that file is the one read.
+ * The registries of a branch's own providers, when they hold snapshots: deleting the branch would strand their refs. A
+ * provider keys its registry by the toplevel `git rev-parse --show-toplevel` reports for its directory, and writes it
+ * where resolveOmcPath places it for that root (the checkout's .omc/, OMC_STATE_DIR, or a workspace marker). So the
+ * registry of the branch root and of every submodule checked out in the branch, nested ones included, is read.
  */
 function nestedSnapshotRegistries(location: string): string[] {
   if (!existsSync(location)) return [];
-  const path = registryPathFor(realpathSync(location));
-  const name = basename(path);
-  let text: string;
-  try {
-    text = readRegularFile(path);
-  } catch (error) {
-    if ((error as { code?: unknown }).code === 'ENOENT') return [];
-    // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
-    return [name];
+  const occupied: string[] = [];
+  for (const checkout of branchCheckouts(location)) {
+    const path = registryPathFor(checkout);
+    const name = basename(path);
+    let text: string;
+    try {
+      text = readRegularFile(path);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 'ENOENT') continue;
+      // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
+      occupied.push(name);
+      continue;
+    }
+    try {
+      const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
+      if (!registry.snapshots || Object.keys(registry.snapshots).length > 0) occupied.push(name);
+    } catch {
+      // An unparsable registry may hold a snapshot, so treat it as occupied.
+      occupied.push(name);
+    }
   }
-  try {
-    const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
-    return !registry.snapshots || Object.keys(registry.snapshots).length > 0 ? [name] : [];
-  } catch {
-    // An unparsable registry may hold a snapshot, so treat it as occupied.
-    return [name];
+  return occupied;
+}
+
+/** The toplevel of the branch root and of each submodule checked out in it, nested ones included. */
+function branchCheckouts(location: string): string[] {
+  const checkouts = [repoToplevel(location)];
+  // `git()` trims its output, so the state character of the first line is gone; "-" marks a submodule not checked out.
+  for (const line of git(location, ['submodule', 'status', '--recursive']).split('\n')) {
+    const match = /^([ +U-]?)\S+ (.+?)(?: \(.*\))?$/.exec(line);
+    if (match && match[1] !== '-') checkouts.push(repoToplevel(join(location, match[2]!)));
   }
+  return checkouts;
 }
 
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {

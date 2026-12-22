@@ -121,7 +121,7 @@ function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}):
     // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
     const script =
       'setsid git "$@" & g=$!; ' +
-      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null || kill -KILL "$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
       'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null; exit $r';
     const result = spawnSync("sh", ["-c", script, "sh", ...args], {
       cwd: options.cwd ?? process.cwd(),
@@ -426,6 +426,9 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
     );
   }
 
+  // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
+  // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
+  // from Ctrl+C again, so that cost is accepted.
   git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel, detached: false });
   git(["clean", "-fd"], { cwd: toplevel, detached: false });
 }

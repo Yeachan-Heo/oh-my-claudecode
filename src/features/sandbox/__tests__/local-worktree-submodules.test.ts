@@ -199,6 +199,23 @@ describe('local_worktree sandbox provider', () => {
       }
     });
   });
+  it('refuses to destroy a branch that holds a snapshot taken inside one of its submodules', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const module = join(branch.location, 'modsub');
+      expect(existsSync(join(module, '.git'))).toBe(true);
+      // The registry of the submodule's own provider lives in the submodule, not in the branch root.
+      const inner = createLocalWorktreeProvider(module);
+      const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+
+      expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    });
+  });
   it('forks without a submodule whose checkout was deleted', () => {
     withLocalSubmodule(repo, () => {
       // `.gitmodules` still declares the module, but the tree no longer carries its gitlink.

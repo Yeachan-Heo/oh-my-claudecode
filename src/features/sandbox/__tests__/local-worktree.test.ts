@@ -472,6 +472,22 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
+  it('keys the registry of a branch the way the provider inside it does', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const inner = createLocalWorktreeProvider(branch.location);
+    const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    // The inner provider keys its registry by the toplevel git reports; destroy must look at the same file.
+    const toplevel = git(branch.location, ['rev-parse', '--show-toplevel']);
+    expect(existsSync(registryPathFor(toplevel))).toBe(true);
+
+    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+
+    expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32' || !existsSync('/usr/bin/mkfifo'))(
     'refuses a branch whose registry is a FIFO without waiting on it',
     () => {
