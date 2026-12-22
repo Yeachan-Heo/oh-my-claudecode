@@ -604,6 +604,11 @@ const GIT_BUILTINS = new Set(
   upload-archive--writer upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree`.split(/\s+/),
 );
 
+// The dashed commands that git ships beside its builtins (git-submodule and the scripts of the git package). git runs them before an alias of the same
+// name, as it runs a builtin, so an alias of such a name is not read either.
+const GIT_SHIPPED_COMMANDS = new Set(['filter-branch', 'instaweb', 'mergetool', 'quiltimport', 'request-pull', 'submodule']);
+const runsBeforeAlias = (name) => GIT_BUILTINS.has(name) || GIT_SHIPPED_COMMANDS.has(name);
+
 // inherited: the variables the text that holds this command assigns (the assignments of its other commands, an export before it). The alias lookup of a
 // command that a scanning wrapper runs reads them too.
 function gitInvocation(tokens, inherited = new Map()) {
@@ -683,12 +688,71 @@ function splitAliasValue(value) {
 // (expandGitAliases). The name is not an environment variable.
 const CONFIG_WRITTEN = '\u0003config';
 const CONFIG_LOCATION_NAMES = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG', 'HOME', 'XDG_CONFIG_HOME'];
-// The words of a command (or of a shell text, which is one word) that write an alias or an include with git config, or hold an include key. Whole words
-// only: config-env and GIT_CONFIG_COUNT are not git config.
-const writesConfig = (words) => {
-  const text = words.join(' ');
-  return /\binclude(?:if)?\./i.test(text) || (/(^|[^\w-])config($|[^\w-])/.test(text) && /\balias\./i.test(text));
-};
+// The keys that define an alias or include a file, in git config, in -c, or in a GIT_CONFIG_KEY_n. A key the guard cannot read may be one of them.
+const SOURCE_KEY = /^(?:alias|include(?:if)?)\./i;
+const INCLUDE_KEY = /^include(?:if)?\./i;
+// The value of a setting that names an include: a plain value, or one still quoted as GIT_CONFIG_PARAMETERS writes it.
+const INCLUDE_VALUE = /(?:^|')include(?:if)?\./i;
+const CONFIG_READ_OPTIONS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list', '-l']);
+const CONFIG_WRITE_OPTIONS = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '--edit', '-e']);
+
+// The arguments of git config that write a key defining an alias or an include. A read (--get, --list) writes nothing, and a key with no value is a read.
+function writesSourceKey(args) {
+  if (args.some((arg) => CONFIG_READ_OPTIONS.has(arg))) return false;
+  const keys = args.filter((arg) => !arg.startsWith('-'));
+  const writes = keys.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
+  return writes && keys.some((key) => SOURCE_KEY.test(key) || unreadableName(key));
+}
+
+// Whether a simple command is a git config that writes such a key: the subcommand is the first word after the git options.
+function configWrite(words) {
+  const command = commandStart(words);
+  if (command?.executable !== 'git') return false;
+  let index = command.index + 1;
+  while (index < words.length && words[index].startsWith('-')) {
+    index += words[index] === '-c' || words[index] === '--config-env' || GIT_GLOBAL_VALUE_OPTIONS.has(words[index]) ? 2 : 1;
+  }
+  return words[index] === 'config' && writesSourceKey(words.slice(index + 1));
+}
+
+// Whether the git command at `from` reads an include: -c include.NAME=VALUE or --config-env include.NAME=VAR, with the value as its own word or not.
+function includesSource(words, from) {
+  return words.some(
+    (word, index) =>
+      index > from &&
+      (/^--config-env=include(?:if)?\./i.test(word) || (/^(?:-c|--config-env)$/.test(words[index - 1]) && INCLUDE_KEY.test(word))),
+  );
+}
+
+// A NAME=value word that sets a config location (a file, a system, or a home that git reads its config from), or an include: a GIT_CONFIG_KEY_n with
+// an include key, or GIT_CONFIG_PARAMETERS with one.
+function setsSourceWord(word) {
+  const eq = word.indexOf('=');
+  if (eq === -1) return false;
+  const name = word.slice(0, eq);
+  if (CONFIG_LOCATION_NAMES.includes(name)) return true;
+  if (/^GIT_CONFIG_KEY_\d+$/.test(name)) return INCLUDE_VALUE.test(word.slice(eq + 1));
+  return name === 'GIT_CONFIG_PARAMETERS' && INCLUDE_VALUE.test(word.slice(eq + 1));
+}
+
+// The shell assignments that stay for the rest of the text: export, declare, typeset, local and readonly words, and a bare NAME=value (no command word).
+const SHELL_ASSIGNING = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
+const setsShellSource = (words) => (SHELL_ASSIGNING.has(words[0]) || words.every(isAssignment)) && words.some(setsSourceWord);
+
+// Whether a simple command sets the config its git command reads: a location or an include in its prefix (HOME=x git ..., env HOME=x git ..., or the
+// prefix of a find or a shell that runs git), or an include in the git options. A prefix of another command (docker run -e HOME=x) does not.
+function setsSource(words) {
+  const command = commandStart(words);
+  if (command === null) return false;
+  if (words.slice(0, command.index).some(setsSourceWord)) return true;
+  return command.executable === 'git' && includesSource(words, command.index);
+}
+
+// The variables of one simple command: the text's, plus CONFIG_WRITTEN when the command sets a config source of its own. The other commands of the text
+// read the text's variables only.
+function ownAssigned(words, assigned) {
+  return assigned.has(CONFIG_WRITTEN) || !setsSource(words) ? assigned : new Map(assigned).set(CONFIG_WRITTEN, ['']);
+}
 
 // The variables a command text assigns: each NAME=value word of its commands (a prefix assignment, an env word, or an export). A name given more than once
 // keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
@@ -705,7 +769,7 @@ function assignedValues(commands, inherited = new Map()) {
       if (!values.includes(value)) assigned.set(name, [...values, value]);
     }
   }
-  if (commands.some((words) => writesConfig(words)) || CONFIG_LOCATION_NAMES.some((name) => assigned.has(name))) assigned.set(CONFIG_WRITTEN, ['']);
+  if (commands.some((words) => configWrite(words) || setsShellSource(words))) assigned.set(CONFIG_WRITTEN, ['']);
   return assigned;
 }
 
@@ -743,12 +807,16 @@ function aliasValues(invocation, assigned) {
   return aliases;
 }
 
-// The entries of GIT_CONFIG_PARAMETERS, as git writes them: each entry is a single-quoted key=value, a quote inside it is written '\'', and the entries
-// are separated by blanks. Null when the text is not that form.
-const GIT_PARAMETER = /'((?:[^']|'\\'')*)'/g;
+// The entries of GIT_CONFIG_PARAMETERS. Git writes each entry as a shell word that reads key=value: the key and the value may each be quoted
+// ('alias.r'='reset --hard', a quote inside is written '\''), or the whole entry is one quoted word ('alias.r=reset --hard'). The entries are separated
+// by blanks. Null when the text is not such words.
+const GIT_PARAMETER_WORD = /(?:'[^']*'|\\[\s\S]|[^\s'\\])+/g;
+const GIT_PARAMETER_QUOTING = /'([^']*)'|\\([\s\S])|([^\s'\\]+)/g;
 function configParameterItems(text) {
-  if (text.replace(GIT_PARAMETER, '').trim() !== '') return null;
-  return [...text.matchAll(GIT_PARAMETER)].map(([, item]) => item.replaceAll("'\\''", "'"));
+  if (text.replace(GIT_PARAMETER_WORD, '').trim() !== '') return null;
+  return [...text.matchAll(GIT_PARAMETER_WORD)].map(([word]) =>
+    word.replace(GIT_PARAMETER_QUOTING, (_, single, escaped, bare) => single ?? escaped ?? bare),
+  );
 }
 
 // A name a shell may change before git reads it: a $ or a backtick, or an undecoded word. The guard does not expand a name, so it cannot read it.
@@ -783,11 +851,10 @@ function expandGitAliases(tokens, assigned, depth = 0) {
   if (commandStart(tokens)?.executable !== 'git') return [tokens];
   const invocation = gitInvocation(tokens, assigned);
   if (!invocation || invocation.subcommand === undefined) return [tokens];
-  // A setting this guard cannot read, or a config write of the text (CONFIG_WRITTEN), may define the subcommand as an alias. A builtin runs in place of an
-  // alias, so only the other subcommands are refused.
-  if (!GIT_BUILTINS.has(invocation.subcommand) && (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned))) {
-    return [tokens, unknownAlias(tokens, invocation)];
-  }
+  // A builtin, or a dashed command that git ships, runs in place of an alias of its name: the words are read as written.
+  if (runsBeforeAlias(invocation.subcommand)) return [tokens];
+  // A setting this guard cannot read, or a config write or source of this command (CONFIG_WRITTEN), may define the subcommand as an alias: refused.
+  if (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned)) return [tokens, unknownAlias(tokens, invocation)];
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
@@ -820,12 +887,26 @@ function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
 
 // The label of a git command read where a scanning wrapper finds it (scanLabel): the words as they stand, then each alias expansion, and the shell
 // text a '!' alias runs.
+// The '!' alias texts being read, one inside another: a text that runs its alias again is read one level deeper. Past GIT_ALIAS_DEPTH levels the chain
+// is refused.
+let aliasTextDepth = 0;
+function aliasTextLabel(text, seen, assigned) {
+  if (aliasTextDepth >= GIT_ALIAS_DEPTH) return ALIAS_LABEL;
+  aliasTextDepth += 1;
+  try {
+    return textLabel(text, seen, assigned);
+  } finally {
+    aliasTextDepth -= 1;
+  }
+}
+
 function aliasedLabel(tokens, assigned) {
   const [original, ...expanded] = expandGitAliases(tokens, assigned);
   const label = destructiveLabel(original, assigned);
   if (label) return label;
   for (const words of expanded) {
-    const expandedLabel = destructiveLabel(words, assigned) ?? shellLabel(words);
+    const text = shellCommand(words);
+    const expandedLabel = destructiveLabel(words, assigned) ?? (text === null ? null : aliasTextLabel(text, undefined, assigned));
     if (expandedLabel) return expandedLabel;
   }
   return null;
@@ -861,7 +942,7 @@ function omcInvocation(tokens, command) {
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
 function scanLabel(tokens, from, inherited = new Map()) {
   // The assignments of the text (inherited) and of the scanning command itself: a git command the wrapper runs reads the aliases they define.
-  const assigned = assignedValues([tokens], inherited);
+  const assigned = ownAssigned(tokens, assignedValues([tokens], inherited));
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
@@ -1322,14 +1403,15 @@ function destructiveCommandLabel(command, cwd) {
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
     for (let index = 0; index < commands.length; index += 1) {
-      for (const tokens of expandGitAliases(commands[index], assigned)) {
+      const own = ownAssigned(commands[index], assigned);
+      for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
         if (nestedCommand !== null) {
           if (nestedCommand.includes(OVERSIZED)) oversized = true;
           else appendAll(commands, shellCommands(nestedCommand));
         }
         // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
-        const label = destructiveLabel(tokens, assigned, index < topLevel && tokens === commands[index]);
+        const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
         // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !COMMIT_LABELS.has(label)) {
@@ -1507,12 +1589,14 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
   const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
   const assigned = assignedValues(subcommands, inherited);
   for (const subcommand of subcommands) {
-    for (const words of expandGitAliases(subcommand, assigned)) {
-      const label = destructiveLabel(words, assigned, topLevel && words === subcommand);
+    const own = ownAssigned(subcommand, assigned);
+    for (const words of expandGitAliases(subcommand, own)) {
+      const label = destructiveLabel(words, own, topLevel && words === subcommand);
       if (label) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
-        const nestedLabel = textLabel(nestedCommand, seen, assigned);
+        // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
+        const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own) : aliasTextLabel(nestedCommand, seen, own);
         if (nestedLabel) return nestedLabel;
       }
     }

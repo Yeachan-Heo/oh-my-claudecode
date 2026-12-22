@@ -908,6 +908,14 @@ describe('git-guardrails hook', () => {
     ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; find . -exec git r \\;', 'git reset --hard'],
     // A text read under one set of assignments is read again under another: the second reading runs the alias.
     ['sh -c \'git r\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' sh -c \'git r\'"', 'git reset --hard'],
+    // A config source set by the git command itself (a location or an include in its prefix, or an include option) makes its non-builtin subcommand an
+    // unknown alias. A config read, or a location set for another command, does not (see the allowed list).
+    ['HOME=/tmp/h find . -exec git -c alias.b=\'!git nuke\' b \\;', 'git alias to inspect'],
+    ['GIT_CONFIG_GLOBAL=/dev/null git lfs pull', 'git alias to inspect'],
+    // An alias that expands to a commit with -n is the hook bypass, whatever the alias is called.
+    ['git -c alias.c=\'commit -n\' c -m x', 'git commit --no-verify'],
+    // GIT_CONFIG_PARAMETERS as git writes the key and the value apart.
+    ['GIT_CONFIG_PARAMETERS="\'alias.r\'=\'reset --hard\'" git r', 'git reset --hard'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -923,6 +931,12 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
     expect(result.stderr).toContain('Run the commit without --no-verify or -n');
     expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
+  // Each level runs the alias with one more word, so the text changes at every level: only the depth limit or the scan budget ends the chain.
+  it('refuses an alias chain that grows at every level', async () => {
+    const result = await runHook('git -c alias.a=\'!git a z\' a', enabled);
+    expect(result.code).toBe(2);
   });
 
   const allowed = [
@@ -953,6 +967,15 @@ describe('git-guardrails hook', () => {
     'GIT_CONFIG_PARAMETERS="\'user.name=x\'" git commit',
     'GIT_CONFIG_PARAMETERS="\'alias.l=log --oneline\'" git l',
     'GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git status',
+    // A config read, a location or an include set for another command, a builtin or a dashed command that git ships (submodule) run in place of an alias.
+    'git config --get alias.co && git co main',
+    'ls src/include.ts && git lfs ls-files',
+    'docker run -e HOME=/root img true; git st',
+    'HOME=/tmp/ci git submodule update --init',
+    'git lfs pull',
+    'git -c user.name=x lfs pull',
+    'GIT_CONFIG_PARAMETERS="\'user.name\'=\'x\'" git lfs pull',
+    'git -c alias.log=\'reset --hard\' log',
     // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
