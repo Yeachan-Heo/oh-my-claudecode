@@ -50,6 +50,7 @@ import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs
 import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
@@ -3777,6 +3778,15 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
     // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
     if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
@@ -3797,14 +3807,6 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
-    }
-
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
@@ -4234,6 +4236,24 @@ async function main() {
       }
     }
 
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
+      }
+    }
+
     const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
@@ -4261,8 +4281,8 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): a Read of content the agent still holds is
     // refused once, before the read budget; the identical call repeated right after the refusal goes through.
     if (toolName === 'Read') {
-      const dedupReason = readDedupDenial({
-        stateDir,
+      const dedupReason = await readDedupDenial({
+        directory,
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         toolInput: data.toolInput || data.tool_input || {},

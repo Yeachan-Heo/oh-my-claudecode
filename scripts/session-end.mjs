@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /* global console, process */
 import { readSessionEndFrame } from './lib/stdin.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { recordSessionEnded } from './lib/coordinator-events.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { ownershipMode, releaseSession, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
 
@@ -15,6 +17,8 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
+  clearDeckEntry(frame.value.session_id);
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {
@@ -33,7 +37,8 @@ export async function runSessionEndHook() {
     ]);
     const cwd = resolveToWorktreeRoot(frame.value.cwd);
     const sessionId = frame.value.session_id;
-    const intent = buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
+    // An off-record session (OMC_OFF_RECORD=1) gets no wiki capture intent.
+    const intent = offRecordMarkedSync(sessionId) ? null : buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
     sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);

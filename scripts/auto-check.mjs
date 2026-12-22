@@ -117,7 +117,7 @@ async function formatEdited(cwd, file) {
   if (process.env.OMC_FORMATTER !== '1') return null;
   const config = await loadFormatterSetting(cwd);
   if (config === false) return null;
-  const result = formatAfterEdit({ filePath: file, cwd, config });
+  const result = await formatAfterEdit({ filePath: file, cwd, config });
   if (result.errors.length > 0) await logFormatterErrors(cwd, file, result.errors);
   return result.changed ? result.formatter : null;
 }
