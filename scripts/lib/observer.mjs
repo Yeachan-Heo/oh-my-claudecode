@@ -12,15 +12,20 @@ import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { providerLib } from './provider-lib.mjs';
 import {
   addCall,
+  addFailure,
   BATCH_EVENTS,
   callsUsed,
+  clearFailures,
   closeEvents,
   dropPendingEvents,
   dropSessionEvents,
   eventSessions,
   eventsDbPath,
+  failuresUsed,
   insertObservation,
   insertSummary,
+  isSessionEnded,
+  lastEventTime,
   markEventsProcessed,
   memRowId,
   observationRows,
@@ -30,6 +35,7 @@ import {
   observerMaxCalls,
   openEvents,
   OBSERVER_LINE,
+  pendingCount,
   pendingEvents,
   pendingSessions,
   pruneProcessedEvents,
@@ -39,6 +45,10 @@ import {
 const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const OBSERVER_MODEL = 'haiku';
+// A failed model call is not charged to the call budget; a session stops retrying after this many failed calls in a row.
+export const MAX_FAILED_CALLS = 3;
+// A session with no event for this long is closed, as an ended one is: its partial batch is processed and its budget ends.
+export const IDLE_CLOSE_MS = 30 * 60 * 1000;
 const TITLE_CHARS = 200;
 const NARRATIVE_CHARS = 2000;
 const SUMMARY_FIELDS = ['investigated', 'learned', 'completed', 'notes'];
@@ -168,7 +178,12 @@ export async function runObserver({
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
   if (reason) return { status: 'unavailable', reason };
-  const db = openEvents(omcRoot, { create: false });
+  let db;
+  try {
+    db = openEvents(omcRoot, { create: false });
+  } catch (error) {
+    return { status: 'unavailable', reason: `the events database cannot be opened: ${error?.message ?? error}` };
+  }
   if (!db) return { status: 'idle' };
   const dir = observationsDir(omcRoot);
   const owner = newLeaseOwner();
@@ -188,24 +203,36 @@ export async function runObserver({
     sessions: for (const session of pendingSessions(db, exclude)) {
       if (await isOff(session)) continue;
       report.sessions += 1;
+      // A closed session gets its partial batch; a live one only full batches, so a short run of its events waits for more.
+      const closed = isSessionEnded(db, session) || now - lastEventTime(db, session) >= IDLE_CLOSE_MS;
       for (;;) {
-        if (callsUsed(db, session) >= maxCalls) {
-          dropPendingEvents(db, session);
-          break;
-        }
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
+        if (batch.length < BATCH_EVENTS && !closed) break;
+        if (callsUsed(db, session) >= maxCalls || failuresUsed(db, session) >= MAX_FAILED_CALLS) {
+          // The budget of a closed session ends with its events, and the drop is logged. A live session keeps its events for a later run.
+          if (closed) {
+            logLine(dir, { event: 'budget_dropped', session, events: pendingCount(db, session) });
+            dropPendingEvents(db, session);
+            clearFailures(db, session);
+          } else {
+            logLine(dir, { event: 'budget_held', session, events: pendingCount(db, session) });
+          }
+          break;
+        }
         if (!renewLease(dir, owner)) {
           logLine(dir, { event: 'lease_lost', session });
           break sessions;
         }
-        addCall(db, session);
         report.calls += 1;
         const text = modelText(await runModel({ prompt: buildObserverPrompt(batch), env }));
         if (text === null) {
-          logLine(dir, { event: 'model_failed', session });
+          addFailure(db, session);
+          logLine(dir, { event: 'model_failed', session, failures: failuresUsed(db, session) });
           break;
         }
+        addCall(db, session);
+        clearFailures(db, session);
         const parsed = parseObserverOutput(text);
         // The observations carry the time of the events they come from, not the time the observer ran.
         const at = batch[batch.length - 1].ts;

@@ -4,6 +4,7 @@
  * hook always exits 0.
  */
 import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { stripPrivate } from './private-tags.mjs';
 import {
   appendEvent,
   closeEvents,
@@ -25,6 +26,9 @@ function responseText(response) {
   if (typeof response.stdout === 'string' || typeof response.stderr === 'string') {
     return [response.stdout, response.stderr].filter((part) => typeof part === 'string' && part !== '').join('\n');
   }
+  // A Grep response carries its matches as a string; a Read response carries the file text in file.content.
+  if (typeof response.content === 'string') return response.content;
+  if (typeof response.file?.content === 'string') return response.file.content;
   if (Array.isArray(response.content)) {
     return response.content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
   }
@@ -41,7 +45,8 @@ export function eventFromPayload(payload, now = Date.now()) {
   const response = payload.tool_response;
   // Only a response that carries an integer exit code has one (Bash responses do not).
   const code = response && typeof response === 'object' ? (response.exit_code ?? response.exitCode) : undefined;
-  const text = responseText(response).slice(-RESULT_READ_CHARS);
+  // Private blocks are removed from the whole text first: a block that starts before the read window would leave its tail behind.
+  const text = stripPrivate(responseText(response)).slice(-RESULT_READ_CHARS);
   return {
     session,
     ts: now,

@@ -1888,9 +1888,11 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot) {
   if (!observationsOn(process.env)) return null;
-  const db = openEvents(omcRoot, { create: false });
-  if (!db) return null;
+  // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
+  let db = null;
   try {
+    db = openEvents(omcRoot, { create: false });
+    if (!db) return null;
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
     return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
