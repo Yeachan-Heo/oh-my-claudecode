@@ -75,6 +75,18 @@ function write(root: string, rel: string, content: string | Buffer): void {
   writeFileSync(join(root, rel), content);
 }
 
+/** A git repository with the given files committed and indexed. The caller closes the returned database. */
+async function indexedRepo(files: Record<string, string>): Promise<{ repo: string; repoDb: Database }> {
+  const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-'));
+  roots.push(repo);
+  git(repo, ['init', '-q', '-b', 'main']);
+  for (const [rel, content] of Object.entries(files)) write(repo, rel, content);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  await refreshCodeIndex(repo);
+  return { repo, repoDb: openCodeIndex(repo) };
+}
+
 /** A git repository with two commits: retryUpload is defined in uploads/retry.ts and documented in README.md. */
 function makeRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'omc-code-index-'));
@@ -124,6 +136,40 @@ describe('regressions of review round 2', () => {
       }) as SemanticSearchResult;
     const answer = await searchCode(root, db, { query: 'upload', mode: 'semantic', limit: 5 }, { searchSemantic: fake });
     expect(answer.data[0]).toMatchObject({ path: 'uploads/retry.ts', name: 'retryUpload', kind: 'def', line: 3 });
+  });
+
+  it('a semantic chunk holding a method and the gap after it names the method, not the class around it', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/queue.ts': 'export class Queue {\n  push(x: number): void {\n    void x;\n  }\n\n  pop(): number {\n    return 1;\n  }\n}\n',
+    });
+    try {
+      const fake = async (): Promise<SemanticSearchResult> =>
+        ({ state: 'ok', hits: [{ path: 'src/queue.ts', startLine: 2, endLine: 5, score: 0.9 }] }) as SemanticSearchResult;
+      const answer = await searchCode(repo, repoDb, { query: 'push', mode: 'semantic', limit: 5 }, { searchSemantic: fake });
+      expect(answer.data[0]).toMatchObject({ path: 'src/queue.ts', name: 'push', kind: 'def', line: 2, endLine: 4 });
+    } finally {
+      repoDb.close();
+    }
+  });
+
+  it('hybrid mode lists a definition once when the lexical and the semantic list both find it', async () => {
+    const fake = async (): Promise<SemanticSearchResult> =>
+      ({ state: 'ok', hits: [{ path: 'uploads/retry.ts', startLine: 1, endLine: 12, score: 0.9 }] }) as SemanticSearchResult;
+    const result = await searchCode(root, db, { query: 'retry upload', mode: 'hybrid', limit: 10 }, { searchSemantic: fake });
+    expect(result.data.filter((item) => item.name === 'retryUpload')).toHaveLength(1);
+  });
+
+  it('code_callees and the diagram of a name with two definitions do not show the name calling itself', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
+      'src/service.ts': 'export class Service {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
+    });
+    try {
+      expect(calleesOf(repoDb, 'remove').data.callees).toEqual([]);
+      expect(diagramOf(repoDb, 'remove', 1)).not.toContain('-->');
+    } finally {
+      repoDb.close();
+    }
   });
 
   it('two roots under one workspace marker keep separate indexes', async () => {

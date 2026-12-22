@@ -29,6 +29,9 @@ async function parseBatch(root: string, paths: string[], signal?: AbortSignal): 
   return parseFileBatch(root, paths);
 }
 
+/** Files per parse batch when the caller gives a deadline (signal). */
+const DEADLINE_PARSE_BATCH_FILES = 50;
+
 /**
  * Updates the index of the repository at root. Returns how many files were parsed again and how many were removed.
  * Throws when root is not a git repository, when it lists more than maxFiles names, when a parse batch fails, or when
@@ -51,9 +54,12 @@ export async function refreshCodeIndex(
       const state = states.get(file.path);
       return state === undefined || state.mtimeMs !== file.mtimeMs || state.size !== file.size;
     });
-    for (let start = 0; start < stale.length; start += PARSE_BATCH_FILES) {
+    // A call with a deadline parses smaller batches: a batch cut at the deadline is lost, so a 200-file batch that cannot
+    // finish in time would leave the index unchanged on every call.
+    const batchFiles = signal === undefined ? PARSE_BATCH_FILES : DEADLINE_PARSE_BATCH_FILES;
+    for (let start = 0; start < stale.length; start += batchFiles) {
       if (signal?.aborted) throw new Error('Code index refresh was aborted before the next parse batch');
-      const batch = stale.slice(start, start + PARSE_BATCH_FILES).map((file) => file.path);
+      const batch = stale.slice(start, start + batchFiles).map((file) => file.path);
       applyParsed(db, await parseBatch(root, batch, signal));
     }
     return { parsed: stale.length, removed: removed.length };

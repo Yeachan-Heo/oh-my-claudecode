@@ -134,10 +134,12 @@ export function callersOf(root: string, db: Database, name: string): GraphAnswer
 /** The definitions that the body of a definition named `name` refers to by name. */
 export function calleesOf(db: Database, name: string): GraphAnswer<{ callees: GraphNode[]; ambiguous: boolean }> {
   const defs = defsNamed(db, name);
+  const defSites = definitionSites(defs);
   const nodes = new Map<string, GraphNode>();
   for (const def of defs) {
     for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      if (ref.name === name && defs.length === 1) continue;
+      // The name on a definition's own line is that definition, not a call. With one definition, so is any recursion.
+      if (ref.name === name && (defs.length === 1 || defSites.has(`${ref.path}:${ref.line}`))) continue;
       for (const target of defsNamed(db, ref.name)) {
         const node = nodeOfDef(target);
         nodes.set(nodeKey(node), node);
@@ -430,10 +432,12 @@ export function diagramOf(db: Database, name: string, depth: number): string {
     }
     frontier = next;
   }
-  const singleDef = defsNamed(db, name).length === 1;
-  for (const def of defsNamed(db, name)) {
+  const defs = defsNamed(db, name);
+  const defSites = definitionSites(defs);
+  for (const def of defs) {
     for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      if (ref.name === name && singleDef) continue;
+      // The name on a definition's own line is that definition, not a call. With one definition, so is any recursion.
+      if (ref.name === name && (defs.length === 1 || defSites.has(`${ref.path}:${ref.line}`))) continue;
       for (const target of defsNamed(db, ref.name)) {
         if (target.name !== null) addEdge(calleeEdges, name, target.name);
       }

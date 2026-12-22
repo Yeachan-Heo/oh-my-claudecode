@@ -220,13 +220,13 @@ describe('pointer deadline', () => {
     expect(batches).toBe(2);
     const stored = openCodeIndex(root);
     try {
-      expect(fileStates(stored).size).toBe(200);
+      expect(fileStates(stored).size).toBe(50);
     } finally {
       stored.close();
     }
 
     const next = await refreshCodeIndex(root);
-    expect(next.parsed).toBe(201);
+    expect(next.parsed).toBe(351);
     const all = openCodeIndex(root);
     try {
       expect(fileStates(all).size).toBe(401);

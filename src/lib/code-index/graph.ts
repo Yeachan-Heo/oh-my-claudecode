@@ -180,7 +180,7 @@ function semanticItem(db: Database, hit: { path: string; startLine: number; endL
   const base = bestOverlappingDef(db, hit.path, hit.startLine, hit.endLine);
   return {
     path: base?.path ?? hit.path,
-    line: base?.line ?? hit.startLine,
+    line: base?.startLine ?? hit.startLine,
     endLine: base?.endLine ?? hit.endLine,
     kind: base?.kind ?? 'text',
     name: base?.name ?? null,
@@ -193,18 +193,29 @@ function semanticItem(db: Database, hit: { path: string; startLine: number; endL
 }
 
 /**
- * The definition of the file whose lines overlap [startLine, endLine] the most; a tie goes to the innermost definition,
- * then to the earlier one. Null when no definition overlaps.
+ * The definition of the file that overlaps [startLine, endLine] best. A definition lying wholly inside the lines beats one
+ * that only encloses them, so a chunk holding a method and the gap after it gives the method, not the class around it.
+ * Among equals the larger overlap wins, then the innermost definition, then the earlier one. Null when none overlaps.
  */
 function bestOverlappingDef(db: Database, path: string, startLine: number, endLine: number): ChunkRow | null {
   let best: ChunkRow | null = null;
+  let bestInside = false;
   let bestOverlap = 0;
   for (const def of defsInFile(db, path)) {
     const overlap = Math.min(def.endLine, endLine) - Math.max(def.startLine, startLine) + 1;
     if (overlap <= 0) continue;
-    const tighter = best !== null && overlap === bestOverlap && def.endLine - def.startLine < best.endLine - best.startLine;
-    if (best === null || overlap > bestOverlap || tighter) {
+    const inside = def.startLine >= startLine && def.endLine <= endLine;
+    const span = def.endLine - def.startLine;
+    const replace =
+      best === null ||
+      (inside !== bestInside
+        ? inside
+        : overlap !== bestOverlap
+          ? overlap > bestOverlap
+          : span < best.endLine - best.startLine);
+    if (replace) {
       best = def;
+      bestInside = inside;
       bestOverlap = overlap;
     }
   }
