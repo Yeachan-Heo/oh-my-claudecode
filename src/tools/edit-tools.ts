@@ -2,13 +2,14 @@
  * The edit_file tool (OMC_ENABLE_TOOLS=edit): hashline and find edits of project files in one call.
  *
  * Every section is read, checked and applied in memory before any file is written; a call that fails validation writes
- * nothing. An I/O error while the files are written can leave the sections written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
+ * nothing. An I/O error while the files are written, or a file or MV target that changes after the check, can leave the sections
+ * written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
  */
 
 import { closeSync, fstatSync, linkSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
-import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, fileIdentityOf, sameFileIdentity, type UserFileSnapshot } from '../lib/atomic-write.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import {
   applyOps,
@@ -43,7 +44,7 @@ Find operations (no line numbers, no tag):
   @@:find, old lines, @@:repn, new lines      every match; a bare identifier matches whole words
   @@:find, old lines, @@:before|@@:after, raw lines
   A … row on the old side captures the lines it skips; put … on the new side to reuse them.
-  A source row that starts with @@: is written with one more leading backslash.
+  A source row that starts with @@: or [ is written with one more leading backslash.
 
 Every section is checked before any file is written. dry_run shows the result and writes nothing.`;
 
@@ -141,7 +142,8 @@ function anchorsOf(ops: Op[], count: number): Set<number> {
   const anchors = new Set<number>();
   for (const op of ops) {
     if (op.type === 'range') {
-      for (let n = op.a + 1; n <= op.b; n++) anchors.add(n);
+      // Stops at the last line: a range past the end is refused by applyOps as out_of_range, and must not expand first.
+      for (let n = op.a + 1; n <= Math.min(op.b, count); n++) anchors.add(n);
     } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? count : op.gap;
       for (const n of [gap, gap + 1]) if (n >= 1 && n <= count) anchors.add(n);
@@ -395,9 +397,15 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
   return notes;
 }
 
-// Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
-// that changed since.
-// A write error names the files that were already written: the validation passed for all of them, so they cannot be rolled back here.
+// Refuses to delete or rename a file that was replaced or modified after the read took `expected`. A section that writes content is
+// checked by the write itself; a section that only deletes or renames is checked before the first write and again before its operation.
+function assertSnapshotUnchanged(path: string, expected: UserFileSnapshot): void {
+  const stats = lstatSync(path, { bigint: true });
+  if (!stats.isFile()) throw new EditError('path', `target is not a regular file: ${path}`);
+  if (!sameFileIdentity(fileIdentityOf(stats), fileIdentityOf(expected))) throw new EditError('path', `target was replaced: ${path}`);
+  if (stats.mtimeMs !== expected.mtimeMs) throw new EditError('path', `target was modified after it was read: ${path}`);
+}
+
 // A rename that never replaces an entry: a hard link to the target fails when the target exists, and only then is the old name
 // removed. renameSync would replace a target that appeared after the check.
 function moveWithoutReplace(from: string, to: string, path: string): void {
@@ -414,7 +422,14 @@ function moveWithoutReplace(from: string, to: string, path: string): void {
   }
 }
 
+// Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
+// that changed since.
+// A write error names the files that were already written: the validation passed for all of them, so they cannot be rolled back here.
 function writePlans(plans: Plan[]): void {
+  // Checked before the first write, so a refused delete or rename leaves every file as it was.
+  for (const plan of plans) {
+    if (plan.after === null && (plan.remove || plan.moveTo !== null)) assertSnapshotUnchanged(plan.real, plan.snapshot);
+  }
   const written: string[] = [];
   const fail = (error: unknown): never => {
     const message = error instanceof Error ? error.message : String(error);
@@ -428,10 +443,13 @@ function writePlans(plans: Plan[]): void {
     }
     for (const plan of plans) {
       if (plan.remove) {
+        assertSnapshotUnchanged(plan.real, plan.snapshot);
         unlinkSync(plan.real);
         written.push(`deleted ${plan.path}`);
       }
       if (plan.moveTo !== null) {
+        // A section with new content was checked by the write above, which changed the mtime: only a pure rename is checked here.
+        if (plan.after === null) assertSnapshotUnchanged(plan.real, plan.snapshot);
         moveWithoutReplace(plan.real, plan.moveTo, plan.path);
         written.push(`${plan.path} -> ${plan.moveTo}`);
       }

@@ -93,6 +93,20 @@ describe('edit_file', () => {
     expect(readFileSync(file('a.txt'), 'utf8')).toBe('x\n');
   });
 
+  it('refuses a range past the end of the file before it expands the range', async () => {
+    const text = '1\n2\n3\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nCUT 1.=1000000000`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('out_of_range');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe(text);
+  });
+
+  it('describes the backslash escape for a source row that starts with [', () => {
+    const tool = editTools.find((t) => t.name === 'edit_file');
+    expect(tool?.description).toContain('starts with @@: or [ is written with one more leading backslash');
+  });
+
   it('shows the result and writes nothing with dry_run', async () => {
     writeFileSync(file('a.txt'), '1\n2\n');
     const result = await edit(`[a.txt#${snapshotTag('1\n2\n')}]\nPUT 2.=2:\n+dwa`, true);
@@ -421,6 +435,47 @@ describe('edit_file reply and write guards', () => {
     expect(existsSync(file('old.txt'))).toBe(false);
     expect(existsSync(file('b.txt'))).toBe(true);
     expect(readFileSync(file('z.txt'), 'utf8')).toBe('appeared\n');
+  });
+
+  it('refuses to delete a file that changed after it was read', async () => {
+    writeFileSync(file('old.txt'), '1\n');
+    writeFileSync(file('c.ts'), 'export const c = 1;\n');
+    // old.txt changes during the parse check, after its snapshot was taken and before the deletion.
+    const realGetSgModule = await actualGetSgModule();
+    vi.mocked(getSgModule).mockImplementationOnce(async () => {
+      writeFileSync(file('old.txt'), '1\nchanged\n');
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(file('old.txt'), later, later);
+      return realGetSgModule();
+    });
+    const result = await edit(
+      `[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[old.txt#${snapshotTag('1\n')}]\nREM`,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('target was modified after it was read');
+    expect(readFileSync(file('c.ts'), 'utf8')).toBe('export const c = 1;\n');
+    expect(readFileSync(file('old.txt'), 'utf8')).toBe('1\nchanged\n');
+  });
+
+  it('refuses to rename a file that changed after it was read', async () => {
+    writeFileSync(file('old.txt'), '1\n');
+    writeFileSync(file('c.ts'), 'export const c = 1;\n');
+    // old.txt changes during the parse check, after its snapshot was taken and before the rename.
+    const realGetSgModule = await actualGetSgModule();
+    vi.mocked(getSgModule).mockImplementationOnce(async () => {
+      writeFileSync(file('old.txt'), '1\nchanged\n');
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(file('old.txt'), later, later);
+      return realGetSgModule();
+    });
+    const result = await edit(
+      `[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[old.txt#${snapshotTag('1\n')}]\nMV moved.txt`,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('target was modified after it was read');
+    expect(readFileSync(file('c.ts'), 'utf8')).toBe('export const c = 1;\n');
+    expect(existsSync(file('moved.txt'))).toBe(false);
+    expect(readFileSync(file('old.txt'), 'utf8')).toBe('1\nchanged\n');
   });
 
   it.skipIf(!CASE_SENSITIVE)('renames a file to a name that differs only in case when no other entry has that name', async () => {
