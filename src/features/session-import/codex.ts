@@ -202,7 +202,9 @@ export function parseCodexRollout(text: string): ParsedImport {
               ? redactJsonEvidence(payload.output, (text) => builder.redact(text))
               : typeof payload.output === 'string'
                 ? builder.redact(payload.output)
-                : '';
+                : Array.isArray(payload.output)
+                  ? builder.redact(textFromContent(payload.output))
+                  : '';
             const summary = boundEvidence(output);
             if (summary) builder.addEvidence(`→ ${summary}`);
             break;

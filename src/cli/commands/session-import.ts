@@ -1,5 +1,5 @@
 import { basename, resolve } from 'path';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getWorktreeRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   discoverClaudeSessions,
   discoverCodexSessions,
@@ -24,6 +24,14 @@ const USAGE = [
 ].join('\n');
 
 const USAGE_CODES = new Set(['unsupported_format', 'format_mismatch', 'conversation_required', 'invalid_request']);
+
+/**
+ * The state root the session-start hook reads imports from (scripts/lib/state-root.mjs): the worktree root, or the git
+ * toplevel under OMC_STATE_DIR. Not the directory the command ran in, so a queue from a subdirectory lands where the hook looks.
+ */
+function stateRootOf(cwd: string): string {
+  return (process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+}
 
 /** With --json, stdout is one JSON object: the queue state is a field of it, not a line after it. */
 function printResult(result: SessionImportResult, json: boolean | undefined, queued: boolean): void {
@@ -72,7 +80,7 @@ export async function sessionImportCommand(
     return 2;
   }
   try {
-    const importsDir = resolveOmcPath('imports', options.cwd);
+    const importsDir = resolveOmcPath('imports', stateRootOf(options.cwd));
     const result = importSessionFile(resolve(options.cwd, file), {
       importsDir,
       provider: options.provider,

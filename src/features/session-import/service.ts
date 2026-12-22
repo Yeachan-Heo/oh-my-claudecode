@@ -94,6 +94,9 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
   const sourceSha256 = sha256(bytes);
   const parsed = parseSource(bytes.toString('utf8'), options);
   const { conversation } = parsed;
+  if (conversation.messages.length === 0) {
+    throw new SessionImportError('no_messages', `${basename(sourcePath)} holds no conversation message to import. Nothing was written.`);
+  }
   const rendered = renderImportDocument(conversation);
   const messages = Math.min(conversation.messages.length, MAX_MESSAGES);
 

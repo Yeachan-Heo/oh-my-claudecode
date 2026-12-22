@@ -20,35 +20,71 @@ interface ClaudeTranscriptLine {
 
 /**
  * The `uuid` values on the active branch of a Claude Code transcript: the chain from the last user or assistant record
- * back through `parentUuid`. Fork and rewind records that were left in the file are not on that chain. Returns null for
- * a transcript with no parent links, where every record is read in file order.
+ * back through `parentUuid`, or through `logicalParentUuid` at a compaction boundary. Fork and rewind records that were left
+ * in the file are not on that chain. A link to a record missing from the file (a damaged line) continues from the nearest
+ * earlier turn. Returns null for a transcript with no parent links, where every record is read in file order.
  */
 function activeTranscriptUuids(records: Record<string, unknown>[]): Set<string> | null {
-  const byUuid = new Map<string, Record<string, unknown>>();
+  const indexByUuid = new Map<string, number>();
   let hasParentLink = false;
-  for (const record of records) {
-    if (typeof record.uuid === 'string' && record.uuid) byUuid.set(record.uuid, record);
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]!;
+    if (typeof record.uuid === 'string' && record.uuid) indexByUuid.set(record.uuid, index);
     if (typeof record.parentUuid === 'string' && record.parentUuid) hasParentLink = true;
   }
   if (!hasParentLink) return null;
-  let leaf: Record<string, unknown> | undefined;
-  for (const record of records) {
-    if (record.isMeta === true || record.isSidechain === true) continue;
-    if ((record.type === 'user' || record.type === 'assistant') && typeof record.uuid === 'string' && byUuid.has(record.uuid)) {
-      leaf = record;
+  let leaf: number | undefined;
+  for (let index = records.length - 1; index >= 0; index--) {
+    if (isConversationTurn(records[index]!)) {
+      leaf = index;
+      break;
     }
   }
-  if (!leaf) return null;
+  if (leaf === undefined) return null;
   const chain = new Set<string>();
-  let current: Record<string, unknown> | undefined = leaf;
-  while (current) {
-    const uuid: unknown = current.uuid;
-    if (typeof uuid !== 'string' || !uuid || chain.has(uuid)) break;
-    chain.add(uuid);
-    const parent: unknown = current.parentUuid;
-    current = typeof parent === 'string' && parent ? byUuid.get(parent) : undefined;
+  let current: number | undefined = leaf;
+  while (current !== undefined) {
+    const record = records[current]!;
+    chain.add(record.uuid as string);
+    const parent = parentLinkOf(record);
+    if (parent === undefined) break;
+    const parentIndex = indexByUuid.get(parent);
+    current = parentIndex !== undefined && !chain.has(parent) ? parentIndex : nearestEarlierTurn(records, current, chain);
   }
   return chain;
+}
+
+/** A conversation turn: a user or assistant record with a uuid, outside sidechains and meta entries. */
+function isConversationTurn(record: Record<string, unknown>): boolean {
+  return (
+    (record.type === 'user' || record.type === 'assistant') &&
+    typeof record.uuid === 'string' &&
+    record.uuid !== '' &&
+    record.isMeta !== true &&
+    record.isSidechain !== true
+  );
+}
+
+/**
+ * The uuid a record links to: `parentUuid`, or for a compaction boundary (`parentUuid: null`) the `logicalParentUuid` it
+ * replaced. Undefined for a root record.
+ */
+function parentLinkOf(record: Record<string, unknown>): string | undefined {
+  if (typeof record.parentUuid === 'string' && record.parentUuid) return record.parentUuid;
+  if (typeof record.logicalParentUuid === 'string' && record.logicalParentUuid) return record.logicalParentUuid;
+  return undefined;
+}
+
+/**
+ * The nearest conversation turn before `index` in file order that is not on the chain yet. It is where the chain continues
+ * when a link points at a record that is not in the file, so the history before the damaged line is kept.
+ */
+function nearestEarlierTurn(records: Record<string, unknown>[], index: number, chain: Set<string>): number | undefined {
+  for (let earlier = index - 1; earlier >= 0; earlier--) {
+    const record = records[earlier]!;
+    if (isConversationTurn(record) && !chain.has(record.uuid as string)) return earlier;
+  }
+  return undefined;
 }
 
 /** Parse a Claude Code session transcript (JSONL). */
