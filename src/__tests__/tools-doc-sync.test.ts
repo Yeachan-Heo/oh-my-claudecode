@@ -60,9 +60,9 @@ describe('docs/TOOLS.md', () => {
   });
 
   it('registers the meetings tool only with OMC_MEETINGS=1, as TOOLS.md says', async () => {
-    const on = await loadRegistry('1', 'meetings', '1');
+    const on = await loadRegistry('1', 'meetings', undefined, '1');
     expect(on.allTools.map((t) => t.name)).toContain('meetings');
-    const off = await loadRegistry('1', 'meetings', null);
+    const off = await loadRegistry('1', 'meetings', undefined, null);
     expect(off.allTools.map((t) => t.name)).not.toContain('meetings');
   });
 
