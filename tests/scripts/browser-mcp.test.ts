@@ -557,8 +557,7 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const sb = makeSandbox({ chrome: true });
     const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.root, 'absent-chrome') });
     expect(result.status).toBe(1);
-    expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is set but is not an executable file');
-    expect(`${result.stdout}${result.stderr}`).not.toContain('CHROME_PATH unset');
+    expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is not an executable file');
   });
 
   it('doctor warns about a SingletonLock symlink whose target is gone', () => {
@@ -696,16 +695,18 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     await waitFor(() => !isAlive(chromePid));
   }, 90_000);
 
-  it('doctor exits 1 and names chrome when no browser is installed', () => {
+  it('doctor exits 1 and names chrome when CHROME_PATH names no file', () => {
+    // CHROME_PATH is set to a missing file, so the host's own browsers (/usr/bin, the Playwright cache) cannot be found.
+    // The no-browser case with a fixed tree is in browser-detect.test.ts.
     const sb = makeSandbox({ chrome: false });
     const result = spawnSync(process.execPath, [SCRIPT, 'doctor'], {
       cwd: sb.root,
-      env: { PATH: sb.bin, HOME: sb.home, FAKE_ROOT: sb.root, OMC_STATE_DIR: sb.state },
+      env: { PATH: sb.bin, HOME: sb.home, FAKE_ROOT: sb.root, OMC_STATE_DIR: sb.state, CHROME_PATH: join(sb.root, 'absent-chrome') },
       encoding: 'utf8',
       timeout: 60_000,
     });
     expect(result.status).toBe(1);
-    expect(`${result.stdout}${result.stderr}`).toMatch(/chrome/);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/fail chrome: CHROME_PATH is not an executable file/);
   });
 
   it('doctor exits 0 with a Chrome binary and warns about X11 for a windowed profile', () => {
