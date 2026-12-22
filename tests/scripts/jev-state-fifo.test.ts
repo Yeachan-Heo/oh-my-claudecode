@@ -74,7 +74,7 @@ describe('jev-breaker: the per-minute request file at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `const slot = lib.reserveRequest(settings, 'compaction', ${NOW});\n` +
+        `const slot = lib.reserveRequest(settings, 'session-routing', ${NOW});\n` +
         `process.stdout.write(JSON.stringify({ slot, granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
     );
     expect(run.status, `the reservation returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
@@ -88,7 +88,7 @@ describe('jev-breaker: the per-minute request file at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `process.stdout.write(JSON.stringify({ slot: lib.reserveRequest(settings, 'compaction', ${NOW}), granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
+        `process.stdout.write(JSON.stringify({ slot: lib.reserveRequest(settings, 'session-routing', ${NOW}), granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
     );
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ slot: { ok: true, priority: 'medium', count: 1, threshold: 9, limit: 10 }, granted: 1 });
@@ -133,7 +133,7 @@ describe('jev-breaker: the breaker file at a named pipe', () => {
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
         `const open = lib.readBreaker(settings, ${NOW}) ?? null;\n` +
-        `process.stdout.write(JSON.stringify({ open, admitted: lib.admitRequest(settings, 'compaction', ${NOW}) }));`,
+        `process.stdout.write(JSON.stringify({ open, admitted: lib.admitRequest(settings, 'session-routing', ${NOW}) }));`,
     );
     expect(run.status, `the breaker is read (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ open: null, admitted: { granted: 1 } });
