@@ -1,6 +1,6 @@
 import { type SpawnSyncOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type Dirent, type FSWatcher, type Stats, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
+import { type Dirent, type FSWatcher, type Stats, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { tmuxSpawn } from '../../cli/tmux-utils.js';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
@@ -10,6 +10,8 @@ import { type AiComment, buildAiCommentPrompt, detectAiComments, stripControl } 
 const MAX_FILE_BYTES = 1024 * 1024;
 /** The longest prompt sent to a session: a batch over it is cut, and the prompt says so. */
 const MAX_PROMPT_CHARS = 8000;
+/** A file that keeps changing is read this long after its first change, even while its quiet time never ends. */
+const MAX_DEBOUNCE_WAIT_MS = 2000;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
 /** Panes that run one of these are shells: text typed into them runs as commands. Lower case, without an .exe suffix. */
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'ash', 'pwsh', 'powershell', 'cmd', 'nu', 'xonsh', 'elvish']);
@@ -87,6 +89,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   };
   const changed = new Set<string>();
   let timer: NodeJS.Timeout | undefined;
+  let firstChange: number | undefined;
   // One watch per directory, keyed by its absolute path. A recursive watch would also cover node_modules and .git.
   const watchers = new Map<string, FSWatcher>();
   // The directories git ignores, found once: their watches would cost inotify watches and deliver nothing.
@@ -95,6 +98,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
 
   const flush = () => {
     timer = undefined;
+    firstChange = undefined;
     const files = [...changed];
     changed.clear();
     for (const file of files) {
@@ -106,9 +110,12 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
       }
     }
   };
+  // The quiet time restarts with each change, but the first change is read within MAX_DEBOUNCE_WAIT_MS even when the changes never pause.
   const schedule = () => {
+    const now = Date.now();
+    if (firstChange === undefined) firstChange = now;
     if (timer) clearTimeout(timer);
-    timer = setTimeout(flush, debounceMs);
+    timer = setTimeout(flush, Math.max(0, Math.min(debounceMs, firstChange + MAX_DEBOUNCE_WAIT_MS - now)));
   };
 
   const closeAll = () => {
@@ -524,23 +531,37 @@ function clearDelivered(delivered: Delivered, rel: string): boolean {
   return changed;
 }
 
+/** The record of sent comments. A missing record is empty; a record that cannot be read stops the watch, so nothing is sent a second time. */
 function loadDelivered(statePath: string): Delivered {
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(statePath, 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return new Map();
-    return new Map(
-      Object.entries(parsed).map(([file, keys]): [string, Set<string>] => [
-        file,
-        new Set(Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : []),
-      ]),
-    );
-  } catch {
-    return new Map();
+    text = readFileSync(statePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    throw error;
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${statePath} cannot be read (${errorMessage(error)}); move it aside to forget the sent comments`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${statePath} is not a record of sent comments; move it aside to forget them`);
+  }
+  return new Map(
+    Object.entries(parsed).map(([file, keys]): [string, Set<string>] => [
+      file,
+      new Set(Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : []),
+    ]),
+  );
 }
 
 function saveDelivered(statePath: string, delivered: Delivered): void {
   mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
   const record = Object.fromEntries([...delivered].map(([file, keys]): [string, string[]] => [file, [...keys]]));
-  writeFileSync(statePath, JSON.stringify(record), { mode: 0o600 });
+  // Written under a temporary name and renamed: a write cut short leaves the previous record, not a partial one.
+  const temporary = `${statePath}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
+  renameSync(temporary, statePath);
 }

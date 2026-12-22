@@ -566,6 +566,48 @@ describe('startAiCommentWatch: git state and nested repositories', () => {
   });
 });
 
+describe('startAiCommentWatch: pace and record', () => {
+  it('reads a file within the maximum wait, while changes to another file never pause', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-pace-'));
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const delivered: string[] = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot: join(dir, 'omc'),
+      debounceMs: 300,
+      deliver: ({ prompt }) => {
+        delivered.push(prompt);
+        return true;
+      },
+    });
+    const writer = setInterval(() => writeFileSync(join(repo, 'b.py'), `x = ${Date.now()}\n`), 100);
+    try {
+      writeFileSync(join(repo, 'a.py'), '# AI! fix\n');
+      await waitFor(() => delivered.length === 1, 4000);
+      expect(delivered[0]).toContain('fix');
+    } finally {
+      clearInterval(writer);
+      watch.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops on a record it cannot read, instead of sending again what it already sent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-record-'));
+    try {
+      const omcRoot = join(dir, 'omc');
+      mkdirSync(join(omcRoot, 'state', 'watch'), { recursive: true });
+      writeFileSync(join(omcRoot, 'state', 'watch', 'sent.json'), '{"a.py":');
+
+      expect(() => startAiCommentWatch({ root: dir, omcRoot, deliver: () => true })).toThrow('cannot be read');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('startAiCommentWatch when a delivery fails', () => {
   it('reports the failed delivery, keeps the comment unsent, and does not stop the watch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-fail-'));
