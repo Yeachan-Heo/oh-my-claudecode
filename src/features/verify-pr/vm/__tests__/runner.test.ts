@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from '../../__tests__/fakes.js';
@@ -194,5 +194,46 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     const run = readFakeVmmRun(binDir);
     expect(run).toBeDefined();
     expect(existsSync(dirname(run!.uds))).toBe(false);
+  });
+
+  it('gives head and base separate homes, so base does not read what head left', async () => {
+    const homePath = join(root, 'home-check.sh');
+    writeFileSync(homePath, [
+      'if [ -f "$HOME/left-by-head" ]; then echo "base sees head state"; exit 5; fi',
+      'echo state > "$HOME/left-by-head"',
+      'echo "home is $HOME"',
+      '',
+    ].join('\n'));
+    const result = await runVmRound({ roundDir, context, config: config(), scriptPath: homePath });
+    expect(result.headExit).toBe(0);
+    expect(result.baseExit).toBe(0);
+    expect(readFileSync(join(roundDir, result.logs.base), 'utf8')).not.toContain('base sees head state');
+  });
+
+  it('refuses a head run that creates the base directory, because base is checked out only after head has finished', async () => {
+    const plantPath = join(root, 'plant.sh');
+    writeFileSync(plantPath, 'mkdir ../base\n');
+    await expect(runVmRound({ roundDir, context, config: config(), scriptPath: plantPath }))
+      .rejects.toThrow(/the VMM exited before the guest returned its logs/);
+  });
+
+  it('returns the tail of a log past 4 MiB, with a first line that says it was cut', async () => {
+    const bigPath = join(root, 'big.sh');
+    writeFileSync(bigPath, `head -c 5242880 /dev/zero | tr '\\0' a\necho SUMMARY-LAST\n`);
+    const result = await runVmRound({ roundDir, context, config: config(), scriptPath: bigPath });
+    expect(result.headExit).toBe(0);
+    const head = readFileSync(join(roundDir, result.logs.head), 'utf8');
+    expect(head).toContain('[log truncated');
+    expect(head).toContain('SUMMARY-LAST');
+    expect(head).toContain('exit 0');
+  });
+
+  it('keeps the manifest digest of a fixed entropy across rounds, so a pinned digest holds', async () => {
+    const fixed = config({ entropyHex: 'e'.repeat(64) });
+    const first = await runVmRound({ roundDir, context, config: fixed, scriptPath: scenarioPath });
+    const otherRound = join(root, 'round-2');
+    cpSync(roundDir, otherRound, { recursive: true });
+    const second = await runVmRound({ roundDir: otherRound, context, config: { ...fixed, manifestSha256: first.manifestSha256 }, scriptPath: scenarioPath });
+    expect(second.manifestSha256).toBe(first.manifestSha256);
   });
 });
