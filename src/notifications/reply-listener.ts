@@ -745,7 +745,7 @@ async function handleAdapterMessage(
         state.errors++;
         return;
       }
-      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
       if (success) state.messagesInjected++;
       else state.errors++;
       writeDaemonState(state);
@@ -780,7 +780,7 @@ export async function deliverRoutedMessages(
       continue;
     }
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
+      const success = await injectReply(paneId, composeInboundText(text, []), ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
       });
@@ -1717,7 +1717,7 @@ async function pollDiscord(
       }
 
       const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
-      const text = withFiles ? await discordMessageText(config, mapping, msg) : msg.content;
+      const text = withFiles ? await discordMessageText(config, mapping, msg) : composeInboundText(msg.content, []);
 
       if (channelOpsEnabled()) {
         // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again.
@@ -2763,7 +2763,7 @@ async function pollLoop(): Promise<void> {
             }
 
             const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
-            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : event.text;
+            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
             if (withFiles && text === "") return;
 
             if (channelOpsEnabled()) {

@@ -48,11 +48,19 @@ function roomKey(route: ReplyRoute): string {
   return `${route.platform}:${route.chat}`;
 }
 
+/** The chats the Discord and Slack listeners read: the configured channel of each, when it is set. */
+export interface ListenedChats {
+  discordChannelId?: string;
+  slackChannelId?: string;
+}
+
 /**
- * Validate `notifications.reply.rooms`: platform:chat strings of a chat platform, each once. A room that is also a route
- * with activation "always" is refused: that chat is either a room or an always-on conversation, not both.
+ * Validate `notifications.reply.rooms`: platform:chat strings of a chat platform, each once. A room is refused when it
+ * would never record a message: it is also a route with activation "always"; it has no route; its route targets a
+ * session, which has no pane until one registers; or it is a Discord or Slack channel other than the one the listener
+ * reads (a channel that is not configured is not read at all).
  */
-export function parseRooms(raw: unknown, routes: readonly ReplyRoute[]): string[] {
+export function parseRooms(raw: unknown, routes: readonly ReplyRoute[], listened: ListenedChats = {}): string[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new Error("notifications.reply.rooms must be an array");
   const rooms: string[] = [];
@@ -69,8 +77,18 @@ export function parseRooms(raw: unknown, routes: readonly ReplyRoute[]): string[
     if (routes.some((route) => roomKey(route) === entry && route.activation === "always")) {
       throw new Error(`${field}: ${entry} is a route with activation always; a room cannot also be always-on`);
     }
-    if (!routes.some((route) => roomKey(route) === entry)) {
+    const roomRoutes = routes.filter((route) => roomKey(route) === entry);
+    if (roomRoutes.length === 0) {
       throw new Error(`${field}: ${entry} has no route, so no message would reach the room`);
+    }
+    if (roomRoutes.some((route) => route.target.session !== undefined)) {
+      throw new Error(`${field}: ${entry} has a session target; a room is recorded only through a pane target`);
+    }
+    if (platform === "discord-bot" && chat !== listened.discordChannelId) {
+      throw new Error(`${field}: ${entry} is not the Discord channel the reply listener reads`);
+    }
+    if (platform === "slack-bot" && chat !== listened.slackChannelId) {
+      throw new Error(`${field}: ${entry} is not the Slack channel the reply listener reads`);
     }
     rooms.push(entry);
   });

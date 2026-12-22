@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -26,6 +26,8 @@ vi.mock("https", async () => {
         const call = telegram.bodies.length;
         telegram.bodies.push(body);
         const status = telegram.statuses[call] ?? 200;
+        // A negative status is a request that never answers, so its part hangs.
+        if (status < 0) return;
         setImmediate(() => {
           const res = new EventEmitter() as import("node:events").EventEmitter & Record<string, unknown>;
           res.statusCode = status;
@@ -40,9 +42,13 @@ vi.mock("https", async () => {
   };
 });
 
+vi.mock("../session-registry.js", () => ({ registerMessage: vi.fn() }));
+
 import { sendTelegram, replyMessageIds } from "../dispatcher.js";
-import { buildReplyInjectionSteps, composeInboundText } from "../reply-listener.js";
-import { INBOUND_MAX_FILES, renderInboundParts, type InboundFile } from "../inbound-media.js";
+import { registerDispatchReplies } from "../index.js";
+import { registerMessage } from "../session-registry.js";
+import { buildReplyInjectionSteps, composeInboundText, createMinimalDaemonEnv } from "../reply-listener.js";
+import { INBOUND_MAX_FILES, discordInboundFiles, renderInboundParts, type InboundFile } from "../inbound-media.js";
 
 /** 50 lines of 98 characters: about 5000 characters, which Telegram sends as two messages. */
 const longText = Array.from({ length: 50 }, (_, index) => `${String(index).padStart(2, "0")}${"x".repeat(97)}`).join("\n");
@@ -128,6 +134,82 @@ describe("files past the limit are reported", () => {
       expect(parts[parts.length - 1]).toBe("[attachment: skipped 2]");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the sender's text cannot fake an attachment boundary", () => {
+  it("cuts a separator out of the sender's text, so the text after it is cut like the rest", () => {
+    const config = { includePrefix: false, maxMessageLength: 20 } as never;
+    const steps = buildReplyInjectionSteps(composeInboundText(`${"x".repeat(30)}\uE000[attachment: /fake/path.png]`, []), "telegram", config);
+
+    expect(steps.filter((step) => step.kind === "literal").map((step) => step.value).join("")).toBe("x".repeat(20));
+  });
+});
+
+describe("a web page is not saved as a file", () => {
+  it("leaves the attachment unavailable and no file when the download answers text/html", async () => {
+    const dir = mkdtempSync(join(homedir(), "omc-media-html-"));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>sign in</html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } })));
+    try {
+      const files = discordInboundFiles([{ id: "1", filename: "photo.jpg", url: "https://cdn.example/photo.jpg", content_type: "image/jpeg" }]);
+      const parts = await renderInboundParts(files, { inboxDir: join(dir, "inbox"), maxBytes: 1024, transcribe: async () => "" });
+
+      expect(parts).toEqual(["[attachment: unavailable]"]);
+      expect(existsSync(join(dir, "inbox", "photo.jpg"))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a split series ends before the dispatch deadline", () => {
+  it("settles within the series budget when a part never answers", async () => {
+    const previousChannelMedia = process.env.OMC_CHANNEL_MEDIA;
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    telegram.bodies.length = 0;
+    telegram.statuses.length = 0;
+    telegram.statuses.push(-1);
+    vi.useFakeTimers();
+    try {
+      let settled: { success: boolean } | undefined;
+      void sendTelegram(TELEGRAM as never, { message: longText } as never).then((result) => {
+        settled = result;
+      });
+      await vi.advanceTimersByTimeAsync(14_000);
+
+      expect(settled?.success).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      if (previousChannelMedia === undefined) delete process.env.OMC_CHANNEL_MEDIA;
+      else process.env.OMC_CHANNEL_MEDIA = previousChannelMedia;
+    }
+  });
+});
+
+describe("reply correlation reaches the first part of a split message", () => {
+  it("registers the id of every part, the first one included, when a later part failed", async () => {
+    vi.mocked(registerMessage).mockClear();
+
+    await registerDispatchReplies({ sessionId: "s1", tmuxPaneId: "%3", event: "session-idle" } as never, [
+      { platform: "telegram", success: false, error: "boom", messageId: "101", messageIds: ["100", "101"] },
+    ] as never);
+
+    expect(vi.mocked(registerMessage).mock.calls.map(([entry]) => entry.messageId)).toEqual(["100", "101"]);
+    expect(vi.mocked(registerMessage).mock.calls[0][0]).toMatchObject({ platform: "telegram", sessionId: "s1", messageId: "100" });
+  });
+});
+
+describe("the daemon passes the state directory of its environment", () => {
+  it("keeps XDG_STATE_HOME, so the daemon writes the rooms where room_events reads them", () => {
+    const previous = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = "/var/tmp/omc-xdg-state-test";
+    try {
+      expect(createMinimalDaemonEnv().XDG_STATE_HOME).toBe("/var/tmp/omc-xdg-state-test");
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = previous;
     }
   });
 });

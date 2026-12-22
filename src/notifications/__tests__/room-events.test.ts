@@ -96,4 +96,33 @@ describe("notifications.reply.rooms", () => {
     expect(routes.map((route) => route.visibleReplies)).toEqual(["auto", "auto"]);
     expect(markRoomRoutes(routes, ["telegram:-100"]).map((route) => route.visibleReplies)).toEqual(["message_tool", "auto"]);
   });
+
+  it("rejects a room whose route targets a session, which has no pane until one registers", () => {
+    const sessionRoutes = parseReplyRoutes([
+      { platform: "telegram", chat: "-100", target: { session: "s1" }, allowFrom: ["42"], activation: "mention" },
+    ]);
+    expect(() => parseRooms(["telegram:-100"], sessionRoutes)).toThrow("session target");
+  });
+
+  it("rejects a Discord room that is not the configured channel", () => {
+    const discordRoutes = parseReplyRoutes([
+      { platform: "discord-bot", chat: "777", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention" },
+    ]);
+    expect(() => parseRooms(["discord-bot:777"], discordRoutes, { discordChannelId: "555" })).toThrow("not the Discord channel");
+    expect(() => parseRooms(["discord-bot:777"], discordRoutes)).toThrow("not the Discord channel");
+  });
+
+  it("accepts a Discord room that is the configured channel", () => {
+    const discordRoutes = parseReplyRoutes([
+      { platform: "discord-bot", chat: "777", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention" },
+    ]);
+    expect(parseRooms(["discord-bot:777"], discordRoutes, { discordChannelId: "777" })).toEqual(["discord-bot:777"]);
+  });
+
+  it("rejects a Slack room that is not the configured channel", () => {
+    const slackRoutes = parseReplyRoutes([
+      { platform: "slack-bot", chat: "C1234567890", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention" },
+    ]);
+    expect(() => parseRooms(["slack-bot:C1234567890"], slackRoutes, { slackChannelId: "C0000000000" })).toThrow("not the Slack channel");
+  });
 });
