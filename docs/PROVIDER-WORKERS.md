@@ -516,6 +516,17 @@ What it does for every client:
 4. Retries HTTP 429, every 5xx and transport failures before the client sees anything. The delay is `Retry-After` (seconds or an HTTP date, clamped to `retryAfterCap`) or an exponential backoff from `retryBaseDelay` to `retryMaxDelay`. A 429 or 5xx whose body matches a non-retryable pattern is passed to the client at once; with no patterns every 429 and 5xx is retried. Compressed bodies (gzip, deflate, br) are decoded for matching only.
 5. Streams everything else, including server-sent events, chunk by chunk with backpressure. If the client disconnects the upstream request is aborted; if the provider breaks after the headers were sent, the client connection is destroyed instead of being left with a truncated answer.
 
+Silence limit of a translated answer (a profile whose models have a wireApi other than anthropic): the provider may stay silent for `responseHeaderTimeoutMs` (default 300000 ms) at most. The limit counts from the last chunk the provider sent, so a pause of the client does not count, and pings do not count either. A longer silence ends the answer with an error, except that an answer whose stop reason has already arrived ends as complete. A non-streamed answer has the same limit.
+
+Translated profiles, in short:
+
+- A profile with a wireApi other than anthropic starts only through the account gateway; without a running gateway the worker ends its start with exit 3 and a description.
+- A model is recognised without the `[1m]` marker on both sides; a model that no tier of the profile names gets the format of the sonnet tier when the profile translates.
+- The o-series and gpt-5 models get `max_completion_tokens` instead of `max_tokens`.
+- Server tools (for example `web_search`) are left out beside ordinary functions; a request with only server tools, or with one forced, gets a 400.
+- A block with no equivalent (for example `document`) in the history becomes a text block that names the block and says its content was not sent; the session goes on. It is not dropped silently and it is not a 400.
+- The model catalog refresh does not retry within 24 h after a failed attempt.
+
 The permit of the gate is held for all attempts and backoff sleeps of a request and for the whole response, so requests that are being retried keep their place while the provider throttles.
 
 ### Commands

@@ -187,6 +187,23 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     }
   });
 
+  it('(1f) a translated profile (wireApi other than anthropic) with no gateway: exit 3, claude not called, a row with the refusal', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-large', wireApi: 'chat-completions' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/translates its models/);
+    expect(r.called).toBe(false);
+    expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+  });
+
+  it('(1g) an anthropic profile with no gateway starts as before: exit 0, claude called, no refusal row', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'anthropic' }, sonnet: { id: 'acme-large', wireApi: 'anthropic' }, haiku: { id: 'acme-large', wireApi: 'anthropic' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+  });
+
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
     const f = fixture();
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });

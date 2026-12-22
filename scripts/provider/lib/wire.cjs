@@ -98,12 +98,14 @@ function blocksOf(content) {
   return Array.isArray(content) ? content.filter(isObject) : [];
 }
 
-// Refuses a block this wire format cannot carry, so that the loss is never silent. Dropped blocks are skipped.
-function assertKnown(blocks, allowed) {
-  for (const block of blocks) {
-    if (allowed.includes(block.type) || DROPPED_BLOCKS.includes(block.type)) continue;
-    throw new WireError(`content block "${block.type}" has no equivalent in this wire format`);
-  }
+// The blocks this wire format can carry. A block it cannot carry becomes a text block that names it and says its content was not
+// sent, so the loss is never silent and the session goes on. Dropped blocks are skipped.
+function knownBlocks(blocks, allowed) {
+  return blocks.flatMap((block) => {
+    if (allowed.includes(block.type)) return [block];
+    if (DROPPED_BLOCKS.includes(block.type)) return [];
+    return [{ type: 'text', text: `[content block "${block.type}" has no equivalent in this wire format; its content was not sent]` }];
+  });
 }
 
 function systemText(system) {
@@ -113,8 +115,7 @@ function systemText(system) {
 }
 
 function resultText(content) {
-  const blocks = blocksOf(content);
-  assertKnown(blocks, ['text', 'image']);
+  const blocks = knownBlocks(blocksOf(content), ['text', 'image']);
   return blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
 }
 
@@ -184,9 +185,8 @@ function toolUseBlock(providerId, name, argumentsText, ids) {
 function chatMessages(messages, ids) {
   const out = [];
   for (const message of messages) {
-    const blocks = blocksOf(message.content);
+    const blocks = knownBlocks(blocksOf(message.content), message.role === 'assistant' ? ['text', 'tool_use'] : ['text', 'image', 'tool_result']);
     if (message.role === 'assistant') {
-      assertKnown(blocks, ['text', 'tool_use']);
       const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
       const calls = blocks.filter((b) => b.type === 'tool_use').map((b) => ({
         id: ids.toProvider(b.id), type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
@@ -196,7 +196,6 @@ function chatMessages(messages, ids) {
       out.push(entry);
       continue;
     }
-    assertKnown(blocks, ['text', 'image', 'tool_result']);
     const parts = [];
     for (const b of blocks) {
       if (b.type === 'tool_result') {
@@ -245,16 +244,14 @@ function toChatRequest(body, ids) {
 function toResponsesRequest(body, ids) {
   const input = [];
   for (const message of body.messages ?? []) {
-    const blocks = blocksOf(message.content);
+    const blocks = knownBlocks(blocksOf(message.content), message.role === 'assistant' ? ['text', 'tool_use'] : ['text', 'image', 'tool_result']);
     if (message.role === 'assistant') {
-      assertKnown(blocks, ['text', 'tool_use']);
       for (const b of blocks) {
         if (b.type === 'text') input.push({ role: 'assistant', content: b.text });
         else if (b.type === 'tool_use') input.push({ type: 'function_call', call_id: ids.toProvider(b.id), name: b.name, arguments: JSON.stringify(b.input ?? {}) });
       }
       continue;
     }
-    assertKnown(blocks, ['text', 'image', 'tool_result']);
     const parts = [];
     for (const b of blocks) {
       if (b.type === 'tool_result') {
@@ -504,6 +501,11 @@ class AnthropicEvents {
     this.textIndex = null;
   }
 
+  // True once the provider has named the stop reason (see ChatStream).
+  get stopKnown() {
+    return false;
+  }
+
   finish(stopReason) {
     if (this.finished) return;
     this.closeAll();
@@ -538,7 +540,7 @@ class ChatStream extends AnthropicEvents {
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
-    this.callKeys = new Map(); // provider call id -> stream key of its block
+    this.callKeys = new Map(); // provider call id and index -> stream key of its block
     this.indexKeys = new Map(); // tool_calls index -> stream key of the latest call with that index
     this.toolCount = 0;
     this.lastKey = null;
@@ -569,16 +571,23 @@ class ChatStream extends AnthropicEvents {
     }
   }
 
+  // True once the provider has named the stop reason: a stream that then goes silent is a complete answer.
+  get stopKnown() {
+    return this.stopReason !== null;
+  }
+
   // The stream key of a tool call fragment. A call with an id opens its own block (a server that numbers its calls from zero, or
   // not at all, still gets one block per call); a fragment without an id goes to the block of its index, else to the last call.
   // Null when the fragment cannot be placed, after the stream has failed.
   toolKey(call) {
     const index = Number.isInteger(call.index) ? call.index : null;
     if (typeof call.id === 'string' && call.id !== '') {
-      let key = this.callKeys.get(call.id);
+      // Two calls with one id and two indexes are two calls: the index is part of the key.
+      const callKey = index === null ? call.id : `${index}\n${call.id}`;
+      let key = this.callKeys.get(callKey);
       if (key === undefined) {
         key = this.toolCount++;
-        this.callKeys.set(call.id, key);
+        this.callKeys.set(callKey, key);
         this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
       }
       if (index !== null) this.indexKeys.set(index, key);

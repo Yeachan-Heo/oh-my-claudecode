@@ -865,7 +865,7 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
 
 // Streams a translated answer event by event. A ping goes out after a second without output, and a full client
 // socket pauses the provider read until it drains. The provider may stay silent for idleMs at most (pings do not count);
-// after that the answer ends with an error. The answer also ends as soon as the translator has finished, even while the
+// after that the answer ends with an error, unless its stop reason has arrived. The answer also ends as soon as the translator has finished, even while the
 // provider keeps its connection open.
 function streamTranslated(res, upstreamRes, translator, idleMs) {
   return new Promise((done) => {
@@ -881,7 +881,9 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
           armIdle();
           return;
         }
-        write(translator.fail('upstream stream went silent'));
+        // A stream that has named its stop reason is complete: the silence after it ends the answer, not as an error.
+        if (translator.stopKnown) write(translator.end(''));
+        else write(translator.fail('upstream stream went silent'));
         upstreamRes.destroy();
         close();
       }, idleMs);
