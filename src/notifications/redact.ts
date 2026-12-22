@@ -50,7 +50,7 @@ const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
 ];
 
 const TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_SCHEME, ...SCHEME_RULES, ...TOKEN_RULES_AFTER_SCHEME];
-// Token-shaped mode (redactReplyTokens, tokenShapedAuthorization): the Bearer and Bot values must have the shape of a token (20 or more token
+// Token-shaped mode (tokenShapedAuthorization): the Bearer and Bot values must have the shape of a token (20 or more token
 // characters), so `chatbot framework` or `telegram bot handler` stay as they are.
 const REPLY_SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
@@ -104,15 +104,6 @@ export function redactTokens(
   // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
   const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? REPLY_TOKEN_RULES : TOKEN_RULES;
   return redactWithRules(input, rules, options);
-}
-
-/**
- * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that the Bearer and Bot
- * values must have the shape of a token (20 or more token characters). The always-on rules of the text outside a reply keep
- * their loose Bearer/Bot form.
- */
-export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
-  return redactWithRules(input, REPLY_TOKEN_RULES, options);
 }
 
 function redactWithRules(

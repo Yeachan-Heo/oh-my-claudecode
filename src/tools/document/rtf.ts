@@ -58,10 +58,14 @@ export function readRtf(bytes: Buffer): Document {
   let pending: number[] = [];
   let codepage: number | undefined;
   let fallbackUnits = 1;
+  // \uc and the font are scoped to their group, as in the RTF specification: each open group saves them.
+  const saved: Array<{ fallbackUnits: number; fontCodepage: number | undefined }> = [];
+  let fontCodepage: number | undefined;
+  const fontCodepages = new Map<number, number>();
 
   const flush = (): void => {
     if (pending.length === 0) return;
-    text += decodeBytes(pending, codepage ?? DEFAULT_CODEPAGE);
+    text += decodeBytes(pending, fontCodepage ?? codepage ?? DEFAULT_CODEPAGE);
     pending = [];
   };
 
@@ -72,14 +76,23 @@ export function readRtf(bytes: Buffer): Document {
       SKIPPED_GROUP.lastIndex = i;
       if (SKIPPED_GROUP.test(src)) {
         flush();
-        i = endOfGroup(src, i);
+        const end = endOfGroup(src, i);
+        if (src.startsWith('{\\fonttbl', i)) fontCodepagesOf(src.slice(i, end), fontCodepages);
+        i = end;
       } else {
+        flush();
+        saved.push({ fallbackUnits, fontCodepage });
         i++;
       }
       continue;
     }
     if (c === '}') {
       flush();
+      const outer = saved.pop();
+      if (outer !== undefined) {
+        fallbackUnits = outer.fallbackUnits;
+        fontCodepage = outer.fontCodepage;
+      }
       i++;
       continue;
     }
@@ -124,6 +137,9 @@ export function readRtf(bytes: Buffer): Document {
       const value = match[2] === undefined ? undefined : Number(match[2]);
       if (name === 'ansicpg' && value !== undefined) {
         codepage = value;
+      } else if (name === 'f' && value !== undefined) {
+        flush();
+        fontCodepage = fontCodepages.get(value);
       } else if (name === 'uc' && value !== undefined) {
         fallbackUnits = Math.max(0, value);
       } else if (name === 'u' && value !== undefined) {
@@ -169,15 +185,52 @@ function endOfGroup(src: string, start: number): number {
   return src.length;
 }
 
-/** The index after the `count` characters that a \u escape replaces: each is one character or one \'hh escape. */
+/**
+ * The index after the `count` characters that a \u escape replaces: each is one character or one \'hh escape. Line
+ * breaks are not text in RTF, so a generator may put one between the escape and its fallback; they are skipped uncounted.
+ */
 function skipFallback(src: string, start: number, count: number): number {
   let i = start;
-  for (let units = 0; units < count && i < src.length; units++) {
-    if (src[i] === '\\' && src[i + 1] === "'") i += 4;
-    else if (src[i] === '\\' || src[i] === '{' || src[i] === '}') break;
-    else i++;
+  let units = 0;
+  while (units < count && i < src.length) {
+    const c = src[i];
+    if (c === '\r' || c === '\n') i++;
+    else if (c === '\\' && src[i + 1] === "'") {
+      i += 4;
+      units++;
+    } else if (c === '\\' || c === '{' || c === '}') break;
+    else {
+      i++;
+      units++;
+    }
   }
   return i;
+}
+
+/** The code page of each charset number of a font, for the charsets that have one in CODEPAGE_LABELS. */
+const CHARSET_CODEPAGES: ReadonlyMap<number, number> = new Map([
+  [128, 932],
+  [129, 949],
+  [134, 936],
+  [136, 950],
+  [161, 1253],
+  [162, 1254],
+  [177, 1255],
+  [178, 1256],
+  [186, 1257],
+  [204, 1251],
+  [238, 1250],
+]);
+
+/** One entry of a font table: a font number, then its charset number in the same entry. */
+const FONT_ENTRY = /\{\\f(\d+)[^{}]*?\\fcharset(\d+)/g;
+
+/** Adds the code page of each font of a font table whose charset has one. */
+function fontCodepagesOf(table: string, into: Map<number, number>): void {
+  for (const entry of table.matchAll(FONT_ENTRY)) {
+    const codepage = CHARSET_CODEPAGES.get(Number(entry[2]));
+    if (codepage !== undefined) into.set(Number(entry[1]), codepage);
+  }
 }
 
 /** A code page that is not in CODEPAGE_LABELS is read as Windows-1252, so the rest of the text is still shown. */
