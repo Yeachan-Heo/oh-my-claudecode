@@ -360,11 +360,12 @@ function hashFileContents(path: string): string | null {
 function getShippedStandaloneHookPayloadPath(filename: string, location: 'hooks' | 'hooks/lib'): string | null {
   const packageDir = getPackageDir();
   if (location === 'hooks') {
+    // These two ship from scripts/: templates/hooks does not carry them.
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
+      return join(packageDir, 'scripts', filename);
+    }
     if (OMC_HOOK_FILENAMES.has(filename)) {
       return join(packageDir, 'templates', 'hooks', filename);
-    }
-    if (filename === 'find-node.sh') {
-      return join(packageDir, 'scripts', 'find-node.sh');
     }
     return null;
   }
