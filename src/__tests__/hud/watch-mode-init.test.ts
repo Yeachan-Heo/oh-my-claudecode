@@ -186,7 +186,8 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/elements/api-key-source.js', () => ({
       detectApiKeySource: vi.fn(() => null),
     }));
-    vi.doMock('../../hud/mission-board.js', () => ({
+    vi.doMock('../../hud/mission-board.js', async () => ({
+      ...(await vi.importActual<typeof import('../../hud/mission-board.js')>('../../hud/mission-board.js')),
       refreshMissionBoardState,
     }));
     vi.doMock('../../hud/sanitize.js', () => ({
