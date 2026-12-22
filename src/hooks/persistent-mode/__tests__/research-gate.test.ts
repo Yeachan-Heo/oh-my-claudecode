@@ -330,3 +330,52 @@ describe('research gate with its library file missing from an installed hooks/li
     expect(output.continue).toBe(true);
   });
 });
+
+describe('research gate marker written by the installed PostToolUse template', () => {
+  const root = process.cwd();
+  const sessionId = 'research-session-a';
+  const runId = 'run-template-post';
+  let repo: string;
+  let hooks: string;
+
+  beforeAll(async () => {
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    repo = await initRepo();
+    hooks = join(repo, 'installed-hooks');
+    await cp(join(root, 'templates/hooks'), hooks, { recursive: true });
+    copyHookLibDir(join(hooks, 'lib'));
+    provisionStandaloneStateLockBridge(root, join(hooks, 'lib/state-lock.mjs'));
+  });
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('a research_start PostToolUse of the template writes the marker that the template Stop blocks on, with no manual marker', async () => {
+    const runDir = join(repo, '.omc', 'research', 'runs', runId);
+    await mkdir(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    await writeFile(join(runDir, 'run.json'), JSON.stringify({
+      researchSessionID: runId, title: 'Gate', goal: 'Gate', dataPath: null, status: 'active', createdAt: now, updatedAt: now,
+    }));
+    await writeFile(join(runDir, 'notebook.ipynb'), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+
+    execFileSync(process.execPath, [join(hooks, 'post-tool-use.mjs')], {
+      cwd: repo,
+      input: JSON.stringify({ cwd: repo, tool_name: 'mcp__t__research_start', tool_input: { researchSessionID: runId }, tool_response: 'ok', session_id: sessionId }),
+      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      encoding: 'utf8',
+    });
+    const marker = JSON.parse(await readFile(join(repo, '.omc', 'state', 'sessions', sessionId, 'research-gate-state.json'), 'utf8'));
+    expect(marker.researchSessionID).toBe(runId);
+
+    const output = JSON.parse(execFileSync(process.execPath, [join(hooks, 'persistent-mode.mjs')], {
+      cwd: repo,
+      input: JSON.stringify({ hook_event_name: 'Stop', cwd: repo, session_id: sessionId, stop_hook_active: false }),
+      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      encoding: 'utf8',
+    }));
+    expect(output.decision).toBe('block');
+    expect(output.reason).toContain(runId);
+  });
+});
