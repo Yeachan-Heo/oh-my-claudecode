@@ -129,11 +129,11 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('1000000');
     });
 
-    it('keeps the compaction window at least 100000 while the model window is smaller', () => {
+    it('a known default window is a hard window: the compaction window equals it, also below 100000', () => {
       const base = fixture('64k', { models: { sonnet: { id: 'fixture-64k' }, default: 'sonnet' }, cache: fixtureCache({ 'fixture-64k': { context: 64000 } }) });
       const e = sessionEnv(base);
       expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('64000');
-      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('64000');
     });
 
     it('lets an explicit profile contextWindow win over the catalog', () => {
@@ -189,7 +189,7 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       const e = sessionEnv(base);
       expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 1000000 tokens');
       expect(e.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION).toContain('context 128000 tokens');
-      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
     });
 
     it('ignores a cache whose projection version is older or whose stamp is not a valid time', () => {
