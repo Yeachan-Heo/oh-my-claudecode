@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -1379,6 +1379,23 @@ describe('install() standalone hook integrity baseline', () => {
     const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
     expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
+  });
+
+  it('refreshes the baseline of an earlier opt-in install when a later install runs without OMC_HOOK_INTEGRITY', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'warn';
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    // The earlier install stored the hashes of other bytes: the next install copies the current templates over them.
+    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// earlier version\n');
+    storeBaseline(hooksDir, getOmcRoot(hooksDir), STANDALONE_BASELINE_FILES, '0.0.0');
+    delete process.env.OMC_HOOK_INTEGRITY;
+
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    expect(states.filter((e) => e.state !== 'Verified')).toEqual([]);
+    expect(readBaseline(getOmcRoot(hooksDir), hooksDir)?.version).not.toBe('0.0.0');
   });
 
   it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {
