@@ -24,7 +24,7 @@ omc session-coordinator status                           # the registry as JSON
 |---|---|---|
 | `OMC_COORDINATOR_MCP_MUTATIONS=1` | off | Change tools run and are listed. Without it only the read tools are listed and a change call returns `mutations_disabled`. |
 | `OMC_COORDINATOR_MCP_ROOTS` | empty | Paths separated like `PATH`. A session may start only in a directory under one of them; with none set, every start is refused (`root_not_allowed`). |
-| `OMC_COORDINATOR_MCP_WEBHOOK_URL` | unset | Each new event row is POSTed once (3 s limit, no retry). Only `https`, or `http` to the loopback address. |
+| `OMC_COORDINATOR_MCP_WEBHOOK_URL` | unset | Each new event row is POSTed (3 s limit, no retry), once across all coordinator processes on the state directory. The position per address and session is kept in `webhook-cursors.json` there, so a restart posts the rows written while no server ran. Delivery is at least once: a crash between the post and the position write posts the last row again, so skip a repeat by the `event_id` in the body. Only `https`, or `http` to the loopback address. |
 | `coordinator.enabled` in `.omc-config.json` | off | Needed for `register_session`, and for the Stop and session-end hooks to write turns and session events for a registered session. |
 | `OMC_JEV_SESSION_STARTER` | `claude` | The claude command the coordinator runs. |
 | `OMC_COORDINATOR_GATE_DEADLINE_MS` | 590000 | Script-only (scripts/coordinator-gate.mjs): how long a gate waits for an answer. Tests shorten it. |
@@ -39,7 +39,7 @@ option. A prompt that starts with `/` or `!` is refused too (`prompt_not_allowed
 
 Limits of the server: a start, a resume, a `claude agents --json` read and a `claude logs` read run as blocking child processes.
 While one runs (up to 120 s for a start, 10 s for an agents read) the server answers no other request, so its gates, answers and
-webhook wait. The registry lock waits up to 10 s for another coordinator process, then answers `registry_busy`.
+webhook wait. The registry lock waits up to 10 s for another coordinator process, then answers `registry_busy`. The webhook cursor lock waits up to 5 s: a start that cannot take it stays off (logged), and a poll that cannot take it retries on the next tick.
 
 The gate hooks, the 600 s hook timeout and the shape of `claude agents --json` are not verified on a real host yet: the host
 probes below have not been run against it (see Host probes).
