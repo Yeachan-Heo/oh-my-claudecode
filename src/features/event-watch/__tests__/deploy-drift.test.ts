@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { emitWatchEvent, type NotifyLike } from '../emit.js';
+import { emitWatchEvent, type EmitOutcome, type NotifyLike } from '../emit.js';
 import { checkDeployDrift, observeDeployDrift } from '../deploy-drift.js';
 import type { WatchEvent } from '../types.js';
 
@@ -36,7 +36,7 @@ function writeRegistry(entry: { version: string; gitCommitSha?: string }): void 
 }
 
 /** The sink the watcher uses: events go through the id register, then to the fake notification, which delivers them. */
-function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<'sent' | 'duplicate' | 'undelivered'> } {
+function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<EmitOutcome> } {
   const events: WatchEvent[] = [];
   const notify: NotifyLike = async (event, data) => {
     events.push({ event, eventId: data.eventId, projectName: data.projectName, detail: data.contextSummary });
