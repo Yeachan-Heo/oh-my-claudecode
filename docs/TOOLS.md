@@ -1452,7 +1452,7 @@ A user adds tools by putting files into the custom tool directories. They are re
 
 - the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
 - each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
-- `.omc/tools/` of the project, only when `OMC_TRUST_PROJECT_TOOLS=1`.
+- `tools/` in the project's OMC root (`.omc/` of the project, or the directory that `OMC_STATE_DIR` selects), only when `OMC_TRUST_PROJECT_TOOLS=1`.
 
 A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. A tool is `{ name, description, schema, annotations?, handler }`:
 
