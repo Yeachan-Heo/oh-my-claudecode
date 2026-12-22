@@ -25,6 +25,22 @@ describe('comment-checker comment detection', () => {
     expect(result.count).toBe(1);
   });
 
+  it('does not let a Go raw string ending in a backslash hide the next comment', () => {
+    // Go raw strings have no escapes, so the backslash before the closing backtick is data.
+    const result = checkForComments(
+      'main.go',
+      'package main\n\nvar path = `C:\\`\n// unnecessary comment\nvar x = `abc`\n'
+    );
+    expect(result.hasComments).toBe(true);
+    expect(result.count).toBe(1);
+    expect(result.comments[0]?.text).toBe('// unnecessary comment');
+  });
+
+  it('does not report comments inside a JS template interpolation (documented limitation)', () => {
+    // A template literal is one string span; its ${...} expressions are not lexed as code.
+    expect(checkForComments('a.ts', 'const s = `${/* unnecessary */ 1}`;\n').hasComments).toBe(false);
+  });
+
   it('reads a Lua multiline block comment as one comment', () => {
     const result = checkForComments(
       'init.lua',

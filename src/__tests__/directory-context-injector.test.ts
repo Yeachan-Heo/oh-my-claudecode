@@ -255,6 +255,24 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       expect(hook.processToolExecution('read', filePath, sessionId)).toContain('Real project README');
     });
 
+    it('does not read a README through a symlink inside the working directory that points outside it', () => {
+      const work = join(testDir, 'work');
+      const outside = join(testDir, 'outside');
+      mkdirSync(work, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'README.md'), 'OUTSIDE-SECRET README');
+      writeFileSync(join(outside, 'AGENTS.md'), 'OUTSIDE-SECRET AGENTS');
+      if (process.platform === 'win32') symlinkSync(outside, join(work, 'link'), 'junction');
+      else symlinkSync(outside, join(work, 'link'));
+
+      const hook = createDirectoryReadmeInjectorHook(work);
+      const filePath = join(work, 'link', 'file.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(work, 'link', 'README.md'));
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(work, 'link', 'AGENTS.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('OUTSIDE-SECRET');
+    });
+
     it('does not walk above the working directory from a file outside it', () => {
       const cwd = join(testDir, 'app');
       mkdirSync(cwd, { recursive: true });
