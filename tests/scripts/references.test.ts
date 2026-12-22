@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,7 +71,8 @@ function makeRemote(): string {
 let savedEnv: Record<string, string | undefined>;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-references-'));
+  // git reports the physical path (/private/var on macOS), so the test root is resolved the same way.
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-references-')));
   project = join(root, 'project');
   mkdirSync(join(project, '.omc'), { recursive: true });
   mkdirSync(join(project, 'd'));
