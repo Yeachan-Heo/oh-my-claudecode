@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { parseVerifyTree, splitTestRef, type VerifyTree } from '../schema.js';
 import {
@@ -23,10 +24,49 @@ function ownersOf(tree: VerifyTree): Set<string> {
   return new Set(tree.nodes.map((node) => node.owner));
 }
 
-/** Whether the file text declares a test with this title: `it(` or `test(` followed by the quoted title. Skipped and todo tests do not count. */
-function declaresTest(text: string, title: string): boolean {
-  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`\\b(?:it|test)\\(\\s*(['"\`])${escaped}\\1`).test(text);
+/** The title of an `it(...)`, `test(...)` or `.only` call; undefined for any other call. */
+function declaredTitle(call: ts.CallExpression): string | undefined {
+  const callee = call.expression;
+  const isTestName = (ts.isIdentifier(callee) && (callee.text === 'it' || callee.text === 'test'))
+    || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'only' && ts.isIdentifier(callee.expression)
+      && (callee.expression.text === 'it' || callee.expression.text === 'test'));
+  const [first] = call.arguments;
+  return isTestName && first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))
+    ? first.text
+    : undefined;
+}
+
+/** Whether a callee skips or leaves todo the block or test it is called with: `xit`, `it.skip`, `describe.todo`, `it.skipIf(cond)`. */
+function isSkippingCallee(callee: ts.Expression): boolean {
+  if (ts.isIdentifier(callee)) return /^x(it|test|describe)$/.test(callee.text);
+  if (ts.isPropertyAccessExpression(callee)) return ['skip', 'skipIf', 'todo'].includes(callee.name.text);
+  if (ts.isCallExpression(callee)) return isSkippingCallee(callee.expression);
+  return false;
+}
+
+function isInSkippedBlock(node: ts.Node): boolean {
+  for (let current: ts.Node | undefined = node; current; current = current.parent) {
+    if (ts.isCallExpression(current) && isSkippingCallee(current.expression)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the file declares a test with this title: an `it(`, `test(` or `.only` call in the syntax tree, outside
+ * any skipped or todo block. Comments are not in the tree, so a commented-out test does not count.
+ */
+function declaresTest(fileName: string, text: string, title: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(node) && declaredTitle(node) === title && !isInSkippedBlock(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true));
+  return found;
 }
 
 /**
@@ -85,10 +125,14 @@ describe('verify tree drift guard', () => {
 
   it('does not take a title in a comment, a skipped test or a deleted test for a declared one', () => {
     const title = 'requires explicit retry for a named failed goal';
-    expect(declaresTest(`// the test '${title}' was removed\nit('other', () => {});`, title)).toBe(false);
-    expect(declaresTest(`it.skip('${title}', () => {});`, title)).toBe(false);
-    expect(declaresTest(`it('${title}', () => {});`, title)).toBe(true);
-    expect(declaresTest('test(\n  "starts one story at a time", () => {});', 'starts one story at a time')).toBe(true);
+    expect(declaresTest('probe.test.ts', `// the test '${title}' was removed\nit('other', () => {});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `// it('${title}', () => {});\nit('other', () => {});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `it.skip('${title}', () => {});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `it.todo('${title}');`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `describe.skip('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `describe('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(true);
+    expect(declaresTest('probe.test.ts', `it('${title}', () => {});`, title)).toBe(true);
+    expect(declaresTest('probe.test.ts', 'test(\n  "starts one story at a time", () => {});', 'starts one story at a time')).toBe(true);
   });
 
   it('names an existing test for every test evidence ref', () => {
@@ -99,7 +143,7 @@ describe('verify tree drift guard', () => {
           const { file, name: title } = splitTestRef(leaf.ref);
           const path = join(REPO_ROOT, file);
           expect(existsSync(path), leaf.ref).toBe(true);
-          expect(declaresTest(readFileSync(path, 'utf-8'), title), leaf.ref).toBe(true);
+          expect(declaresTest(file, readFileSync(path, 'utf-8'), title), leaf.ref).toBe(true);
         }
       }
     }
