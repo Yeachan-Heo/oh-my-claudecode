@@ -136,16 +136,21 @@ export function parseRemote(url: string): { host: string; project: string } | un
   return { host: match[1].toLowerCase(), project };
 }
 
-/** The origin remote when it is a GitLab project; undefined otherwise. */
-async function originRemote(): Promise<{ host: string; project: string } | undefined> {
-  let url: string;
+/** The URL of the origin remote; undefined when there is none or git cannot tell. */
+async function originUrl(): Promise<string | undefined> {
   try {
-    url = await runProcess('git', ['remote', 'get-url', 'origin']);
+    return await runProcess('git', ['remote', 'get-url', 'origin']);
   } catch {
     return undefined;
   }
-  if (!new GitLabProvider().detectFromRemote(url)) return undefined;
-  return parseRemote(url);
+}
+
+/** The origin remote as a GitLab project: its URL names GitLab, or its host is one that glab's config lists. */
+function gitlabRemote(url: string, configuredHosts: string[]): { host: string; project: string } | undefined {
+  const remote = parseRemote(url);
+  if (remote === undefined) return undefined;
+  if (!new GitLabProvider().detectFromRemote(url) && !configuredHosts.includes(remote.host)) return undefined;
+  return remote;
 }
 
 /** A host name from GITLAB_HOST and its siblings, which may carry a scheme or a path. */
@@ -154,13 +159,14 @@ function envHost(value: string | undefined): string | undefined {
   return match ? match[1].toLowerCase() : undefined;
 }
 
-/** The host the environment names (GITLAB_HOST and its siblings), if any. */
+/** The hosts the environment names (GITLAB_HOST and its siblings), in the order of HOST_VARIABLES. */
+export function environmentHosts(): string[] {
+  return HOST_VARIABLES.map((name) => envHost(process.env[name])).filter((host): host is string => host !== undefined);
+}
+
+/** The first host the environment names (GITLAB_HOST and its siblings), if any. */
 export function environmentHost(): string | undefined {
-  for (const name of HOST_VARIABLES) {
-    const host = envHost(process.env[name]);
-    if (host) return host;
-  }
-  return undefined;
+  return environmentHosts()[0];
 }
 
 /** The hosts that glab's config.yml lists under `hosts:`; the file is read for its host names only. */
@@ -187,6 +193,12 @@ export function configHosts(text: string): string[] {
   return hosts;
 }
 
+/** The default host of glab's config.yml: its top-level `host:` key; undefined when there is none. */
+export function configDefaultHost(text: string): string | undefined {
+  const match = /^host:\s*["']?([^\s"'#]+)/m.exec(text);
+  return match ? match[1].toLowerCase() : undefined;
+}
+
 function glabConfigText(): string | undefined {
   const dir = process.env.GLAB_CONFIG_DIR
     ? process.env.GLAB_CONFIG_DIR
@@ -198,24 +210,36 @@ function glabConfigText(): string | undefined {
   }
 }
 
+/** What glab's config.yml names: the hosts under `hosts:` and the default host; empty when there is no config file. */
+function glabConfig(): { hosts: string[]; defaultHost?: string } {
+  const text = glabConfigText();
+  return text === undefined ? { hosts: [] } : { hosts: configHosts(text), defaultHost: configDefaultHost(text) };
+}
+
 /**
- * With a GitLab token in the environment, requests go only to gitlab.com, the hosts of the environment, the hosts of
- * glab's config and the host of the origin remote. Without a token nothing is checked: glab sends the token only to
- * the host it is configured for.
+ * With a GitLab token in the environment, a request goes only to a host that the environment, glab's config or the origin
+ * remote names. gitlab.com is trusted only when no other host is named. Without a token nothing is checked: glab sends the
+ * token only to the host it is configured for.
  */
-export function assertHostTrusted(host: string, remoteHost?: string): void {
+export function assertHostTrusted(host: string, named: string[]): void {
   if (!TOKEN_VARIABLES.some((name) => process.env[name])) return;
-  const trusted = new Set<string>(['gitlab.com']);
-  for (const name of HOST_VARIABLES) {
-    const envValue = envHost(process.env[name]);
-    if (envValue) trusted.add(envValue);
+  const target = host.toLowerCase();
+  const otherNamed = named.some((name) => name !== 'gitlab.com');
+  if (named.includes(target) || (target === 'gitlab.com' && !otherNamed)) return;
+  throw new Error(
+    `host ${host} is not named by the environment, glab's config or the origin remote; the GitLab token is not sent to it`,
+  );
+}
+
+/** The host of a request that names none: gitlab.com, but only when nothing names another host. */
+function defaultHost(named: string[]): string {
+  const others = [...new Set(named.filter((name) => name !== 'gitlab.com'))];
+  if (others.length > 0) {
+    throw new Error(
+      `no GitLab host is chosen: the environment, glab's config or the origin remote names ${others.join(', ')}; pass host`,
+    );
   }
-  const config = glabConfigText();
-  if (config !== undefined) for (const configured of configHosts(config)) trusted.add(configured);
-  if (remoteHost) trusted.add(remoteHost.toLowerCase());
-  if (!trusted.has(host.toLowerCase())) {
-    throw new Error(`host ${host} is not trusted while a GitLab token is set; use gitlab.com or GITLAB_HOST`);
-  }
+  return 'gitlab.com';
 }
 
 /** The credential parts of glab in use: the host, the token variables and glab's config file; undefined when there is none. */
@@ -251,20 +275,30 @@ export async function resolveTarget(
   if (input.host !== undefined && !HOST_PATTERN.test(input.host)) {
     throw new Error('host must be a host name such as gitlab.com');
   }
-  const remote = await originRemote();
+  const url = await originUrl();
+  const origin = url === undefined ? undefined : parseRemote(url);
+  const config = glabConfig();
+  const remote = url === undefined ? undefined : gitlabRemote(url, config.hosts);
   if (input.project === undefined && remote === undefined && options.needProject !== false) {
     throw new Error('project is not given and the origin remote is not a GitLab project; pass project as group/project');
   }
   const project = input.project ?? remote?.project ?? '';
-  // The host is fixed here, once: the request's own host; else the host of the origin remote when the project is taken
-  // from it; else the host of the environment; else the host of the origin remote; else gitlab.com.
+  // The hosts named by the environment, glab's config and the origin remote: the only hosts a token may go to.
+  const named = [
+    ...environmentHosts(),
+    ...config.hosts,
+    ...(config.defaultHost === undefined ? [] : [config.defaultHost]),
+    ...(origin === undefined ? [] : [origin.host]),
+  ];
+  // The host is fixed here, once: the request's own host; else the environment; else the origin remote when glab knows it;
+  // else the default host of glab's config; else gitlab.com, but only when no other host is named.
   const host = (
     input.host ??
-    (input.project === undefined ? remote?.host : undefined) ??
     environmentHost() ??
     remote?.host ??
-    'gitlab.com'
+    config.defaultHost ??
+    defaultHost(named)
   ).toLowerCase();
-  assertHostTrusted(host, remote?.host);
+  assertHostTrusted(host, named);
   return { project, host };
 }

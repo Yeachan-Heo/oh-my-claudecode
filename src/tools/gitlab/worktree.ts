@@ -15,6 +15,7 @@ const BRANCH_PATTERN = /^\w[\w./-]*$/;
 interface MergeRequestBranch {
   source_branch?: string;
   source_project_id?: number;
+  target_project_id?: number;
 }
 
 const repoRoot = (): string => validateWorkingDirectory();
@@ -100,19 +101,19 @@ async function isAncestor(ancestor: string, descendant: string): Promise<boolean
   }
 }
 
-/** Whether the source of the merge request is the target project itself: only then is its branch a branch of this project. */
-async function sourceIsTarget(target: GitlabTarget, mr: MergeRequestBranch): Promise<boolean> {
-  if (mr.source_project_id === undefined) return false;
-  const source = await glabJson<{ path_with_namespace?: string }>(target, `projects/${mr.source_project_id}`);
-  return (source.path_with_namespace ?? '').toLowerCase() === target.project.toLowerCase();
+/** Whether the source of the merge request is the target project itself: only then is its branch a branch of this project. Both ids come from one reply. */
+function sourceIsTarget(mr: MergeRequestBranch): boolean {
+  return mr.source_project_id !== undefined && mr.source_project_id === mr.target_project_id;
 }
 
-async function fetchHead(iid: number): Promise<void> {
-  await git(['-C', repoRoot(), 'fetch', 'origin', `merge-requests/${iid}/head`]);
-}
-
-async function fetchedCommit(): Promise<string> {
-  return (await git(['-C', repoRoot(), 'rev-parse', 'FETCH_HEAD'])).trim();
+/**
+ * Fetches the head of the merge request into its own ref, refs/omc/mr/<iid>, and returns its commit. FETCH_HEAD is never
+ * read: another fetch of the user or of an editor would overwrite it between the fetch and the use.
+ */
+async function fetchMergeRequestHead(iid: number): Promise<string> {
+  const ref = `refs/omc/mr/${iid}`;
+  await git(['-C', repoRoot(), 'fetch', 'origin', `+merge-requests/${iid}/head:${ref}`]);
+  return (await git(['-C', repoRoot(), 'rev-parse', ref])).trim();
 }
 
 /**
@@ -120,12 +121,11 @@ async function fetchedCommit(): Promise<string> {
  * changes are never overwritten: when a fast forward is not possible, the worktree is left as it is and the answer says so.
  */
 async function updateWorktree(path: string, iid: number): Promise<string> {
-  await fetchHead(iid);
-  const head = await fetchedCommit();
+  const head = await fetchMergeRequestHead(iid);
   const current = (await git(['-C', path, 'rev-parse', 'HEAD'])).trim();
   if (current === head) return `worktree ${path} is at the merge request head`;
   if (await isAncestor(current, head)) {
-    await git(['-C', path, 'merge', '--ff-only', head]);
+    await git(['-C', path, 'merge', '--ff-only', '--no-overwrite-ignore', head]);
     return `worktree ${path} moved to the merge request head ${head.slice(0, 8)}`;
   }
   if (await isAncestor(head, current)) {
@@ -149,11 +149,9 @@ export async function checkoutMergeRequest(target: GitlabTarget, iid: number): P
     return updateWorktree(path, iid);
   }
   mkdirSync(dirname(path), { recursive: true });
-  await fetchHead(iid);
-  const useBranch = (await sourceIsTarget(target, mr)) && !(await localBranchExists(branch));
-  const add = useBranch
-    ? ['worktree', 'add', '-b', branch, path, 'FETCH_HEAD']
-    : ['worktree', 'add', '--detach', path, 'FETCH_HEAD'];
+  const head = await fetchMergeRequestHead(iid);
+  const useBranch = sourceIsTarget(mr) && !(await localBranchExists(branch));
+  const add = useBranch ? ['worktree', 'add', '-b', branch, path, head] : ['worktree', 'add', '--detach', path, head];
   await git(['-C', repoRoot(), ...add]);
   return useBranch
     ? `worktree ${path} on branch ${branch}`

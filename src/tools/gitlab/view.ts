@@ -135,7 +135,7 @@ const oneLine = (value: unknown): string => text(value).replace(/\s*\n\s*/g, ' '
 
 /** The text of a list, with a line saying so when the list limit cut it short. */
 const withListNote = (body: string, complete: boolean, what: string): string =>
-  complete ? body : [body, listIncomplete(what)].filter((part) => part !== '').join('\n');
+  complete ? body : [listIncomplete(what), body].filter((part) => part !== '').join('\n');
 
 function requireIid(iid: number | undefined, op: string): number {
   if (iid === undefined) throw new Error(`iid is required for ${op}`);
@@ -168,16 +168,22 @@ export async function fetchMergeRequestDiff(target: GitlabTarget, iid: number): 
     target,
     `${projectEndpoint(target.project)}/merge_requests/${iid}/changes`,
   );
-  const sections = (reply.changes ?? []).map((change) => {
+  const changes = reply.changes ?? [];
+  // The warnings and the names of the files GitLab leaves out come first: the cap of the caller keeps the start of the answer.
+  const omitted = changes.filter((change) => change.too_large === true || change.collapsed === true).map((change) => text(change.new_path));
+  const notes = [
+    ...(reply.overflow === true
+      ? ['diff incomplete: GitLab diff limits were reached, so these changes may not be all of them']
+      : []),
+    ...(omitted.length > 0 ? [`diff not shown for ${omitted.length} file(s): ${omitted.join(', ')}`] : []),
+  ];
+  const sections = changes.map((change) => {
     const header = `--- a/${text(change.old_path)}\n+++ b/${text(change.new_path)}`;
     if (change.too_large === true) return `${header}\n[diff not shown: too large for GitLab]`;
     if (change.collapsed === true) return `${header}\n[diff not shown: collapsed by GitLab]`;
     return `${header}\n${text(change.diff)}`;
   });
-  if (reply.overflow === true) {
-    sections.push('diff incomplete: GitLab diff limits were reached, so these changes may not be all of them');
-  }
-  return sections.join('\n');
+  return [...notes, ...sections].join('\n');
 }
 
 /** The discussions of a merge request. System notes (changes made by GitLab) are left out unless asked for. */
@@ -258,11 +264,11 @@ async function pipelineState(target: GitlabTarget, id: number): Promise<{ status
   const jobs = await glabPages<Job>(target, `${base}/jobs`);
   const bridges = await glabPages<Job>(target, `${base}/bridges`);
   const status = text(pipeline.status);
-  const lines = [pipelineLine(pipeline)];
+  const warnings = jobs.complete && bridges.complete ? [] : [listIncomplete('jobs and bridges')];
+  const lines = [...warnings, pipelineLine(pipeline)];
   for (const job of [...jobs.items, ...bridges.items]) {
     lines.push(`  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`);
   }
-  if (!jobs.complete || !bridges.complete) lines.push(listIncomplete('jobs and bridges'));
   return { status, text: lines.join('\n') };
 }
 
