@@ -25,6 +25,10 @@ const PUBSUB_API = "https://pubsub.googleapis.com/v1";
 const ASSERTION_LIFETIME_SECONDS = 3600;
 /** A cached access token is renewed this long before it expires. */
 const TOKEN_RENEW_MARGIN_MS = 60_000;
+/** Bound on each token, publish and acknowledge request, so a stalled connection cannot hold the dispatch up. */
+const REQUEST_TIMEOUT_MS = 10_000;
+/** A received message published longer ago than this is dropped: a command from a stopped listener must not reach a session. */
+const MAX_MESSAGE_AGE_MS = 60 * 60 * 1000;
 const PULL_MAX_MESSAGES = 10;
 /** Pause after a pull that returned no messages; the REST pull call returns at once. */
 const EMPTY_POLL_MS = 3000;
@@ -119,6 +123,7 @@ export async function accessToken(file: string, fetchImpl: typeof fetch = fetch,
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`token request failed: HTTP ${response.status}`);
   const body = (await response.json()) as { access_token?: unknown; expires_in?: unknown };
@@ -134,15 +139,18 @@ function escapeCardText(text: string): string {
 }
 
 /**
- * Card v2 with one button per option for each single-choice question. Multi-select questions get no card: one click
- * answers one option, so they stay in the text of the message.
+ * One card with a button per option, offered only when the message asks exactly one single-choice question. A click
+ * sends the label alone, and the reply injection knows the options of the first question only, so with several
+ * questions or a multi-select question the buttons would answer the wrong question. Those messages keep the text only.
  */
 export function choiceCards(payload: NotificationPayload): unknown[] {
   if (payload.event !== "ask-user-question") return [];
-  return (payload.askUserQuestionPrompts ?? [])
-    .filter((prompt) => !prompt.multiSelect && prompt.options.length > 0)
-    .map((prompt, index) => ({
-      cardId: `omc-question-${index}`,
+  const prompts = payload.askUserQuestionPrompts ?? [];
+  const prompt = prompts.length === 1 ? prompts[0] : undefined;
+  if (!prompt || prompt.multiSelect || prompt.options.length === 0) return [];
+  return [
+    {
+      cardId: "omc-question",
       card: {
         sections: [
           {
@@ -165,7 +173,8 @@ export function choiceCards(payload: NotificationPayload): unknown[] {
           },
         ],
       },
-    }));
+    },
+  ];
 }
 
 async function createdMessageName(response: Response): Promise<string | undefined> {
@@ -202,6 +211,7 @@ export async function sendGoogleChat(
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) {
         return { platform: PLATFORM, success: false, error: `google chat publish failed: HTTP ${response.status}` };
@@ -288,7 +298,14 @@ export function parseChatEvent(data: string, messageId: string): InboundMessage 
 
 interface ReceivedMessage {
   ackId?: unknown;
-  message?: { data?: unknown; messageId?: unknown };
+  message?: { data?: unknown; messageId?: unknown; publishTime?: unknown };
+}
+
+/** False when the publish time is missing, unparsable or older than MAX_MESSAGE_AGE_MS. */
+function isFresh(publishTime: unknown, nowMs: number): boolean {
+  if (typeof publishTime !== "string") return false;
+  const publishedMs = Date.parse(publishTime);
+  return Number.isFinite(publishedMs) && nowMs - publishedMs <= MAX_MESSAGE_AGE_MS;
 }
 
 class GoogleChatHttpError extends Error {
@@ -317,6 +334,7 @@ async function acknowledge(settings: GoogleChatSettings, fetchImpl: typeof fetch
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ ackIds }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`acknowledge failed: HTTP ${response.status}`);
 }
@@ -343,8 +361,8 @@ export interface GoogleChatInboundOptions {
 }
 
 /**
- * Pull the subscription until the signal aborts. Each received message is handed to onMessage and acknowledged, so a
- * message the gate drops is not redelivered. A 401, 403 or 404 ends the loop with one log line; other failures retry.
+ * Pull the subscription until the signal aborts. Each received message is acknowledged, so a message the gate drops is
+ * not redelivered; a message older than MAX_MESSAGE_AGE_MS is logged and not handed to onMessage. A 401, 403 or 404 ends the loop with one log line; other failures retry.
  */
 export async function runGoogleChatInbound(options: GoogleChatInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
@@ -376,6 +394,11 @@ export async function runGoogleChatInbound(options: GoogleChatInboundOptions): P
       const messageId = item.message?.messageId;
       const data = item.message?.data;
       if (typeof messageId !== "string" || typeof data !== "string") continue;
+      const publishTime = item.message?.publishTime;
+      if (!isFresh(publishTime, Date.now())) {
+        log(`WARN: google chat dropped message ${messageId} published ${String(publishTime)}: older than one hour or without a time`);
+        continue;
+      }
       const message = parseChatEvent(data, messageId);
       if (message) onMessage(message);
     }
