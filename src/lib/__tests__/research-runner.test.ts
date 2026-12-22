@@ -55,6 +55,20 @@ describe('executeInResearchRunner: a reply over the limit', () => {
   });
 });
 
+describe('executeInResearchRunner: a line that is not JSON', () => {
+  it('rejects with the reason only after the interpreter has exited', async () => {
+    // The interpreter reads the request, answers with a line that is not JSON, and keeps running.
+    const root = projectWithInterpreter(['read -r request', "echo 'not a reply'", 'exec sleep 30']);
+    const error = await executeInResearchRunner('run-bad-line', root, 'print(1)', 30_000).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe('research runner sent a line that is not JSON');
+    expect(isRunning(pidOf(root))).toBe(false);
+  });
+});
+
 describe('executeInResearchRunner: the time limit', () => {
   it('rejects with the timeout only after the interpreter has exited', async () => {
     const root = projectWithInterpreter(['exec sleep 30']);

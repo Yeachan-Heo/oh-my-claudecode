@@ -130,8 +130,8 @@ function onLine(runner: Runner, line: string): void {
   try {
     reply = JSON.parse(line) as RunnerReply;
   } catch {
-    failRunner(runner, new Error('research runner sent a line that is not JSON'));
-    runner.child.kill('SIGKILL');
+    // Stopped like a reply over the limit: the calls are settled at the exit, so the old interpreter is gone first.
+    void terminate(runner, new Error('research runner sent a line that is not JSON'));
     return;
   }
   const pending = runner.pending.get(reply.id);
