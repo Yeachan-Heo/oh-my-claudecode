@@ -16,6 +16,8 @@ const DEVCONTAINER_CONFIG_FILE_LABELS = [
   'devcontainer.config_file',
   'vsch.config.file'
 ] as const;
+export const DEVCONTAINER_DOCKER_TIMEOUT_MS = 5000;
+export const DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY = 4;
 
 interface DockerInspectMount {
   Source?: string;
@@ -65,9 +67,9 @@ export async function resolveDevContainerContext(workspaceRoot: string): Promise
   }
 
   let bestMatch: { score: number; context: DevContainerContext } | null = null;
+  const inspections = await inspectContainers(containerIds);
 
-  for (const containerId of containerIds) {
-    const inspect = await inspectContainer(containerId);
+  for (const inspect of inspections) {
     if (!inspect) {
       continue;
     }
@@ -247,6 +249,21 @@ async function listRunningContainerIds(): Promise<string[]> {
     .filter(Boolean);
 }
 
+async function inspectContainers(containerIds: string[]): Promise<Array<DockerInspectResult | null>> {
+  const inspections: Array<DockerInspectResult | null> = new Array(containerIds.length).fill(null);
+  let nextIndex = 0;
+  const workerCount = Math.min(DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY, containerIds.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= containerIds.length) return;
+      inspections[index] = await inspectContainer(containerIds[index]);
+    }
+  });
+  await Promise.all(workers);
+  return inspections;
+}
+
 async function inspectContainer(containerId: string): Promise<DockerInspectResult | null> {
   const stdout = await runDocker(['inspect', containerId]);
   if (stdout === null) {
@@ -407,8 +424,41 @@ function containerFileUriToPath(uri: string): string | null {
 
 function runDocker(args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile('docker', args, { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : stdout);
-    });
+    let settled = false;
+    let child: ReturnType<typeof execFile> | undefined;
+    const timer: { handle?: ReturnType<typeof setTimeout> } = {};
+
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer.handle) clearTimeout(timer.handle);
+      resolve(value);
+    };
+
+    try {
+      child = execFile('docker', args, {
+        encoding: 'utf8',
+        maxBuffer: 10 * 1024 * 1024,
+        windowsHide: true
+      }, (error, stdout) => {
+        finish(error ? null : stdout);
+      });
+    } catch {
+      finish(null);
+      return;
+    }
+
+    if (settled) return;
+
+    timer.handle = setTimeout(() => {
+      try {
+        child?.kill();
+      } finally {
+        finish(null);
+      }
+    }, DEVCONTAINER_DOCKER_TIMEOUT_MS);
+    if (typeof timer.handle === 'object' && 'unref' in timer.handle) {
+      timer.handle.unref();
+    }
   });
 }
