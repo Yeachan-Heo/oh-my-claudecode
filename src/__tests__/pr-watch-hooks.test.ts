@@ -45,6 +45,7 @@ describe('pr-watch hooks, through run.cjs', () => {
   let proj: string;
   let root: string;
   let env: NodeJS.ProcessEnv;
+  let wakePayload: string;
 
   beforeAll(() => {
     if (!existsSync(DIST_STORE)) throw new Error('dist/ is missing; build first: npm run build');
@@ -53,6 +54,7 @@ describe('pr-watch hooks, through run.cjs', () => {
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'pr-watch-hooks-'));
     proj = join(base, 'proj');
+    wakePayload = JSON.stringify({ session_id: 's1', cwd: proj });
     const home = join(base, 'home');
     root = join(home, 'state', 'pr-watch');
     mkdirSync(proj, { recursive: true });
@@ -91,7 +93,6 @@ describe('pr-watch hooks, through run.cjs', () => {
     tool_response: { stdout, stderr: '', interrupted: false, isImage: false },
     ...extra,
   });
-  const wakePayload = JSON.stringify({ session_id: 's1', cwd: proj });
 
   it('PostToolUse adds the pending PR event as additionalContext once', async () => {
     const payload = bash('ls', 'a');
