@@ -5,7 +5,7 @@
 // states with percent bands, and length limits on summaries, milestones and preferences. Stored in .omc/owner-goals/requests.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,8 +18,6 @@ import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 hardenWindowsExeSearch();
 
 const DEFAULT_DAYS = 14;
-// apply checks its decisions against this much history, so a batch from any grouping window can be decided.
-const APPLY_HISTORY_DAYS = 3650;
 // The built worktree helpers that name the OMC state directories of a working tree (src/lib/worktree-paths.ts).
 const DIST_WORKTREE_PATHS = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'dist', 'lib', 'worktree-paths.js')).href;
 const BATCH_SIZE = 20;
@@ -76,6 +74,8 @@ const sessionView = (item) => ({ session: item.session, firstAt: item.firstAt, o
 
 export async function groupingInput(days) {
   const ledger = readLedger();
+  // apply checks its decisions against the window of the last grouping, so the sessions it accepts are the ones this input showed.
+  ledger.grouping = { days };
   const undecided = (await sessionsOf(days)).filter((item) => !ledger.decisions[item.session]);
   const counts = new Map();
   for (const item of undecided) counts.set(item.projectRoot, (counts.get(item.projectRoot) ?? 0) + 1);
@@ -89,6 +89,7 @@ export async function groupingInput(days) {
   const requests = chosen === null
     ? []
     : ledger.requests.filter((request) => request.root === chosen).map((request) => ({ id: request.id, title: request.title, titled: request.titled, state: request.progress?.state ?? null }));
+  writeLedger(ledger);
   return { root: chosen, requests, sessions: batch.map(sessionView), remaining: undecided.length - batch.length };
 }
 
@@ -101,7 +102,7 @@ function defaultTitle(opening) {
 export async function applyDecisions(input) {
   if (!isPlainObject(input) || !Array.isArray(input.decisions)) throw new Error('apply takes {"decisions": [...]}');
   const ledger = readLedger();
-  const known = new Map((await sessionsOf(APPLY_HISTORY_DAYS)).map((item) => [item.session, item]));
+  const known = new Map((await sessionsOf(ledger.grouping?.days ?? DEFAULT_DAYS)).map((item) => [item.session, item]));
   const decided = new Set();
   const added = [];
   for (const decision of input.decisions) {
@@ -147,8 +148,8 @@ function tailOf(file, lines = 40) {
 }
 
 function gitLog(root, since) {
-  // --all: the commits of every branch, including the branches checked out in linked worktrees.
-  const result = spawnSync('git', ['-C', root, 'log', '--all', `--since=${since}`, '--format=%h %s', '-n', '30'], { encoding: 'utf-8' });
+  // HEAD and the local branches: the commits of every branch checked out in a worktree, not remote-tracking refs or stashes.
+  const result = spawnSync('git', ['-C', root, 'log', 'HEAD', '--branches', `--since=${since}`, '--format=%h %s', '-n', '30'], { encoding: 'utf-8' });
   return result.status === 0 ? result.stdout.split('\n').filter(Boolean) : [];
 }
 
@@ -194,7 +195,7 @@ export async function show(id) {
     commits: root ? gitLog(root, since) : [],
     pullRequests: root ? pullRequestsOf(root) : null,
     evidence: {
-      verificationLedger: ledgerFiles.length === 0 ? null : ledgerFiles.flatMap((file) => tailOf(file) ?? []).slice(-40),
+      verificationLedger: ledgerFiles.length === 0 ? null : ledgerFiles.map((file) => ({ file, lines: tailOf(file) })),
       decisionTrails: trails,
     },
   };
@@ -302,7 +303,7 @@ export function titleInput() {
   };
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
 if (isMain) {
   run(process.argv.slice(2)).then(
     (result) => process.stdout.write(`${JSON.stringify(result)}\n`),

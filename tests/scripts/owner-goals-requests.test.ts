@@ -473,17 +473,78 @@ describe('owner-goals request ledger: decisions across windows, roots and record
     mkdirSync(trailDir, { recursive: true });
     writeFileSync(join(ledgerDir, 'verification-ledger.tsv'), 'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n2026-12-21T10:00:00Z\ttest\t\t\tpassed\tvitest green on the cards\t\n');
     writeFileSync(join(trailDir, 'decision-trail-cards.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-21T10:01:00Z\tcards\tkeep the cards\tnone\towner asked\n');
+    const treeLedgerDir = join(paths.getOmcRoot(tree), paths.getProjectIdentifier(tree), 'state');
+    mkdirSync(treeLedgerDir, { recursive: true });
+    writeFileSync(join(treeLedgerDir, 'verification-ledger.tsv'), 'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n2026-12-21T11:00:00Z\ttest\t\t\tpassed\tvitest green in the worktree\t\n');
     run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
     const id = firstRequestId();
 
     const shown = JSON.parse(run(['show', id]).stdout) as {
       commits: string[];
-      evidence: { verificationLedger: string[] | null; decisionTrails: Array<{ file: string; lines: string[] | null }> };
+      evidence: { verificationLedger: Array<{ file: string; lines: string[] | null }> | null; decisionTrails: Array<{ file: string; lines: string[] | null }> };
     };
 
     expect(shown.commits.join('\n')).toContain('Ship the request cards on the branch');
     expect(shown.commits.join('\n')).toContain('Start the request cards');
-    expect(shown.evidence.verificationLedger?.join('\n')).toContain('vitest green on the cards');
+    expect(shown.evidence.verificationLedger).toHaveLength(2);
+    expect(JSON.stringify(shown.evidence.verificationLedger)).toContain('vitest green on the cards');
+    expect(JSON.stringify(shown.evidence.verificationLedger)).toContain('vitest green in the worktree');
     expect(shown.evidence.decisionTrails).toEqual([expect.objectContaining({ file: 'decision-trail-cards.tsv' })]);
+  });
+
+  it('counts only the commits of HEAD and the local branches, not remote-tracking refs', () => {
+    const repos = setup();
+    git(repos.A, ['commit', '-q', '--allow-empty', '-m', 'Start the request cards']);
+    const remote = git(repos.A, ['commit-tree', 'HEAD^{tree}', '-m', 'Remote only work on the cards']).trim();
+    git(repos.A, ['update-ref', 'refs/remotes/origin/cards', remote]);
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
+
+    const shown = JSON.parse(run(['show', firstRequestId()]).stdout) as { commits: string[] };
+
+    expect(JSON.stringify(shown.commits)).toContain('Start the request cards');
+    expect(JSON.stringify(shown.commits)).not.toContain('Remote only work on the cards');
+  });
+
+  it('leaves out a long prompt that an agent wrote in a subagent transcript', () => {
+    const repos = setup();
+    const prompt = `Please compare the store with the cached copies and name every file that only one side holds. ${'Keep both copies. '.repeat(8)}`;
+    writeSessions([{ id: 'sub-owner', cwd: repos.A, daysAgo: 3, text: prompt }]);
+    const subagents = join(claudeDir, 'projects', 'sub-owner', 'sub-owner', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(
+      join(subagents, 'agent-1.jsonl'),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(Date.now() - 4 * DAY).toISOString(),
+        sessionId: 'sub-owner',
+        cwd: repos.A,
+        isSidechain: true,
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 't-1', name: 'Bash', input: { command: `echo ${prompt}` } }] },
+      }) + '\n',
+    );
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+
+    expect(batch.sessions.map((item) => item.session)).not.toContain('sub-owner');
+  });
+
+  it('accepts a decision on a session that grouping-input showed, though an agent wrote its prompt long before', () => {
+    const repos = setup();
+    const prompt = `Please list the cached copies that have no matching file in the store and ask before any deletion. ${'Keep the log. '.repeat(8)}`;
+    mkdirSync(join(claudeDir, 'projects', 'late'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, 'projects', 'late', 'late.jsonl'),
+      [
+        { type: 'user', timestamp: new Date(Date.now() - 5 * DAY).toISOString(), sessionId: 'late', cwd: repos.A, entrypoint: 'cli', origin: { kind: 'human' }, isSidechain: false, message: { role: 'user', content: prompt } },
+        { type: 'assistant', timestamp: new Date(Date.now() - 30 * DAY).toISOString(), sessionId: 'late', cwd: repos.A, isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text: `Earlier I wrote: ${prompt}` }] } },
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n',
+    );
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+    expect(batch.sessions.map((item) => item.session)).toContain('late');
+
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['late'], title: 'Check the cached copies' }] });
+
+    expect(JSON.parse(run(['title-input']).stdout)).toMatchObject({ requests: [expect.objectContaining({ title: 'Check the cached copies' })] });
   });
 });
