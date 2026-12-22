@@ -1,11 +1,17 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
+import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
+import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
+import { appendReplayEvent } from '../../../hooks/subagent-tracker/session-replay.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { askTunerModel } from '../model.js';
+import { tunePreferences } from '../preferences.js';
 import { readTunerState, tunerLockPath } from '../state.js';
-import { HOUR, readCalls, sandbox, setAnswer, skillText, type Sandbox } from './helpers.js';
+import { HOUR, readCalls, sandbox, setAnswer, skillText, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
 
@@ -124,5 +130,116 @@ describe('tuner switch and model gate', () => {
     } finally {
       releaseFileLockSync(handle!);
     }
+  });
+});
+
+async function memoryWithDirective(): Promise<void> {
+  const directive: UserDirective = { id: 'dir-tabs', timestamp: NOW - 2 * HOUR, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+  const memory = {
+    version: SCHEMA_VERSION,
+    lastScanned: NOW,
+    projectRoot: box.project,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives: [directive],
+  } as ProjectMemory;
+  await saveProjectMemory(box.project, memory);
+}
+
+// The tuner is on, and the directive "Use tabs" has the correction "Use spaces" waiting for review. Returns the id of the correction.
+async function correctionAwaitingReview(): Promise<string> {
+  await cli(['on']);
+  await memoryWithDirective();
+  writeTranscript(box, 'sess-later', [
+    { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+    { role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() },
+  ]);
+  setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+  await tunePreferences({ directory: box.project, now: NOW });
+  return (await loadProjectMemory(box.project))!.userDirectives[0].provisional!.id;
+}
+
+async function directiveText(): Promise<UserDirective> {
+  return (await loadProjectMemory(box.project))!.userDirectives[0];
+}
+
+describe('tune commands on corrections and skills', () => {
+  it('confirm makes the correction the directive text and drops the proposal', async () => {
+    const id = await correctionAwaitingReview();
+
+    const result = await cli(['confirm', id]);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(`confirmed ${id}`);
+    const directive = await directiveText();
+    expect(directive.directive).toBe('Use spaces');
+    expect(directive.provisional).toBeUndefined();
+    expect(directive.rejected).toBeUndefined();
+  });
+
+  it('reject keeps the directive text and lists the correction as rejected', async () => {
+    const id = await correctionAwaitingReview();
+
+    const result = await cli(['reject', id]);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(`rejected ${id}`);
+    const directive = await directiveText();
+    expect(directive.directive).toBe('Use tabs');
+    expect(directive.provisional).toBeUndefined();
+    expect(directive.rejected).toEqual(['Use spaces']);
+  });
+
+  it('review lists the waiting correction with its id, and says so once it is resolved', async () => {
+    const id = await correctionAwaitingReview();
+
+    const listed = await cli(['review']);
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain(`${id}  "Use tabs" -> "Use spaces"`);
+
+    await cli(['reject', id]);
+    const empty = await cli(['review']);
+    expect(empty.code).toBe(0);
+    expect(empty.out).toBe('no corrections await review');
+  });
+
+  it('run skills tunes a skill with a new activation and prints the model calls', async () => {
+    await cli(['on']);
+    mkdirSync(join(box.project, '.omc', 'skills'), { recursive: true });
+    writeFileSync(join(box.project, '.omc', 'skills', 'flaky.md'), skillText('flaky', 'Run the test with the real clock.'));
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'skill_activated', skill_name: 'flaky', skill_source: 'project' });
+    writeTranscript(box, 'sess1', [
+      { role: 'user', text: 'Use the flaky skill for the flaky test', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'Reset the fake timers instead of the real clock.', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, skillText('flaky', 'Reset the fake timers; never use the real clock.'));
+
+    const result = await cli(['run', 'skills']);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('flaky: tuned');
+    expect(result.out).toContain('model calls: 1');
+    expect(readCalls(box)).toHaveLength(1);
+  });
+
+  it('revert restores the newest backup of the skill and names the restored file', async () => {
+    mkdirSync(join(box.project, '.omc', 'skills'), { recursive: true });
+    const file = join(box.project, '.omc', 'skills', 'flaky.md');
+    writeFileSync(file, skillText('flaky', 'Edited by the tuner.'));
+    const backups = join(getOmcRoot(box.project), 'tuner', 'skills', 'flaky');
+    mkdirSync(backups, { recursive: true });
+    writeFileSync(join(backups, '2026-12-17T10-00-00-000Z.md'), skillText('flaky', 'Older body.'));
+    writeFileSync(join(backups, '2026-12-18T10-00-00-000Z.md'), skillText('flaky', 'Newest body.'));
+
+    const result = await cli(['revert', 'flaky']);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/^restored .*flaky\.md$/);
+    expect(readFileSync(file, 'utf8')).toBe(skillText('flaky', 'Newest body.'));
   });
 });
