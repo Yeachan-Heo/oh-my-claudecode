@@ -32,7 +32,7 @@ afterEach(async () => {
 describe("relay connector acceptance", () => {
   it("sends the idle notice without an agent-side token, and delivers the platform reply with its reply target", async () => {
     const telegram = vi.fn(async (_config: unknown, _message: unknown) => ({ platform: "telegram", success: true, messageId: "77" }));
-    const senders = { telegram, telegramDocument: vi.fn(), discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
+    const senders = { telegram, discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
     connector = await createRelayConnector({
       platforms: { telegram: { enabled: true, botToken: BOT_TOKEN, chatId: "42" } },
       stateDir: join(dir, "connector"),
@@ -90,7 +90,7 @@ describe("relay connector acceptance", () => {
       platforms: {},
       stateDir: join(dir, "connector"),
       enrollToken: "enroll-twice",
-      senders: { telegram: vi.fn(), telegramDocument: vi.fn(), discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders,
+      senders: { telegram: vi.fn(), discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders,
     });
     await connector.listen("127.0.0.1", 0);
     const url = `http://127.0.0.1:${(connector.server.address() as AddressInfo).port}`;
@@ -100,5 +100,41 @@ describe("relay connector acceptance", () => {
     const before = readFileSync(secretFile, "utf-8");
     expect(await enrollRelay({ url, token: "enroll-twice", secretFile })).toEqual({ enrolled: false, status: 403 });
     expect(readFileSync(secretFile, "utf-8")).toBe(before);
+  });
+
+  it("turns a Telegram reply that the connector's source reads into a buffer record, through startSources", async () => {
+    let polls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (!url.startsWith(`https://api.telegram.org/bot${BOT_TOKEN}/getUpdates`)) throw new Error(`unexpected request ${url}`);
+        polls += 1;
+        // The first poll carries the reply; later polls answer empty after a short pause, so the source loop does not spin.
+        if (polls > 1) await new Promise((resolve) => setTimeout(resolve, 10));
+        const update = {
+          update_id: 501,
+          message: { message_id: 91, chat: { id: 42 }, from: { id: 7, username: "alice" }, text: "go ahead", reply_to_message: { message_id: 77 } },
+        };
+        return new Response(JSON.stringify({ ok: true, result: polls === 1 ? [update] : [] }), { status: 200 });
+      }),
+    );
+    try {
+      const relay = await createRelayConnector({
+        platforms: { telegram: { enabled: true, botToken: BOT_TOKEN, chatId: "42" } },
+        stateDir: join(dir, "connector"),
+        senders: { telegram: vi.fn(), discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders,
+      });
+      connector = relay;
+      const controller = new AbortController();
+      const running = relay.startSources(controller.signal, () => {});
+      await vi.waitFor(() => expect(relay.buffer.after(0, 10)).toHaveLength(1));
+      controller.abort();
+      await running;
+      expect(relay.buffer.after(0, 10)).toMatchObject([
+        { seq: 1, platform: "telegram", chat: "42", reply_to_message_id: "77", sender: "alice", sender_id: "7", text: "go ahead" },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
