@@ -35,9 +35,9 @@ import {
   readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
-import { accountPoolView, accountsStateDir } from "./accounts-pool.js";
+import { accountPoolView, accountsStateDir, noticeCommandOf } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
-import { render } from "./render.js";
+import { alignHudOutput, render } from "./render.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
@@ -680,9 +680,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       // In safe mode, use regular spaces (don't convert to non-breaking)
       console.log(output);
     } else {
-      // Replace spaces with non-breaking spaces for terminal alignment
-      const formattedOutput = output.replace(/ /g, "\u00A0");
-      console.log(formattedOutput);
+      // Replace spaces with non-breaking spaces for terminal alignment; the resume command keeps its spaces
+      const resumeCommand =
+        config.elements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
+      console.log(alignHudOutput(output, resumeCommand));
     }
   } catch (error) {
     // Distinguish installation errors from runtime errors

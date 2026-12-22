@@ -708,3 +708,13 @@ export async function render(
   const notice = enabledElements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
   return [...finalLines, ...(notice ? [notice] : [])].join("\n");
 }
+
+/**
+ * Terminal output with spaces turned into non-breaking spaces (safeMode false). The resume command that render() puts last keeps
+ * its plain spaces: it is copied from the terminal, and a non-breaking space in it would not run.
+ */
+export function alignHudOutput(output: string, resumeCommand: string | null): string {
+  if (resumeCommand === null || !output.endsWith(resumeCommand)) return output.replace(/ /g, "\u00A0");
+  const body = output.slice(0, output.length - resumeCommand.length);
+  return body.replace(/ /g, "\u00A0") + resumeCommand;
+}

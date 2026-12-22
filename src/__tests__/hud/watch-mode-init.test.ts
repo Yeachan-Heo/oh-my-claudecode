@@ -179,7 +179,10 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/custom-rate-provider.js', () => ({
       executeCustomProvider: vi.fn(async () => null),
     }));
-    vi.doMock('../../hud/render.js', () => ({ render }));
+    vi.doMock('../../hud/render.js', async () => ({
+      render,
+      alignHudOutput: (await vi.importActual<typeof import('../../hud/render.js')>('../../hud/render.js')).alignHudOutput,
+    }));
     vi.doMock('../../hud/elements/api-key-source.js', () => ({
       detectApiKeySource: vi.fn(() => null),
     }));
