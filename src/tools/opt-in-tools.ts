@@ -43,7 +43,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect: memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, _exec, _complete, _ledger: notebook and claim ledger.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image, make_gif: images and GIFs.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
