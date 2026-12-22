@@ -8,7 +8,7 @@ import type { Database } from 'better-sqlite3';
 import { z } from 'zod';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { refreshCodeIndex, openCodeIndex } from '../lib/code-index/refresh.js';
-import { enclosingAt, searchCode, SEMANTIC_OFF_MESSAGE } from '../lib/code-index/graph.js';
+import { enclosingAt, indexPath, searchCode, SEMANTIC_OFF_MESSAGE } from '../lib/code-index/graph.js';
 import { callersOf, calleesOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../lib/code-index/edges.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -91,7 +91,7 @@ const codeSearchTool = defineCodeTool({
       query: input.query,
       mode: input.mode ?? 'lexical',
       limit: input.limit ?? 10,
-      path: input.path,
+      path: input.path === undefined ? undefined : indexPath(root, input.path),
     }),
 });
 
@@ -104,8 +104,9 @@ const codeEnclosingTool = defineCodeTool({
     line: z.number().int().min(1).describe('1-based line number'),
   },
   run: (input, root, db) => {
-    const item = enclosingAt(db, input.file, input.line);
-    return { op: 'code_enclosing', scope: { file: input.file, line: input.line }, data: item, epistemic: item?.epistemic ?? null };
+    const file = indexPath(root, input.file);
+    const item = enclosingAt(db, file, input.line);
+    return { op: 'code_enclosing', scope: { file, line: input.line }, data: item, epistemic: item?.epistemic ?? null };
   },
 });
 

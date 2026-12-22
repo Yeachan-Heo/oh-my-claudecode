@@ -6,8 +6,9 @@
 
 import type { Database } from 'better-sqlite3';
 import { createRequire } from 'module';
-import { mkdirSync } from 'fs';
-import { dirname, join } from 'path';
+import { createHash } from 'crypto';
+import { mkdirSync, realpathSync } from 'fs';
+import { basename, dirname, join, resolve } from 'path';
 import { getOmcRoot } from '../worktree-paths.js';
 import type { ParsedFile } from './parse.js';
 
@@ -60,9 +61,29 @@ CREATE INDEX IF NOT EXISTS doc_refs_by_name ON doc_refs(name);
 CREATE INDEX IF NOT EXISTS doc_refs_by_path ON doc_refs(path);
 `;
 
-/** The index file of a project: <omcRoot>/state/code-index/index.sqlite. */
+/**
+ * The index file of a project: <omcRoot>/state/code-index/index.sqlite. Same rule as semanticIndexDbPath: a root whose state
+ * directory is its own <root>/.omc keeps index.sqlite directly; any other root sharing a state directory (a workspace
+ * marker, a submodule, a centralized state dir) keeps its file in a subdirectory named by a hash of its real path, so a
+ * refresh of one root never removes the rows of another.
+ */
 export function codeIndexDbPath(root: string): string {
-  return join(getOmcRoot(root), 'state', 'code-index', 'index.sqlite');
+  const omcRoot = getOmcRoot(root);
+  const directory = join(omcRoot, 'state', 'code-index');
+  const realRoot = canonicalPath(root);
+  if (canonicalPath(omcRoot) === join(realRoot, '.omc')) return join(directory, 'index.sqlite');
+  return join(directory, createHash('sha256').update(realRoot).digest('hex').slice(0, 16), 'index.sqlite');
+}
+
+/** The path with its symbolic links resolved; a last part that does not exist yet is resolved through its parent. */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    const parent = dirname(absolute);
+    return parent === absolute ? absolute : join(canonicalPath(parent), basename(absolute));
+  }
 }
 
 /** Opens the index of a project, creating the file and the schema. The caller closes it. */
@@ -256,9 +277,13 @@ export function searchTerms(query: string): string[] {
   return terms;
 }
 
-/** Name split at camel case and underscores, lower case: retryUpload -> "retry upload". */
+/**
+ * Name split at camel case and underscores, lower case: retryUpload -> "retry upload", HTTPServer -> "http server",
+ * parseJSONResponse -> "parse json response".
+ */
 export function nameWords(name: string): string {
   return name
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[_$]+/g, ' ')
     .toLowerCase();

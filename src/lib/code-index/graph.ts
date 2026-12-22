@@ -5,8 +5,9 @@
  */
 
 import type { Database } from 'better-sqlite3';
+import { isAbsolute, relative } from 'path';
 import { searchSemantic as runSemanticSearch, type SemanticSearchResult } from '../../features/semantic-index/search.js';
-import { enclosingDef, searchChunks, searchTerms, windowAt, type ChunkRow } from './store.js';
+import { defsInFile, enclosingDef, nameWords, searchChunks, searchTerms, windowAt, type ChunkRow } from './store.js';
 
 export type Epistemic = 'name-match' | 'text';
 
@@ -34,10 +35,7 @@ export const SEMANTIC_OFF_MESSAGE = 'The semantic index is off. Set OMC_SEMANTIC
 
 function nameTokens(name: string | null): string[] {
   if (name === null) return [];
-  const words = name
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/[_$]+/g, ' ')
-    .toLowerCase()
+  const words = nameWords(name)
     .split(' ')
     .filter((word) => word !== '');
   return [...words, name.toLowerCase()];
@@ -143,15 +141,16 @@ export async function searchCode(
   deps: CodeSearchDeps = {},
 ): Promise<CodeSearchAnswer> {
   const search = deps.searchSemantic ?? runSemanticSearch;
-  const scope = { query: input.query, mode: input.mode, path: input.path ?? null };
-  const inPath = (item: CodeItem): boolean => input.path === undefined || item.path.startsWith(input.path);
+  const path = input.path === undefined ? undefined : relativePath(input.path);
+  const scope = { query: input.query, mode: input.mode, path: path ?? null };
+  const inPath = (item: CodeItem): boolean => path === undefined || item.path.startsWith(path);
   const lexical =
-    input.mode === 'semantic' ? [] : lexicalSearch(db, input.query, { limit: CANDIDATE_POOL, path: input.path }).filter(inPath);
+    input.mode === 'semantic' ? [] : lexicalSearch(db, input.query, { limit: CANDIDATE_POOL, path }).filter(inPath);
   if (input.mode === 'lexical') {
     return { op: 'code_search', scope, data: lexical.slice(0, input.limit) };
   }
 
-  const result = await search(input.query, { root, limit: SEMANTIC_HIT_LIMIT, path: input.path });
+  const result = await search(input.query, { root, limit: SEMANTIC_HIT_LIMIT, path });
   if (result.state === 'disabled') {
     if (input.mode === 'semantic') throw new Error(SEMANTIC_OFF_MESSAGE);
     return {
@@ -173,10 +172,12 @@ export async function searchCode(
   };
 }
 
-/** A semantic hit as the definition that covers its first line; a hit outside any definition keeps its own lines. */
+/**
+ * A semantic hit as the definition that overlaps its lines most. A hit outside every definition keeps its own lines.
+ * The hit is a chunk, and a chunk need not start on a declaration, so the first line alone can miss the definition.
+ */
 function semanticItem(db: Database, hit: { path: string; startLine: number; endLine: number; score: number }): CodeItem {
-  const owner = enclosingAt(db, hit.path, hit.startLine);
-  const base = owner !== null && owner.kind === 'def' ? owner : null;
+  const base = bestOverlappingDef(db, hit.path, hit.startLine, hit.endLine);
   return {
     path: base?.path ?? hit.path,
     line: base?.line ?? hit.startLine,
@@ -189,6 +190,35 @@ function semanticItem(db: Database, hit: { path: string; startLine: number; endL
     epistemic: 'text',
     sources: ['semantic'],
   };
+}
+
+/**
+ * The definition of the file whose lines overlap [startLine, endLine] the most; a tie goes to the innermost definition,
+ * then to the earlier one. Null when no definition overlaps.
+ */
+function bestOverlappingDef(db: Database, path: string, startLine: number, endLine: number): ChunkRow | null {
+  let best: ChunkRow | null = null;
+  let bestOverlap = 0;
+  for (const def of defsInFile(db, path)) {
+    const overlap = Math.min(def.endLine, endLine) - Math.max(def.startLine, startLine) + 1;
+    if (overlap <= 0) continue;
+    const tighter = best !== null && overlap === bestOverlap && def.endLine - def.startLine < best.endLine - best.startLine;
+    if (best === null || overlap > bestOverlap || tighter) {
+      best = def;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
+}
+
+/** A path as the index stores it: no leading `./`, forward slashes. */
+export function relativePath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+}
+
+/** A path given to a tool, absolute or relative to root, as the index stores it. */
+export function indexPath(root: string, path: string): string {
+  return relativePath(isAbsolute(path) ? relative(root, path) : path);
 }
 
 /** Reciprocal rank fusion of ranked lists. An item found by both lists keeps the name-match when either list has it. */

@@ -1,6 +1,13 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
 import type { ToolDef } from '../../mcp/tool-registry.js';
+import { refreshCodeIndex } from '../../lib/code-index/refresh.js';
+
+// The handlers index the working directory before they answer: the spy shows whether a refusal came first.
+vi.mock('../../lib/code-index/refresh.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/code-index/refresh.js')>();
+  return { ...actual, refreshCodeIndex: vi.fn(actual.refreshCodeIndex) };
+});
 
 const CODE_TOOLS = [
   'code_search',
@@ -28,6 +35,7 @@ beforeAll(() => {
 
 afterEach(() => {
   delete process.env.OMC_SEMANTIC_INDEX;
+  vi.clearAllMocks();
 });
 
 afterAll(() => {
@@ -53,11 +61,13 @@ describe('code tool group', () => {
   it('code_search rejects an empty query without indexing', async () => {
     const result = await codeTool('code_search').handler({ query: '' });
     expect(result.isError).toBe(true);
+    expect(refreshCodeIndex).not.toHaveBeenCalled();
   });
 
   it('code_search in semantic mode says how to switch the index on, without indexing', async () => {
     const result = await codeTool('code_search').handler({ query: 'user login', mode: 'semantic' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('OMC_SEMANTIC_INDEX=1');
+    expect(refreshCodeIndex).not.toHaveBeenCalled();
   });
 });
