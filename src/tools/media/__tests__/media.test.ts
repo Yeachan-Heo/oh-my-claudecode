@@ -552,6 +552,7 @@ async function gatewayServer(
     pollStatus?: string;
     pollErrors?: number;
     pollDrops?: number;
+    pollCuts?: number;
     fileStatus?: number;
     fileBytes?: Buffer;
   } = {},
@@ -564,6 +565,8 @@ async function gatewayServer(
   // connection without a reply.
   let pollErrors = options.pollErrors ?? 0;
   let pollDrops = options.pollDrops ?? 0;
+  // The first `pollCuts` status requests send the headers and part of the body, then close the connection.
+  let pollCuts = options.pollCuts ?? 0;
   ref.base = await localServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
     let raw = '';
@@ -588,8 +591,16 @@ async function gatewayServer(
           res.writeHead(503).end('{}');
           return;
         }
+        const reply = JSON.stringify({ id: 'v1', status: options.pollStatus ?? 'completed', url: `${ref.base}/out.mp4` });
+        if (pollCuts > 0) {
+          pollCuts -= 1;
+          // The headers are out before the cut: the client gets a 200 and then no body.
+          res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(reply.length) });
+          res.write(reply.slice(0, 10), () => req.socket.destroy());
+          return;
+        }
         res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ id: 'v1', status: options.pollStatus ?? 'completed', url: `${ref.base}/out.mp4` }));
+        res.end(reply);
       } else if (req.method === 'DELETE' && req.url === '/videos/v1') {
         res.writeHead(204).end();
       } else if (req.method === 'GET' && req.url === '/out.mp4') {
@@ -697,6 +708,21 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     const gateway = await gatewayServer({ pollDrops: 1 });
     const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
     const job = createJob(omcRoot, { kind: 'video', prompt: 'c', candidates: ['gateway'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'gateway' });
+    expect(readJob(omcRoot, job.id)?.attempts).toHaveLength(1);
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(gateway.requests).not.toContain('DELETE /videos/v1');
+  });
+
+  it('a status reply cut off after its headers is polled again: one start, no cancel at the provider, no next provider', async () => {
+    const gateway = await gatewayServer({ pollCuts: 1 });
+    const configDir = configDirWith({
+      media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: ['gateway', 'command'] });
 
     expect(await runWorker(job.id, configDir)).toBe(0);
 

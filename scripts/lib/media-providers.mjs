@@ -263,8 +263,11 @@ async function gatewayRequest(base, method, path, body, signal) {
   if (method === 'DELETE') return {};
   try {
     return await response.json();
-  } catch {
-    throw new Error('gateway returned a reply that is not JSON');
+  } catch (error) {
+    // A whole reply that is not JSON ends the attempt. A body cut off on the way (a reset connection, the request timeout) is a
+    // transient error like a dropped reply: the poll or the download repeats it.
+    if (error instanceof SyntaxError) throw new Error('gateway returned a reply that is not JSON');
+    throw Object.assign(new Error(`media reply was cut off: ${error?.name ?? 'error'}`), { transient: true });
   }
 }
 
