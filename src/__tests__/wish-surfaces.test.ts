@@ -209,6 +209,20 @@ describe('omc attention wishes section', () => {
     expect(on.items).toEqual(off.items);
     expect(notify).not.toHaveBeenCalled();
   });
+
+  it('reads the wishes of the project when run from a subdirectory of it', async () => {
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_ATTENTION: '1', OMC_WISHLIST: '1', OMC_HOME: join(root, 'home') };
+    delete env.OMC_STATE_DIR;
+    captureTwo(getOmcRoot(repo));
+    const sub = join(repo, 'src');
+    mkdirSync(sub, { recursive: true });
+
+    const result = JSON.parse((await attentionCommand({ json: true }, { cwd: sub, env })).stdout) as {
+      wishes: Array<{ wish_key: string }>;
+    };
+    expect(result.wishes.map((wish) => wish.wish_key)).toEqual(['ux:a', 'ux:b']);
+  });
 });
 
 describe('HUD count', () => {
@@ -238,5 +252,19 @@ describe('omc wish commands', () => {
     const off = wishListCommand({ json: false }, { cwd: repo, env: {} as NodeJS.ProcessEnv });
     expect(off.code).toBe(1);
     expect(off.stdout).toContain('OMC_WISHLIST=1');
+  });
+
+  it('reads and closes the wishes of the project when run from a subdirectory of it', () => {
+    captureTwo(getOmcRoot(repo));
+    const sub = join(repo, 'src');
+    mkdirSync(sub, { recursive: true });
+    const on = { OMC_WISHLIST: '1' } as NodeJS.ProcessEnv;
+
+    const listed = wishListCommand({ json: true }, { cwd: sub, env: on });
+    expect((JSON.parse(listed.stdout) as Array<{ wish_key: string }>).map((wish) => wish.wish_key)).toEqual(['ux:a', 'ux:b']);
+
+    expect(wishStatusCommand('ux:a', 'done', { cwd: sub, env: on }).code).toBe(0);
+    const left = JSON.parse(wishListCommand({ json: true }, { cwd: repo, env: on }).stdout) as Array<{ wish_key: string }>;
+    expect(left.map((wish) => wish.wish_key)).toEqual(['ux:b']);
   });
 });

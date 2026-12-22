@@ -13,7 +13,7 @@ import {
   type MissionBoardState,
 } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { openWishes, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import {
   listUltragoalPlanIds,
@@ -310,7 +310,9 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   let wishes: AttentionWish[] = [];
   if (env.OMC_WISHLIST === '1') {
     try {
-      wishes = openWishes(getOmcRoot(cwd));
+      // the omc root of the project, not of the subdirectory `cwd` (same root as `omc wish`)
+      const worktreeRoot = (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+      wishes = openWishes(getOmcRoot(worktreeRoot, env));
     } catch {
       // an unreadable wish file adds no wishes; the queue stays as collected
     }
