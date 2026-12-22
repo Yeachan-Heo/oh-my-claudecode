@@ -202,6 +202,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -264,6 +272,18 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_GH_PID_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
@@ -434,6 +454,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_LOOP_RELEASE_TEXT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_JEV_LOG_MAX_MB",
       "class": "public"
     },
@@ -494,6 +518,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KEYWORD_QUESTION_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_KNOWLEDGE_MODE",
       "class": "public"
     },
@@ -508,6 +536,10 @@
     {
       "name": "OMC_LSP_CONTAINER_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
     },
     {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
@@ -834,6 +866,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_FOLLOW_SYMLINKS",
+      "class": "public"
+    },
+    {
       "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
@@ -875,6 +911,10 @@
     },
     {
       "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_STRICT_FUZZY",
       "class": "public"
     },
     {
@@ -1210,6 +1250,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1218,11 +1262,23 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
       "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
       "class": "internal"
     },
     {
