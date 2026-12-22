@@ -61,10 +61,10 @@ function view(job: MediaJob) {
   };
 }
 
-/** The worker runs detached and unreferenced: the tool answers without waiting for it. */
+/** The worker runs detached and unreferenced on every platform, so it outlives the CLI: the tool answers without waiting for it. */
 function startWorker(omcRoot: string, jobId: string): void {
   const child = spawn(process.execPath, [WORKER, omcRoot, jobId], {
-    detached: process.platform !== 'win32',
+    detached: true,
     stdio: 'ignore',
     windowsHide: true,
     env: process.env,
@@ -82,6 +82,13 @@ function liveMsOf(kind: MediaKind): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** A queued or running job not updated within its attempt budget plus the margin has no live worker: it is failed as worker_lost. */
+export function failLostJob(omcRoot: string, kind: MediaKind, job: MediaJob): MediaJob {
+  const liveMs = liveMsOf(kind);
+  if (liveMs === undefined || TERMINAL_STATES.includes(job.status) || Date.now() - job.updatedAt <= liveMs) return job;
+  return updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job;
 }
 
 export type GenerationOutcome =
@@ -152,13 +159,10 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   }
 
   if (action === 'status') {
-    const job = readJob(omcRoot, jobId);
-    if (!job || job.kind !== kind) return fail(`No ${kind} job has this job_id.`);
-    // A queued or running job not updated within its attempt budget plus the margin has no live worker.
-    const liveMs = liveMsOf(kind);
-    if (liveMs !== undefined && !TERMINAL_STATES.includes(job.status) && Date.now() - job.updatedAt > liveMs) {
-      return ok(view(updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job));
-    }
+    const found = readJob(omcRoot, jobId);
+    if (!found || found.kind !== kind) return fail(`No ${kind} job has this job_id.`);
+    const job = failLostJob(omcRoot, kind, found);
+    if (job !== found) return ok(view(job));
     // A finished job is delivered once its result has been read here or by the wake hook.
     const current = TERMINAL_STATES.includes(job.status) && !job.delivered ? updateJob(omcRoot, job.id, { delivered: true }) : job;
     return ok(view(current ?? job));
