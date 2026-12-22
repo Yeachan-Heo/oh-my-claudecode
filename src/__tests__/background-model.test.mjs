@@ -101,6 +101,20 @@ describe('background model: refusal and first use', () => {
 });
 
 describe('background model: endpoint backend', () => {
+  it('the first call to a remote endpoint profile records its first use before the call', async () => {
+    const b = box();
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: 'remote says hi' } }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    try {
+      const file = profilesFile(b.root, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+      const answer = await completeInBackground({ purpose: 'observer', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      expect(answer.text).toBe('remote says hi');
+      const seen = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
+      expect(seen.main).toMatchObject({ baseUrl: 'https://api.example.test/v1', purpose: 'observer' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('the observer purpose reaches the endpoint once and the masked transcript is what is sent', async () => {
     const b = box();
     const srv = await server();
