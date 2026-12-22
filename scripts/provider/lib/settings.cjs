@@ -590,8 +590,8 @@ function systemManagedSettingsFile(env = process.env, platform = process.platfor
   return '/etc/claude-code/managed-settings.json';
 }
 // The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
-// which replaces the documented file here so that the documented path is never read by a test. The presence check (orgPolicyPaths) counts the
-// override beside the documented file instead, so an override never hides a system policy.
+// which replaces the documented file here, so the Read rules of the documented path are never read by a test. The presence check (orgPolicyPaths)
+// still lists the documented file and its drop-ins beside the override: it only looks for them, never at their contents, so an override never hides a system policy.
 function managedSettingsFile(env = process.env) {
   const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
   if (typeof override === 'string' && override.trim()) return resolve(override);

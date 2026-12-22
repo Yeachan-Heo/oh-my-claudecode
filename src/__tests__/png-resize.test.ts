@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -9,9 +10,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
-// On Windows the hook never makes a copy: the organization policy there is not read, so the switch is off whatever the settings hold (orgPolicyPresent).
-// The tests that expect a copy, or that show one policy source switching the copy off, do not run there; the Windows test below covers that host.
+// The hook makes no copy where orgPolicyPresent sees an organization policy source: every Windows host, a WSL host, a system managed settings
+// file, or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy do not run there (copyOff); the Windows test below covers Windows.
 const onWin32 = process.platform === 'win32';
+const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
+// Judged with the environment the hook child gets: runRead clears CLAUDE_CODE_MANAGED_SETTINGS_PATH and points the override at a file in a temporary home.
+const copyOff = onWin32 || orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
 
 function solid(width: number, height: number, rgba: [number, number, number, number]): { width: number; height: number; data: Uint8Array } {
   const data = new Uint8Array(width * height * 4);
@@ -81,6 +85,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
         USERPROFILE: home,
         CLAUDE_CONFIG_DIR: join(home, '.claude'),
         OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(home, 'managed-settings.json'),
+        CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
         NODE_ENV: 'test',
         DISABLE_OMC: '',
         OMC_SKIP_HOOKS: '',
@@ -113,7 +118,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it.skipIf(onWin32)('points a full Read of a PNG wider than the bound at a copy whose longer side is the bound', () => {
+  it.skipIf(copyOff)('points a full Read of a PNG wider than the bound at a copy whose longer side is the bound', () => {
     const source = writePng('wide.png', 2400, 1600);
     const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
     expect(updated?.file_path).toEqual(expect.stringMatching(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/));
@@ -122,13 +127,13 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(copy?.height).toBe(512);
   });
 
-  it.skipIf(onWin32)('honours OMC_IMAGE_MAX_PX', () => {
+  it.skipIf(copyOff)('honours OMC_IMAGE_MAX_PX', () => {
     const source = writePng('wide-512.png', 2400, 1600);
     const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_IMAGE_MAX_PX: '512' }));
     expect(decodePng(readFileSync(String(updated?.file_path)))?.width).toBe(512);
   });
 
-  it.skipIf(onWin32)('adds a note with the sizes before and after and the path of the original', () => {
+  it.skipIf(copyOff)('adds a note with the sizes before and after and the path of the original', () => {
     const source = writePng('wide-note.png', 2400, 1600);
     const output = runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' });
     const context = (output.hookSpecificOutput as { additionalContext?: string } | undefined)?.additionalContext ?? '';
@@ -138,7 +143,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(context).toContain('768x512');
   });
 
-  it.skipIf(onWin32).each<[string, (root: string) => string]>([
+  it.skipIf(copyOff).each<[string, (root: string) => string]>([
     ['managed-settings.json', (root) => join(root, 'managed-settings.json')],
     ['a managed-settings.d drop-in', (root) => join(root, 'managed-settings.d', '10-team.json')],
     ['remote-settings.json of the config directory', (root) => join(root, '.claude', 'remote-settings.json')],
@@ -152,12 +157,12 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it.skipIf(onWin32)('keeps the downscale when no policy source exists', () => {
+  it.skipIf(copyOff)('keeps the downscale when no policy source exists', () => {
     const source = writePng('no-policy.png', 2400, 1600);
     expect(String(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))?.file_path)).toMatch(/[\\/]images[\\/][0-9a-f]{12}\.png$/);
   });
 
-  it.skipIf(onWin32)('reads the policy sources of CLAUDE_CONFIG_DIR, not those of HOME/.claude', () => {
+  it.skipIf(copyOff)('reads the policy sources of CLAUDE_CONFIG_DIR, not those of HOME/.claude', () => {
     const source = writePng('config-dir.png', 2400, 1600);
     mkdirSync(join(home, '.claude'), { recursive: true });
     writeFileSync(join(home, '.claude', 'remote-settings.json'), '{}');
@@ -169,45 +174,45 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, env))).toBeUndefined();
   });
 
-  it('leaves a PNG within the bound alone', () => {
+  it.skipIf(onWin32)('leaves a PNG within the bound alone', () => {
     const source = writePng('small.png', 600, 400);
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('leaves a JPEG alone', () => {
+  it.skipIf(onWin32)('leaves a JPEG alone', () => {
     const source = join(dir, 'photo.jpg');
     writeFileSync(source, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2000, 7)]));
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('does nothing without the switch and for a targeted read', () => {
+  it.skipIf(onWin32)('does nothing without the switch and for a targeted read', () => {
     const source = writePng('wide-off.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: source }))).toBeUndefined();
     expect(updatedInputOf(runRead({ file_path: source, limit: 20 }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('leaves the read alone when a settings file has a Read deny rule', () => {
+  it.skipIf(onWin32)('leaves the read alone when a settings file has a Read deny rule', () => {
     mkdirSync(join(dir, '.claude'), { recursive: true });
     writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(./secret/**)'] } }));
     const source = writePng('wide-deny.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('leaves a private path of OMC_JEV_COMPACT_PRIVATE_PATHS alone', () => {
+  it.skipIf(onWin32)('leaves a private path of OMC_JEV_COMPACT_PRIVATE_PATHS alone', () => {
     mkdirSync(join(dir, 'private'), { recursive: true });
     const source = writePng('private/wide.png', 2400, 1600);
     const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'private') };
     expect(updatedInputOf(runRead({ file_path: source }, env))).toBeUndefined();
   });
 
-  it('leaves the read alone when a settings file has an ask rule', () => {
+  it.skipIf(onWin32)('leaves the read alone when a settings file has an ask rule', () => {
     mkdirSync(join(dir, '.claude'), { recursive: true });
     writeFileSync(join(dir, '.claude', 'settings.json'), JSON.stringify({ permissions: { ask: ['Read(./ask/**)'] } }));
     const source = writePng('wide-ask.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it.skipIf(onWin32)('leaves every read alone when the user settings file of CLAUDE_CONFIG_DIR has a Read deny rule', () => {
+  it.skipIf(copyOff)('leaves every read alone when the user settings file of CLAUDE_CONFIG_DIR has a Read deny rule', () => {
     const source = writePng('wide-user.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
     mkdirSync(join(home, '.claude'), { recursive: true });
@@ -215,7 +220,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
   });
 
-  it('leaves the read alone when a settings file is not valid JSON', () => {
+  it.skipIf(onWin32)('leaves the read alone when a settings file is not valid JSON', () => {
     mkdirSync(join(dir, '.claude'), { recursive: true });
     writeFileSync(join(dir, '.claude', 'settings.local.json'), '{ "permissions": ');
     const source = writePng('wide-json.png', 2400, 1600);
@@ -224,7 +229,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect((output.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).not.toBe('deny');
   });
 
-  it.skipIf(onWin32)('reads the rules of the project directory when the working directory is a subdirectory of it', () => {
+  it.skipIf(copyOff)('reads the rules of the project directory when the working directory is a subdirectory of it', () => {
     const repo = join(dir, 'repo');
     mkdirSync(join(repo, '.claude'), { recursive: true });
     mkdirSync(join(repo, 'sub'), { recursive: true });
@@ -242,7 +247,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     return path;
   }
 
-  it.skipIf(onWin32)('leaves the read alone outside a git repository, where the state directory lies in the home directory', () => {
+  it.skipIf(copyOff)('leaves the read alone outside a git repository, where the state directory lies in the home directory', () => {
     const plain = mkdtempSync(join(tmpdir(), 'omc-image-plain-'));
     try {
       const source = wideAt(join(plain, 'wide.png'));
@@ -253,7 +258,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     }
   });
 
-  it.skipIf(onWin32)('leaves the read alone in a session started in a subdirectory of a repository, where the state directory lies at its top level', () => {
+  it.skipIf(copyOff)('leaves the read alone in a session started in a subdirectory of a repository, where the state directory lies at its top level', () => {
     const sub = join(dir, 'sub');
     mkdirSync(sub);
     const source = wideAt(join(sub, 'wide.png'));
@@ -261,7 +266,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_STATE_DIR: join(sub, 'state') }, { cwd: sub }))).toBeDefined();
   });
 
-  it.skipIf(onWin32)('reads the Read deny rule of the main checkout in a linked worktree, and substitutes once the rule is removed', () => {
+  it.skipIf(copyOff)('reads the Read deny rule of the main checkout in a linked worktree, and substitutes once the rule is removed', () => {
     const main = join(dir, 'main');
     const wt = join(dir, 'wt');
     mkdirSync(main);
@@ -277,8 +282,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, env, { cwd: wt }))).toBeDefined();
   });
 
-  it('reads the file that passed the check when the path goes through a link outside the project', () => {
-    if (process.platform === 'win32') return;
+  it.skipIf(onWin32)('reads the file that passed the check when the path goes through a link outside the project', () => {
     const project = join(dir, 'project');
     const outside = join(dir, 'outside');
     mkdirSync(project);
@@ -289,7 +293,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: `${project}/link/../x.png` }, env, { cwd: project }))).toBeUndefined();
   });
 
-  it('leaves a file outside the project directory alone, and a link inside it to a file outside', () => {
+  it.skipIf(copyOff)('leaves a file outside the project directory alone, and a link inside it to a file outside', () => {
     const project = join(dir, 'project');
     mkdirSync(project, { recursive: true });
     const env = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_PROJECT_DIR: project, OMC_STATE_DIR: join(project, 'state') };
@@ -297,12 +301,11 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: inside }, env))).toBeDefined();
     const outside = writePng('outside.png', 2400, 1600);
     expect(updatedInputOf(runRead({ file_path: outside }, env))).toBeUndefined();
-    if (process.platform === 'win32') return;
     symlinkSync(outside, join(project, 'link.png'));
     expect(updatedInputOf(runRead({ file_path: join(project, 'link.png') }, env))).toBeUndefined();
   });
 
-  it('leaves the read alone when OMC_STATE_DIR is outside the project directory', () => {
+  it.skipIf(copyOff)('leaves the read alone when OMC_STATE_DIR is outside the project directory', () => {
     const project = join(dir, 'project');
     mkdirSync(project, { recursive: true });
     const source = writePng('project/inside.png', 2400, 1600);
@@ -311,8 +314,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: source }, { ...env, OMC_STATE_DIR: join(project, 'state') }))).toBeDefined();
   });
 
-  it('leaves a link to a private path alone', () => {
-    if (process.platform === 'win32') return;
+  it.skipIf(onWin32)('leaves a link to a private path alone', () => {
     mkdirSync(join(dir, 'private'), { recursive: true });
     const source = writePng('private/wide.png', 2400, 1600);
     symlinkSync(source, join(dir, 'alias.png'));
@@ -320,7 +322,7 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     expect(updatedInputOf(runRead({ file_path: join(dir, 'alias.png') }, env))).toBeUndefined();
   });
 
-  it('leaves the read alone in auto permission mode, as the Bash rewrite does', () => {
+  it.skipIf(copyOff)('leaves the read alone in auto permission mode, as the Bash rewrite does', () => {
     const source = writePng('wide-auto.png', 2400, 1600);
     const env = { OMC_IMAGE_DOWNSCALE: '1' };
     expect(updatedInputOf(runRead({ file_path: source }, env))).toBeDefined();
