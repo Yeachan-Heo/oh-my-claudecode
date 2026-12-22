@@ -7,6 +7,9 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { ocPathTool } from './oc-path-tools.js';
+import { ipLookupTool } from './geoip-tools.js';
+import { sshTools } from './ssh-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
@@ -36,34 +39,6 @@ import { roomTools } from './room-tools.js';
 export type OptInEnv = Record<string, string | undefined>;
 
 /**
- * One short line per opt-in group, shown in the server instructions while the group is enabled. The lines are
- * kept short because all of them together must stay within the 1000-byte budget (mcp/__tests__/enable-tools.test.ts).
- */
-const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar, tar.gz.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve for merges.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests, diffs.',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_run, _batch, _snapshot, _fork; store_add.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
-  [TOOL_CATEGORIES.HOMEASSISTANT]: 'homeassistant: ha_get_state, ha_call_service.',
-  [TOOL_CATEGORIES.VOICE]: 'voice: voice_call phones the owner; untrusted.',
-  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get.',
-  [TOOL_CATEGORIES.CHANNELS]: 'channels: room_events, room_send.',
-};
-
-/**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
  * Each group adds one row, for example:
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -71,6 +46,12 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  */
 export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ipLookupTool as unknown as ToolDef], TOOL_CATEGORIES.GEOIP)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
       : []),
@@ -82,6 +63,9 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
       : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)
@@ -96,9 +80,6 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
@@ -141,10 +122,15 @@ function groupOn(group: string, env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /**
- * Server instructions for the enabled opt-in groups: one line per enabled group, in OPT_IN_GROUPS order.
- * undefined when no opt-in group is enabled, so the default server sends no instructions.
+ * Server instructions for the opt-in groups: one index line that names each group with a registered tool, in
+ * OPT_IN_GROUPS order. `tools` is the list the server exposes (after OMC_DISABLE_TOOLS): every registration gate has
+ * already decided what is in it, so a group is listed only when the list holds one of its tools. undefined when no
+ * group is listed, so the default server sends no instructions.
  */
-export function optInInstructions(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
-  return lines.length > 0 ? lines.join('\n') : undefined;
+export function optInInstructions(tools: ToolDef[]): string | undefined {
+  if (!Array.isArray(tools)) {
+    throw new TypeError(`optInInstructions(tools) takes the exposed tool list (ToolDef[]), got ${typeof tools}`);
+  }
+  const groups = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+  return groups.length > 0 ? `Opt-in tool groups on: ${groups.join(', ')}` : undefined;
 }
