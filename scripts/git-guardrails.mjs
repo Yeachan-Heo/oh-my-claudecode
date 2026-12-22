@@ -1282,9 +1282,15 @@ function commandWordIsSubstituted(tokens, words) {
 }
 // The parts of a command word that name a program path: quoted parts and literal text only, and a / in the literal text. Quotes stop an expansion from
 // splitting into more words, and a word with a / is never a builtin (cd, pushd, popd), so bash runs a program that changes no directory of the shell.
-// An unquoted substitution is not a program path: its expansion may split into the words of a cd.
+// An unquoted substitution is not a program path: its expansion may split into the words of a cd. Neither is a brace in unquoted text (`{cd,/other}`) or
+// "$@" and "${a[@]}" in double quotes: bash splits each of them into several words.
 function isProgramPath(parts) {
-  return parts.every((part) => part.kind === 'lit' || part.kind === 'double') && hasLiteralSlash(parts);
+  const plain = parts.every((part) => (part.kind === 'lit' ? !part.text.includes('{') : part.kind === 'double' && !splitsWords(part.parts)));
+  return plain && hasLiteralSlash(parts);
+}
+// True when a double-quoted part holds $@ or ${...[@]}: bash expands each element to a word of its own.
+function splitsWords(parts) {
+  return parts.some((part) => part.kind === 'param' && (part.text === '$@' || (part.text.startsWith('${') && part.text.includes('[@]'))));
 }
 // True when the literal text of parts, also inside double quotes, holds a /.
 function hasLiteralSlash(parts) {
@@ -1333,9 +1339,11 @@ function chdirWrapped(tokens) {
 
 // The $( and backtick forms of a substitution, in a word of the command line or in the text of a word.
 const SUBSTITUTED_TEXT = /\$\(|`/;
-// True when words name a push argument: a word equal to push that no option before it takes as its value (`--event push`, `--grep push` are not one).
+// True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
+// which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`
+// and `--no-push` are other words and do not count.
 function namesPushArgument(words) {
-  return words.some((word, i) => word === 'push' && (i === 0 || !words[i - 1].startsWith('-')));
+  return words.includes('push');
 }
 // The push or merge that a command runs through a substitution in its command word, its git subcommand or its gh pr action. bash runs what the
 // substitution expands to, and the splitter reads the substitution as nothing (topLevelSegments), so the first reading finds no push there. This

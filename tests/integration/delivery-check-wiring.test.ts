@@ -366,6 +366,10 @@ describe('deliveryTargets', () => {
   });
 
   it.each([
+    ['a substitution followed by a literal path, which bash may run as cd /other/..', '$(echo cd /other)/..; git push origin main'],
+    ['a brace in unquoted text, which bash may expand into cd /other', '{cd,/other}"$(true)"; git push origin main'],
+    ['a brace in unquoted text after a quoted substitution', '{cd,/other/}"$(true)" && git push origin main'],
+    ['"$@" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "$@$(true)/"; git push origin main'],
     ['an unquoted command word that holds a substitution', '$(which node) scripts/build.mjs && git push origin main'],
     ['an unquoted command word that holds a substitution, in a list', '$(which node) x.mjs && git push origin main'],
     ['a command word that holds a substitution, after a status', 'git status; $(which node) x.mjs; git push'],
@@ -376,14 +380,39 @@ describe('deliveryTargets', () => {
   it.each([
     ['a vitest path whose argument is push.test.ts', '"$(npm prefix)/node_modules/.bin/vitest" run src/push.test.ts'],
     ['a release script with --no-push', '"$(git rev-parse --show-toplevel)/scripts/release.sh" --no-push'],
-    ['a gh run with push as the value of --event', '"$(command -v gh)" run list --event push'],
-    ['a git log with push as the value of --grep', 'git "$(echo log)" --grep "push"'],
   ])('finds no push in %s', (_name, command) => {
     expect(deliveryTargets(command, '/here')).toEqual([]);
   });
 
   it('still refuses a substituted command word before a push argument, as an unread target', () => {
     expect(deliveryTargets('$(which docker) push registry/img:1', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
+  it.each([
+    ['a gh run with push as the value of --event', '"$(command -v gh)" run list --event push'],
+    ['a git log with push as the value of --grep', 'git "$(echo log)" --grep "push"'],
+  ])('refuses %s as an unread target: the guard does not know which options take a value', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true, unread: true }]);
+  });
+
+  it.each([
+    ['a global flag before push, after a substituted command word', '$(which git) --no-pager push origin main'],
+    ['a quoted substituted command word, a global flag and push', '"$(command -v git)" --no-pager push origin main'],
+    ['a short global flag before push', '$(which git) -P push origin main'],
+    ['a --git-dir before push', '$(which git) --git-dir=/other/.git push origin main'],
+    ['a -C and a flag before push', '$(which git) -C /other --no-pager push'],
+    ['a global flag after a substituted git subcommand', 'git $(echo) --no-pager push origin main'],
+    ['a flag and a short option after a substituted git subcommand', 'git $(printf -- --no-pager) -p push'],
+    ['a global flag after a cd and a substituted command word', 'cd /repo && $(echo git) --no-replace-objects push origin main'],
+  ])('refuses the push hidden behind %s as an unread target', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true, unread: true }]);
+  });
+
+  it('refuses a push after a quoted program path built by a substitution, which the hidden reading adds as an unread target', () => {
+    expect(deliveryTargets('"$(brew --prefix)/bin/git" push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
       { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
     ]);
   });
