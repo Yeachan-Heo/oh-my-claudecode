@@ -1395,7 +1395,7 @@ Opt-in group `homeassistant`. It needs `HASS_TOKEN` (and `HASS_URL` when Home As
 
 #### `ha_list_entities`
 
-Lists Home Assistant entities with their states. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
+Lists Home Assistant entities with their states, one `entity_id -> state` line each. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
 
 #### `ha_get_state`
 
@@ -1407,7 +1407,7 @@ Lists Home Assistant services by domain, so a model can see which actions a devi
 
 #### `ha_call_service`
 
-Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio` and `rest_command` are refused, and the result never carries the token.
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, `script`, `automation` and `homeassistant` are refused. The target goes in `entity_id`: `data` may not carry `entity_id`, `device_id`, `area_id`, `floor_id` or `label_id`. The result never carries the token.
 
 ## Disabling Tool Groups
 

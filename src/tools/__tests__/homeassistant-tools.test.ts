@@ -3,6 +3,7 @@ import { startHomeassistantStub, type HomeassistantStub } from '../../mcp/source
 import { homeassistantTools } from '../homeassistant-tools.js';
 import { runChannelAction } from '../../notifications/channel-actions.js';
 import { defaultChannelHttp } from '../../notifications/channel-transports.js';
+import { buildOptInTools } from '../opt-in-tools.js';
 
 const TOKEN = 'test-long-lived-token';
 const BLOCKED = ['shell_command', 'command_line', 'python_script', 'pyscript', 'hassio', 'rest_command'];
@@ -95,6 +96,19 @@ describe('read tools', () => {
     expect(stub.rest[0].path).toBe('/api/states/climate.t');
   });
 
+  it('lists a state whose entity id holds KEY or PASS, and still masks a secret in a state', async () => {
+    stub.states = [
+      { entity_id: 'binary_sensor.front_door_keypad', state: 'off', attributes: {} },
+      { entity_id: 'sensor.compass', state: '120', attributes: {} },
+      { entity_id: 'sensor.api', state: 'token=abcdef123456', attributes: {} },
+    ];
+    const text = (await call('ha_list_entities', {})).content[0].text;
+    expect(text).toContain('binary_sensor.front_door_keypad -> off');
+    expect(text).toContain('sensor.compass -> 120');
+    expect(text).toContain('sensor.api -> token=****');
+    expect(text).not.toContain('abcdef123456');
+  });
+
   it('lists services of one domain', async () => {
     const result = await call('ha_list_services', { domain: 'light' });
     expect(result.content[0].text).toContain('turn_on');
@@ -132,5 +146,30 @@ describe('message_channel to homeassistant', () => {
       path: '/api/services/persistent_notification/create',
       body: { title: 'OMC', message: 'door closed' },
     });
+  });
+});
+
+describe('the homeassistant group switch', () => {
+  const haNames = (env: NodeJS.ProcessEnv): string[] =>
+    buildOptInTools(env)
+      .map((tool) => tool.name)
+      .filter((name) => name.startsWith('ha_'))
+      .sort();
+
+  it('registers the four ha_ tools with OMC_HOMEASSISTANT=1', () => {
+    expect(haNames({ OMC_HOMEASSISTANT: '1' })).toEqual([
+      'ha_call_service',
+      'ha_get_state',
+      'ha_list_entities',
+      'ha_list_services',
+    ]);
+  });
+
+  it('registers none with OMC_HOMEASSISTANT=1 when OMC_DISABLE_TOOLS names the group', () => {
+    expect(haNames({ OMC_HOMEASSISTANT: '1', OMC_DISABLE_TOOLS: 'homeassistant' })).toEqual([]);
+  });
+
+  it('registers none without a switch', () => {
+    expect(haNames({})).toEqual([]);
   });
 });
