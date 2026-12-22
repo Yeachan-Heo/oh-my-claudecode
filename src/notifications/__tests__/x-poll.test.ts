@@ -254,6 +254,33 @@ describe("X mention adapter", () => {
     }
   });
 
+  it("gives the agent's provider credentials to the owner's run and the guest's run, and no redirect variable to the guest", async () => {
+    const saved = { key: process.env.ANTHROPIC_API_KEY, base: process.env.ANTHROPIC_BASE_URL };
+    delete process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:9";
+    try {
+      const agentOptions = options({
+        guests: { enabled: true, perAuthorPerDay: 5 },
+        agentCredentials: { ANTHROPIC_API_KEY: "sk-agent" },
+      });
+      mentions = [mention("940", "222", "@bot guest question")];
+      await pollXMentions(agentOptions);
+      mentions.push(mention("941", "111", "@bot owner question"));
+      await pollXMentions(agentOptions);
+
+      expect(runs()).toHaveLength(2);
+      const [guest, owner] = runs();
+      expect(guest.env.ANTHROPIC_API_KEY).toBe("sk-agent");
+      expect(guest.env.ANTHROPIC_BASE_URL).toBeNull();
+      expect(owner.env.ANTHROPIC_API_KEY).toBe("sk-agent");
+    } finally {
+      if (saved.key === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = saved.key;
+      if (saved.base === undefined) delete process.env.ANTHROPIC_BASE_URL;
+      else process.env.ANTHROPIC_BASE_URL = saved.base;
+    }
+  });
+
   it("turns attachments off in an isolated run and keeps them in the owner's run", async () => {
     const saved = process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
     delete process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;

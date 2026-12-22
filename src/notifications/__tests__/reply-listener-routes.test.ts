@@ -37,8 +37,10 @@ vi.mock("https", async () => {
       req.destroy = () => {};
       req.end = () => {
         setImmediate(() => {
-          const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+          const res = new EventEmitter() as EventEmitter & { statusCode?: number; resume(): void };
           res.statusCode = telegram.meFails && String(options.path).endsWith("/getMe") ? 500 : 200;
+          // The sendMessage confirmation drains its response with resume(); the fake response has no stream to pause.
+          res.resume = () => {};
           callback(res);
           const path = String(options.path);
           const body = path.includes("/getUpdates")
@@ -562,6 +564,7 @@ describe("reply priority over routes", () => {
     await pollTelegram(config, state, rateLimiter);
     await deliverRoutedMessages(config, state, rateLimiter);
 
+    expect(sendToPane).toHaveBeenCalledWith("%40", expect.stringContaining("answer"), expect.anything());
     expect(sendToPane).not.toHaveBeenCalledWith("%41", expect.anything(), expect.anything());
   });
 
