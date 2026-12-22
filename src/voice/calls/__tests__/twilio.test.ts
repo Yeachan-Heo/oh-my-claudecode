@@ -77,6 +77,12 @@ describe('Twilio classic voice', () => {
     expect(manager.get('call-1').transcript).toEqual([]);
   });
 
+  it('refuses a status report with a bad signature with 403, and changes nothing', async () => {
+    const result = await webhook({ CallStatus: 'completed' }, '/voice/twilio?callId=call-1&event=status', 'bad');
+    expect(result.status).toBe(403);
+    expect(manager.get('call-1').state).toBe('initiated');
+  });
+
   it('answers 404 for a missing or unknown call', async () => {
     expect((await webhook({}, '/voice/twilio')).status).toBe(404);
     expect((await webhook({}, '/voice/twilio?callId=other')).status).toBe(404);
@@ -145,7 +151,10 @@ describe('Twilio classic voice', () => {
 
   it('builds the TwiML with escaped text and a wss address for the media stream', () => {
     expect(xmlEscape(`a<b>&"'`)).toBe('a&lt;b&gt;&amp;&quot;&apos;');
-    expect(gatherTwiml('https://x/y?a=1&b=2', 'pl-PL', '')).toContain('action="https://x/y?a=1&amp;b=2"');
+    expect(gatherTwiml('https://x/y?a=1&b=2', 'pl-PL', undefined, '')).toContain('action="https://x/y?a=1&amp;b=2"');
+    expect(gatherTwiml('https://x/y', 'pl-PL', 'Polly.Ewa', 'Dzień dobry')).toContain(
+      '<Say language="pl-PL" voice="Polly.Ewa">Dzień dobry</Say>',
+    );
     expect(mediaUrl('https://voice.example.com', 'abc')).toBe('wss://voice.example.com/voice/media/abc');
   });
 });

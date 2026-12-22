@@ -42,9 +42,10 @@ export function xmlEscape(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/** Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. */
-export function gatherTwiml(actionUrl: string, language: string, spoken: string): string {
-  const say = spoken === '' ? '' : `<Say language="${xmlEscape(language)}">${xmlEscape(spoken)}</Say>`;
+/** Speaks `spoken` (when not empty) in `language` and `voice`, then listens for the callee's answer, which comes back to `actionUrl`. */
+export function gatherTwiml(actionUrl: string, language: string, voice: string | undefined, spoken: string): string {
+  const voiceAttribute = voice === undefined ? '' : ` voice="${xmlEscape(voice)}"`;
+  const say = spoken === '' ? '' : `<Say language="${xmlEscape(language)}"${voiceAttribute}>${xmlEscape(spoken)}</Say>`;
   // actionOnEmptyResult makes Twilio call the action when the callee says nothing; without it the silence ends the call.
   return twiml(
     `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto" actionOnEmptyResult="true">${say}</Gather>`,
@@ -89,6 +90,8 @@ export interface TwilioSettings {
   from: string;
   publicBaseUrl: string;
   language: string;
+  /** The Say voice, such as Polly.Ewa. Sent with the language; without it Twilio uses the account's default voice. */
+  voice?: string;
   /** The REST host. The tests point it at a local server. */
   apiBase?: string;
   fetchFn?: typeof fetch;
@@ -127,7 +130,7 @@ export class TwilioProvider implements CallProvider {
   async say(target: CallTarget, text: string): Promise<void> {
     const action = this.settings.publicBaseUrl + twilioAnswerPath(target.callId);
     await this.post(`/Calls/${encodeURIComponent(target.providerCallId)}.json`, {
-      Twiml: gatherTwiml(action, this.settings.language, text),
+      Twiml: gatherTwiml(action, this.settings.language, this.settings.voice, text),
     });
   }
 
@@ -150,6 +153,7 @@ export interface TwilioWebhookDeps {
   authToken: string;
   publicBaseUrl: string;
   language: string;
+  voice?: string;
   /** How long the webhook waits for its turn before it answers with a pause. Defaults to WEBHOOK_WAIT_MS. */
   waitMs?: number;
 }
@@ -203,7 +207,7 @@ export async function handleTwilioWebhook(
         deps.manager.setState(callId, 'completed');
         return xml(hangupTwiml());
       }
-      return xml(gatherTwiml(action, deps.language, ''));
+      return xml(gatherTwiml(action, deps.language, deps.voice, ''));
     }
     if (firstHit) deps.manager.setState(callId, 'answered');
     deps.manager.silence(callId, true);
@@ -219,7 +223,7 @@ export async function handleTwilioWebhook(
     return xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect>`));
   }
   // A ready turn is spoken once: it was taken above. A turn taken by another webhook leaves the gather silent.
-  return xml(gatherTwiml(action, deps.language, turn.state === 'ready' ? turn.spoken : ''));
+  return xml(gatherTwiml(action, deps.language, deps.voice, turn.state === 'ready' ? turn.spoken : ''));
 }
 
 /** Twilio reports how a call ended. A final status ends the call here; a repeated report finds the call final and changes nothing. */

@@ -29,6 +29,8 @@ export interface CallsConfig {
   telnyxPublicKey?: string;
   /** Speech language for Twilio TwiML, such as en-US. */
   language: string;
+  /** Twilio voice of the TwiML Say, such as Polly.Ewa. A pl-PL call defaults to Polly.Ewa. */
+  voice?: string;
   /** Policy of a call that does not name one. */
   defaultPolicy: CallPolicy;
   /** A call with no answer for this long is marked failed:stale. */
@@ -57,6 +59,12 @@ const DEFAULTS: CallsConfig = {
   consultModel: 'gpt-6-luna',
 };
 
+/**
+ * The Twilio voice of a language when the calls file names none. pl-PL has no Basic voice, and Polly.Ewa is a Standard
+ * Polish voice, which Twilio bills. Basic voices are free but are not for production calls.
+ */
+const DEFAULT_VOICES = new Map<string, string>([['pl-PL', 'Polly.Ewa']]);
+
 /** Reads and checks the calls file. Unknown or malformed values are refused by name. */
 export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (!existsSync(file)) return { ...DEFAULTS };
@@ -84,6 +92,7 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (!Number.isSafeInteger(stale) || (stale as number) < 1) {
     throw new Error('calls.json staleCallReaperSeconds must be a whole number of seconds, at least 1');
   }
+  const language = optionalString(raw, 'language') ?? DEFAULTS.language;
   return {
     provider: provider as CallProviderName,
     publicBaseUrl: publicBaseUrl?.replace(/\/+$/, ''),
@@ -91,7 +100,8 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
     from,
     accountId: optionalString(raw, 'accountId'),
     telnyxPublicKey: optionalString(raw, 'telnyxPublicKey'),
-    language: optionalString(raw, 'language') ?? DEFAULTS.language,
+    language,
+    voice: optionalString(raw, 'voice') ?? DEFAULT_VOICES.get(language),
     defaultPolicy: defaultPolicy as CallPolicy,
     staleCallReaperSeconds: stale as number,
     realtimeModel: optionalString(raw, 'realtimeModel') ?? DEFAULTS.realtimeModel,
