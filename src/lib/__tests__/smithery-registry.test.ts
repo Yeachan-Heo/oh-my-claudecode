@@ -223,11 +223,28 @@ describe('smithery registry search', () => {
   it('fails a search with no match when one detail read failed, even beside a server that is simply missing', async () => {
     const onDetailError = vi.fn();
     stubRegistryEntries([entry('demo', 2), entry('other', 1)], (path) => (
-      path === 'acme/demo' ? new Response('', { status: 429 }) : new Response('', { status: 404 })
+      path === 'acme/demo' ? new Response('', { status: 500 }) : new Response('', { status: 404 })
     ));
 
     await expect(searchSmitheryRegistry('acme', { onDetailError })).rejects.toBeInstanceOf(SmitheryRegistryError);
     expect(onDetailError).toHaveBeenCalledWith('acme/demo', expect.any(String));
+  });
+
+  it.each([401, 429])('stops the whole search at a %s detail response, before the next batch is read', async (status) => {
+    const onDetailError = vi.fn();
+    // Nine entries: the first batch holds eight, so a ninth detail read would start only in a second batch.
+    const servers = Array.from({ length: 9 }, (_, index) => entry(`s${index + 1}`, 9 - index));
+    const fetchMock = stubRegistryEntries(servers, (path) => (path === 'acme/s1'
+      ? new Response('', { status })
+      : new Response(JSON.stringify(detailsFor(path)), { status: 200 })));
+
+    const error = await searchSmitheryRegistry('acme', { onDetailError }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SmitheryRegistryError);
+    expect((error as SmitheryRegistryError).status).toBe(status);
+    expect(onDetailError).not.toHaveBeenCalled();
+    const detailPaths = fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname);
+    expect(detailPaths).not.toContain('/servers/acme/s9');
   });
 
   it('reports a detail body that is not JSON to onDetailError', async () => {
@@ -277,7 +294,7 @@ describe('smithery registry search', () => {
     stubRegistryEntries(
       [entry('demo', 2), entry('other', 1)],
       (path) => (path === 'acme/demo'
-        ? new Response('', { status: 429 })
+        ? new Response('', { status: 500 })
         : new Response(JSON.stringify(detailsFor(path)), { status: 200 })),
     );
 
