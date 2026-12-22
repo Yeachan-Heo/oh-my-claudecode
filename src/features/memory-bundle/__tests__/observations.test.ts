@@ -5,7 +5,7 @@ import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
-import { memoryBackupRunCommand } from '../../../cli/commands/memory-backup.js';
+import { memoryBackupRunCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { parseBackup } from '../../backup/format.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
@@ -95,6 +95,24 @@ describe('observations in the memory bundle and the snapshots', () => {
     } finally {
       closeEvents(db);
       rmSync(copy, { force: true });
+    }
+
+    const live = openTestEvents(src);
+    try {
+      insertObservation(live, 'session-2', Date.UTC(2026, 11, 4), {
+        type: 'change', title: 'Added after the snapshot', narrative: 'Not in the snapshot.', files: '', concepts: '',
+      });
+    } finally {
+      closeEvents(live);
+    }
+
+    expect(await memoryRestoreCommand(name.replace(/\.ndjson$/, ''), { project: src, env, now: new Date(Date.UTC(2026, 11, 19)) })).toBe(0);
+    const restored = openTestEvents(src);
+    try {
+      expect(observationRows(restored, 10)).toHaveLength(2);
+      expect(summaryRows(restored, 10)).toHaveLength(1);
+    } finally {
+      closeEvents(restored);
     }
   });
 

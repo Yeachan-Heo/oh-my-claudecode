@@ -887,7 +887,7 @@ omc memory restore <snapshot>
 
 - A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
-- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals.
+- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
 - `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.
 ### `omc backup`
 
