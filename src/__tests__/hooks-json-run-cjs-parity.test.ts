@@ -40,8 +40,6 @@ interface Scenario {
   expectStdout?: string[];
   // Substrings the run's stdout must hold (a scenario whose output must not be empty).
   expectOut?: string[];
-  // What the direct run must show, for a scenario whose parity alone would also hold when both runs fail the same way.
-  check?: (direct: Outcome) => void;
 }
 interface Outcome {
   status: number | null;
