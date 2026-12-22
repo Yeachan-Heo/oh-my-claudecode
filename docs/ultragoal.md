@@ -47,6 +47,12 @@ omc ultragoal record-review-blockers
                             --goal-id <id> --title <title> --objective <text>
                             --evidence <review-findings>
                             --claude-goal-json <active-json-or-path> [--json]
+omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text> [--json]
+omc ultragoal steer         --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|
+                                       mark_blocked_superseded|annotate_ledger>
+                            --evidence <text> --rationale <text> [--goal-id <id>]
+                            [--title <title> --objective <text>] [--child <title::objective>]...
+                            [--order <id,id,...>] [--json]
 omc ultragoal checkpoint    --goal-id <id> --status <complete|failed|blocked>
                             [--evidence <text>]
                             [--claude-goal-json <json-or-path>]
@@ -92,6 +98,41 @@ If the final review is not clean, the model should call
 `omc ultragoal record-review-blockers` instead of trying to mark the goal
 complete. That records the unresolved review findings, appends a blocker
 story, and keeps the Claude `/goal` active.
+
+## Review blocker ceiling
+
+`omc ultragoal record-review-blockers` refuses a round once the plan holds
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` goals in `review_blocked` status. The
+ceiling is opt-in: unset means no ceiling, and so does `0`.
+
+- **Value**: unset or empty gives no ceiling. A positive digits-only value sets
+  one. Negative, fractional, hexadecimal, exponent or text values are invalid:
+  no ceiling applies and one warning line is printed on stderr.
+- **Cumulative**: the count is all `review_blocked` goals of the plan, not
+  consecutive rounds. Setting the variable applies at once to an existing plan,
+  so a plan that already has that many `review_blocked` goals refuses its next
+  round right after the variable is set.
+- **Refusal**: the round is not applied and the goal stays `in_progress`. The
+  refused findings are appended to `ledger.jsonl` as a `final_review_failed`
+  row with `"capped":true`, so they are not lost. The error names the command
+  that ends the goal: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <remaining blockers>`.
+- **Stop hook**: the Stop hook releases the turn while that capped row is the
+  latest review event of the plan and no later row resumed the work
+  (`goal_started`, `goal_resumed`, `goal_retried`, `goal_completed`,
+  `goal_added`, `goal_review_blocked`, `aggregate_completed`,
+  `steering_accepted` other than `annotate_ledger`). `goal_failed` and `goal_blocked` do not end the release; a note
+  (`steer --kind annotate_ledger`) changes no goal, so it does not either.
+  The release needs `OMC_JEV_STOP_PROGRESS=1`, like the other progress releases;
+  without it the Stop block is unchanged.
+- **Several plans**: the hook reads the plan named by `plan_id` in the session
+  state. The CLI records it in the first of `OMC_SESSION_ID` and
+  `CLAUDE_CODE_SESSION_ID` (the session id Claude Code sets in Bash commands) that
+  has an active ultragoal state, after a command succeeded; a refused command leaves
+  `plan_id` unchanged. Without either, the hook reads the legacy directory, which
+  holds no plan, so these releases do not apply; pass `--plan-id` to keep the plans
+  apart. The plan's own
+  `resolved` verdict and the superseded-goal filter of the Stop judgement apply
+  with `OMC_JEV_STOP_PROGRESS=1` or when the state names a plan.
 
 ## Limitations
 
