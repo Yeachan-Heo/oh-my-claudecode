@@ -21,8 +21,7 @@ import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.m
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
-import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
-import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
+import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots, identity } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintLine } from './lib/presence-hint.mjs';

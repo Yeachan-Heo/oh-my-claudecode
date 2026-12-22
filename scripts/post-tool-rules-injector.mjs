@@ -256,7 +256,7 @@ async function main() {
     const rulesText = rules?.text ?? '';
     const directoryBudget = hintBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hintText, formatterText, rulesText, directoryText, formatterText].filter(Boolean);
+    const texts = [hintText, formatterText, rulesText, directoryText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
