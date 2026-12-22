@@ -23,7 +23,7 @@
 
 import { createHash } from "crypto";
 import { execFileSync } from "child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -97,6 +97,8 @@ interface Repo {
 interface GitOptions {
   input?: Buffer;
   env?: NodeJS.ProcessEnv;
+  /** An exit status that means "none matched" (`git check-ignore` exits 1 when nothing is ignored), read as empty output. */
+  readonly noMatchStatus?: number;
 }
 
 /** Run git in a repo context and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
@@ -117,7 +119,8 @@ function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {})
       windowsHide: true,
     });
   } catch (error) {
-    const err = error as { stderr?: Buffer; message: string };
+    const err = error as { stderr?: Buffer; message: string; status?: number | null };
+    if (options.noMatchStatus !== undefined && err.status === options.noMatchStatus) return Buffer.alloc(0);
     const detail = (err.stderr?.toString("utf8") ?? err.message ?? "").trim();
     throw new CheckpointError(`git ${args[0]} failed: ${detail}`, 1);
   }
@@ -307,31 +310,59 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
 /**
  * Nested repositories: untracked directories that git itself takes for a repository root, at any depth below an untracked
  * directory. The snapshot leaves them out and the rollback never removes them: `git clean -fd` keeps nested repositories,
- * which need `-ff`.
+ * which need `-ff`. Ignored directories are not walked: the snapshot never holds anything in them.
  */
 function nestedRepositories(repo: Repo): string[] {
   const nested: string[] = [];
-  const visit = (dir: string): void => {
-    // A `.git` entry is only a candidate: git decides whether it makes a repository root.
-    if (existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir)) {
-      nested.push(dir);
-      return;
+  // git lists an untracked directory as one entry and does not look inside it, so the walk starts from those entries.
+  let level = nulRecords(gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"]))
+    .map((record) => record.toString("utf8"))
+    .filter((path) => path.endsWith("/"))
+    .map((path) => path.slice(0, -1));
+  while (level.length > 0) {
+    const children: string[] = [];
+    for (const dir of level) {
+      // A `.git` entry is only a candidate: git decides whether it makes a repository root.
+      if (existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir, repo.deadline)) {
+        nested.push(dir);
+        continue;
+      }
+      for (const name of subdirectories(join(repo.cwd, dir))) children.push(`${dir}/${name}`);
     }
-    for (const entry of readdirSync(join(repo.cwd, dir), { withFileTypes: true })) {
-      if (entry.isDirectory()) visit(`${dir}/${entry.name}`);
-    }
-  };
-  for (const path of gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"]).toString("utf8").split("\0")) {
-    if (path.endsWith("/")) visit(path.slice(0, -1));
+    const ignored = ignoredAmong(repo, children);
+    level = children.filter((child) => !ignored.has(child));
   }
   return nested;
+}
+
+/** The names of the subdirectories of `dir`. A directory that cannot be read, or vanished, holds nothing the snapshot takes. */
+function subdirectories(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** The paths (relative to the worktree) that the ignore rules cover, out of `paths`: one git call for the whole list. */
+function ignoredAmong(repo: Repo, paths: readonly string[]): Set<string> {
+  if (paths.length === 0) return new Set<string>();
+  const listed = gitBytes(repo, ["check-ignore", "-z", "--stdin"], {
+    input: Buffer.from(paths.map((path) => `${path}\0`).join("")),
+    noMatchStatus: 1,
+  });
+  return new Set(nulRecords(listed).map((record) => record.toString("utf8")));
 }
 
 /**
  * Whether git takes `dir` (relative to the worktree) for a repository root, which means its own toplevel is that directory.
  * A `.git` entry git does not accept (an empty directory, a file pointing nowhere) leaves the directory plain files.
  */
-function isRepositoryRoot(worktree: string, dir: string): boolean {
+function isRepositoryRoot(worktree: string, dir: string, deadline?: number): boolean {
   const target = join(worktree, dir);
   // The variables of the snapshot's own repository must not steer discovery from the candidate directory.
   const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
@@ -339,10 +370,13 @@ function isRepositoryRoot(worktree: string, dir: string): boolean {
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
   try {
-    const toplevel = git({ cwd: target, env, shadow: false }, ["rev-parse", "--show-toplevel"]);
+    const toplevel = git({ cwd: target, env, shadow: false, deadline }, ["rev-parse", "--show-toplevel"]);
     return realpathSync(toplevel) === realpathSync(target);
-  } catch {
-    return false;
+  } catch (error) {
+    if (deadline !== undefined && Date.now() >= deadline) throw error;
+    // git refuses a repository another user owns ("dubious ownership"). It is still a repository, and `git add` would
+    // record it as a gitlink.
+    return error instanceof CheckpointError && /dubious ownership/.test(error.message);
   }
 }
 
@@ -585,7 +619,10 @@ interface PathTarget {
 interface PathPlan {
   /** Repository-relative paths the checkpoint holds: restored from it. */
   readonly restore: readonly string[];
-  /** Files the worktree snapshot holds and the checkpoint lacks: each removed on its own. */
+  /**
+   * Files the worktree snapshot holds and the checkpoint lacks, and snapshot files standing where a restored path must go:
+   * each removed on its own, before the restore.
+   */
   readonly remove: readonly string[];
 }
 
@@ -621,23 +658,34 @@ function within(spec: string, file: string): boolean {
  * only files removed are those it holds and the checkpoint lacks. Every refusal is raised here, before any change.
  */
 function planPathRestore(repo: Repo, full: string, preTree: string, targets: readonly PathTarget[]): PathPlan {
-  const checkpointFiles = gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", full]).toString("utf8").split("\0").filter(Boolean);
-  const remove = gitBytes(repo, [
-    "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
-    ...targets.map((target) => `:(literal)${target.spec}`),
-  ])
-    .toString("utf8")
-    .split("\0")
-    .filter(Boolean);
+  // Each listing is read once; the checks are lookups in these, never a git call per file.
+  const checkpoint = new Map<string, { mode: string; sha: string }>();
+  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("utf8").split("\0")) {
+    if (record === "") continue;
+    const tab = record.indexOf("\t");
+    const [mode, , sha] = record.slice(0, tab).split(" ");
+    checkpoint.set(record.slice(tab + 1), { mode, sha });
+  }
+  const snapshot = new Set(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]).toString("utf8").split("\0").filter(Boolean));
+  const remove = new Set(
+    gitBytes(repo, [
+      "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
+      ...targets.map((target) => `:(literal)${target.spec}`),
+    ])
+      .toString("utf8")
+      .split("\0")
+      .filter(Boolean),
+  );
   const restore: string[] = [];
   for (const target of targets) {
-    const inCheckpoint = checkpointFiles.some((file) => within(target.spec, file));
-    if (!inCheckpoint && !remove.some((file) => within(target.spec, file))) {
+    const files = [...checkpoint].filter(([file]) => within(target.spec, file));
+    if (files.length === 0 && ![...remove].some((file) => within(target.spec, file))) {
       throw new CheckpointError(
         `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
       );
     }
-    if (inCheckpoint) restore.push(target.spec);
+    if (files.length > 0) restore.push(target.spec);
+    for (const [file, entry] of files) checkRestoredFile(repo.cwd, file, entry, snapshot, remove);
   }
   for (const file of remove) {
     if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
@@ -650,17 +698,75 @@ function planPathRestore(repo: Repo, full: string, preTree: string, targets: rea
       throw new CheckpointError(`"${file}" is a directory in the worktree, not a file; nothing was changed`);
     }
   }
-  return { restore, remove };
+  return { restore, remove: [...remove] };
 }
 
 /**
- * Carry out a planned path rollback: restore the checkpoint's versions, then remove the files the checkpoint lacks. The
- * `.omc` exclude keeps every OMC state file out of the restore, at any depth below the restored paths.
+ * Checks one checkpoint file against the worktree before a restore writes it, and records the snapshot files above it that
+ * must go first. Only the path and its ancestors are looked at, with `lstat`, never through a link.
+ */
+function checkRestoredFile(
+  worktree: string,
+  file: string,
+  entry: { readonly mode: string; readonly sha: string },
+  snapshot: ReadonlySet<string>,
+  remove: Set<string>,
+): void {
+  const parts = file.split("/");
+  for (let depth = 1; depth < parts.length; depth += 1) {
+    const ancestor = parts.slice(0, depth).join("/");
+    const stats = lstatSync(join(worktree, ancestor), { throwIfNoEntry: false });
+    if (!stats) return;
+    if (stats.isDirectory()) continue;
+    // A file or link stands where the checkpoint has a directory. The snapshot holds it, so it goes first; nothing below it
+    // on disk is reached.
+    if (!snapshot.has(ancestor)) {
+      throw new CheckpointError(`"${file}" lies under "${ancestor}", which is neither a directory nor in the snapshot; nothing was changed`);
+    }
+    remove.add(ancestor);
+    return;
+  }
+  const abs = join(worktree, file);
+  const stats = lstatSync(abs, { throwIfNoEntry: false });
+  if (!stats) return;
+  if (stats.isDirectory()) {
+    if (!holdsOnlySnapshotFiles(worktree, file, snapshot)) {
+      throw new CheckpointError(`"${file}" is a directory holding files the snapshot does not hold; nothing was changed`);
+    }
+    return;
+  }
+  if (snapshot.has(file) || identicalToCheckpoint(abs, stats, entry)) return;
+  throw new CheckpointError(`"${file}" differs from the checkpoint and is not in the snapshot (ignored, nested or .omc); nothing was changed`);
+}
+
+/** Whether every file and link under the directory `dir` is in the snapshot. A directory that holds nothing has nothing to lose. */
+function holdsOnlySnapshotFiles(worktree: string, dir: string, snapshot: ReadonlySet<string>): boolean {
+  return readdirSync(join(worktree, dir), { withFileTypes: true }).every((entry) => {
+    const path = `${dir}/${entry.name}`;
+    return entry.isDirectory() ? holdsOnlySnapshotFiles(worktree, path, snapshot) : snapshot.has(path);
+  });
+}
+
+/** Whether the worktree file holds the bytes of the checkpoint's blob, so restoring it changes nothing. */
+function identicalToCheckpoint(
+  abs: string,
+  stats: { isFile(): boolean },
+  entry: { readonly mode: string; readonly sha: string },
+): boolean {
+  if (!stats.isFile() || (entry.mode !== "100644" && entry.mode !== "100755")) return false;
+  const body = readFileSync(abs);
+  // The id git gives these bytes. A checkpoint of another hash, or one written through a clean filter, compares unequal
+  // and the file is refused.
+  return createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex") === entry.sha;
+}
+
+/**
+ * Carry out a planned path rollback: remove the files the checkpoint lacks, then restore the checkpoint's versions. The
+ * removals come first, while the disk is still the state the plan checked: a restore that replaces a directory or link in
+ * the way would otherwise send the removals through the new entry. The `.omc` exclude keeps every OMC state file out of
+ * the restore, at any depth below the restored paths.
  */
 function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
-  if (plan.restore.length > 0) {
-    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
-  }
   if (plan.remove.length > 0) {
     gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
       input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
@@ -670,6 +776,9 @@ function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
       // unlink never follows a link: a symlink is removed itself and its target stays.
       if (lstatSync(abs, { throwIfNoEntry: false })) unlinkSync(abs);
     }
+  }
+  if (plan.restore.length > 0) {
+    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
   }
 }
 

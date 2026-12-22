@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync, lstatSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -639,6 +639,105 @@ describe("rollback of .omc files and of paths", () => {
     expect(readFileSync(join(outside, "victim.txt"), "utf8")).toBe("outside\n");
     expect(existsSync(join(dir, "link"))).toBe(true);
     expect(existsSync(join(dir, ".git"))).toBe(true);
+  });
+
+  it("does not write through a link the checkpoint holds once a directory with a copy stands in its place", () => {
+    const dir = makeRepo();
+    const outside = mkdtempSync(join(tmpdir(), "omc-checkpoint-outside-"));
+    tempDirs.push(outside);
+    writeFileSync(join(outside, "victim.txt"), "outside\n");
+    symlinkSync(outside, join(dir, "link"));
+    const id = createCheckpoint(dir, "before changes");
+    rmSync(join(dir, "link"));
+    mkdirSync(join(dir, "link"));
+    writeFileSync(join(dir, "link", "victim.txt"), "copy\n");
+
+    rollbackToCheckpoint(dir, id, false, { paths: ["link"] });
+
+    expect(readFileSync(join(outside, "victim.txt"), "utf8")).toBe("outside\n");
+    expect(lstatSync(join(dir, "link")).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses to overwrite an ignored file that differs from the checkpoint and leaves it unchanged", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, ".env"), "TOKEN=old\n");
+    const id = createCheckpoint(dir, "before changes");
+    appendFileSync(join(dir, ".gitignore"), ".env\n");
+    writeFileSync(join(dir, ".env"), "TOKEN=real\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: [".env"] })).toThrow(CheckpointError);
+
+    expect(readFileSync(join(dir, ".env"), "utf8")).toBe("TOKEN=real\n");
+  });
+
+  it("refuses a file replaced by a directory that holds an ignored file and leaves the directory unchanged", () => {
+    const dir = makeRepo();
+    appendFileSync(join(dir, ".gitignore"), "secret\n");
+    writeFileSync(join(dir, "a"), "file\n");
+    const id = createCheckpoint(dir, "before changes");
+    rmSync(join(dir, "a"));
+    mkdirSync(join(dir, "a"));
+    writeFileSync(join(dir, "a", "secret"), "keep\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["a"] })).toThrow(CheckpointError);
+
+    expect(readFileSync(join(dir, "a", "secret"), "utf8")).toBe("keep\n");
+  });
+
+  it("restores a path while an ignored file lies next to it, and leaves the ignored file alone", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "ignored.txt"), "before\n");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    writeFileSync(join(dir, "ignored.txt"), "after\n");
+
+    rollbackToCheckpoint(dir, id, false, { paths: ["base.txt"] });
+
+    expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("v1\n");
+    expect(readFileSync(join(dir, "ignored.txt"), "utf8")).toBe("after\n");
+  });
+
+  it("changes nothing and writes no point when one of two paths is refused", () => {
+    const dir = makeRepo();
+    appendFileSync(join(dir, ".gitignore"), "secret\n");
+    writeFileSync(join(dir, "a"), "file\n");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    rmSync(join(dir, "a"));
+    mkdirSync(join(dir, "a"));
+    writeFileSync(join(dir, "a", "secret"), "keep\n");
+    const points = listCheckpoints(dir).length;
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["base.txt", "a"] })).toThrow(CheckpointError);
+
+    expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("v2\n");
+    expect(readFileSync(join(dir, "a", "secret"), "utf8")).toBe("keep\n");
+    expect(listCheckpoints(dir)).toHaveLength(points);
+  });
+
+  it("swaps a file for a directory and back when the paths hold only snapshot files", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "a"), "file\n");
+    const fileId = createCheckpoint(dir, "file");
+    rmSync(join(dir, "a"));
+    mkdirSync(join(dir, "a"));
+    writeFileSync(join(dir, "a", "new.txt"), "new\n");
+
+    rollbackToCheckpoint(dir, fileId, false, { paths: ["a"] });
+
+    expect(lstatSync(join(dir, "a")).isFile()).toBe(true);
+    expect(readFileSync(join(dir, "a"), "utf8")).toBe("file\n");
+
+    const other = makeRepo();
+    mkdirSync(join(other, "a"));
+    writeFileSync(join(other, "a", "x.txt"), "x\n");
+    const dirId = createCheckpoint(other, "directory");
+    rmSync(join(other, "a"), { recursive: true });
+    writeFileSync(join(other, "a"), "file\n");
+
+    rollbackToCheckpoint(other, dirId, false, { paths: ["a"] });
+
+    expect(readFileSync(join(other, "a", "x.txt"), "utf8")).toBe("x\n");
   });
 
   it("refuses the whole repository for --path . and reads a glob path literally", () => {
