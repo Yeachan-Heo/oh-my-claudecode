@@ -9,6 +9,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
+import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } from '../../integrations/msgraph/recording.js';
 import {
   handleTranscriptNotification,
   interruptedJobs,
@@ -176,25 +177,33 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
 /**
  * Registers the source. It refuses to start, with a message, unless the receiver settings and the app registration are
  * complete. Events carry no sender, so the source is trusted: the clientState check is the authentication. A transcript
- * notification runs its transcript job; any other notification is one plain event.
+ * notification runs its transcript job; a recording notification runs its recording job when OMC_MSGRAPH_STT_CMD is set;
+ * any other notification is one plain event.
  */
 export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactory {
   return async (ctx: ChannelSourceContext) => {
     const config = readReceiverConfig(env);
     const graph = createGraphClient({ credentials: readGraphCredentials(env) });
+    const sttTemplate = sttTemplateFrom(env);
     const retryDelaysMs = retryDelaysFrom(env);
-    const runTranscript = async (notification: { id: string; resource: string }): Promise<void> => {
+    const emit = (eventId: string, event: { content: string; meta: Record<string, string> }) =>
+      ctx.emit({ eventId, content: event.content, meta: event.meta });
+    const runJob = async (notification: { id: string; resource: string }): Promise<void> => {
       if (parseTranscriptResource(notification.resource)) {
         const outcome = await handleTranscriptNotification(notification, {
           omcRoot: ctx.omcRoot,
           graph,
-          env,
           retryDelaysMs,
           signal: ctx.signal,
-          emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
+          emit,
         });
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
+        }
+      } else if (sttTemplate !== undefined && parseRecordingResource(notification.resource)) {
+        const outcome = await handleRecordingNotification(notification, { omcRoot: ctx.omcRoot, graph, sttTemplate, env, emit });
+        if (outcome === 'failed') {
+          console.error(`[omc-channel] msgraph recording of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
       }
     };
@@ -217,11 +226,21 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
           if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
           return;
         }
-        if (parseTranscriptResource(notification.resource)) {
-          // A transcript job can wait minutes between retries, so it runs on its own and does not hold Graph's answer.
-          runTranscript(notification).catch((error: unknown) => {
+        if (parseTranscriptResource(notification.resource) || (sttTemplate !== undefined && parseRecordingResource(notification.resource))) {
+          // A job can wait minutes between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
+          runJob(notification).catch((error: unknown) => {
             console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
           });
+          return;
+        }
+        if (parseRecordingResource(notification.resource)) {
+          // Without OMC_MSGRAPH_STT_CMD nothing is downloaded. The session is told that the recording was not transcribed.
+          const delivered = await ctx.emit({
+            eventId: notification.id,
+            content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}: not downloaded or transcribed, OMC_MSGRAPH_STT_CMD is not set`,
+            meta: { change_type: notification.changeType },
+          });
+          if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
           return;
         }
         // A plain notification gets 202 only once the channel has taken it; otherwise Graph sends it again.
@@ -236,7 +255,7 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     // A job that a restart interrupted runs again. A state file that cannot be read is logged; the source still starts.
     try {
       for (const job of interruptedJobs(ctx.omcRoot)) {
-        runTranscript(job).catch((error: unknown) => {
+        runJob(job).catch((error: unknown) => {
           console.error(`[omc-channel] msgraph job ${job.id} failed: ${error instanceof Error ? error.message : String(error)}`);
         });
       }

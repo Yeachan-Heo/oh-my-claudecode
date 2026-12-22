@@ -18,6 +18,10 @@ export const RENEW_WITHIN_MS = 24 * HOUR_MS;
 const TOKEN_MARGIN_MS = 60_000;
 /** The timeout of one Graph call. */
 const JSON_TIMEOUT_MS = 30_000;
+/** The timeout of a recording download, which can be large. */
+const RECORDING_TIMEOUT_MS = 10 * 60_000;
+/** A recording above this size is refused before it is stored. */
+export const MAX_RECORDING_BYTES = 1024 ** 3;
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -53,6 +57,12 @@ export interface GraphClient {
    * through the user who organized it, so the path names that user.
    */
   transcriptContent(userId: string, meetingId: string, transcriptId: string): Promise<string | null>;
+  /** The contentCorrelationId of the recording, which links it to the transcript of the same call. */
+  recordingCorrelationId(userId: string, meetingId: string, recordingId: string): Promise<string | undefined>;
+  /** The contentCorrelationId of every transcript of the meeting. */
+  transcriptCorrelationIds(userId: string, meetingId: string): Promise<string[]>;
+  /** The recording's bytes as a response to read as a stream. Refused when the size is known to be over the limit. */
+  recordingContent(userId: string, meetingId: string, recordingId: string): Promise<Response>;
 }
 
 export class GraphError extends Error {
@@ -115,7 +125,13 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     return token;
   }
 
-  async function request(method: string, url: string, body?: unknown, accept?: string): Promise<Response> {
+  async function request(
+    method: string,
+    url: string,
+    body?: unknown,
+    accept?: string,
+    timeoutMs = JSON_TIMEOUT_MS,
+  ): Promise<Response> {
     const { value } = await accessToken();
     const headers: Record<string, string> = { Authorization: `Bearer ${value}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -124,7 +140,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   }
 
@@ -178,6 +194,48 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       if (response.status === 404) return null;
       await expectOk(response, 'transcript content');
       return response.text();
+    },
+
+    async recordingCorrelationId(userId, meetingId, recordingId) {
+      const response = await request(
+        'GET',
+        `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}`,
+      );
+      await expectOk(response, 'get recording');
+      const recording = (await response.json()) as { contentCorrelationId?: unknown };
+      return typeof recording.contentCorrelationId === 'string' ? recording.contentCorrelationId : undefined;
+    },
+
+    async transcriptCorrelationIds(userId, meetingId) {
+      const ids: string[] = [];
+      let url: string | undefined = `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts`;
+      while (url !== undefined) {
+        // The token is sent only to Graph, so a next link that points elsewhere is refused.
+        if (!url.startsWith(`${GRAPH_BASE_URL}/`)) throw new GraphError('list transcripts: next link is not a Graph URL', 0);
+        const response = await request('GET', url);
+        await expectOk(response, 'list transcripts');
+        const page = (await response.json()) as { value?: { contentCorrelationId?: unknown }[]; '@odata.nextLink'?: string };
+        for (const item of page.value ?? []) {
+          if (typeof item.contentCorrelationId === 'string') ids.push(item.contentCorrelationId);
+        }
+        url = page['@odata.nextLink'];
+      }
+      return ids;
+    },
+
+    async recordingContent(userId, meetingId, recordingId) {
+      const response = await request(
+        'GET',
+        `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/content`,
+        undefined,
+        undefined,
+        RECORDING_TIMEOUT_MS,
+      );
+      await expectOk(response, 'recording content');
+      if (Number(response.headers.get('content-length') ?? 0) > MAX_RECORDING_BYTES) {
+        throw new GraphError('recording is larger than 1 GiB', 413);
+      }
+      return response;
     },
   };
 }

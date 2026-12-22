@@ -746,6 +746,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MSGRAPH_STT_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_MSGRAPH_TRANSCRIPT_RETRY",
       "class": "public"
     },
