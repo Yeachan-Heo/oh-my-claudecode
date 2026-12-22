@@ -1,8 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveMode } from '../../scripts/lib/memory-modes.mjs';
+import { findBundledModesDir, resolveMode } from '../../scripts/lib/memory-modes.mjs';
 import { runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
@@ -10,6 +12,8 @@ import {
   observationRows,
   openEvents,
 } from '../../scripts/lib/observation-store.mjs';
+import { autoMemoryDir, projectMemoryRootOf } from '../../scripts/lib/auto-memory-store.mjs';
+import { runRebuild } from '../../scripts/auto-memory.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const template = (name: string) => JSON.parse(readFileSync(new URL(`../../templates/memory-modes/${name}.json`, import.meta.url), 'utf8'));
@@ -70,13 +74,23 @@ describe('memory modes', () => {
     expect(mode).toMatchObject({ id: 'knowledge', source: 'project', role: template('knowledge').role });
   });
 
-  it('uses the global mode when the project file is broken, and logs it', async () => {
+  it('uses OMC_MEMORY_MODE when the project file is broken, and logs it', async () => {
     writeProjectFile('{');
 
-    const mode = await resolveMode({ cwd, env: {}, configDir });
+    const mode = await resolveMode({ cwd, env: { OMC_MEMORY_MODE: 'knowledge' }, configDir });
 
-    expect(mode.id).toBe('code');
+    expect(mode).toMatchObject({ id: 'knowledge', source: 'env' });
     expect(await modesLog()).toContain('memory-mode.json');
+  });
+
+  it('finds the bundled templates from the packaged bridge folder and from scripts/lib', () => {
+    // The released package has bridge/cli.cjs one folder below its root, where templates/memory-modes sits.
+    const pkg = join(root, 'pkg');
+    mkdirSync(join(pkg, 'bridge'), { recursive: true });
+    mkdirSync(join(pkg, 'templates', 'memory-modes'), { recursive: true });
+
+    expect(findBundledModesDir(join(pkg, 'bridge'))).toBe(join(pkg, 'templates', 'memory-modes'));
+    expect(existsSync(join(findBundledModesDir(fileURLToPath(new URL('../../scripts/lib', import.meta.url))), 'code.json'))).toBe(true);
   });
 
   it('ignores a user file named as a bundled mode and logs it', async () => {
@@ -158,5 +172,50 @@ describe('memory modes', () => {
 
       expect(storedTypes()).toEqual(['person']);
     });
+  });
+});
+
+describe('autonomous memory mode', () => {
+  it.skipIf(process.platform === 'win32')('gives the rebuild the role of the chosen mode and names the mode in the summary', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-auto-mode-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    try {
+      const project = join(root, 'project');
+      mkdirSync(project);
+      execFileSync('git', ['init', '--quiet', project]);
+      const projectDir = realpathSync(project);
+      // An idle session of the project (two days old), in the transcript folder Claude Code uses for it.
+      const claudeDir = join(root, 'claude');
+      const transcripts = join(claudeDir, 'projects', projectDir.replace(/[^A-Za-z0-9]/g, '-'));
+      mkdirSync(transcripts, { recursive: true });
+      const transcript = join(transcripts, 'session-1.jsonl');
+      writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix the cache key' }, sessionId: 'session-1' })}\n`);
+      const twoDaysAgo = (Date.now() - 2 * 24 * 60 * 60 * 1000) / 1000;
+      utimesSync(transcript, twoDaysAgo, twoDaysAgo);
+      // A fake claude: it appends its arguments and its prompt to a log and answers with one result line.
+      const log = join(root, 'calls.log');
+      const fake = join(root, 'fake-claude');
+      writeFileSync(fake, [
+        '#!/bin/sh',
+        `printf '%s\\n' "$@" >> '${log}'`,
+        `/bin/cat >> '${log}'`,
+        'echo \'{"type":"result","is_error":false,"result":"Summary text.","total_cost_usd":0}\'',
+      ].join('\n') + '\n', { mode: 0o755 });
+
+      const report = await runRebuild({
+        project,
+        env: { ...process.env, OMC_AUTO_MEMORY: '1', OMC_MEMORY_MODE: 'code--pl', OMC_CLAUDE_CHILD_BIN: fake, CLAUDE_CONFIG_DIR: claudeDir },
+      });
+
+      expect(report).toMatchObject({ status: 'ok', extracted: 1, summary: true });
+      expect(readFileSync(log, 'utf8')).toContain('Write observations and summaries in Polish.');
+      const summary = join(autoMemoryDir(await resolveOmcStateRoot(project), projectMemoryRootOf(project)), 'memory_summary.md');
+      expect(readFileSync(summary, 'utf8').split('\n')[0]).toBe('Mode: code--pl');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
