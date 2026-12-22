@@ -7,6 +7,7 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { homedir, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
 import { maskSecrets } from './jev-mask.mjs';
@@ -92,11 +93,79 @@ export function readRecoverRecord(omcRoot, sid) {
   }
 }
 
-/** SessionStart: index the project and write where this session runs. A no-op unless OMC_RECOVER=1. */
-export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env }) {
+/** How many ancestors of the hook are searched for the claude host process. */
+const HOST_SEARCH_DEPTH = 8;
+
+/**
+ * The process with this pid: parent pid, start time as `ps` prints it, and command line. Null when no such process
+ * exists. Throws when the process table cannot be read, so the caller can tell "gone" from "unknown".
+ */
+export function processInfo(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error && error.code === 'ESRCH') return null;
+    throw error;
+  }
+  const out = execFileSync('ps', ['-o', 'ppid=,lstart=,args=', '-p', String(pid)], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+  });
+  const match = out.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/);
+  if (!match) throw new Error(`unexpected ps output for pid ${pid}`);
+  return { ppid: Number(match[1]), start: match[2].replace(/\s+/g, ' '), args: match[3] };
+}
+
+/** A command line of the claude host: `claude` itself, or node or bun running claude-code's cli.js. Shells never match. */
+export function isClaudeHost(args) {
+  const [program = '', ...rest] = String(args).trim().split(/\s+/);
+  const name = program.split('/').pop();
+  if (name === 'claude') return true;
+  return (name === 'node' || name === 'bun') && rest.some((token) => /(^|\/)claude-code\/cli\.js$/.test(token));
+}
+
+/** The claude host of the hook: the first ancestor of `startPid` whose command isClaudeHost names. Null when none is found. */
+export function hostProcess(startPid = process.ppid, lookup = processInfo) {
+  let pid = startPid;
+  for (let depth = 0; depth < HOST_SEARCH_DEPTH && pid > 1; depth += 1) {
+    const info = lookup(pid);
+    if (!info) return null;
+    if (isClaudeHost(info.args)) return { pid, start: info.start };
+    pid = info.ppid;
+  }
+  return null;
+}
+
+function hostOrNull(lookup) {
+  try {
+    return hostProcess(process.ppid, lookup);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
+ * pid now belongs to another process. Null when no host was recorded or the process table cannot be read.
+ */
+export function hostAlive(record, lookup = processInfo) {
+  if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
+  try {
+    const info = lookup(record.hostPid);
+    if (!info) return false;
+    return info.start === record.hostStart;
+  } catch {
+    return null;
+  }
+}
+
+/** SessionStart: index the project and write where this session runs and which claude host runs it. A no-op unless OMC_RECOVER=1. */
+export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup = processInfo }) {
   if (!recoverEnabled(env) || !isSafeSessionId(sessionId)) return;
   recordProject(globalStateRoot(env), { projectRoot: directory, omcRoot, ts: new Date().toISOString() });
   mkdirSync(sessionDir(omcRoot, sessionId), { recursive: true });
+  const host = hostOrNull(lookup);
   writeFileSync(recoverRecordPath(omcRoot, sessionId), `${JSON.stringify({
     cwd: data.cwd || directory,
     transcript_path: data.transcript_path ?? null,
@@ -104,6 +173,9 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     permission_mode: data.permission_mode ?? null,
     model: data.model ?? null,
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
+    configDir: env.CLAUDE_CONFIG_DIR || null,
+    hostPid: host?.pid ?? null,
+    hostStart: host?.start ?? null,
   }, null, 2)}\n`, 'utf8');
 }
 

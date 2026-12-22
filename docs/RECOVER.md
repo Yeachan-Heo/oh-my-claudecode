@@ -1,19 +1,38 @@
 # Session recovery
 
 After a restart, a crash, or a shutdown, the Claude Code sessions that were running are interrupted. With `OMC_RECOVER=1`
-OMC records where each session ran, and `omc recover` finds the interrupted sessions and resumes them.
+OMC records where each session ran and which claude process ran it. `omc recover` lists the interrupted sessions and
+resumes them.
 
 The switch is off by default. With it off, no recovery file is written and no pending question is kept.
 
 ## What gets recorded
 
 - `<omc state root>/state/sessions/<session id>/recover.json` at SessionStart: working directory, transcript path, boot
-  time, permission mode, model, and the plugin root.
+  time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
+  pid and start time).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
 
 The global state root is `OMC_STATE_DIR` when set, otherwise `~/.omc`.
+
+## What counts as interrupted
+
+A session is listed only when all three hold:
+
+1. Its run ledger has a start edge with no end edge. The ledger records the watched modes only: `ralph`, `autopilot`,
+   `team` and `ultragoal`, when they are started through the OMC state tools. A session without one of these modes is
+   not listed.
+2. Its mode state for that run is still `active: true`. A mode switched off by a direct write leaves no end edge, so
+   this is read from the state file.
+3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another process
+   (a different start time).
+
+A session without proof for the third point is not listed. A running session is never listed, however it was started
+(`claude`, `claude -r`, `claude --continue` or `claude --resume`). The host process is the first ancestor of the
+SessionStart hook whose command is `claude`, or `node` or `bun` running `claude-code/cli.js`. When none is found, nothing
+is recorded for the session and it is never listed. The check reads the process table with `ps` (Linux and macOS).
 
 ## Commands
 
@@ -23,13 +42,17 @@ omc recover resume <session-id...> [--max 10] [--prompt <text>] [--allow-bypass]
 omc recover auto
 ```
 
-- `list` classifies the sessions whose run ledger has a start without an end, and whose boot time changed or whose
-  transcript has been idle for ten minutes with no resumed `claude` process.
-- `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<id>` in the saved directory.
-  It needs `tmux` and `claude` on PATH. The plugin root is passed with `--plugin-dir` when it is outside the host's
-  plugin folder. The bypass-permissions mode is not restored unless `--allow-bypass` is given.
-- `auto` resumes every session whose boot time changed. It needs `OMC_RECOVER=1`. Install it as a user service that
-  runs at login, for example a systemd user unit:
+- `list` shows each interrupted session with its kind and reason. Reason `boot-changed`: the machine restarted after the
+  session was last started. Reason `host-exited`: its host process ended in the same boot, for example after a crash or
+  a closed terminal.
+- `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
+  id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The plugin root is passed with `--plugin-dir` when
+  it is outside the host's plugin folder. The saved `CLAUDE_CONFIG_DIR` is set for the resumed session. The
+  bypass-permissions mode is not restored unless `--allow-bypass` is given. When no permission mode was recorded, the
+  session resumes in the default mode and the output says so.
+- `auto` resumes the sessions with reason `boot-changed`, at most 10 per run; the rest are reported as
+  `skipped, over --max 10`. The limit is fixed for `auto`. Sessions with reason `host-exited` are left to `resume`. It
+  needs `OMC_RECOVER=1`. Install it as a user service that runs at login:
 
 ```
 [Unit]
@@ -37,12 +60,19 @@ Description=Resume sessions interrupted by a restart
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
+KillMode=process
 Environment=OMC_RECOVER=1
 ExecStart=/usr/bin/env omc recover auto
 
 [Install]
 WantedBy=default.target
 ```
+
+`RemainAfterExit=yes` keeps the unit active after `auto` exits. `KillMode=process` makes stopping the unit signal only its
+main process, which has already exited. Without these two lines systemd stops the unit right after `auto` and kills every
+process in its cgroup, including the tmux server that `resume` started. `omc`, `tmux` and `claude` must be on the PATH of
+the user manager. A user unit may not inherit the shell PATH, so use absolute paths or set `Environment=PATH=...`.
 
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
 
@@ -58,12 +88,17 @@ WantedBy=default.target
 
 - `0`: done.
 - `1`: `tmux` or `claude` is not on PATH, or `auto` runs without `OMC_RECOVER=1`.
-- `2`: the session is not interrupted, is `degraded_history`, or its saved directory no longer exists.
+- `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
+  or its saved directory no longer exists.
 - `3`: the session was resumed three times within five minutes. An `operator_required` row is written to
   `<global state root>/recover/resumes.jsonl`; a person decides what to do next.
 
 ## Limits
 
+- The host process is found by its command: a claude binary whose argv[0] is a versioned path is not found, so its
+  sessions are never listed. Nothing is listed on Windows, where `ps` is not used.
+- The permission mode is recorded only when the SessionStart input carries it. Whether the host sends it there is not
+  verified on a live host.
 - Background sessions (agent view) are treated like terminal sessions. `claude respawn <id>` for them is not verified.
 - The herdr multiplexer is not used; resume always goes through tmux.
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.

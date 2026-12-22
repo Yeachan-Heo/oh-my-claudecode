@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { scanRecoverableSessions } from '../scan.js';
+import { type ProcessLookup, scanRecoverableSessions } from '../scan.js';
 
 const roots: string[] = [];
 
@@ -35,91 +35,131 @@ function writeLedger(f: Fixture, rows: Record<string, unknown>[]): void {
   writeFileSync(join(f.omcRoot, 'state', 'runs', 'ledger.jsonl'), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
 }
 
+function writeMode(f: Fixture, sid: string, active: boolean): void {
+  const dir = join(f.omcRoot, 'state', 'sessions', sid);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({ active, current_phase: 'execution' }));
+}
+
 function writeRecord(f: Fixture, sid: string, record: Record<string, unknown>): void {
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'recover.json'), JSON.stringify({ cwd: f.project, bootTime: 1000, permission_mode: 'default', pluginRoot: null, ...record }));
+  writeFileSync(join(dir, 'recover.json'), JSON.stringify({
+    cwd: f.project,
+    bootTime: 1000,
+    permission_mode: 'default',
+    pluginRoot: null,
+    hostPid: 4242,
+    hostStart: 'HOST',
+    ...record,
+  }));
 }
 
-function writeTranscript(f: Fixture, name: string, rows: unknown[], mtimeMs?: number): string {
+function writeTranscript(f: Fixture, name: string, rows: unknown[]): string {
   const path = join(f.project, name);
   writeFileSync(path, rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
-  if (mtimeMs !== undefined) utimesSync(path, mtimeMs / 1000, mtimeMs / 1000);
   return path;
 }
 
-const START = { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: 'abc', event: 'start', bootTime: 1000 };
+const START = { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: 'abc', event: 'start' };
 const END = { ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: 'abc', event: 'end', outcome: 'completed' };
 const ASSISTANT = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } };
 const USER = { type: 'user', message: { role: 'user', content: 'fix it' } };
-const NOW = Date.parse('2026-12-16T10:00:00Z');
-const FRESH = NOW - 60_000;
-const IDLE = NOW - 11 * 60_000;
+
+/** The session as a crash leaves it: a start edge, an active mode, a record with its claude host, and a transcript. */
+function seed(
+  f: Fixture,
+  opts: { rows?: unknown[]; record?: Record<string, unknown>; active?: boolean; ledger?: Record<string, unknown>[] } = {},
+): void {
+  writeLedger(f, opts.ledger ?? [START]);
+  writeMode(f, 'abc', opts.active ?? true);
+  writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', opts.rows ?? [ASSISTANT]), ...opts.record });
+}
+
+// Host process lookups. The record holds pid 4242 with start 'HOST'.
+const GONE: ProcessLookup = () => null;
+const LIVE: ProcessLookup = () => ({ ppid: 1, start: 'HOST', args: 'claude --resume abc' });
+const REUSED: ProcessLookup = () => ({ ppid: 1, start: 'OTHER', args: 'bash' });
+const UNREADABLE: ProcessLookup = () => {
+  throw new Error('ps cannot run');
+};
+
+function scan(f: Fixture, lookup: ProcessLookup, bootTime = 5000) {
+  return scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime, processInfo: lookup });
+}
 
 describe('scanRecoverableSessions', () => {
-  it('a boot change with no end edge is interrupted_turn with reason boot-changed', () => {
+  it('a host that is gone after a boot change is listed as boot-changed', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, GONE)).toMatchObject([{ sessionId: 'abc', kind: 'interrupted_turn', reason: 'boot-changed', cwd: f.project }]);
+  });
+
+  it('a host that is gone in the same boot is listed as host-exited', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, GONE, 1000)).toMatchObject([{ sessionId: 'abc', reason: 'host-exited' }]);
+  });
+
+  it('a pid that now belongs to another process counts as a gone host', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, REUSED, 1000)).toMatchObject([{ sessionId: 'abc', reason: 'host-exited' }]);
+  });
+
+  it('a live host is never listed, even after a boot change and an idle transcript', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, LIVE)).toEqual([]);
+  });
+
+  it('a host that cannot be checked is not listed', () => {
+    const f = fixture();
+    seed(f);
+    expect(scan(f, UNREADABLE)).toEqual([]);
+  });
+
+  it('a session whose record names no host is not listed, whatever its transcript', () => {
+    const f = fixture();
+    seed(f, { record: { hostPid: null, hostStart: null } });
+    expect(scan(f, GONE)).toEqual([]);
+  });
+
+  it('a session without a recover record is not listed', () => {
     const f = fixture();
     writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT], FRESH) });
-    const found = scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 5000, nowMs: NOW, claudeProcessArgs: () => [] });
-    expect(found).toMatchObject([{ sessionId: 'abc', kind: 'interrupted_turn', reason: 'boot-changed', cwd: f.project }]);
-    expect(found).toHaveLength(1);
+    writeMode(f, 'abc', true);
+    expect(scan(f, GONE)).toEqual([]);
+  });
+
+  it('a mode switched off by a direct write, with no end edge, is not resumed', () => {
+    const f = fixture();
+    seed(f, { active: false });
+    expect(scan(f, GONE)).toEqual([]);
+  });
+
+  it('a mode whose state file is gone is not resumed', () => {
+    const f = fixture();
+    seed(f);
+    rmSync(join(f.omcRoot, 'state', 'sessions', 'abc', 'ralph-state.json'));
+    expect(scan(f, GONE)).toEqual([]);
   });
 
   it('an end edge after the start clears the session', () => {
     const f = fixture();
-    writeLedger(f, [START, END]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT], FRESH) });
-    expect(scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 5000, nowMs: NOW, claudeProcessArgs: () => [] })).toEqual([]);
-  });
-
-  it('the same boot with a fresh transcript is still running', () => {
-    const f = fixture();
-    writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT], FRESH) });
-    expect(scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 1000, nowMs: NOW, claudeProcessArgs: () => [] })).toEqual([]);
-  });
-
-  it('a transcript idle for ten minutes with no resumed claude process is interrupted_turn with reason transcript-idle', () => {
-    const f = fixture();
-    writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT], IDLE) });
-    const found = scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 1000, nowMs: NOW, claudeProcessArgs: () => [] });
-    expect(found).toMatchObject([{ sessionId: 'abc', kind: 'interrupted_turn', reason: 'transcript-idle' }]);
-  });
-
-  it('an idle transcript with a live claude --resume process is still running', () => {
-    const f = fixture();
-    writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT], IDLE) });
-    expect(scanRecoverableSessions({
-      globalRoot: f.globalRoot,
-      bootTime: 1000,
-      nowMs: NOW,
-      claudeProcessArgs: () => ['claude --resume abc'],
-    })).toEqual([]);
+    seed(f, { ledger: [START, END] });
+    expect(scan(f, GONE)).toEqual([]);
   });
 
   it('a user prompt without an answer as the last row is interrupted_prompt', () => {
     const f = fixture();
-    writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: writeTranscript(f, 't.jsonl', [ASSISTANT, USER], FRESH) });
-    expect(scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 5000, nowMs: NOW, claudeProcessArgs: () => [] }))
-      .toMatchObject([{ sessionId: 'abc', kind: 'interrupted_prompt' }]);
+    seed(f, { rows: [ASSISTANT, USER] });
+    expect(scan(f, GONE)).toMatchObject([{ sessionId: 'abc', kind: 'interrupted_prompt' }]);
   });
 
   it('a missing transcript is degraded_history', () => {
     const f = fixture();
-    writeLedger(f, [START]);
-    writeRecord(f, 'abc', { transcript_path: join(f.project, 'gone.jsonl') });
-    expect(scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 5000, nowMs: NOW, claudeProcessArgs: () => [] }))
-      .toMatchObject([{ sessionId: 'abc', kind: 'degraded_history', reason: 'boot-changed' }]);
-  });
-
-  it('a session without a recover record is degraded_history', () => {
-    const f = fixture();
-    writeLedger(f, [START]);
-    expect(scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime: 5000, nowMs: NOW, claudeProcessArgs: () => [] }))
-      .toMatchObject([{ sessionId: 'abc', kind: 'degraded_history' }]);
+    seed(f, { record: { transcript_path: join(f.project, 'gone.jsonl') } });
+    expect(scan(f, GONE)).toMatchObject([{ sessionId: 'abc', kind: 'degraded_history', reason: 'boot-changed' }]);
   });
 });

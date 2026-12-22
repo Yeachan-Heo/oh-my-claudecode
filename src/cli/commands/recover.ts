@@ -15,9 +15,9 @@ import {
   readJsonLinesFile,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
+import { type ProcessLookup, type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { buildTmuxShellCommand, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import { buildTmuxShellCommand, buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
@@ -29,6 +29,7 @@ type Out = (line: string) => void;
 export interface ScanSettings {
   globalRoot?: string;
   bootTime?: number;
+  processInfo?: ProcessLookup;
 }
 
 export interface ResumeOptions extends ScanSettings {
@@ -48,7 +49,7 @@ function settings(options: ScanSettings): { globalRoot: string; bootTime: number
 
 function scan(options: ScanSettings): RecoverCandidate[] {
   const { globalRoot, bootTime } = settings(options);
-  return scanRecoverableSessions({ globalRoot, bootTime });
+  return scanRecoverableSessions({ globalRoot, bootTime, processInfo: options.processInfo });
 }
 
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
@@ -108,9 +109,13 @@ function resumeOne(
   if (candidate.permissionMode === 'bypassPermissions') {
     if (options.allowBypass) argv.push('--dangerously-skip-permissions');
     else out(`${sid}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
+  } else if (candidate.permissionMode === null) {
+    out(`${sid}: permission mode not recorded; resumed in the default mode`);
   }
   argv.push(options.prompt ?? DEFAULT_RESUME_PROMPT);
-  const command = buildTmuxShellCommand('claude', argv);
+  const command = candidate.configDir
+    ? buildTmuxShellCommandWithEnv('claude', argv, { CLAUDE_CONFIG_DIR: candidate.configDir })
+    : buildTmuxShellCommand('claude', argv);
   if (options.dryRun) {
     out(`${sid}: ${command}`);
     return 0;
@@ -143,7 +148,7 @@ export async function recoverResumeCommand(sids: string[], options: ResumeOption
     return 1;
   }
 
-  const byId = new Map(scanRecoverableSessions({ globalRoot, bootTime }).map((candidate) => [candidate.sessionId, candidate]));
+  const byId = new Map(scanRecoverableSessions({ globalRoot, bootTime, processInfo: options.processInfo }).map((candidate) => [candidate.sessionId, candidate]));
   let code = 0;
   for (const sid of sids.slice(0, max)) {
     code = Math.max(code, resumeOne(sid, byId.get(sid), globalRoot, options, out));

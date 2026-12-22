@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
+import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
 const roots: string[] = [];
 const savedEnv = { PATH: process.env.PATH, OMC_FAKE_LOG: process.env.OMC_FAKE_LOG, OMC_RECOVER: process.env.OMC_RECOVER };
@@ -48,14 +49,25 @@ function fixture(): Fixture {
   return { globalRoot, project, omcRoot, bin, log };
 }
 
-function sessionRow(f: Fixture, sid: string, record: Record<string, unknown> = {}, opts: { transcript?: boolean; end?: boolean } = {}): void {
+// The host process of the session: pid 4242 with start 'HOST'. GONE means it has exited; LIVE means it still runs.
+const GONE: ProcessLookup = () => null;
+const LIVE: ProcessLookup = () => ({ ppid: 1, start: 'HOST', args: 'claude --resume abc' });
+
+/** One session: a start edge (or an end edge too), an active ralph state, a recover record and a transcript. */
+function sessionRow(
+  f: Fixture,
+  sid: string,
+  record: Record<string, unknown> = {},
+  opts: { transcript?: boolean; end?: boolean } = {},
+): void {
   const runs = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
-  const start = { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: sid, event: 'start', bootTime: 1000 };
+  const start = { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: sid, event: 'start' };
   const end = { ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: sid, event: 'end', outcome: 'completed' };
   const rows = [start, ...(opts.end ? [end] : [])].map((row) => JSON.stringify(row)).join('\n');
   writeFileSync(runs, `${existsSync(runs) ? readFileSync(runs, 'utf-8') : ''}${rows}\n`);
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({ active: true, current_phase: 'execution' }));
   const transcript = join(f.project, `${sid}.jsonl`);
   if (opts.transcript !== false) writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'done' } })}\n`);
   writeFileSync(join(dir, 'recover.json'), JSON.stringify({
@@ -64,6 +76,8 @@ function sessionRow(f: Fixture, sid: string, record: Record<string, unknown> = {
     bootTime: 1000,
     permission_mode: 'default',
     pluginRoot: null,
+    hostPid: 4242,
+    hostStart: 'HOST',
     ...record,
   }));
 }
@@ -105,25 +119,68 @@ describe('omc recover', () => {
     const f = fixture();
     sessionRow(f, 'abc');
     const io = captured();
-    const code = await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, json: true }, io.out);
+    const code = await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, json: true }, io.out);
     expect(code).toBe(0);
     expect(JSON.parse(io.lines.join('\n'))).toMatchObject([{ sessionId: 'abc', kind: 'interrupted_turn', reason: 'boot-changed' }]);
   });
 
-  it('resume starts a detached tmux session in the saved cwd with --resume and the prompt', async () => {
+  it('a session whose host still runs is not listed and not resumed', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    const list = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: LIVE }, list.out)).toBe(0);
+    expect(list.lines).toEqual(['no interrupted sessions']);
+    const io = captured();
+    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: LIVE }, io.out);
+    expect(code).toBe(2);
+    expect(io.lines).toEqual(['abc: not an interrupted session']);
+    expect(calls(f)).toHaveLength(0);
+  });
+
+  it('a session whose ledger has an end edge is not listed', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', {}, { end: true });
+    const io = captured();
+    await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, io.out);
+    expect(io.lines).toEqual(['no interrupted sessions']);
+  });
+
+  it('resume starts a detached tmux session named from the id, in the saved cwd, with --resume and the prompt', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
     useFake(f);
     const io = captured();
-    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, prompt: 'check the mode' }, io.out);
+    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, prompt: 'check the mode' }, io.out);
     expect(code).toBe(0);
     const [argv] = calls(f);
     expect(argv).toBeDefined();
     expect(argv).toContain('-d');
+    expect(argv[argv.indexOf('-s') + 1]).toBe('omc-recover-abc');
     expect(argv[argv.indexOf('-c') + 1]).toBe(f.project);
     const command = argv[argv.length - 1];
     expect(command).toContain("'--resume' 'abc'");
     expect(command).toContain("'check the mode'");
+  });
+
+  it('the saved config dir is passed to the resumed session', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', { configDir: '/srv/claude-config' });
+    useFake(f);
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
+    const command = calls(f)[0][calls(f)[0].length - 1];
+    expect(command).toContain('CLAUDE_CONFIG_DIR');
+    expect(command).toContain('/srv/claude-config');
+  });
+
+  it('a session with no recorded permission mode says so and resumes in the default mode', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', { permission_mode: null });
+    useFake(f);
+    const io = captured();
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, io.out);
+    expect(io.lines.join('\n')).toContain('permission mode not recorded');
+    expect(calls(f)[0][calls(f)[0].length - 1]).not.toContain('--dangerously-skip-permissions');
   });
 
   it('a bypass-mode session gets no skip flag without --allow-bypass and says so', async () => {
@@ -131,7 +188,7 @@ describe('omc recover', () => {
     sessionRow(f, 'abc', { permission_mode: 'bypassPermissions' });
     useFake(f);
     const io = captured();
-    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT }, io.out);
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, io.out);
     expect(io.lines.join('\n')).toContain('permission mode not restored');
     expect(calls(f)[0][calls(f)[0].length - 1]).not.toContain('--dangerously-skip-permissions');
   });
@@ -140,7 +197,7 @@ describe('omc recover', () => {
     const f = fixture();
     sessionRow(f, 'abc', { permission_mode: 'bypassPermissions' });
     useFake(f);
-    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, allowBypass: true }, captured().out);
+    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, allowBypass: true }, captured().out);
     expect(code).toBe(0);
     expect(calls(f)[0][calls(f)[0].length - 1]).toContain('--dangerously-skip-permissions');
   });
@@ -149,7 +206,7 @@ describe('omc recover', () => {
     const f = fixture();
     sessionRow(f, 'abc', { pluginRoot: '/tmp/dev-omc' });
     useFake(f);
-    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT }, captured().out);
+    await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(calls(f)[0][calls(f)[0].length - 1]).toContain("'--plugin-dir' '/tmp/dev-omc'");
   });
 
@@ -159,7 +216,7 @@ describe('omc recover', () => {
     useFake(f);
     const codes: number[] = [];
     for (let i = 0; i < 4; i += 1) {
-      codes.push(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT }, captured().out));
+      codes.push(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out));
     }
     expect(codes).toEqual([0, 0, 0, 3]);
     expect(calls(f)).toHaveLength(3);
@@ -173,7 +230,7 @@ describe('omc recover', () => {
     for (const sid of sids) sessionRow(f, sid);
     useFake(f);
     const io = captured();
-    const code = await recoverResumeCommand(sids, { globalRoot: f.globalRoot, bootTime: BOOT, max: 10 }, io.out);
+    const code = await recoverResumeCommand(sids, { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, max: 10 }, io.out);
     expect(code).toBe(0);
     expect(calls(f)).toHaveLength(10);
     expect(io.lines.filter((line) => line.includes('skipped'))).toHaveLength(2);
@@ -183,7 +240,7 @@ describe('omc recover', () => {
     const f = fixture();
     sessionRow(f, 'abc', {}, { transcript: false });
     useFake(f);
-    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT }, captured().out);
+    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(code).toBe(2);
     expect(calls(f)).toHaveLength(0);
   });
@@ -193,7 +250,7 @@ describe('omc recover', () => {
     sessionRow(f, 'abc');
     useFake(f);
     const io = captured();
-    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, dryRun: true }, io.out);
+    const code = await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, dryRun: true }, io.out);
     expect(code).toBe(0);
     expect(calls(f)).toHaveLength(0);
     expect(io.lines.join('\n')).toContain("'--resume' 'abc'");
@@ -203,12 +260,24 @@ describe('omc recover', () => {
     const f = fixture();
     sessionRow(f, 'abc');
     useFake(f);
-    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT }, captured().out)).toBe(1);
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out)).toBe(1);
     expect(calls(f)).toHaveLength(0);
 
     process.env.OMC_RECOVER = '1';
-    const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT }, captured().out);
+    const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(code).toBe(0);
     expect(calls(f)).toHaveLength(1);
+  });
+
+  it('auto leaves a host-exited session in the same boot to a manual resume', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const io = captured();
+    const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: 1000, processInfo: GONE }, io.out);
+    expect(code).toBe(0);
+    expect(io.lines).toEqual([]);
+    expect(calls(f)).toHaveLength(0);
   });
 });

@@ -1075,6 +1075,7 @@ function buildSessionStartAdditionalContext(messages) {
 
   const sections = messages.map((message, index) => ({ index, message }));
   const priorityOrder = [
+    /<pending-question>/,
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
@@ -1835,6 +1836,19 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // Session recovery record and pending question (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is
+      // touched here.
+      let outsidePendingBlock = '';
+      try {
+        const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
+        const pending = data.source === 'resume' && noWorkspaceSessionId
+          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
+          : null;
+        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
+      } catch {
+        // Recovery records are advisory: never break session start on a write error.
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1845,6 +1859,7 @@ async function main() {
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
+        outsidePendingBlock,
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),

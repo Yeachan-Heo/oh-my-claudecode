@@ -2,10 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 const REPO = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+const loadLib = () => import(pathToFileURL(join(REPO, 'scripts', 'lib', 'session-recover.mjs')).href);
 const roots: string[] = [];
 
 afterAll(() => {
@@ -100,6 +101,56 @@ describe('session recovery records', () => {
     roots.push(quietHome);
     runScript('session-start.mjs', payload, quietHome, { OMC_RECOVER: '' });
     expect(existsSync(join(quietHome, '.omc', 'recover', 'projects.jsonl'))).toBe(false);
+  });
+});
+
+describe('claude host process', () => {
+  it('isClaudeHost names the claude binary and node running claude-code, never a shell or a plugin script', async () => {
+    const lib = await loadLib();
+    expect(lib.isClaudeHost('/home/u/.local/bin/claude --resume abc')).toBe(true);
+    expect(lib.isClaudeHost('node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume abc')).toBe(true);
+    expect(lib.isClaudeHost('/bin/sh -c node /home/u/.claude/plugins/omc/scripts/session-start.mjs')).toBe(false);
+    expect(lib.isClaudeHost('node /home/u/.claude/plugins/omc/scripts/run.cjs claude')).toBe(false);
+  });
+
+  it('hostProcess walks from the hook up to the first ancestor that is the claude host', async () => {
+    const lib = await loadLib();
+    const tree: Record<number, { ppid: number; start: string; args: string }> = {
+      [process.ppid]: { ppid: 77, start: 'Tue Dec 22 10:00:00 2026', args: 'node run.cjs session-start.mjs' },
+      77: { ppid: 88, start: 'Tue Dec 22 09:00:00 2026', args: '/home/u/.local/bin/claude --model x' },
+    };
+    expect(lib.hostProcess(process.ppid, (pid: number) => tree[pid] ?? null)).toEqual({ pid: 77, start: 'Tue Dec 22 09:00:00 2026' });
+  });
+
+  it('hostAlive is false only with proof: the process is gone, or its pid belongs to another process', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026' };
+    expect(lib.hostAlive({ bootTime: 1 })).toBe(null);
+    expect(lib.hostAlive(record, () => null)).toBe(false);
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Tue Dec 22 09:00:00 2026', args: 'claude' }))).toBe(true);
+    expect(lib.hostAlive(record, () => ({ ppid: 1, start: 'Mon Dec 21 08:00:00 2026', args: 'bash' }))).toBe(false);
+    expect(lib.hostAlive(record, () => { throw new Error('ps cannot run'); })).toBe(null);
+  });
+
+  it('the SessionStart record names the claude host and the config dir when one is set', async () => {
+    const lib = await loadLib();
+    const globalRoot = mkdtempSync(join(tmpdir(), 'omc-recover-host-global-'));
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-host-omc-'));
+    roots.push(globalRoot, omcRoot);
+    const tree: Record<number, { ppid: number; start: string; args: string }> = {
+      [process.ppid]: { ppid: 77, start: 'Tue Dec 22 10:00:00 2026', args: 'node run.cjs session-start.mjs' },
+      77: { ppid: 88, start: 'Tue Dec 22 09:00:00 2026', args: 'claude --model x' },
+    };
+    lib.recordSessionForRecovery({
+      omcRoot,
+      directory: omcRoot,
+      data: { transcript_path: join(omcRoot, 't.jsonl') },
+      sessionId: 's9',
+      env: { OMC_RECOVER: '1', OMC_STATE_DIR: globalRoot, CLAUDE_CONFIG_DIR: '/srv/claude-config' },
+      lookup: (pid: number) => tree[pid] ?? null,
+    });
+    const record = JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's9', 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', configDir: '/srv/claude-config' });
   });
 });
 

@@ -5,8 +5,19 @@ export interface RecoverRecord {
   permission_mode?: unknown;
   model?: unknown;
   pluginRoot?: unknown;
+  configDir?: unknown;
+  hostPid?: unknown;
+  hostStart?: unknown;
   [key: string]: unknown;
 }
+
+export interface ProcessInfo {
+  ppid: number;
+  start: string;
+  args: string;
+}
+
+export type ProcessLookup = (pid: number) => ProcessInfo | null;
 
 export function recoverEnabled(env?: Record<string, string | undefined>): boolean;
 export function globalStateRoot(env?: Record<string, string | undefined>): string;
@@ -19,3 +30,8 @@ export function readJsonLinesFile(path: string): unknown[];
 export function appendJsonLine(path: string, row: unknown): void;
 export function recordProject(globalRoot: string, entry: { projectRoot: string; omcRoot: string; ts: string }): void;
 export function readRecoverRecord(omcRoot: string, sid: string): RecoverRecord | null;
+export function sessionDir(omcRoot: string, sid: string): string;
+export function processInfo(pid: number): ProcessInfo | null;
+export function isClaudeHost(args: string): boolean;
+export function hostProcess(startPid?: number, lookup?: ProcessLookup): { pid: number; start: string } | null;
+export function hostAlive(record: RecoverRecord | null, lookup?: ProcessLookup): boolean | null;

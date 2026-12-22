@@ -1,29 +1,36 @@
 /**
- * Read-only scan for sessions a restart interrupted. A session is interrupted when its run ledger has a `start`
- * edge with no `end` edge and either the machine booted again since that start, or its transcript has been idle for ten
- * minutes with no `claude --resume <sid>` process running. The kind says what the transcript ends with.
+ * Read-only scan for sessions a restart or a crash interrupted. A session is listed only with proof that it is not
+ * running: its run ledger has a `start` edge with no `end` edge, its mode state for that run is still `active: true`, and
+ * its recover record names a claude host process (pid and start time) that is gone, or whose pid now belongs to another
+ * process. A session without that proof is not listed: a live session is never reported as interrupted.
  *
- * The scan never writes. The recovery records come from scripts/lib/session-recover.mjs (written by the hooks).
+ * The kind says what the transcript ends with. The scan never writes. The recovery records come from
+ * scripts/lib/session-recover.mjs (written by the hooks).
  */
 
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   bootTimeNow,
   globalStateRoot,
+  hostAlive,
+  isSafeSessionId,
+  type ProcessInfo,
+  processInfo,
   readJsonLinesFile,
   readRecoverRecord,
   recoverIndexPath,
+  sessionDir,
 } from '../../../scripts/lib/session-recover.mjs';
 
 /** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
 export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
-/** A transcript untouched for this long, with no resumed process, counts as an interrupted turn. */
-export const TRANSCRIPT_IDLE_MS = 10 * 60_000;
 
 export type RecoverKind = 'interrupted_turn' | 'interrupted_prompt' | 'degraded_history';
-export type RecoverReason = 'boot-changed' | 'transcript-idle';
+/** boot-changed: the machine restarted after the session was last started. host-exited: its host ended in the same boot. */
+export type RecoverReason = 'boot-changed' | 'host-exited';
+/** Looks up a process by pid: null when it does not exist. Throws when the process table cannot be read. */
+export type ProcessLookup = (pid: number) => ProcessInfo | null;
 
 export interface RecoverCandidate {
   sessionId: string;
@@ -35,14 +42,14 @@ export interface RecoverCandidate {
   transcriptPath?: string;
   permissionMode: string | null;
   pluginRoot: string | null;
+  configDir: string | null;
 }
 
 export interface ScanOptions {
   globalRoot?: string;
   bootTime?: number;
-  nowMs?: number;
-  /** Command lines of running processes that mention claude; null when they cannot be listed. */
-  claudeProcessArgs?: () => string[] | null;
+  /** Process lookup for the host check; defaults to `ps`. Tests inject it. */
+  processInfo?: ProcessLookup;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -51,19 +58,9 @@ function asObject(value: unknown): JsonObject | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
-function listClaudeProcessArgs(): string[] | null {
-  try {
-    return execFileSync('ps', ['-eo', 'args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 })
-      .split('\n')
-      .filter((line) => line.includes('claude'));
-  } catch {
-    return null;
-  }
-}
-
 interface OpenStart {
   sessionId: string;
-  bootTime?: number;
+  run: string;
 }
 
 /** Sessions whose latest start edge has no end edge, in ledger order, per run and session. */
@@ -71,15 +68,23 @@ function openStarts(omcRoot: string): OpenStart[] {
   const open = new Map<string, OpenStart>();
   for (const row of readJsonLinesFile(join(omcRoot, 'state', 'runs', 'ledger.jsonl'))) {
     const entry = asObject(row);
-    if (!entry || typeof entry.sessionId !== 'string') continue;
-    const key = `${String(entry.run)}\0${entry.sessionId}`;
-    if (entry.event === 'start') {
-      open.set(key, { sessionId: entry.sessionId, bootTime: typeof entry.bootTime === 'number' ? entry.bootTime : undefined });
-    } else if (entry.event === 'end') {
-      open.delete(key);
-    }
+    if (!entry || typeof entry.sessionId !== 'string' || !isSafeSessionId(entry.sessionId)) continue;
+    if (typeof entry.run !== 'string' || !/^[a-z][a-z0-9-]*$/.test(entry.run)) continue;
+    const key = `${entry.run}\0${entry.sessionId}`;
+    if (entry.event === 'start') open.set(key, { sessionId: entry.sessionId, run: entry.run });
+    else if (entry.event === 'end') open.delete(key);
   }
   return [...open.values()];
+}
+
+/** The mode state of the session for this run is still active. A mode switched off by a direct write leaves no end edge. */
+function modeStillActive(omcRoot: string, open: OpenStart): boolean {
+  try {
+    const state = asObject(JSON.parse(readFileSync(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`), 'utf8')));
+    return state?.active === true;
+  } catch {
+    return false;
+  }
 }
 
 function lastTranscriptRow(path: string | undefined): JsonObject | undefined {
@@ -107,28 +112,10 @@ function classify(transcriptPath: string | undefined): RecoverKind {
   return isUnansweredPrompt(last) ? 'interrupted_prompt' : 'interrupted_turn';
 }
 
-function transcriptIdle(path: string | undefined, nowMs: number): boolean {
-  if (!path || !existsSync(path)) return false;
-  try {
-    return statSync(path).mtimeMs <= nowMs - TRANSCRIPT_IDLE_MS;
-  } catch {
-    return false;
-  }
-}
-
 export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
   const globalRoot = options.globalRoot ?? globalStateRoot();
   const bootTime = options.bootTime ?? bootTimeNow();
-  const nowMs = options.nowMs ?? Date.now();
-  const processArgs = options.claudeProcessArgs ?? listClaudeProcessArgs;
-  let running: string[] | null | undefined;
-  // A session that a live `claude --resume <sid>` process holds is not interrupted; an unlistable process table is
-  // treated the same way, so the idle rule never claims a running session.
-  const resumedElsewhere = (sessionId: string): boolean => {
-    if (running === undefined) running = processArgs();
-    if (running === null) return true;
-    return running.some((args) => args.includes('--resume') && args.includes(sessionId));
-  };
+  const lookup = options.processInfo ?? processInfo;
 
   const seen = new Set<string>();
   const found: RecoverCandidate[] = [];
@@ -137,25 +124,26 @@ export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandi
     const projectRoot = project?.projectRoot;
     const omcRoot = project?.omcRoot;
     if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string') continue;
-    for (const start of openStarts(omcRoot)) {
-      if (seen.has(start.sessionId)) continue;
-      const record = readRecoverRecord(omcRoot, start.sessionId);
-      const transcriptPath = typeof record?.transcript_path === 'string' ? record.transcript_path : undefined;
-      const bootChanged = start.bootTime !== undefined && Math.abs(bootTime - start.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
-      let reason: RecoverReason | undefined = bootChanged ? 'boot-changed' : undefined;
-      if (!reason && transcriptIdle(transcriptPath, nowMs) && !resumedElsewhere(start.sessionId)) reason = 'transcript-idle';
-      if (!reason) continue;
-      seen.add(start.sessionId);
+    for (const open of openStarts(omcRoot)) {
+      if (seen.has(open.sessionId) || !modeStillActive(omcRoot, open)) continue;
+      const record = readRecoverRecord(omcRoot, open.sessionId);
+      // No record, no recorded host, or a host that may still run: the session is not reported.
+      if (!record || hostAlive(record, lookup) !== false) continue;
+      seen.add(open.sessionId);
+      const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
+      const recordedBoot = typeof record.bootTime === 'number' ? record.bootTime : undefined;
+      const restarted = recordedBoot !== undefined && Math.abs(bootTime - recordedBoot) > BOOT_CHANGE_TOLERANCE_SECONDS;
       found.push({
-        sessionId: start.sessionId,
+        sessionId: open.sessionId,
         kind: classify(transcriptPath),
-        reason,
+        reason: restarted ? 'boot-changed' : 'host-exited',
         projectRoot,
         omcRoot,
-        cwd: typeof record?.cwd === 'string' ? record.cwd : projectRoot,
+        cwd: typeof record.cwd === 'string' ? record.cwd : projectRoot,
         transcriptPath,
-        permissionMode: typeof record?.permission_mode === 'string' ? record.permission_mode : null,
-        pluginRoot: typeof record?.pluginRoot === 'string' ? record.pluginRoot : null,
+        permissionMode: typeof record.permission_mode === 'string' ? record.permission_mode : null,
+        pluginRoot: typeof record.pluginRoot === 'string' ? record.pluginRoot : null,
+        configDir: typeof record.configDir === 'string' ? record.configDir : null,
       });
     }
   }
