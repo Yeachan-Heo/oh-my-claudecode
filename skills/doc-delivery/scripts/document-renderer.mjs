@@ -86,11 +86,18 @@ function isObject(value) {
 }
 
 // Returns the saved entry for the format, or null. A malformed file is an error; the caller skips it for an explicit renderer.
-function readEntry(configPath, format) {
-  if (!existsSync(configPath)) return null;
+// A missing default file is no configuration. A file named by --config that is missing, and any other read error, is an error.
+function readEntry(configPath, format, explicit) {
+  let text;
+  try {
+    text = readFileSync(configPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT' && !explicit) return null;
+    throw new RendererError(`Renderer config ${configPath} cannot be read (${error.code ?? 'error'})`);
+  }
   let config;
   try {
-    config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config = JSON.parse(text);
   } catch (error) {
     throw new RendererError(`Renderer config ${configPath} is not valid JSON: ${error.message}`);
   }
@@ -166,7 +173,7 @@ async function main(argv) {
   const args = parseArgs(argv);
   // An explicit renderer ignores the saved configuration, including a malformed file.
   const configPath = args.config === undefined ? await defaultConfigPath() : resolvePath(args.config);
-  const entry = args.renderer === undefined ? readEntry(configPath, args.format) : null;
+  const entry = args.renderer === undefined ? readEntry(configPath, args.format, args.config !== undefined) : null;
   return selectRenderer({ ...args, entry });
 }
 

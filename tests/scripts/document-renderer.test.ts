@@ -365,6 +365,34 @@ describe('document-renderer.mjs: the .omc root comes from the shared state-root 
   });
 });
 
+describe('document-renderer.mjs: a configuration that cannot be read', () => {
+  it('a --config file that is missing is an error (exit 1), not the fallback', () => {
+    const dir = tempDir();
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', '--config', join(dir, 'missing.json'), 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('cannot be read (ENOENT)');
+  });
+
+  it('a default configuration path that is missing is no configuration (exit 0, fallback)', () => {
+    const repo = tempDir();
+    mkdirSync(join(repo, '.git'));
+    const r = run(['--format', 'pptx', 'notes.md'], repo);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
+  });
+
+  it('a default configuration path that is not a readable file is an error (exit 1), not the fallback', () => {
+    const repo = tempDir();
+    mkdirSync(join(repo, '.git'));
+    mkdirSync(join(repo, '.omc', 'document-renderers.json'), { recursive: true });
+    const r = run(['--format', 'pptx', 'notes.md'], repo);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('cannot be read (EISDIR)');
+  });
+});
+
 describe('document-renderer.mjs: command line', () => {
   it('an unknown option is refused (exit 1)', () => {
     const r = run(['--format', 'pptx', '--bogus', 'x', 'notes.md']);
