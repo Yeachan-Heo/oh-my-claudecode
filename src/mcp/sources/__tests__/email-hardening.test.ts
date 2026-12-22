@@ -152,7 +152,7 @@ describe('himalaya is checked at start and the listing is read page by page', ()
 });
 
 describe('reply and switch', () => {
-  it('refuses a reply body with an MML directive, which himalaya would turn into an attachment', () => {
+  it('refuses a reply body with an MML directive', () => {
     expect(() =>
       replyMessage({
         from: AGENT,
