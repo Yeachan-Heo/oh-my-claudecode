@@ -1333,7 +1333,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
 
 | Group | Tools |
 |-------|-------|
@@ -1429,6 +1429,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `stuck-report` | `report_stuck` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |

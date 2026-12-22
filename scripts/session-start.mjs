@@ -23,8 +23,8 @@ import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
-import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { presenceHintLine } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
@@ -2257,6 +2257,9 @@ async function main() {
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
+
+    const presenceLine = await presenceHintLine(join(omcRoot, 'state'), sessionId, true);
+    if (presenceLine) messages.push(presenceLine);
 
     // Opt-in discipline mode: the gate directive, loaded only when the switch is on (lib/discipline.mjs).
     try {
