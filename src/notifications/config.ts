@@ -982,17 +982,20 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
+  // The relay adapter receives replies from the connector's inbound buffer; it counts when OMC_RELAY=1 and its URL is set.
+  const hasRelay = process.env.OMC_RELAY === "1" && !!notifConfig.adapters?.relay?.url;
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasRelay) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();
   const replyRaw = (raw?.notifications as any)?.reply;
 
   // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
+  // A configured relay turns reply listening on, since its adapter is the reply source.
   const enabled =
     process.env.OMC_REPLY_ENABLED === "false"
       ? false
-      : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
+      : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true || hasRelay;
   if (!enabled) return null;
 
   const authorizedDiscordUserIds = parseDiscordUserIds(

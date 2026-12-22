@@ -40,6 +40,27 @@ describe("reply config", () => {
     vi.restoreAllMocks();
   });
 
+  it("starts reply listening for a configured relay adapter alone", async () => {
+    process.env.OMC_RELAY = "1";
+    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).toMatchObject({ enabled: true });
+  });
+
+  it("keeps reply listening off for a relay adapter without OMC_RELAY=1", async () => {
+    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).toBeNull();
+  });
+
+  it("lets OMC_REPLY_ENABLED=false switch off reply listening for a configured relay", async () => {
+    process.env.OMC_RELAY = "1";
+    process.env.OMC_REPLY_ENABLED = "false";
+    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).toBeNull();
+  });
+
   it("enables reply config when reply-capable platform exists only at event level", async () => {
     mockConfigFile({
       notifications: {
