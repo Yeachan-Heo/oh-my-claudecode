@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { join, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
-import { findWorkspaceRoot, repositoryIdentifierOf, resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
+import { findWorkspaceRoot, repositoryIdentifierOf, resolveOmcStateRoot, workspaceIdentifier } from '../../../../scripts/lib/state-root.mjs';
 import { agentWrittenPrompts, isOwnerTyped, normalizeText, stripMemoryTags, unescapeJsonText } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
 import { projectRootOf } from '../../../owner-goals/scripts/lib/store.mjs';
 
@@ -165,15 +165,54 @@ export async function readSessions({ since = 0, root = null, includeSubagents = 
   return sessions.sort((a, b) => (a.prompts[0]?.ms ?? Infinity) - (b.prompts[0]?.ms ?? Infinity));
 }
 
-// The state directories of a project: `<omc root>/<project id>/state` for the project's own id (the one the decision trail writer and the
-// verification ledger use for the project: `getProjectIdentifier` with OMC_DISABLE_MULTIREPO=1), and the legacy `<omc root>/state`. A workspace
-// marker makes the omc root shared by sibling projects: the workspace id and the legacy directory hold no project identity, so under a
-// marker only the project's own directory is read. The omc root is shared when it is not the repository's own `.omc`.
+// The state directories of a project and its workspace register, as `{ dirs, register }` (`register` is null without a register).
+// The project's own directory is `<omc root>/<project id>/state`, for the id the decision trail writer uses (`getProjectIdentifier` with
+// OMC_DISABLE_MULTIREPO=1); the legacy `<omc root>/state` holds no project identity. A marker makes the omc root shared by sibling projects when
+// it is not the repository's own `.omc` (a marker in a parent folder): then only the project's own directory is read. Without a marker, the repository's own `.omc` is read in full (`<omc root>/state` and every `<omc root>/*/state`), so a change of the origin
+// keeps the history written under the earlier id. With a marker in the repository's root, the verification ledger is written under the
+// workspace id in that same `.omc`, next to the trails of any repository nested under the root. So the directories read are those named after
+// this repository (the name stays when the origin changes), and the workspace directory is returned as `register`, read through `ownLedgerRows`.
 export async function stateDirsOf(root) {
   const omcRoot = await resolveOmcStateRoot(root);
-  const own = join(omcRoot, repositoryIdentifierOf(root), 'state');
-  const shared = findWorkspaceRoot(root) !== null && omcRoot !== join(root, '.omc');
-  return shared ? [own] : [join(omcRoot, 'state'), own];
+  const id = repositoryIdentifierOf(root);
+  const own = join(omcRoot, id, 'state');
+  const ownRoot = omcRoot === join(root, '.omc');
+  const workspace = findWorkspaceRoot(root);
+  if (workspace !== null && !ownRoot) return { dirs: [own], register: null };
+  if (workspace !== null) {
+    const name = id.replace(/-[0-9a-f]{16}$/, '');
+    const registerId = workspaceIdentifier(workspace);
+    const dirs = subdirsOf(omcRoot).filter((dir) => dir !== registerId && dir.startsWith(`${name}-`) && /^[0-9a-f]{16}$/.test(dir.slice(name.length + 1)));
+    return { dirs: dirs.map((dir) => join(omcRoot, dir, 'state')), register: join(omcRoot, registerId, 'state') };
+  }
+  if (ownRoot) return { dirs: [join(omcRoot, 'state'), ...subdirsOf(omcRoot).map((dir) => join(omcRoot, dir, 'state'))], register: null };
+  return { dirs: [join(omcRoot, 'state'), own], register: null };
+}
+
+// The names of the directories in `dir`, sorted; a missing directory has none.
+function subdirsOf(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+}
+
+// The rows of a verification ledger (header first) whose sha is a commit of the repository at `root`. The workspace register has no project
+// identity, and the rows of the repositories that share it name commits this repository does not have. A row without a sha is left out too,
+// since nothing ties it to this repository.
+export function ownLedgerRows(root, file) {
+  const [header = [], ...rows] = tsvRows(file);
+  const shaOf = (row) => (row[header.indexOf('sha')] ?? '').trim();
+  const commits = commitsOf(root, [...new Set(rows.map(shaOf).filter((sha) => /^[0-9a-f]{7,64}$/i.test(sha)))]);
+  return [header, ...rows.filter((row) => commits.has(shaOf(row)))];
+}
+
+// The shas of `shas` that name a commit of the repository at `root`: one `git cat-file --batch-check` answers all of them, one line each, in order.
+function commitsOf(root, shas) {
+  if (shas.length === 0) return new Set();
+  const result = spawnSync('git', ['-C', root, 'cat-file', '--batch-check'], { input: shas.map((sha) => `${sha}^{commit}\n`).join(''), encoding: 'utf-8', maxBuffer: GIT_OUTPUT_BYTES });
+  if (result.error) throw new Error(`git cat-file: ${result.error.message}`);
+  if (result.status !== 0) throw new Error((result.stderr || 'git cat-file failed').trim());
+  const lines = result.stdout.split('\n');
+  return new Set(shas.filter((_, index) => /^[0-9a-f]+ commit \d+$/.test(lines[index] ?? '')));
 }
 
 // Cells of each non-empty line of a tab-separated file; a missing file has no rows.

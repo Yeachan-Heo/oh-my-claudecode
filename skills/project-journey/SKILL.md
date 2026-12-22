@@ -12,7 +12,7 @@ metadata:
 
 # Project Journey
 
-Turns one project's history into a readable account. The source is what this machine already holds: the git history of the project, the owner's Claude Code transcripts (`~/.claude/projects`, or `CLAUDE_CONFIG_DIR`), and the decision and verification trails in the project's state directories (`<OMC root>/<project>/state`, and the legacy `<OMC root>/state`). Nothing is sent anywhere by the scripts. A subagent reads the timeline, and the subagent's model provider receives the text it reads: the owner's prompts and the last assistant texts, masked for secrets. So report and weekly mode say this to the owner before any subagent starts, and go on only after the owner answers.
+Turns one project's history into a readable account. The source is what this machine already holds: the git history of the project, the owner's Claude Code transcripts (`~/.claude/projects`, or `CLAUDE_CONFIG_DIR`), and the decision and verification trails in the project's state directories (`<OMC root>/<project>/state`, and the legacy `<OMC root>/state`). When the workspace marker sits in the repository's own root, the workspace's verification ledger is read too, but only its rows whose commit is one of this repository's commits. Nothing is sent anywhere by the scripts. A subagent reads the timeline, and the subagent's model provider receives the text it reads: the owner's prompts and the last assistant texts, masked for secrets. So report and weekly mode say this to the owner before any subagent starts, and go on only after the owner answers.
 
 Modes: `report` (one narrative), `weekly` (one chapter per ISO week), `year` (a local HTML review of one calendar year).
 

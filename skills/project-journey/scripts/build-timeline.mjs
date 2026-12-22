@@ -17,6 +17,7 @@ import {
   localDay,
   localTime,
   oneLine,
+  ownLedgerRows,
   readSessions,
   stateDirsOf,
   tsvFilesIn,
@@ -51,20 +52,14 @@ export function sessionEvents(sessions) {
   return events;
 }
 
-// Rows of the verification ledger (`verify`) and of every decision trail (`decision`) in the state directories. Both files are tab-separated
-// with a header row, and a row whose timestamp cell is not a timestamp is skipped. A decision row reads `ts task decision rejected evidence`:
-// the task cell is a JSON identity and stays out of the title, which is made of the decision, what was rejected and the evidence.
-export function stateEvents(stateDirs) {
+// Rows of the verification ledger (`verify`) and of every decision trail (`decision`) in the state directories, and the verification rows of
+// the workspace register that belong to this repository (`registerRows`, from `ownLedgerRows`). Both files are tab-separated with a header
+// row, and a row whose timestamp cell is not a timestamp is skipped. A decision row reads `ts task decision rejected evidence`: the task cell
+// is a JSON identity and stays out of the title, which is made of the decision, what was rejected and the evidence.
+export function stateEvents(stateDirs, registerRows = null) {
   const events = [];
   for (const dir of stateDirs) {
-    const [header = [], ...ledgerRows] = tsvRows(join(dir, 'verification-ledger.tsv'));
-    for (const row of ledgerRows) {
-      const cell = (name) => (row[header.indexOf(name)] ?? '').trim();
-      const ms = Date.parse(cell('ts'));
-      if (!Number.isFinite(ms)) continue;
-      const ref = cell('ref');
-      events.push({ ms, kind: 'verify', title: oneLine(`${cell('verdict')}: ${cell('evidence')}${ref ? ` (${ref})` : ''}`) });
-    }
+    events.push(...verifyEvents(tsvRows(join(dir, 'verification-ledger.tsv'))));
     for (const file of tsvFilesIn(dir, /^decision-trail-.*\.tsv$/)) {
       const [trailHeader = [], ...trailRows] = tsvRows(file);
       for (const row of trailRows) {
@@ -74,6 +69,20 @@ export function stateEvents(stateDirs) {
         events.push({ ms, kind: 'decision', title: oneLine(['decision', 'rejected', 'evidence'].map(cell).filter(Boolean).join(' | ')) });
       }
     }
+  }
+  if (registerRows !== null) events.push(...verifyEvents(registerRows));
+  return events;
+}
+
+// The `verify` events of a verification ledger given as its rows, header first.
+function verifyEvents([header = [], ...ledgerRows]) {
+  const events = [];
+  for (const row of ledgerRows) {
+    const cell = (name) => (row[header.indexOf(name)] ?? '').trim();
+    const ms = Date.parse(cell('ts'));
+    if (!Number.isFinite(ms)) continue;
+    const ref = cell('ref');
+    events.push({ ms, kind: 'verify', title: oneLine(`${cell('verdict')}: ${cell('evidence')}${ref ? ` (${ref})` : ''}`) });
   }
   return events;
 }
@@ -149,7 +158,8 @@ export async function buildProject({ root, project }) {
   const sources = { commits: 0, sessions: 0, decisions: 0, verifications: 0 };
   const commits = commitEvents(root);
   const sessionRows = sessionEvents(sessions);
-  const state = stateEvents(await stateDirsOf(root));
+  const { dirs, register } = await stateDirsOf(root);
+  const state = stateEvents(dirs, register === null ? null : ownLedgerRows(root, join(register, 'verification-ledger.tsv')));
   sources.commits = commits.length;
   sources.sessions = sessions.filter((session) => session.prompts.length > 0).length;
   sources.decisions = state.filter((event) => event.kind === 'decision').length;

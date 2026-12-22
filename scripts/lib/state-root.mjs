@@ -56,7 +56,7 @@ function readRegularText(path) {
   }
 }
 
-function workspaceIdentifier(workspaceRoot) {
+export function workspaceIdentifier(workspaceRoot) {
   try {
     const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {

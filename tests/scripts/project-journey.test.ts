@@ -246,6 +246,58 @@ describe('build-timeline.mjs', () => {
     expect(text).not.toContain('decided in repo b');
   });
 
+  it('reads the verification ledger of a repository whose own root holds the workspace marker, for its own commits only', () => {
+    const solo = join(root, 'solo');
+    mkdirSync(solo, { recursive: true });
+    git(solo, ['init', '-q']);
+    writeFileSync(join(solo, '.omc-workspace'), '{"id":"solo"}\n');
+    commitAt(solo, 'a.txt', 'solo subject', '2026-12-16T10:00:00Z');
+    const sha = execFileSync('git', ['-C', solo, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
+    // The verification ledger is written under the workspace id, in the repository's own .omc.
+    const register = join(solo, '.omc', getProjectIdentifier(solo), 'state');
+    mkdirSync(register, { recursive: true });
+    writeFileSync(
+      join(register, 'verification-ledger.tsv'),
+      'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n' +
+        `2026-12-16T12:00:00Z\tverify\t\t${sha}\tunit-test-verified\tsolo row\t\n` +
+        '2026-12-16T12:30:00Z\tverify\t\tffffffffffffffffffffffffffffffffffffffff\tunit-test-verified\tforeign row\t\n' +
+        '2026-12-16T12:45:00Z\tverify\t\t\tunit-test-verified\tno sha row\t\n',
+    );
+    // The decision trail of the repository, under the id the decision trail writer uses.
+    const own = join(solo, '.omc', getProjectIdentifier(solo, { ...process.env, OMC_DISABLE_MULTIREPO: '1' }), 'state');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'decision-trail-solo.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-16T11:00:00Z\t{"taskSlug":"solo","runId":"rs"}\tdecided in solo\t\twhy: solo\n');
+    // A repository nested under the same root keeps its trail in the same .omc, under its own name.
+    const nested = join(solo, '.omc', 'other-0123456789abcdef', 'state');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'decision-trail-other.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-16T13:00:00Z\t{"taskSlug":"other","runId":"ro"}\tdecided in the nested repo\t\twhy: nested\n');
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], solo);
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(text).toContain('12:00 verify unit-test-verified: solo row');
+    expect(text).toContain('11:00 decision decided in solo');
+    expect(text).not.toContain('foreign row');
+    expect(text).not.toContain('no sha row');
+    expect(text).not.toContain('decided in the nested repo');
+  });
+
+  it('keeps the history of a repository whose origin changed, read from the state written under the earlier origin', () => {
+    const moved = join(root, 'moved');
+    mkdirSync(moved, { recursive: true });
+    git(moved, ['init', '-q']);
+    git(moved, ['remote', 'add', 'origin', 'https://example.invalid/first.git']);
+    commitAt(moved, 'm.txt', 'moved subject', '2026-12-16T10:00:00Z');
+    const earlier = join(moved, '.omc', getProjectIdentifier(moved, { ...process.env, OMC_DISABLE_MULTIREPO: '1' }), 'state');
+    mkdirSync(earlier, { recursive: true });
+    writeFileSync(join(earlier, 'decision-trail-first.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-16T12:00:00Z\t{"taskSlug":"first","runId":"rf"}\tdecided before the move\t\twhy: first origin\n');
+    git(moved, ['remote', 'set-url', 'origin', 'https://example.invalid/second.git']);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], moved);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(out, 'timeline.md'), 'utf-8')).toContain('12:00 decision decided before the move');
+  });
+
   it('excludes only the files it writes from git and writes them 0600, leaving the other files of the output folder tracked', () => {
     const out = join(parent, 'docs');
     mkdirSync(out, { recursive: true });
