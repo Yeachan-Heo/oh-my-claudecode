@@ -17,6 +17,8 @@ const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.m
 const KEY = 'FAKE-KEY-WIRE-0123456789';
 // Keys of the two accounts of a pool profile; the fake provider tells the accounts apart by the key they carry.
 const POOL_KEYS = { alpha: 'FAKE-KEY-WIRE-ALPHA-0001', beta: 'FAKE-KEY-WIRE-BETA-0002' };
+// Key of the one account of a fallback profile.
+const BACKUP_KEY = 'FAKE-KEY-WIRE-GAMMA-0003';
 // A profile translates all of its tiers or none (a mix is a profile error), so the translated fixture gives every tier a translated wireApi.
 const MODELS = {
   opus: { id: 'chat-model', wireApi: 'chat-completions' },
@@ -66,15 +68,16 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   }
 
   // One account of the account pool, with its own key file.
-  function poolAccount(dir, id) {
+  function poolAccount(dir, id, key = POOL_KEYS[id]) {
     const file = join(dir, `key-${id}`);
-    writeFileSync(file, `${POOL_KEYS[id]}\n`, { mode: 0o600 });
+    writeFileSync(file, `${key}\n`, { mode: 0o600 });
     return { id, label: `${id} label`, type: 'api-key', key: { file } };
   }
 
   // Profile file with one provider "acme" whose baseUrl is the fake provider (loopback http is allowed). With pool, the
   // provider has two accounts and the account pool is switched on instead of the single key.
-  function newCase(name, { models = MODELS, baseUrl = 'https://llm.acme.example/v1', pool = false } = {}) {
+  // With fallback ({ baseUrl, models }), the pool profile falls back to a profile "backup" with one account; pool must be true.
+  function newCase(name, { models = MODELS, baseUrl = 'https://llm.acme.example/v1', pool = false, fallback = null } = {}) {
     counter++;
     const dir = join(tmp.dir, `${name}-${counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
@@ -84,6 +87,16 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       ? { accounts: Object.keys(POOL_KEYS).map((id) => poolAccount(dir, id)), accountPool: { enabled: true } }
       : { apiKey: { file: keyFile } };
     const doc = { defaultProfile: 'acme', profiles: { acme: { baseUrl, ...source, models } } };
+    if (fallback !== null) {
+      doc.profiles.acme.accountPool.fallbackProfile = 'backup';
+      doc.profiles.backup = {
+        baseUrl: fallback.baseUrl,
+        stateDir: join(dir, 'state-backup'),
+        accounts: [poolAccount(dir, 'gamma', BACKUP_KEY)],
+        accountPool: { enabled: true },
+        models: fallback.models,
+      };
+    }
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
     const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file };
     return { dir, file, env, stateDir: join(dir, 'state'), keyFile };
@@ -718,6 +731,97 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       await c.stop();
     }
   }, 20000);
+
+  // Both accounts of the pool answer a quota 429 with a long reset, so the pool is exhausted and the request goes to "backup".
+  const QUOTA = (res) => json(res, 429, { error: { message: 'quota used up' } }, { 'retry-after': '251000' });
+  const ANTHROPIC_BACKUP = { opus: { id: 'anth-model' }, sonnet: { id: 'anth-model' }, haiku: { id: 'anth-small' } };
+  const CHAT_BACKUP = {
+    opus: { id: 'backup-chat', wireApi: 'chat-completions' },
+    sonnet: { id: 'backup-chat', wireApi: 'chat-completions' },
+    haiku: { id: 'backup-chat', wireApi: 'chat-completions' },
+  };
+  const anthropicAnswer = {
+    id: 'msg_b', type: 'message', role: 'assistant', model: 'anth-model', content: [{ type: 'text', text: 'from backup' }],
+    stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+  };
+
+  it('fallback: a translated request that falls back to an Anthropic profile is sent as the client body with only the model changed', async () => {
+    const fake = await fakeProvider((rec, res) => QUOTA(res));
+    const backup = await fakeProvider((rec, res) => json(res, 200, anthropicAnswer));
+    const c = newCase('fallback-anthropic', { pool: true, fallback: { baseUrl: backup.url, models: ANTHROPIC_BACKUP } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'from backup' }]);
+      expect(fake.requests).toHaveLength(2);
+      expect(backup.requests).toHaveLength(1);
+      expect(backup.requests[0].url).toBe('/v1/messages');
+      expect(backup.requests[0].body).toBe(JSON.stringify(chatUser).replace('"chat-model"', '"anth-model"'));
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('fallback: a translated request that falls back to a translated profile is translated once; the system prompt stays a system message', async () => {
+    const fake = await fakeProvider((rec, res) => QUOTA(res));
+    const backup = await fakeProvider((rec, res) => json(res, 200, chatOk('from backup')));
+    const c = newCase('fallback-chat', { pool: true, fallback: { baseUrl: backup.url, models: CHAT_BACKUP } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, system: 'be brief' });
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'from backup' }]);
+      expect(backup.requests).toHaveLength(1);
+      expect(backup.requests[0].url).toBe('/chat/completions');
+      expect(JSON.parse(backup.requests[0].body)).toEqual({
+        model: 'backup-chat', stream: false, max_tokens: 50,
+        messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }],
+      });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('fallback: a translated stream of the fallback profile reaches the client as Anthropic events', async () => {
+    const fake = await fakeProvider((rec, res) => QUOTA(res));
+    const backup = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c3', choices: [{ delta: { content: 'from backup' }, finish_reason: null }] });
+      chunk(res, { id: 'c3', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('fallback-stream', { pool: true, fallback: { baseUrl: backup.url, models: CHAT_BACKUP } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text).filter((e) => e.event !== 'ping');
+      expect(events.filter((e) => e.event === 'content_block_delta').map((e) => e.data.delta.text).join('')).toBe('from backup');
+      expect(events.at(-1).event).toBe('message_stop');
+      expect(backup.requests[0].url).toBe('/chat/completions');
+      expect(JSON.parse(backup.requests[0].body).stream).toBe(true);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('fallback: an Anthropic profile whose pool is exhausted falls back to a translated profile, which translates the request', async () => {
+    const fake = await fakeProvider((rec, res) => QUOTA(res));
+    const backup = await fakeProvider((rec, res) => json(res, 200, chatOk('from backup')));
+    const c = newCase('fallback-reverse', { pool: true, models: PLAIN, fallback: { baseUrl: backup.url, models: CHAT_BACKUP } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, model: 'plain-model' });
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'from backup' }]);
+      expect(backup.requests[0].url).toBe('/chat/completions');
+      expect(JSON.parse(backup.requests[0].body)).toEqual({ model: 'backup-chat', stream: false, max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
+    } finally {
+      await c.stop();
+    }
+  });
 
   it('pool: with every account benched, a translated request is answered in the Anthropic envelope and no provider request is made', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 429, { error: { message: `${accountOf(rec)} quota used up` } }, { 'retry-after': accountOf(rec) === 'alpha' ? '251000' : '7200' }));
