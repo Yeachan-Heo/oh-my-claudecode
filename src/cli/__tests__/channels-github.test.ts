@@ -10,6 +10,7 @@ let originalSwitch: string | undefined;
 
 beforeEach(() => {
   fx = createGithubFixture();
+  fx.setFixture("user", { login: "omcbot" });
   originalPath = process.env.PATH;
   originalHome = process.env.OMC_HOME;
   originalSwitch = process.env.OMC_CHANNEL_GITHUB;
@@ -57,12 +58,35 @@ describe("omc channels github", () => {
     expect(fx.ghCalls()).toEqual([]);
   });
 
+  it("refuses to start when gh is signed in as an account other than --bot", async () => {
+    fx.setFixture("user", { login: "someone" });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await channelsCommand().parseAsync(["github", "--bot", "omcbot", "--once"], { from: "user" });
+
+    expect(errors).toHaveBeenCalledWith('gh is logged in as "someone", not as --bot "omcbot": log gh in as the bot account');
+    expect(process.exitCode).toBe(1);
+    expect(fx.ghCalls()).toEqual(["api user"]);
+    expect(fx.claudeCalls()).toEqual([]);
+  });
+
+  it("passes --allowed-tools to the claude run", async () => {
+    fx.setFixture("notifications", [githubThread("1", "mention", 12)]);
+    fx.setFixture("repos/acme/app/issues/12/comments", [githubComment(102, "alice", "User", "@omcbot sprawdź")]);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await channelsCommand().parseAsync(["github", "--bot", "omcbot", "--allow", "alice", "--allowed-tools", "Read", "--once"], { from: "user" });
+
+    expect(fx.claudeCalls()).toHaveLength(1);
+    expect(fx.claudeCalls()[0]).toEqual(expect.arrayContaining(["--tools", "Read", "--allowedTools", "Read"]));
+  });
+
   it("refuses a bot login that GitHub would not accept", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 
     await channelsCommand().parseAsync(["github", "--bot", "bad login!", "--once"], { from: "user" });
 
-    expect(errors).toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledWith('--bot must be a GitHub login, got "bad login!"');
     expect(process.exitCode).toBe(1);
     expect(fx.ghCalls()).toEqual([]);
   });

@@ -3,6 +3,7 @@
  * `github` answers GitHub mentions, review requests and assignments; see notifications/platforms/github.ts.
  */
 
+import { execFileSync } from 'child_process';
 import { Command } from 'commander';
 import { DEFAULT_ALLOWED_TOOLS } from '../../notifications/headless-runner.js';
 import { pollGithubOnce, runGithubChannel, type GithubChannelOptions } from '../../notifications/platforms/github.js';
@@ -38,6 +39,13 @@ export function channelsCommand(): Command {
     .action((options: GithubCommandOptions) => runGithub(options));
 
   return channels;
+}
+
+/** The login `gh` is signed in as. The channel answers as that account, so it must be the --bot account. */
+function ghLogin(ghCommand: string): string {
+  const user = JSON.parse(execFileSync(ghCommand, ['api', 'user'], { encoding: 'utf8', timeout: 60_000 })) as { login?: unknown };
+  if (typeof user.login !== 'string') throw new Error('gh api user returned no login');
+  return user.login;
 }
 
 async function runGithub(options: GithubCommandOptions): Promise<void> {
@@ -82,6 +90,11 @@ async function runGithub(options: GithubCommandOptions): Promise<void> {
   };
 
   try {
+    const login = ghLogin(channel.ghCommand);
+    if (login.toLowerCase() !== options.bot.toLowerCase()) {
+      fail(`gh is logged in as ${JSON.stringify(login)}, not as --bot ${JSON.stringify(options.bot)}: log gh in as the bot account`);
+      return;
+    }
     if (options.once) {
       console.log(JSON.stringify(await pollGithubOnce(channel), null, 2));
       return;
