@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 vi.unmock('child_process');
@@ -98,6 +99,48 @@ function reasonOf(result: ReturnType<typeof callTool>): string | null {
 
 const SANDBOX_RUN = 'mcp__t__sandbox_run';
 const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+const RUNNER = join(process.cwd(), 'scripts', 'run.cjs');
+const GIT_HOOK = join(process.cwd(), 'scripts', 'git-guardrails.mjs');
+
+// The git guardrails hook as hooks/hooks.json starts it (run.cjs with git-guardrails.mjs), for a Bash call or a sandbox call.
+function callGitHook(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string = projectDir,
+  extraEnv: Record<string, string | undefined> = {},
+) {
+  const payload = {
+    hook_event_name: 'PreToolUse',
+    session_id: SESSION_ID,
+    cwd,
+    tool_name: toolName,
+    tool_input: toolInput,
+    tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
+  };
+  return spawnSync(process.execPath, [RUNNER, GIT_HOOK], {
+    input: JSON.stringify(payload),
+    env: hookEnv({ OMC_ENABLE_TOOLS: 'sandbox', ...extraEnv }),
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+}
+
+// The reason the hook refuses the call with (exit 2, the reason on stderr), or null when it lets the call pass.
+function gitRefusalOf(result: ReturnType<typeof callGitHook>): string | null {
+  if (result.status === 0) return null;
+  expect(result.status, result.stderr).toBe(2);
+  return result.stderr;
+}
+
+// The permission decision the hook gives the call ('deny', 'ask'), or null when it says nothing.
+function decisionOf(result: ReturnType<typeof callTool>): string | null {
+  expect(result.status, result.stderr).toBe(0);
+  const text = result.stdout.trim();
+  if (!text) return null;
+  const output = JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  return output?.hookSpecificOutput?.permissionDecision ?? null;
+}
 
 describe('sandbox guard (pre-tool-enforcer.mjs)', () => {
   it('refuses a python program that imports subprocess, and allows one that imports os', () => {
@@ -154,15 +197,16 @@ describe('sandbox guard (pre-tool-enforcer.mjs)', () => {
   });
 });
 
-describe('sandbox guard under an active unattended mode', () => {
+describe('sandbox tools under an active unattended mode (git guardrails hook)', () => {
   let modeRoot = '';
   let modeDir = '';
 
   beforeAll(async () => {
-    // The mode state sits in the project's own state root, so the project is created under the home directory.
+    // The project is a git repository under the home directory: its state root is its own .omc, whatever HOME the hook runs with.
     modeRoot = mkdtempSync(join(homedir(), 'omc-sandbox-guard-'));
     modeDir = join(modeRoot, 'project');
     mkdirSync(modeDir, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: modeDir, stdio: 'ignore', windowsHide: true }).status).toBe(0);
     const { writePath } = await resolveSessionStatePathsForHook(modeDir, 'ralph', SESSION_ID);
     mkdirSync(dirname(writePath), { recursive: true });
     writeFileSync(writePath, JSON.stringify({ active: true, session_id: SESSION_ID }));
@@ -173,14 +217,72 @@ describe('sandbox guard under an active unattended mode', () => {
   });
 
   it('refuses git reset --hard and git push --force in a bash run, and allows a read-only command', () => {
-    const run = (code: string) => reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code }, null, { OMC_STATE_DIR: undefined }, modeDir));
+    const run = (code: string) => gitRefusalOf(callGitHook(SANDBOX_RUN, { language: 'bash', code }, modeDir, { OMC_STATE_DIR: undefined }));
     expect(run('git reset --hard')).toContain('unattended ralph run is active');
     expect(run('git push --force origin main')).toContain('unattended ralph run is active');
     expect(run('git status')).toBeNull();
   });
 
   it('refuses a destructive command in a sandbox_batch', () => {
-    const reason = reasonOf(callTool(SANDBOX_BATCH, { commands: ['git status', 'git reset --hard'] }, null, { OMC_STATE_DIR: undefined }, modeDir));
+    const reason = gitRefusalOf(callGitHook(SANDBOX_BATCH, { commands: ['git status', 'git reset --hard'] }, modeDir, { OMC_STATE_DIR: undefined }));
     expect(reason).toContain('unattended ralph run is active');
+  });
+});
+
+describe('sandbox tools under the git guardrails hook, with the other hooks off', () => {
+  it('judges each bash run of a sandbox call like a Bash call, under DISABLE_OMC=1 and OMC_SKIP_HOOKS=pre-tool-use', () => {
+    const explicit = { OMC_GIT_GUARDRAILS: '1' };
+    for (const env of [
+      { ...explicit, DISABLE_OMC: '1' },
+      { ...explicit, OMC_SKIP_HOOKS: 'pre-tool-use' },
+      { ...explicit, DISABLE_OMC: '1', OMC_SKIP_HOOKS: 'pre-tool-use' },
+    ]) {
+      const bash = callGitHook('Bash', { command: 'git reset --hard' }, projectDir, env);
+      expect(bash.status, JSON.stringify(env)).toBe(2);
+      expect(gitRefusalOf(callGitHook(SANDBOX_RUN, { language: 'bash', code: 'git reset --hard' }, projectDir, env)), JSON.stringify(env)).toBe(gitRefusalOf(bash));
+      expect(gitRefusalOf(callGitHook(SANDBOX_BATCH, { commands: ['git status', 'git reset --hard'] }, projectDir, env)), JSON.stringify(env)).toBe(gitRefusalOf(bash));
+    }
+  });
+
+  it('gives no git verdict to a python run, a sandbox tool of another server, or a sandbox group that is off', () => {
+    const explicit = { OMC_GIT_GUARDRAILS: '1' };
+    expect(gitRefusalOf(callGitHook(SANDBOX_RUN, { language: 'python', code: 'print("git reset --hard")' }, projectDir, explicit))).toBeNull();
+    expect(gitRefusalOf(callGitHook('mcp__inny__sandbox_run', { language: 'bash', code: 'git reset --hard' }, projectDir, explicit))).toBeNull();
+    expect(gitRefusalOf(callGitHook(SANDBOX_RUN, { language: 'bash', code: 'git reset --hard' }, projectDir, { ...explicit, OMC_ENABLE_TOOLS: undefined }))).toBeNull();
+  });
+});
+
+describe('sandbox guard in the careful mode, after the refusals of the other guards', () => {
+  let ultraRoot = '';
+  let ultraDir = '';
+  const careful = { OMC_SESSION_GUARD: '1', ALLOW_ULTRAGOAL_WITHOUT_GOAL: undefined, OMC_STATE_DIR: undefined };
+
+  beforeAll(async () => {
+    ultraRoot = mkdtempSync(join(homedir(), 'omc-sandbox-careful-'));
+    ultraDir = join(ultraRoot, 'project');
+    mkdirSync(ultraDir, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: ultraDir, stdio: 'ignore', windowsHide: true }).status).toBe(0);
+    // An active ultragoal without a /goal: the guard refuses every tool call of the session in this project.
+    const { writePath } = await resolveSessionStatePathsForHook(ultraDir, 'ultragoal', SESSION_ID);
+    mkdirSync(dirname(writePath), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(writePath, JSON.stringify({ active: true, session_id: SESSION_ID, project_path: ultraDir, objective: 'Ship the release', current_phase: 'executing', started_at: now, updated_at: now }));
+    // The careful state of the session. The hook has no OMC_STATE_DIR here, so its state root is HOME/.omc.
+    const guardFile = join(homeDir, '.omc', 'state', 'sessions', SESSION_ID, 'guard-state.json');
+    mkdirSync(dirname(guardFile), { recursive: true });
+    writeFileSync(guardFile, JSON.stringify({ careful: true, freeze: null, since: now }));
+  });
+
+  afterAll(() => {
+    rmSync(ultraRoot, { recursive: true, force: true });
+  });
+
+  it('refuses a destructive sandbox bash run with the ultragoal refusal, as a Bash call is refused, and does not ask', () => {
+    expect(reasonOf(callTool('Bash', { command: 'rm -rf build' }, null, careful, ultraDir))).toContain('[ULTRAGOAL /GOAL REQUIRED]');
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'rm -rf build' }, null, careful, ultraDir))).toContain('[ULTRAGOAL /GOAL REQUIRED]');
+  });
+
+  it('asks before a destructive sandbox bash run when no other guard refuses it', () => {
+    expect(decisionOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'rm -rf build' }, null, { ...careful, OMC_STATE_DIR: undefined }, projectDir))).toBe('ask');
   });
 });

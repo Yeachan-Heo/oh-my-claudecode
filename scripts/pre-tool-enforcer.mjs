@@ -3384,14 +3384,10 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
-// The checks of the Bash tool for one bash command of a sandbox run: { deny } with the reason, or { notes } for the context of the call.
-// The git guardrails are the verdict the git guardrails hook gives the Bash tool; that module is loaded only for a bash run.
+// The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
+// context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
 async function bashCommandChecks(command, data, cwd, stateDir) {
   const notes = [];
-  const { guardrailsVerdict } = await import('./git-guardrails.mjs');
-  const guardrails = await guardrailsVerdict({ ...data, cwd, tool_input: { command } });
-  if (guardrails?.deny) return { deny: guardrails.deny.trimEnd() };
-  if (guardrails?.note) notes.push(guardrails.note);
   if (process.env.OMC_SHELL_CHECKS === '1') {
     const { runShellChecks } = await import('./lib/shell-checks.mjs');
     const verdict = runShellChecks('Bash', { tool_name: 'Bash', tool_input: { command }, cwd }, { logDir: join(stateDir, 'shell-checks') });
@@ -3408,10 +3404,14 @@ async function bashCommandChecks(command, data, cwd, stateDir) {
 
 // Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox group is enabled). A python or node program that
 // imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
-// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. In the careful mode (sessionGuard) a bash
-// run asks, after every run of the call has passed its refusals. Returns the hook output of a deny or an ask, or null; the notes of the
-// checks ride on the output of a passing call. Fail-open: an error here passes the call.
+// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
+// the notes of the checks ride on the output of a passing call. In the careful mode (sessionGuard) the label of a destructive bash run is
+// kept in sandboxCarefulLabel, and main asks with it after every guard that can refuse the call has passed, as for a Bash call. The git
+// guardrails of a bash run are judged by the git-guardrails hook. Fail-open: an error here passes the call.
+let sandboxCarefulLabel = null;
+
 async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
+  sandboxCarefulLabel = null;
   if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
   if (!isToolGroupEnabled('sandbox', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
   try {
@@ -3438,16 +3438,7 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
       };
     }
     if (notes.length) shellCheckContext = [shellCheckContext, ...notes].filter(Boolean).join('\n\n');
-    if (careful) {
-      return {
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'ask',
-          permissionDecisionReason: `[GUARD] ${careful}: confirm to run it, or lift the careful mode with the guard skill.`,
-        },
-      };
-    }
+    sandboxCarefulLabel = careful;
   } catch (error) {
     appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
   }
@@ -4323,21 +4314,20 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
-    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && toolName === 'Bash') {
-      const label = carefulLabel(bashCommand);
-      if (label) {
-        emitPreToolUseOutput({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'ask',
-            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
-          },
-        }, data);
-        return;
-      }
+    // Opt-in session guard, careful mode: asks before a destructive Bash command, or before a destructive bash run of a sandbox call (its
+    // label is kept by evaluateSandboxGuard). It comes after every guard above that can refuse the call, so their deny wins, and before
+    // the Bash rewrites, which see the command as the user wrote it.
+    const carefulLabelOfCall = sandboxCarefulLabel ?? (sessionGuard?.careful && toolName === 'Bash' ? carefulLabel(bashCommand) : null);
+    if (carefulLabelOfCall) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: `[GUARD] ${carefulLabelOfCall}: confirm to run it, or lift the careful mode with the guard skill.`,
+        },
+      }, data);
+      return;
     }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,

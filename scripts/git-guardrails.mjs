@@ -33,6 +33,8 @@ import { resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import {
   preserveBranchTips,
   preserveDirtyWorktree,
@@ -151,11 +153,20 @@ function guardMessage(label, activeMode) {
   return lines.join('\n');
 }
 
-function commandFromPayload(payload) {
-  if (!payload || typeof payload !== 'object') return '';
+// The bash commands of a hook input: the command of a Bash call, or the bash runs of a sandbox call. A sandbox tool of this server is
+// judged only while the sandbox group is enabled; a sandbox tool of another server is not ours to judge.
+function commandsFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+    if (!isToolGroupEnabled('sandbox', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    return sandboxRuns(toolName, payload.tool_input ?? payload.toolInput)
+      .filter((run) => run.language === 'bash' && run.code !== '')
+      .map((run) => run.code);
+  }
   const toolInput = payload.tool_input;
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  return typeof toolInput.command === 'string' ? toolInput.command : '';
+  if (!toolInput || typeof toolInput !== 'object') return [];
+  return typeof toolInput.command === 'string' && toolInput.command !== '' ? [toolInput.command] : [];
 }
 
 async function activeUnattendedMode(directory, sessionId) {
@@ -1164,20 +1175,29 @@ function snapshotTarget(target, directory, cleanLabel) {
   });
 }
 
-// The verdict on the Bash command of a hook input: { deny } with the text that refuses it, { note } with the context line of the snapshot
-// that the call leaves, or null. The hook below prints it; the sandbox guard of pre-tool-enforcer.mjs calls it for each bash run of
-// sandbox_run and sandbox_batch, so both judge a command by the same rules.
+// The verdict on the bash commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
+// context line of the snapshot that the calls leave, or null. The hook below prints it. A Bash call has one command; a sandbox call
+// (sandbox_run, sandbox_batch of this server) has its bash runs, each judged by the rules of a Bash call, in order.
 export async function guardrailsVerdict(payload) {
   const guard = process.env.OMC_GIT_GUARDRAILS;
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
   const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
   if (guard === '0' && preserve === 'off' && !prFlowRequested) return null;
 
+  const notes = [];
+  for (const command of commandsFromPayload(payload)) {
+    const verdict = await commandVerdict(command, payload, guard, preserve);
+    if (verdict?.deny) return verdict;
+    if (verdict?.note) notes.push(verdict.note);
+  }
+  return notes.length > 0 ? { note: notes.join('\n') } : null;
+}
+
+// The verdict on one bash command of a hook input (see guardrailsVerdict).
+async function commandVerdict(command, payload, guard, preserve) {
   // Blocking requires both a destructive command and an active guard. The
   // command parse is pure and cheap; the mode lookup reads state and runs git,
   // so only pay for it when the command could actually be blocked (#4221).
-  const command = commandFromPayload(payload);
-  if (!command) return null;
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
 
@@ -1246,7 +1266,7 @@ function preservedNote(snapshot) {
   return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
-// Runs as the hook. pre-tool-enforcer.mjs imports this module for guardrailsVerdict only, so the entry check keeps main off then.
+// Runs as the hook. An importer (a test) gets the functions without main.
 const isMain = (() => {
   try {
     return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
