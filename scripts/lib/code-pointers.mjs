@@ -15,7 +15,7 @@ async function pointerBlock(cwd, text) {
   // The pointer module runs git: the Windows executable search must not start from the working directory.
   hardenWindowsExeSearch();
   try {
-    const pointers = await import('../../dist/lib/code-index/pointers.js');
+    const pointers = await import(new URL('../../dist/lib/code-index/pointers.js', import.meta.url).href);
     return await pointers.pointerBlockWithin(cwd, text);
   } catch {
     return '';
