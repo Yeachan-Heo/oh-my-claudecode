@@ -1061,14 +1061,18 @@ describe('gitlab_view, the host of a request', () => {
     expect(glabArgs()).toHaveLength(sent);
   });
 
-  it('takes the host of an ssh origin with a port, not the port', async () => {
-    process.env.FAKE_GIT_REMOTE = 'ssh://git@gitlab.corp.example:2222/g/s/p.git';
-    noGlabConfig();
-    setRoutes(baseRoutes());
-    const result = await tool.handler({ op: 'mr', iid: 5 });
-    expect(result.isError).toBeFalsy();
-    expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
-  });
+  // An ssh origin without a user is a GitLab origin too: the host is read past the optional user and port.
+  it.each(['ssh://git@gitlab.corp.example:2222/g/s/p.git', 'ssh://gitlab.corp.example/g/s/p.git'])(
+    'takes the host of the ssh origin %s, not its port or user',
+    async (url) => {
+      process.env.FAKE_GIT_REMOTE = url;
+      noGlabConfig();
+      setRoutes(baseRoutes());
+      const result = await tool.handler({ op: 'mr', iid: 5 });
+      expect(result.isError).toBeFalsy();
+      expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
+    },
+  );
 
   it('sends no request to github.com when the path of its origin names gitlab.com', async () => {
     process.env.FAKE_GIT_REMOTE = 'git@github.com:acme/gitlab.com-mirror.git';
