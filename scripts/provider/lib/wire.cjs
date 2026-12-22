@@ -470,16 +470,20 @@ class AnthropicEvents {
   failUpstream(error) {
     const detail = isObject(error) ? error : {};
     const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }));
-    return this.fail(failure.error.message, failure.error.type);
+    this.abort(failure.error.message, failure.error.type);
+  }
+
+  // Emits the error event that ends the answer. The frames wait for take(), which push and end return.
+  abort(message, type = 'api_error') {
+    if (this.finished) return;
+    this.closeAll();
+    this.emit('error', { error: { type, message } });
+    this.finished = true;
   }
 
   // Ends the answer with an error event. Returns the frames to send; once the answer has ended, nothing new is added.
   fail(message, type = 'api_error') {
-    if (!this.finished) {
-      this.closeAll();
-      this.emit('error', { error: { type, message } });
-      this.finished = true;
-    }
+    this.abort(message, type);
     return this.take();
   }
 }
@@ -504,7 +508,7 @@ class ChatStream extends AnthropicEvents {
     for (const data of this.parser.flush()) this.chunk(data);
     if (!this.finished) {
       if (this.stopReason !== null) this.finish(this.stopReason);
-      else this.fail('upstream stream ended before the answer completed');
+      else this.abort('upstream stream ended before the answer completed');
     }
     return this.take();
   }
@@ -519,7 +523,7 @@ class ChatStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
-      this.fail('upstream stream carried invalid JSON');
+      this.abort('upstream stream carried invalid JSON');
       return;
     }
     if (isObject(json.error)) {
@@ -538,7 +542,7 @@ class ChatStream extends AnthropicEvents {
       const key = call.index ?? 0;
       if (!this.hasTool(key)) {
         if (typeof call.id !== 'string' || call.id === '') {
-          this.fail('upstream tool call has no id');
+          this.abort('upstream tool call has no id');
           return;
         }
         this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
@@ -568,7 +572,7 @@ class ResponsesStream extends AnthropicEvents {
   end(text = '') {
     for (const data of this.parser.push(text)) this.event(data);
     for (const data of this.parser.flush()) this.event(data);
-    if (!this.finished) this.fail('upstream stream ended before the answer completed');
+    if (!this.finished) this.abort('upstream stream ended before the answer completed');
     return this.take();
   }
 
@@ -578,7 +582,7 @@ class ResponsesStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
-      this.fail('upstream stream carried invalid JSON');
+      this.abort('upstream stream carried invalid JSON');
       return;
     }
     switch (json.type) {
@@ -586,7 +590,7 @@ class ResponsesStream extends AnthropicEvents {
         const item = isObject(json.item) ? json.item : {};
         if (item.type === 'function_call') {
           if (typeof item.call_id !== 'string' || item.call_id === '') {
-            this.fail('upstream tool call has no id');
+            this.abort('upstream tool call has no id');
             return;
           }
           this.tool(json.output_index, this.ids.toClient(item.call_id), typeof item.name === 'string' ? item.name : '');
