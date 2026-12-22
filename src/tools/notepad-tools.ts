@@ -24,6 +24,7 @@ import {
   DEFAULT_CONFIG,
 } from '../hooks/notepad/index.js';
 import { guardLine, judgeMemoryWrite } from '../lib/memory-guard/guard.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { ToolDefinition } from './types.js';
 
 const SECTION_NAMES: [string, ...string[]] = ['all', 'priority', 'working', 'manual'];
@@ -133,7 +134,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] });
       const result = setPriorityContext(root, content);
 
       if (!result.success) {
@@ -191,7 +192,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] });
       const success = addWorkingMemoryEntry(root, content);
 
       if (!success) {
@@ -244,7 +245,7 @@ export const notepadWriteManualTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] });
       const success = addManualEntry(root, content);
 
       if (!success) {

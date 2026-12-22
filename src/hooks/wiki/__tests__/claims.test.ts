@@ -387,7 +387,7 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     const [contraId] = claimIds(runClaimWrite(tempDir, {
       action: 'annotate',
       requestId: rid(),
-      id,
+      id: updatedId,
       relation: 'contradicts',
       assertionOrigin: 'source',
       text: 'The login limit is 500 requests per minute.',

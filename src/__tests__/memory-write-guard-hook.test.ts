@@ -1,13 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
-const SCRIPT = join(process.cwd(), 'scripts', 'memory-write-guard.mjs');
 const PRE_TOOL_ENFORCER = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
 const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
@@ -75,7 +74,7 @@ describe('memory-write-guard hook (native memory files)', () => {
     ].join('\n'));
   }
 
-  function run(payload: unknown, guard = '1', extraEnv: NodeJS.ProcessEnv = {}, script = SCRIPT) {
+  function run(payload: unknown, guard = '1', extraEnv: NodeJS.ProcessEnv = {}, script = PRE_TOOL_ENFORCER) {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...extraEnv };
     // An extra variable set to undefined is removed, so a test can run the hook without it.
     for (const [key, value] of Object.entries(extraEnv)) if (value === undefined) delete env[key];
@@ -86,7 +85,8 @@ describe('memory-write-guard hook (native memory files)', () => {
       env,
       encoding: 'utf-8',
     });
-    return stdout.trim() === '' ? null : JSON.parse(stdout).hookSpecificOutput;
+    // A call that gets no memory decision prints no hookSpecificOutput.
+    return stdout.trim() === '' ? null : (JSON.parse(stdout).hookSpecificOutput ?? null);
   }
 
   it('denies a Write to a native memory file whose content matches the blacklist', () => {
@@ -227,16 +227,12 @@ describe('memory-write-guard hook (native memory files)', () => {
     // A copy of the hook with no dist/ next to it: only the blacklist can be checked.
     const copy = mkdtempSync(join(tmpdir(), 'memory-write-guard-nodist-'));
     try {
-      mkdirSync(join(copy, 'scripts', 'lib'), { recursive: true });
-      copyFileSync(SCRIPT, join(copy, 'scripts', 'memory-write-guard.mjs'));
-      copyFileSync(join(process.cwd(), 'scripts', 'lib', 'stdin.mjs'), join(copy, 'scripts', 'lib', 'stdin.mjs'));
-      copyFileSync(join(process.cwd(), 'scripts', 'lib', 'windows-search.mjs'), join(copy, 'scripts', 'lib', 'windows-search.mjs'));
-      copyFileSync(join(process.cwd(), 'scripts', 'lib', 'config-dir.mjs'), join(copy, 'scripts', 'lib', 'config-dir.mjs'));
+      cpSync(join(process.cwd(), 'scripts'), join(copy, 'scripts'), { recursive: true });
 
       const output = run({
         tool_name: 'Write',
         tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
-      }, '1', {}, join(copy, 'scripts', 'memory-write-guard.mjs'));
+      }, '1', {}, join(copy, 'scripts', 'pre-tool-enforcer.mjs'));
 
       expect(output).toMatchObject({ permissionDecision: 'deny' });
     } finally {
@@ -262,17 +258,13 @@ describe('memory-write-guard hook (native memory files)', () => {
     const copy = mkdtempSync(join(tmpdir(), 'memory-write-guard-hash-'));
     try {
       const hashed = join(copy, 'a#b');
-      mkdirSync(join(hashed, 'scripts', 'lib'), { recursive: true });
-      copyFileSync(SCRIPT, join(hashed, 'scripts', 'memory-write-guard.mjs'));
-      for (const file of ['stdin.mjs', 'windows-search.mjs', 'config-dir.mjs']) {
-        copyFileSync(join(process.cwd(), 'scripts', 'lib', file), join(hashed, 'scripts', 'lib', file));
-      }
+      cpSync(join(process.cwd(), 'scripts'), join(hashed, 'scripts'), { recursive: true });
       symlinkSync(join(process.cwd(), 'dist'), join(hashed, 'dist'), 'dir');
 
       const output = run({
         tool_name: 'Write',
         tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN },
-      }, '1', {}, join(hashed, 'scripts', 'memory-write-guard.mjs'));
+      }, '1', {}, join(hashed, 'scripts', 'pre-tool-enforcer.mjs'));
 
       expect(output).toMatchObject({ permissionDecision: 'ask' });
     } finally {

@@ -35,18 +35,19 @@ export interface GuardDecision {
 
 /**
  * Judge a write against the stored memory. `memory` is the project memory to compare with (undefined loads
- * it from disk); `exclude` is the id of an item that is being written and must not be compared with itself.
+ * it from memoryRoot, the root of the notes and directives); `exclude` is the id of an item that is being written and must not be compared with itself.
  * Throws when the policy cannot be applied: newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1.
  */
 export async function judgeMemoryWrite(
   root: string,
+  memoryRoot: string,
   input: WriteInput,
   memory?: ProjectMemory | null,
   exclude?: string,
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
   assertNotBlacklisted(root, [input.title, input.text, ...input.tags, ...(input.aliases ?? []), ...(input.sources ?? [])]);
-  const candidates = (await gatherCandidates(root, input, memory, exclude))
+  const candidates = (await gatherCandidates(root, memoryRoot, input, memory, exclude))
     .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
   const judgement = judgeWrite(input, candidates);
   // A note or a wiki page never removes a user directive: when a directive is among the sides of a conflict, the write is
@@ -106,14 +107,19 @@ function revisionOf(root: string, id: string): number {
  * Write-path settlement for a new wiki page (wiki_ingest, wiki_add). `filename` is the page just written.
  * Memory items are changed under their own lock, taken after the wiki lock is released.
  */
-export async function settleWikiWrite(root: string, filename: string, decision: GuardDecision | null): Promise<void> {
+export async function settleWikiWrite(
+  root: string,
+  memoryRoot: string,
+  filename: string,
+  decision: GuardDecision | null,
+): Promise<void> {
   if (!decision || decision.judgement.verdict !== 'conflict') return;
   const id = wikiIdOf(filename);
   for (const other of decision.judgement.with) {
     if (decision.policy === 'manual_review') {
       flagWikiPage(root, filename, [other]);
       if (isWikiId(other)) flagWikiPage(root, wikiFilenameOf(other), [id]);
-      else await flagMemoryCounterpart(root, other, id);
+      else await flagMemoryCounterpart(memoryRoot, other, id);
     } else if (decision.policy === 'newest_wins') {
       if (isWikiId(other)) {
         runWikiLifecycle(root, {
@@ -125,27 +131,28 @@ export async function settleWikiWrite(root: string, filename: string, decision: 
           reason: 'memory guard: newest write wins',
         });
       } else {
-        await removeMemoryCounterpart(root, other);
+        await removeMemoryCounterpart(memoryRoot, other);
       }
     }
   }
 }
 
-async function flagMemoryCounterpart(root: string, id: string, other: string): Promise<void> {
-  await withProjectMemoryLock(root, async () => {
-    const memory = await loadProjectMemory(root);
+/** A note or directive is changed in the project memory at memoryRoot, under that memory's lock. */
+async function flagMemoryCounterpart(memoryRoot: string, id: string, other: string): Promise<void> {
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
     markConflict(memory, id, other);
-    await saveProjectMemory(root, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
-async function removeMemoryCounterpart(root: string, id: string): Promise<void> {
-  await withProjectMemoryLock(root, async () => {
-    const memory = await loadProjectMemory(root);
+async function removeMemoryCounterpart(memoryRoot: string, id: string): Promise<void> {
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
     removeMemoryItem(memory, id);
-    await saveProjectMemory(root, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
@@ -199,6 +206,7 @@ function canonicalJson(value: unknown): string {
  */
 export async function settleChangedMemoryItems(
   root: string,
+  memoryRoot: string,
   previous: ProjectMemory | null,
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
@@ -217,7 +225,7 @@ export async function settleChangedMemoryItems(
 
   const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
   for (const { id, item } of changed) {
-    judged.push({ id, decision: await judgeMemoryWrite(root, inputOf(item), next, id) });
+    judged.push({ id, decision: await judgeMemoryWrite(root, memoryRoot, inputOf(item), next, id) });
   }
   // Under newest_wins two changed items that conflict with each other would remove each other: the write is refused
   // before anything is settled, so the caller gets the error and nothing is removed.

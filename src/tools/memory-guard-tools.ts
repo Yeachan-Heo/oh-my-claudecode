@@ -25,8 +25,7 @@ import {
 } from '../lib/memory-guard/items.js';
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -38,14 +37,6 @@ interface MemoryConflictsArgs {
   title?: string;
   content?: string;
   workingDirectory?: string;
-}
-
-/**
- * The project memory root of a call: the one project_memory_* writes to. Notes and directives are read from it, while
- * wiki pages stay at the wiki root, which resolves a linked worktree to itself.
- */
-function memoryRootOf(workingDirectory?: string): string {
-  return resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 }
 
 /** The one open conflict partner of an id. Throws when there is none or more than one. */

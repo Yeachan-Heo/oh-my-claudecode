@@ -56,6 +56,7 @@ function gitCommonRootOf(root: string): string {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     }).trim();
     return basename(commonDir) === '.git' ? dirname(commonDir) : root;
   } catch {

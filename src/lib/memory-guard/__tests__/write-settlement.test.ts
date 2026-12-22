@@ -64,7 +64,7 @@ describe('write settlement under newest_wins', () => {
   it('refuses two conflicting new notes of one write and removes neither', async () => {
     const next = memoryOf([note(1, THURSDAY), note(2, FRIDAY)]);
 
-    await expect(settleChangedMemoryItems(root, memoryOf([]), next)).rejects.toThrow('newest_wins');
+    await expect(settleChangedMemoryItems(root, root, memoryOf([]), next)).rejects.toThrow('newest_wins');
     expect(next.customNotes).toHaveLength(2);
   });
 
@@ -72,7 +72,7 @@ describe('write settlement under newest_wins', () => {
     const previous = memoryOf([note(1, THURSDAY)]);
     const next = memoryOf([note(1, THURSDAY), note(2, FRIDAY)]);
 
-    const decisions = await settleChangedMemoryItems(root, previous, next);
+    const decisions = await settleChangedMemoryItems(root, root, previous, next);
 
     expect(next.customNotes.map(item => item.timestamp)).toEqual([2]);
     expect(decisions.map(guardLine).join('')).toContain(`newest_wins replaced the older side: note:1 ${JSON.stringify(THURSDAY)}`);
@@ -82,21 +82,21 @@ describe('write settlement under newest_wins', () => {
     addBlacklistEntry(root, { pattern: 'hunter2', kind: 'substring', reason: 'test' });
     const next = { ...memoryOf([]), conventions: 'the password is hunter2' } as unknown as ProjectMemory;
 
-    await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
+    await expect(settleChangedMemoryItems(root, root, null, next)).rejects.toThrow('BLACKLISTED:');
   });
 
   it('matches a blacklisted text that JSON would escape', async () => {
     addBlacklistEntry(root, { pattern: 'say "hi"', kind: 'substring', reason: 'test' });
     const next = { ...memoryOf([]), build: 'run: say "hi" now' } as unknown as ProjectMemory;
 
-    await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow('BLACKLISTED:');
+    await expect(settleChangedMemoryItems(root, root, null, next)).rejects.toThrow('BLACKLISTED:');
   });
 
   it('names the key that holds a blacklisted text and the way out', async () => {
     addBlacklistEntry(root, { pattern: 'hunter2', kind: 'substring', reason: 'test' });
     const next = { ...memoryOf([]), conventions: { 'hunter2-key': 'value' } } as unknown as ProjectMemory;
 
-    await expect(settleChangedMemoryItems(root, null, next)).rejects.toThrow(
+    await expect(settleChangedMemoryItems(root, root, null, next)).rejects.toThrow(
       'in project memory key name conventions.hunter2-key',
     );
   });
@@ -105,7 +105,7 @@ describe('write settlement under newest_wins', () => {
     const previous = memoryOf([note(1, THURSDAY)]);
     const reordered = { content: THURSDAY, category: 'deploy', timestamp: 1 } as unknown as CustomNote;
 
-    const decisions = await settleChangedMemoryItems(root, previous, memoryOf([reordered]));
+    const decisions = await settleChangedMemoryItems(root, root, previous, memoryOf([reordered]));
 
     expect(decisions).toEqual([]);
   });
@@ -119,7 +119,7 @@ describe('write settlement under newest_wins', () => {
       await memoryBlacklistTool.handler({ action: 'add', pattern: 'hunter2', reason: 'test', workingDirectory: worktree });
       const memoryRoot = resolveProjectMemoryRoot(validateWorkingDirectory(worktree));
 
-      await expect(settleChangedMemoryItems(memoryRoot, null, memoryOf([note(1, 'the password is hunter2')])))
+      await expect(settleChangedMemoryItems(memoryRoot, memoryRoot, null, memoryOf([note(1, 'the password is hunter2')])))
         .rejects.toThrow('BLACKLISTED:');
     } finally {
       rmSync(holder, { recursive: true, force: true });
@@ -142,7 +142,7 @@ describe('write settlement under newest_wins', () => {
     const previous = { ...memoryOf([]), projectRoot: root, userDirectives: [directive] };
     const next = { ...memoryOf([note(2, FRIDAY)]), projectRoot: root, userDirectives: [directive] };
 
-    await settleChangedMemoryItems(root, previous, next);
+    await settleChangedMemoryItems(root, root, previous, next);
 
     expect(next.userDirectives.map(item => item.timestamp)).toEqual([1]);
     expect(next.userDirectives[0].conflicted).toBe(true);

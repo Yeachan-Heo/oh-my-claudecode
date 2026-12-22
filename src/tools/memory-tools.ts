@@ -8,7 +8,6 @@ import { z } from 'zod';
 import {
   getWorktreeProjectMemoryPath,
   ensureOmcDir,
-  validateWorkingDirectory,
 } from '../lib/worktree-paths.js';
 import {
   loadProjectMemory,
@@ -27,7 +26,7 @@ import {
   type GuardDecision,
 } from '../lib/memory-guard/guard.js';
 import { findMemoryItem, inputOf } from '../lib/memory-guard/items.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import {
   activeDirectives,
   directiveId,
@@ -57,7 +56,7 @@ export const projectMemoryReadTool: ToolDefinition<{
     const { section = 'all', workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
       const memory = await loadProjectMemory(root);
 
       if (!memory) {
@@ -130,7 +129,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
     const { memory, merge = false, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       // Ensure .omc directory exists
       ensureOmcDir('', root);
@@ -156,7 +155,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
         if (!finalMemory.projectRoot) finalMemory.projectRoot = root;
 
-        decisions = await settleChangedMemoryItems(root, previous, finalMemory);
+        decisions = await settleChangedMemoryItems(root, root, previous, finalMemory);
         await saveProjectMemory(root, finalMemory);
       });
 
@@ -197,7 +196,7 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
     const { category, content, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       return await withProjectMemoryLock(root, async () => {
         // Ensure memory exists
@@ -220,7 +219,7 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
         }
 
         const id = `note:${note.timestamp}`;
-        const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
+        const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
         settleMemoryWrite(root, memory, id, decision);
         await saveProjectMemory(root, memory);
 
@@ -273,7 +272,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       const expiry = resolveExpiry(expiresAt, ttl);
 
@@ -316,7 +315,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         // The memory guard keys a directive by its timestamp.
         const guardId = `directive:${newDirective.timestamp}`;
         const stored = findMemoryItem(memory, guardId);
-        const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, guardId) : null;
+        const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, guardId) : null;
         settleMemoryWrite(root, memory, guardId, decision);
         await saveProjectMemory(root, memory);
 
@@ -357,7 +356,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
     const { id, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       return await withProjectMemoryLock(root, async () => {
         const memory = await loadProjectMemory(root);

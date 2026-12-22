@@ -11,7 +11,6 @@
  *   - the new text conflicts with a stored wiki page    -> ask (the user decides)
  *
  * The PreToolUse hook scripts/pre-tool-enforcer.mjs calls it, so the guard starts no node process of its own.
- * Run as a script, it judges one PreToolUse payload from stdin and prints the decision.
  * Any other tool, path or text gets no decision.
  */
 
@@ -19,9 +18,7 @@ import { createHash } from 'crypto';
 import { readFileSync, existsSync } from 'fs';
 import { join, resolve, sep, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { readStdin } from './lib/stdin.mjs';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 const MEMORY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
@@ -186,35 +183,4 @@ function pairKey(a, b) {
   const ha = createHash('sha256').update(a).digest('hex');
   const hb = createHash('sha256').update(b).digest('hex');
   return ha < hb ? `${ha}|${hb}` : `${hb}|${ha}`;
-}
-
-function emit(permissionDecision, permissionDecisionReason) {
-  process.stdout.write(`${JSON.stringify({
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason },
-  })}\n`);
-}
-
-async function main() {
-  hardenWindowsExeSearch();
-  if (process.env.OMC_MEMORY_GUARD !== '1') process.exit(0);
-
-  let payload = null;
-  try {
-    payload = JSON.parse(await readStdin(1000));
-  } catch {
-    process.exit(0);
-  }
-  if (!payload) process.exit(0);
-
-  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-  const found = await nativeMemoryWriteDecision(payload.tool_name, payload.tool_input, cwd);
-  if (found) emit(found.decision, found.reason);
-  process.exit(0);
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(error => {
-    process.stderr.write(`memory-write-guard: ${error?.message ?? error}\n`);
-    process.exit(0);
-  });
 }
