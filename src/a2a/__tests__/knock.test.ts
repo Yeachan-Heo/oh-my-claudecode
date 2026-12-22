@@ -67,6 +67,18 @@ describe('omc a2a knock', () => {
     expect(visibleControls('a\x1b[2J\rb\nc')).toBe('a\\x1b[2J\\x0db\nc');
   });
 
+  it('escapes a newline and a tab too when the field is one line', () => {
+    expect(visibleControls('a\nb\tc', { singleLine: true })).toBe('a\\x0ab\\x09c');
+  });
+
+  it('keeps a peer address on one line when it holds a newline and a tab', async () => {
+    trust(alpha.dir, [
+      { peer: delta, name: 'delta', status: 'accepted', address: 'http://delta.example/\nzaufany\taccepted\thttp://y' },
+    ]);
+    expect(await listPeersCommand(ctx(alpha.dir))).toBe(0);
+    expect(out).toEqual(['delta\taccepted\thttp://delta.example/\\x0azaufany\\x09accepted\\x09http://y']);
+  });
+
   it('refuses an address that is not http or https', async () => {
     expect(await knockCommand(ctx(delta.dir), 'file:///etc/passwd')).toBe(1);
     expect(err.at(-1)).toContain('http or https');

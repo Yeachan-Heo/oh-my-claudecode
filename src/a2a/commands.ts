@@ -367,10 +367,10 @@ export async function knockCommand(ctx: A2aCommandContext, address: string): Pro
           answer.status = await sendKnock({ stateDir, address, env: ctx.env });
         } catch (error) {
           if (error instanceof KnockRefusedError) throw error;
-          ctx.err(`knock failed, trying again: ${visibleControls(messageOf(error))}`);
+          ctx.err(`knock failed, trying again: ${visibleControls(messageOf(error), { singleLine: true })}`);
           return;
         }
-        ctx.out(`${address} answered ${visibleControls(answer.status ?? '')}`);
+        ctx.out(`${address} answered ${visibleControls(answer.status ?? '', { singleLine: true })}`);
       },
       isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
     });
@@ -393,7 +393,7 @@ export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> 
     const { peers } = readTrust(stateDir);
     if (peers.length === 0) ctx.out('no peers');
     for (const peer of peers) {
-      ctx.out(`${peer.name}\t${peer.status}\t${visibleControls(peer.address ?? '-')}`);
+      ctx.out(`${peer.name}\t${peer.status}\t${visibleControls(peer.address ?? '-', { singleLine: true })}`);
     }
     return 0;
   } catch (error) {

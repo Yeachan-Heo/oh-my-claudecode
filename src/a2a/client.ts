@@ -119,20 +119,22 @@ export async function sendKnock(options: {
   if (!response.ok || json.error || typeof json.result?.status !== 'string') {
     if (response.status >= 500) throw new Error(`the peer failed the knock: HTTP ${response.status}`);
     const detail = typeof json.error === 'string' ? json.error : json.error?.message;
-    throw new KnockRefusedError(visibleControls((detail ?? `HTTP ${response.status}`).slice(0, 200)));
+    throw new KnockRefusedError(visibleControls((detail ?? `HTTP ${response.status}`).slice(0, 200), { singleLine: true }));
   }
   return json.result.status;
 }
 
 /**
  * Writes C0 and C1 control characters, ESC and DEL as \xNN, so text a peer sent cannot hide or rewrite what the owner reads in a
- * terminal. Newline and tab stay as they are.
+ * terminal. Newline and tab stay as they are in a text of several lines. With `singleLine` they are written as \xNN too, for a field
+ * printed on one line, so a peer cannot start a second line of output.
  */
-export function visibleControls(text: string): string {
+export function visibleControls(text: string, options: { singleLine?: boolean } = {}): string {
   let out = '';
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0;
-    const control = (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+    const layout = !options.singleLine && (code === 0x09 || code === 0x0a);
+    const control = (code < 0x20 && !layout) || (code >= 0x7f && code <= 0x9f);
     out += control ? `\\x${code.toString(16).padStart(2, '0')}` : char;
   }
   return out;
