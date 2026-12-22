@@ -9,6 +9,7 @@ import {
   isLegacyStateMigrationEnabled,
   resolveSessionStatePaths,
   validateSessionId,
+  resolveSessionStateAnchor,
 } from '../lib/worktree-paths.js';
 import { truncateToWidth } from '../utils/string-width.js';
 import { canonicalizeWorkers } from '../team/worker-canonicalization.js';
@@ -568,13 +569,19 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
-  return existsSync(teamsRoot)
-    ? readdirSync(teamsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => collectTeamMission(join(teamsRoot, entry.name), entry.name, config))
-      .filter((mission): mission is MissionBoardMission => Boolean(mission))
-    : [];
+  // A team writes its state under the cwd it was launched from (team CLI: getOmcRoot(cwd)). A team launched at the
+  // git root is found through the anchor; one launched from a subdirectory keeps its own .omc, so both are read.
+  const missions = new Map<string, MissionBoardMission>();
+  for (const root of new Set([resolveSessionStateAnchor(directory), directory])) {
+    const teamsRoot = join(getOmcRoot(root), 'state', 'team');
+    if (!existsSync(teamsRoot)) continue;
+    for (const entry of readdirSync(teamsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const mission = collectTeamMission(join(teamsRoot, entry.name), entry.name, config);
+      if (mission && !missions.has(mission.id)) missions.set(mission.id, mission);
+    }
+  }
+  return [...missions.values()];
 }
 
 /**
@@ -617,7 +624,7 @@ export function refreshMissionBoardState(directory: string, rawConfig: MissionBo
  * directories are per-process scratch files that never name a [CC] session.
  */
 export function listMissionBoardSessionIds(directory: string): string[] {
-  const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsRoot)) return [];
 
   const sessions: Array<{ sessionId: string; updatedAt: number }> = [];

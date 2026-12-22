@@ -22,7 +22,7 @@ import {
 } from "fs";
 import { createHash } from "crypto";
 import { join } from "path";
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
 import type { AutopilotState } from '../autopilot/types.js';
 import type { RalphLoopState } from '../ralph/loop.js';
@@ -141,7 +141,7 @@ const compactionQueueDepth = new Map<string, number>();
  * Get the checkpoint directory path
  */
 export function getCheckpointPath(directory: string): string {
-  const checkpointDir = join(getOmcRoot(directory), "state", CHECKPOINT_DIR);
+  const checkpointDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", CHECKPOINT_DIR);
   if (!existsSync(checkpointDir)) {
     mkdirSync(checkpointDir, { recursive: true });
   }
@@ -154,7 +154,7 @@ export function getCheckpointPath(directory: string): string {
 export async function exportWisdomToNotepad(
   directory: string,
 ): Promise<{ wisdom: string; exported: boolean }> {
-  const notepadsDir = join(getOmcRoot(directory), "notepads");
+  const notepadsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "notepads");
 
   if (!existsSync(notepadsDir)) {
     return { wisdom: "", exported: false };
@@ -313,7 +313,7 @@ async function readTodoSummary(directory: string, sessionId?: string): Promise<{
 
   const todoPaths = [
     join(directory, ".claude", "todos.json"),
-    join(getOmcRoot(directory), "state", "todos.json"),
+    join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", "todos.json"),
   ];
 
   for (const todoPath of todoPaths) {

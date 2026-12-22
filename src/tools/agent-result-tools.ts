@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -55,7 +55,7 @@ const isSessionId = (name: string): boolean => SESSION_ID_PATTERN.test(name);
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 function sessionsRoot(): string {
-  return join(getOmcRoot(process.cwd()), 'state', 'sessions');
+  return join(getOmcRoot(resolveSessionStateAnchor(process.cwd())), 'state', 'sessions');
 }
 
 function resultsDir(root: string, session: string): string {
