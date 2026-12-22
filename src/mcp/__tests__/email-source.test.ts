@@ -1,10 +1,12 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { pathToFileURL } from 'node:url';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runChannelAction } from '../../notifications/channel-actions.js';
 import type { HttpClient } from '../../notifications/channel-transports.js';
 import { parseAllowedSenders } from '../channel-gate.js';
@@ -13,13 +15,21 @@ import { createChannelServer } from '../channel-server.js';
 import {
   authenticationResult,
   bodyText,
+  decodeHeaderWords,
   dropReason,
+  messageIdOf,
   parseEnvelopeList,
   parseMessage,
   replyMessage,
+  senderAddress,
   stripHtml,
 } from '../sources/email-message.js';
 import { readEmailConfig, registerEmailSource } from '../sources/email.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
+
+const PROJECT_ROOT = join(import.meta.dirname, '../../..');
+// The server entry point runs from the sources through the tsx loader, as session-resources.test.ts does.
+const TSX_LOADER = pathToFileURL(join(PROJECT_ROOT, 'node_modules/tsx/dist/loader.mjs')).href;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -49,6 +59,7 @@ const ENV_KEYS = [
   'OMC_EMAIL_POLL_SECONDS',
   'OMC_EMAIL_SKIP_ATTACHMENTS',
   'OMC_EMAIL_TRUST_FROM',
+  'OMC_HOME',
   'FAKE_HIMALAYA_DIR',
 ] as const;
 
@@ -71,14 +82,14 @@ describe('email message helpers', () => {
   });
 
   it('accepts a dmarc pass from the pinned authserv-id and refuses another id', () => {
-    const headers = parseMessage(mail(['Authentication-Results: mx.example; dmarc=pass'], 'x')).headers;
+    const headers = parseMessage(mail(['Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'x')).headers;
     expect(authenticationResult(headers, 'mx.example', 'alice@example.com').ok).toBe(true);
     expect(authenticationResult(headers, 'mx.other', 'alice@example.com').ok).toBe(false);
   });
 
   it('reads only the topmost Authentication-Results header with the pinned id', () => {
     const headers = parseMessage(
-      mail(['Authentication-Results: mx.example; dmarc=fail', 'Authentication-Results: mx.example; dmarc=pass'], 'x'),
+      mail(['Authentication-Results: mx.example; dmarc=fail', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'x'),
     ).headers;
     expect(authenticationResult(headers, 'mx.example', 'alice@example.com').ok).toBe(false);
   });
@@ -88,6 +99,40 @@ describe('email message helpers', () => {
     expect(authenticationResult(spf, 'mx.example', 'alice@example.com').ok).toBe(true);
     const dkim = parseMessage(mail(['Authentication-Results: mx.example; dkim=pass header.d=other.org'], 'x')).headers;
     expect(authenticationResult(dkim, 'mx.example', 'alice@example.com').ok).toBe(false);
+    const spfOther = parseMessage(mail(['Authentication-Results: mx.example; spf=pass smtp.mailfrom=other.org'], 'x')).headers;
+    expect(authenticationResult(spfOther, 'mx.example', 'alice@example.com').ok).toBe(false);
+    const dkimOwn = parseMessage(mail(['Authentication-Results: mx.example; dkim=pass header.d=example.com'], 'x')).headers;
+    expect(authenticationResult(dkimOwn, 'mx.example', 'alice@example.com').ok).toBe(true);
+  });
+
+  it('splits Authentication-Results only outside comments and quoted strings', () => {
+    const comment = parseMessage(
+      mail(['Authentication-Results: mx.example; dkim=fail (x; dmarc=pass header.from=alice@example.com)'], 'x'),
+    ).headers;
+    expect(authenticationResult(comment, 'mx.example', 'alice@example.com').ok).toBe(false);
+    const quoted = parseMessage(
+      mail(['Authentication-Results: mx.example; spf=pass smtp.mailfrom="x; dmarc=pass header.from=example.com"@evil.com'], 'x'),
+    ).headers;
+    expect(authenticationResult(quoted, 'mx.example', 'alice@example.com').ok).toBe(false);
+  });
+
+  it('takes the HTML part when the only plain part is an attachment', () => {
+    const raw = mail(
+      ['Content-Type: multipart/mixed; boundary="b2"'],
+      [
+        '--b2',
+        'Content-Type: text/plain',
+        'Content-Disposition: attachment; filename="a.txt"',
+        '',
+        'attached',
+        '--b2',
+        'Content-Type: text/html',
+        '',
+        '<p>Html text</p>',
+        '--b2--',
+      ].join('\n'),
+    );
+    expect(bodyText(raw)).toBe('Html text');
   });
 
   it('drops automatic, bulk, list and own mail', () => {
@@ -195,7 +240,7 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-email-'));
+    root = mkdtempSync(join(homedir(), 'omc-email-'));
     const bin = join(root, 'bin');
     fake = join(root, 'fake');
     omcRoot = join(root, 'omc');
@@ -211,6 +256,7 @@ describe('email source in the omc-channel runtime', () => {
     process.env.OMC_EMAIL_ADDRESS = 'agent@example.org';
     process.env.OMC_EMAIL_AUTHSERV_ID = 'mx.example';
     process.env.OMC_EMAIL_POLL_SECONDS = '1';
+    process.env.OMC_HOME = join(root, 'omc-home');
     delete process.env.OMC_EMAIL_SKIP_ATTACHMENTS;
     delete process.env.OMC_EMAIL_TRUST_FROM;
     runtimes = [];
@@ -238,11 +284,16 @@ describe('email source in the omc-channel runtime', () => {
     return existsSync(join(fake, 'calls.log')) ? readFileSync(join(fake, 'calls.log'), 'utf8').split('\n').filter(Boolean) : [];
   }
 
-  function readState(): { lastId: number } {
-    return JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number };
+  /** A file of the mailbox state: global, keyed by the mailbox address, so it does not depend on the project. */
+  function mailboxState(name: string): string {
+    return getGlobalOmcStatePath('email', encodeURIComponent('agent@example.org'), name);
   }
 
-  async function startEmail(allowed: string) {
+  function readState(): { lastId: number } {
+    return JSON.parse(readFileSync(mailboxState('state.json'), 'utf8')) as { lastId: number };
+  }
+
+  async function startEmail(allowed: string, projectRoot: string = omcRoot) {
     const server = createChannelServer();
     const client = new Client({ name: 'email-test', version: '1.0.0' });
     const received: Notification[] = [];
@@ -252,22 +303,22 @@ describe('email source in the omc-channel runtime', () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    const plan = planChannelSources(['email'], { omcRoot });
+    const plan = planChannelSources(['email'], { omcRoot: projectRoot });
     const runtime = startChannelSources(server, plan, { allowedSenders: parseAllowedSenders(allowed) });
     runtimes.push(runtime);
-    await waitFor(() => existsSync(join(omcRoot, 'email', 'state.json')));
+    await waitFor(() => existsSync(mailboxState('state.json')));
     return { runtime, received };
   }
 
   it('starts at the newest envelope, then sends only mail that passes the checks and the sender gate', async () => {
     writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
-    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'old body');
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old body');
     const { runtime, received } = await startEmail('email:alice@example.com');
 
-    writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: Re: x', 'Message-ID: <msg2@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'Hello from alice');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: Re: x', 'Message-ID: <msg2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello from alice');
     writeMessage(3, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.other; dmarc=pass'], 'other authserv');
-    writeMessage(4, ['From: Alice <alice@example.com>', 'List-Unsubscribe: <mailto:x@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'newsletter');
-    writeMessage(5, ['From: Bob <bob@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'from bob');
+    writeMessage(4, ['From: Alice <alice@example.com>', 'List-Unsubscribe: <mailto:x@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'newsletter');
+    writeMessage(5, ['From: Bob <bob@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'from bob');
     writeEnvelopes([
       { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
       { id: 2, from: { addr: 'alice@example.com' }, subject: 'Re: x', has_attachment: false },
@@ -288,9 +339,9 @@ describe('email source in the omc-channel runtime', () => {
 
   it('replies in the thread of an emitted message with one Re: and no other recipient', async () => {
     writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
-    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'old');
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');
     const { received } = await startEmail('email:alice@example.com');
-    writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: Re: x', 'Message-ID: <msg2@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'Hello');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: Re: x', 'Message-ID: <msg2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello');
     writeEnvelopes([
       { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
       { id: 2, from: { addr: 'alice@example.com' }, subject: 'Re: x', has_attachment: false },
@@ -326,7 +377,7 @@ describe('email source in the omc-channel runtime', () => {
     writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     const { received } = await startEmail('email:alice@example.com');
-    writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a2@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'see file');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'see file');
     writeEnvelopes([
       { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
       { id: 2, from: { addr: 'alice@example.com' }, subject: 'file', has_attachment: true },
@@ -341,7 +392,7 @@ describe('email source in the omc-channel runtime', () => {
     writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     const { received } = await startEmail('email:alice@example.com');
-    writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a3@example.com>', 'Authentication-Results: mx.example; dmarc=pass'], 'see file');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a3@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'see file');
     writeEnvelopes([
       { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
       { id: 2, from: { addr: 'alice@example.com' }, subject: 'file', has_attachment: true },
@@ -357,5 +408,144 @@ describe('email source in the omc-channel runtime', () => {
     expect(first.started.map((source) => source.name)).toEqual(['email']);
     expect(second.started).toEqual([]);
     expect(second.heldElsewhere).toEqual(['email']);
+  });
+
+  it('keeps the thread of a chat when a refused mail repeats its Message-ID', async () => {
+    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+    const { received } = await startEmail('email:alice@example.com');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <dup@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello');
+    writeMessage(3, ['From: Bob <bob@example.com>', 'Message-ID: <dup@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Copy');
+    writeEnvelopes([
+      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+      { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+      { id: 3, from: { addr: 'bob@example.com' }, subject: 'x', has_attachment: false },
+    ]);
+    await waitFor(() => readState().lastId === 3);
+    await waitFor(() => received.length === 1);
+    await runChannelAction(
+      { action: 'send', channel: 'email', chat_id: '<dup@example.com>', message: 'Thanks' },
+      { config: null, http: unusedHttp },
+    );
+    expect(readFileSync(join(fake, 'last-template.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
+  });
+
+  it('saves no attachment from a sender the gate refuses', async () => {
+    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
+    await startEmail('email:alice@example.com');
+    writeMessage(2, ['From: Mallory <mallory@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'file');
+    writeEnvelopes([
+      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
+      { id: 2, from: { addr: 'mallory@example.com' }, subject: 'file', has_attachment: true },
+    ]);
+    await waitFor(() => readState().lastId === 2);
+    expect(calls().some((line) => line.startsWith('attachment download'))).toBe(false);
+    expect(existsSync(join(omcRoot, 'email', '2'))).toBe(false);
+  });
+
+  it('polls a mailbox in one session for all projects: the other project logs and stays idle', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      writeEnvelopes([]);
+      await startEmail('email:alice@example.com');
+      await startEmail('email:alice@example.com', join(root, 'project-b'));
+      await waitFor(() => errors.mock.calls.some((args) => String(args[0]).includes('is polled by another session')));
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('replies to a redelivered mail: the thread is on disk and the chat is registered again', async () => {
+    const mailbox = getGlobalOmcStatePath('email', encodeURIComponent('agent@example.org'));
+    mkdirSync(mailbox, { recursive: true });
+    writeFileSync(
+      join(mailbox, 'threads.json'),
+      JSON.stringify({
+        '<redelivered@example.com>': { to: 'alice@example.com', subject: 'x', messageId: '<redelivered@example.com>', references: '' },
+      }),
+    );
+    mkdirSync(join(omcRoot, 'state', 'channel', 'email'), { recursive: true });
+    writeFileSync(
+      join(omcRoot, 'state', 'channel', 'email', 'pending.jsonl'),
+      `${JSON.stringify({ eventId: 'email:email-9', content: 'Subject: x\n\nold', meta: { chat_id: '<redelivered@example.com>', email_id: 9 }, redeliveries: 0 })}\n`,
+    );
+    writeEnvelopes([]);
+    const { received } = await startEmail('email:alice@example.com');
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { meta: Record<string, unknown> }).meta.redelivery).toBe('1');
+    await runChannelAction(
+      { action: 'send', channel: 'email', chat_id: '<redelivered@example.com>', message: 'Thanks' },
+      { config: null, http: unusedHttp },
+    );
+    expect(readFileSync(join(fake, 'last-template.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
+  });
+
+  it('registers the email source in the server entry point only with OMC_EMAIL=1', async () => {
+    const entry = join(PROJECT_ROOT, 'src/mcp/channel-server-main.ts');
+    const start = (email: string) => {
+      const stderr: string[] = [];
+      const child = spawn(process.execPath, ['--import', TSX_LOADER, entry], {
+        cwd: root,
+        env: { ...process.env, OMC_CHANNEL_SOURCES: 'email', OMC_EMAIL: email },
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+      child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));
+      return { child, stderr: () => stderr.join('') };
+    };
+    const state = mailboxState('state.json');
+    const off = start('0');
+    try {
+      await waitFor(() => off.stderr().includes('unknown channel source: email'), 60_000);
+      expect(existsSync(state)).toBe(false);
+    } finally {
+      off.child.kill();
+    }
+    const on = start('1');
+    try {
+      await waitFor(() => existsSync(state), 60_000);
+      expect(on.stderr()).not.toContain('unknown channel source');
+    } finally {
+      on.child.kill();
+    }
+  }, 120_000);
+});
+
+describe('email sender, subject and Message-ID', () => {
+  it('takes the sender from the address of the From header, never from a display name or a comment', () => {
+    const sender = (value: string) => senderAddress(parseMessage(mail([`From: ${value}`], 'x')).headers);
+    expect(sender('"<owner@example.com>" <mallory@evil.com>')).toBe('mallory@evil.com');
+    expect(sender('Owner (boss@company.com) <attacker@evil.com>')).toBe('attacker@evil.com');
+    expect(sender('Alice <alice@example.com> (boss@company.com)')).toBe('alice@example.com');
+    expect(sender('Alice@Example.com')).toBe('alice@example.com');
+    expect(sender('a@example.com, b@example.com')).toBeUndefined();
+    expect(sender('"x" <a@example.com>, b@example.com')).toBeUndefined();
+    expect(sender('"owner@example.com"')).toBeUndefined();
+    const twice = parseMessage(mail(['From: a@example.com', 'From: b@example.com'], 'x')).headers;
+    expect(senderAddress(twice)).toBeUndefined();
+  });
+
+  it('checks dmarc against the domain of the sender, whatever the display name says', () => {
+    const forged = parseMessage(
+      mail(['From: "<owner@example.com>" <mallory@evil.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'x'),
+    ).headers;
+    const sender = senderAddress(forged) ?? '';
+    expect(sender).toBe('mallory@evil.com');
+    expect(authenticationResult(forged, 'mx.example', sender).ok).toBe(false);
+    const owner = parseMessage(
+      mail(['From: "<owner@example.com>" <owner@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'x'),
+    ).headers;
+    expect(authenticationResult(owner, 'mx.example', senderAddress(owner) ?? '').ok).toBe(true);
+  });
+
+  it('decodes RFC 2047 words of a subject and takes only a well-formed Message-ID', () => {
+    expect(decodeHeaderWords('=?UTF-8?Q?Za=C5=BC=C3=B3=C5=82=C4=87?= ok')).toBe('Zażółć ok');
+    expect(decodeHeaderWords('=?UTF-8?B?xbw=?=')).toBe('ż');
+    expect(decodeHeaderWords('=?UTF-8?Q?a?= =?UTF-8?Q?b?=')).toBe('ab');
+    expect(decodeHeaderWords('plain text')).toBe('plain text');
+    expect(messageIdOf('<msg1@example.com>')).toBe('<msg1@example.com>');
+    expect(messageIdOf('<a b@example.com>')).toBeUndefined();
+    expect(messageIdOf('msg1@example.com')).toBeUndefined();
+    expect(messageIdOf(`<${'a'.repeat(260)}@example.com>`)).toBeUndefined();
   });
 });
