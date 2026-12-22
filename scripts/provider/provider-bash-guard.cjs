@@ -1186,7 +1186,7 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
 const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
 const normalizeRedirects = (text) => String(text)
-  .replace(/\d*\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ')
+  .replace(/(?:(?<!\d)\d+)?\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ') // the fd number is read from the start of its digit run only, so a long run of digits is linear
   .replace(/&>>/g, '>>')
   .replace(/&>/g, '>')
   .replace(/>\s*&/g, '>');
@@ -2170,6 +2170,9 @@ function writeCommandPathOperands(name, args) {
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
+// A redirect operator (>, >>, >|, >&, &>, &>>, <>, with an optional fd number) and the word that follows it as its target. It is matched on the output of
+// writeCheckText, which separates >, >> and <> from the words around them (>| and >& read as `> |` and `> &`) and turns a quoted operator into a marker.
+const REDIRECT_TARGET = /(?:<>|>(?:[ \t]*[|&])?)[ \t]*([^\s;&|()<>{}`]+)/g;
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
@@ -2180,8 +2183,15 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     for (const script of scripts) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
   }
   for (const action of findActionTexts(command)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
-  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
+  // The target of a redirect is the word after its operator, also when it is glued to the operator (>|path, >&path, 1<>path, 2>path). The split below
+  // cuts at | and &, so the operators are read on the whole text, before the split.
+  for (const [, word] of text.matchAll(REDIRECT_TARGET)) {
+    const target = restoreQuoted(word);
+    if (isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
+    if (writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
+  }
+  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;

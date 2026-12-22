@@ -175,6 +175,14 @@ describe('Project Memory Storage', () => {
       const loaded = await loadProjectMemory(projectRoot);
       expect(loaded?.techStack.packageManager).toBe('yarn');
     });
+
+    it('throws on a write failure when throwOnError is set', async () => {
+      const blocked = path.join(tempDir, 'blocked-state');
+      await fs.writeFile(blocked, 'not a directory');
+      process.env.OMC_STATE_DIR = blocked;
+      const memory = createBaseMemory(projectRoot);
+      await expect(saveProjectMemory(projectRoot, memory, { throwOnError: true })).rejects.toThrow();
+    });
   });
 
   describe('loadProjectMemory', () => {
