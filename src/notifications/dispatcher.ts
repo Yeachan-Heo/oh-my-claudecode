@@ -413,7 +413,8 @@ export async function sendDiscord(
   }
 
   try {
-    const tags = normalizeDiscordTagList(config.tagList);
+    // Legacy tags go on the session-end message only, as the legacy stop callback sends them; other events go untagged.
+    const tags = payload.event === "session-end" ? normalizeDiscordTagList(config.tagList) : [];
     const { content, allowed_mentions } = composeDiscordContent(
       prefixMessageWithTags(payload.message, tags),
       config.mention,
@@ -599,7 +600,9 @@ export async function sendTelegram(
 
   try {
     const parseMode = config.parseMode || "Markdown";
-    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, normalizeTelegramTagList(config.tagList)) };
+    // Same rule as sendDiscord: the legacy tags go on the session-end message only.
+    const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, tags) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
