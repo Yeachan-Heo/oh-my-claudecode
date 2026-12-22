@@ -389,6 +389,7 @@ function merge(
     supersededAt: nowIso(),
     op: 'merge',
     requestId,
+    archived: true,
     bytes,
   });
   renameSync(from, to);

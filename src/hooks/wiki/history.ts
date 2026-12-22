@@ -38,6 +38,8 @@ export interface HistoryRow {
   requestId?: string;
   /** sha256 of the stored bytes; absent on a marker row */
   sha256?: string;
+  /** Set on the row a merge wrote when it archived the page: the versions of that page end at this row */
+  archived?: true;
   /** Set on a marker row: revisions from..to were folded out of the history */
   merged?: { from: number; to: number };
 }
@@ -48,6 +50,8 @@ export interface HistorySnapshot {
   supersededAt: string;
   op: string;
   requestId?: string;
+  /** Set when the replaced version is the last one of a page that a merge archived */
+  archived?: boolean;
   /** Exact bytes of the replaced file */
   bytes: Uint8Array;
 }
@@ -125,6 +129,7 @@ export function appendSnapshotUnsafe(wikiDir: string, filename: string, snapshot
     supersededAt: snapshot.supersededAt,
     op: snapshot.op,
     ...(snapshot.requestId !== undefined ? { requestId: snapshot.requestId } : {}),
+    ...(snapshot.archived ? { archived: true } : {}),
     sha256: sha256Hex(snapshot.bytes),
   });
   writeRowsUnsafe(dir, foldOldest(rows, dir));
@@ -140,13 +145,13 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
   const folded = stored.slice(0, excess);
   for (const row of folded) rmSync(join(dir, `${row.revision}.md`), { force: true });
   const last = folded[folded.length - 1];
-  const foldsMerge = marker?.op === 'merge' || folded.some(row => row.op === 'merge');
+  const foldsArchive = marker?.archived === true || folded.some(row => row.archived === true);
   const folding: HistoryRow = {
     revision: last.revision,
     recordedAt: marker?.recordedAt ?? folded[0].recordedAt,
     supersededAt: last.supersededAt,
-    // A marker that covers a merge keeps the merge mark, so the versions of an archived page stay apart from a reused name.
-    ...(foldsMerge ? { op: 'merge' } : {}),
+    // A marker that covers an archive keeps its mark, so the versions of an archived page stay apart from a reused name.
+    ...(foldsArchive ? { archived: true } : {}),
     merged: { from: marker?.merged?.from ?? folded[0].revision, to: last.revision },
   };
   return [folding, ...rows.filter(row => row.merged === undefined && !folded.includes(row))];
@@ -162,12 +167,12 @@ export function removeSnapshotUnsafe(wikiDir: string, filename: string, revision
 
 /**
  * Remove the history of the page that holds this name now. Versions archived under the same name by a merge stay:
- * they are the rows up to and including the last merge row. MUST be called inside withWikiLock.
+ * they are the rows up to and including the last archive row. MUST be called inside withWikiLock.
  */
 export function removeCurrentHistoryUnsafe(wikiDir: string, filename: string): void {
   const dir = historyDirFor(wikiDir, filename);
   const rows = readHistoryRows(wikiDir, filename);
-  const boundary = rows.map(row => row.op).lastIndexOf('merge');
+  const boundary = rows.map(row => row.archived === true).lastIndexOf(true);
   if (boundary === -1) {
     rmSync(dir, { recursive: true, force: true });
     return;

@@ -466,6 +466,26 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.existsSync(path.join(wiki, 'archive', 'southeast-university.md'))).toBe(true);
   });
 
+  it('deletes a merge survivor with its whole history and keeps the versions of the page the merge archived', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    seed('southeast-university.md', 'Southeast University', 'second text');
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-survivor',
+      reason: 'same university',
+    });
+    expect(readHistoryRows(wiki, 'seu.md').length).toBeGreaterThan(0);
+
+    expect(deletePageUnsafe(tempDir, 'seu.md')).toBe(true);
+
+    expect(readHistoryRows(wiki, 'seu.md')).toEqual([]);
+    expect(readHistoryRows(wiki, 'southeast-university.md').map(row => row.revision)).toEqual([1, 2]);
+  });
+
   it('deletes the page that holds a name and keeps the versions an archived page left under it', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'first text');
