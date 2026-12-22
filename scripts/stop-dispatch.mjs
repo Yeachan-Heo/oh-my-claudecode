@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import {
+  ONE_TIME_SOURCES,
   PRIMARY_ORDER,
   STOP_DISPATCH_CHILD_ENV,
   combineStopOutputs,
@@ -196,11 +197,17 @@ async function main() {
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || resolve(ownDir, '..');
   const limits = stopLimitsMs(pluginRoot);
-  const results = await Promise.all(PRIMARY_ORDER.map((source) => {
+  const start = (source) => {
     const limitMs = limits.get(source);
     if (limitMs === undefined) return { source, status: 'missing', output: null };
     return runSource(source, limitMs, pluginRoot, input);
-  }));
+  };
+  const shared = await Promise.all(PRIMARY_ORDER.filter((source) => !ONE_TIME_SOURCES.includes(source)).map(start));
+  // A one-time source runs only when no other source blocks or stops; held back, it is listed as deferred.
+  const held = shared.some((result) => result.status === 'block' || result.status === 'stop');
+  const oneTime = await Promise.all(PRIMARY_ORDER.filter((source) => ONE_TIME_SOURCES.includes(source)).map((source) =>
+    (held ? { source, status: 'held', output: null } : start(source))));
+  const results = PRIMARY_ORDER.map((source) => [...shared, ...oneTime].find((result) => result.source === source));
 
   const output = combineStopOutputs(results);
   await recordDecision(data, results, output);

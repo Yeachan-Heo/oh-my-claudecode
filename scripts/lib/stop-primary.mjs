@@ -19,6 +19,13 @@ export const PRIMARY_ORDER = Object.freeze([
   'code-simplifier',
 ]);
 
+/**
+ * Sources that write a one-time marker before their block can lose (code-simplifier). The dispatcher starts them only when no
+ * other source blocks or stops. So a marker is written only for a block that reaches the host, and a block held back is asked
+ * again at the next Stop.
+ */
+export const ONE_TIME_SOURCES = Object.freeze(['code-simplifier']);
+
 const DEFERRED_LINE_MAX_BYTES = 200;
 
 export function isStopPrimaryEnabled(env = process.env) {
@@ -57,7 +64,9 @@ export function combineStopOutputs(results) {
   const systemMessages = results
     .map((result) => result.output?.systemMessage)
     .filter((message) => typeof message === 'string' && message.length > 0);
-  if (blocks.length === 1) {
+  // A one-time source held back by the dispatcher did not run: its name is listed as deferred like the losing blocks.
+  const held = results.filter((result) => result.status === 'held').map((result) => result.source);
+  if (blocks.length === 1 && held.length === 0) {
     return systemMessages.length > 0
       ? { ...blocks[0].output, systemMessage: systemMessages.join('\n') }
       : blocks[0].output;
@@ -69,7 +78,7 @@ export function combineStopOutputs(results) {
   }
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
-  const reason = [winnerReason, deferredLine(deferred.map((block) => block.source))].join('\n');
+  const reason = [winnerReason, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
   // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.
   return systemMessages.length > 0
     ? { ...winner.output, reason, systemMessage: systemMessages.join('\n') }

@@ -246,6 +246,20 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     expect(existsSync(marker)).toBe(false);
   }, 30_000);
 
+  it('does not start code-simplifier when another source blocks, so no marker is written', () => {
+    const marker = join(home, 'simplifier-ran.txt');
+    writeStub(
+      'code-simplifier',
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\nprocess.stdout.write('{"decision":"block","reason":"S"}');\n`,
+    );
+    emitStub('persistent-mode', { decision: 'block', reason: 'P' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier' });
+    expect(existsSync(marker)).toBe(false);
+  }, 30_000);
+
   it.each([CONTEXT_GUARD, PERSISTENT_MODE, BUDGET_GUARD, WORKFLOW_DRIFT_GUARD, CODE_SIMPLIFIER])(
     'a hook run by the host with the switch on answers continue: %s',
     (script) => {
