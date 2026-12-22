@@ -76,7 +76,7 @@ The command runs five checks before it sends anything, and each refusal exits wi
 A missing `cmux` binary exits with code 1.
 
 Answer a permission prompt with the option number the screen shows (`1`, `2` or `3`). Answer a question with its option
-number, or with `enter` when the screen has the option highlighted. Use `esc` to decline a question. `shift+tab` is not an answer to any prompt: send it only as invariant 8 allows.
+number, or with `enter` when the screen has the option highlighted. Use `esc` to decline a question. At a `permission` entry, `shift+tab` may approve the edit and the edits after it: the window of an edit may offer that choice, so do not send it there as a bare mode change. Send it only as invariant 8 allows. On a live cmux window this is not verified.
 
 ## cmux key map
 

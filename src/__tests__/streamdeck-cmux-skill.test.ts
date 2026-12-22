@@ -26,6 +26,8 @@ describe('streamdeck-cmux skill', () => {
 
   it('describes shift+tab as the permission mode switch and never as a thinking control', () => {
     expect(SKILL).not.toContain('Think level');
+    expect(SKILL).not.toContain('is not an answer to any prompt');
+    expect(SKILL).toMatch(/shift\+tab[^\n]*may approve the edit/);
     expect(SKILL).toMatch(/shift\+tab[^\n]*permission mode/);
     expect(SKILL).toMatch(/shift\+tab[^\n]*only when the operator asks/);
   });
@@ -60,6 +62,11 @@ describe('streamdeck-cmux skill', () => {
   it('points at docs/STREAMDECK.md for the scope, the reply checks and the probe result', () => {
     expect(SKILL).toContain('docs/STREAMDECK.md');
     expect(DOC).toContain('Probe status');
+  });
+
+  it('refuses a session with no status as one with no live process, not a background session as such', () => {
+    expect(DOC).not.toContain('A background session has `state` and no `status`');
+    expect(DOC).toContain('A session with no `status` has no live process');
   });
 
   it('documents the scope, the five reply checks in order, the coordinator route and the hook timing', () => {
