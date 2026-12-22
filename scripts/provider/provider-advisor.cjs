@@ -421,7 +421,7 @@ const run = () => {
         // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
         if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
           import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
-            .then((core) => core.recordAdvisorGo(diffBaseDir || process.cwd()))
+            .then((core) => core.recordAdvisorGo(diffBaseDir || process.cwd(), diffBaseRef))
             .catch(() => false)
             .then(printAnswer);
         } else {

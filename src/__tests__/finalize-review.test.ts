@@ -91,13 +91,45 @@ describe('a review verdict is not overwritten by an automatic source', () => {
   });
 });
 
+// A commit on top of the first one: the change the advisor reviews from the base HEAD~1.
+function commitChange(repo: string, file: string): void {
+  writeFileSync(join(repo, file), `${file}\n`);
+  execFileSync('git', ['add', file], { cwd: repo });
+  execFileSync('git', ['commit', '-q', '-m', `add ${file}`], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
+}
+
+describe('advisor GO approves only a committed change on a clean tree', () => {
+  beforeEach(() => {
+    process.env.OMC_FINALIZE = '1';
+  });
+
+  it('a GO on a dirty working tree records no approval', async () => {
+    const repo = makeRepo('advisor-dirty');
+    commitChange(repo, 'change.ts');
+    writeFileSync(join(repo, 'unreviewed.ts'), 'not in the commit\n');
+    expect(await recordAdvisorGo(repo, 'HEAD~1')).toBe(false);
+    expect(existsSync(reviewFile(repo))).toBe(false);
+  });
+
+  it('a GO with no committed change records no approval: base HEAD, no base, a base that is not a commit, or an empty diff', async () => {
+    const repo = makeRepo('advisor-empty');
+    expect(await recordAdvisorGo(repo, 'HEAD')).toBe(false);
+    expect(await recordAdvisorGo(repo, undefined)).toBe(false);
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'empty'], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
+    expect(await recordAdvisorGo(repo, 'HEAD~1')).toBe(false);
+    expect(await recordAdvisorGo(repo, 'no-such-ref')).toBe(false);
+    expect(existsSync(reviewFile(repo))).toBe(false);
+  });
+});
+
 describe('advisor final gate GO', () => {
   it('records an approval for HEAD only when OMC_FINALIZE is on', async () => {
     const repo = makeRepo('advisor');
-    expect(await recordAdvisorGo(repo)).toBe(false);
+    commitChange(repo, 'change.ts');
+    expect(await recordAdvisorGo(repo, 'HEAD~1')).toBe(false);
     expect(existsSync(reviewFile(repo))).toBe(false);
     process.env.OMC_FINALIZE = '1';
-    expect(await recordAdvisorGo(repo)).toBe(true);
+    expect(await recordAdvisorGo(repo, 'HEAD~1')).toBe(true);
     expect(reviewOf(repo)).toMatchObject({ verdict: 'APPROVE', kind: 'approval', source: 'advisor' });
   });
 });
