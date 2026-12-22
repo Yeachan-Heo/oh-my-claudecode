@@ -500,6 +500,27 @@ describe('omc profile export / import', () => {
     expect(existsSync(join(profilesRoot(), 'praca'))).toBe(false);
   });
 
+  it('exports and imports a profile with a non-ASCII file name under LC_ALL=C', async () => {
+    // Under the C locale tar lists such a name with octal escapes (\305\202 style); the import check must accept them.
+    const savedLocale = process.env.LC_ALL;
+    process.env.LC_ALL = 'C';
+    try {
+      await runProfile(['create', 'praca']);
+      writeFileSync(join(profileDir('praca'), 'pamięć-Łódź.md'), '# NOTATKI');
+      const archive = join(tempRoot, 'utf.tgz');
+
+      const exported = await runProfile(['export', 'praca', archive]);
+      expect(exported.code).toBe(0);
+
+      const imported = await runProfile(['import', archive, '--name', 'druga']);
+      expect(imported.code).toBe(0);
+      expect(readFileSync(join(profileDir('druga'), 'pamięć-Łódź.md'), 'utf8')).toBe('# NOTATKI');
+    } finally {
+      if (savedLocale === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = savedLocale;
+    }
+  });
+
   it('refuses an archive that contains a hard link and writes nothing', async () => {
     const staging = join(tempRoot, 'staging');
     mkdirSync(join(staging, 'praca'), { recursive: true });

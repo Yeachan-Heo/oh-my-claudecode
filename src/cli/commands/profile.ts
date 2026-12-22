@@ -326,15 +326,26 @@ function exportProfile(root: string, name: string, file: string): void {
 
 /**
  * Refuses an entry name that could leave the profile. The rule is the same on every system:
- * a Windows tar reads a backslash as a separator, so any backslash is refused; a leading slash,
+ * a Windows tar reads a backslash as a separator, so a real backslash is refused; a leading slash,
  * a drive letter (C:) or a `..` segment is refused as well.
+ *
+ * `tar -t` does not print names as they are. GNU tar (and bsdtar, depending on the locale) writes
+ * a real backslash as `\\` and every byte outside printable ASCII as an octal `\ooo`, so `\305\202`
+ * is the Polish letter Ł. Such an escape is read as one neutral character: tar never escapes `/`, `.`
+ * or `:`, so no escape can form a separator or a `..` segment. A listing without escapes prints `\123`
+ * as it is, and that is a separator on Windows, so the name is also checked with every backslash
+ * read as a separator.
  */
 function checkArchiveEntry(entry: string): void {
-  if (entry.includes('\\')) {
+  const decoded = entry.replace(/\\\\|\\[0-7]{3}/g, (match) => (match === '\\\\' ? '\\' : '_'));
+  if (decoded.includes('\\')) {
     throw new ProfileError(`Archive entry uses a backslash, which is refused on every system: ${entry}`, 1);
   }
-  if (entry.startsWith('/') || entry.split('/').some((part) => part === '..' || /^[A-Za-z]:/.test(part))) {
-    throw new ProfileError(`Archive entry escapes the profile: ${entry}`, 1);
+  const asSeparators = entry.replace(/\\/g, '/');
+  for (const view of [decoded, asSeparators]) {
+    if (view.startsWith('/') || view.split('/').some((part) => part === '..' || /^[A-Za-z]:/.test(part))) {
+      throw new ProfileError(`Archive entry escapes the profile: ${entry}`, 1);
+    }
   }
 }
 
