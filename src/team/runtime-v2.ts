@@ -7996,6 +7996,8 @@ export interface TeamStartupPlan {
   externalModelsDefaults: ReturnType<typeof resolveExternalModelsDefaults>;
   worktreeMode: TeamWorktreeMode;
   autoMergeLeaderBranch: string | undefined;
+  /** Base branch of the worker PRs; set only with OMC_TEAM_PR_FLOW=1. */
+  prFlowBaseBranch: string | undefined;
   workspaceMode: "single" | "worktree";
   workerNames: string[];
   dependencyByIndex: Map<number, string[]>;
