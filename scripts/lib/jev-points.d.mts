@@ -15,7 +15,7 @@ export interface JevNamedInstructions {
 
 export type JevInstructions = string | JevNamedInstructions;
 
-/** Criteria shapes: a named map (choice, noul), an ordered list (score), or the named form's {what} entries (score). */
+/** Criteria shapes: a named map (choice, noul), an ordered list (score), or a list of {what} entries (score). */
 export type JevCriteria = Record<string, string> | string[] | Array<{ what: string }>;
 
 export interface JevQuestionDef {
