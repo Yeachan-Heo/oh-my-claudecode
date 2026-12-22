@@ -3,7 +3,7 @@ import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import type { CliAgentType } from './model-contract.js';
-import { sanitizeName } from './tmux-session.js';
+import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
 
@@ -23,6 +23,11 @@ export interface WorkerBootstrapParams {
    * `OMC_TEAM_STATE_ROOT` and `teamStateRoot()` semantics.
    */
   instructionStateRoot?: string;
+  /**
+   * Leader branch that worker pull requests target. Set when the team PR flow is on (OMC_TEAM_PR_FLOW=1):
+   * the workflow then publishes the worker branch as a pull request before the task transition.
+   */
+  prFlowBaseBranch?: string;
 }
 
 const DEFAULT_INSTRUCTION_STATE_ROOT = '.omc/state';
@@ -104,6 +109,11 @@ export function renderRecoveryContinuationInstruction(instruction: RecoveryConti
 }
 
 /** Exit sentence shared by the worker overlay and the initial task inbox. */
+// A branch name is read from git and pasted into a command the worker runs: a name that is not a plain word is single-quoted.
+export function shellWord(value: string): string {
+  return /^[A-Za-z0-9._/-]+$/.test(value) ? value : shellQuote(value);
+}
+
 export function renderWorkerExitContract(agentType: CliAgentType, reviewerRole = false): string {
   const transitionTaskStatusCommand = formatOmcCliInvocation('team api transition-task-status');
   if (agentType === 'cursor' && reviewerRole) {
@@ -195,7 +205,7 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
  * Does NOT mutate the project AGENTS.md.
  */
 export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
-  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole } = params;
+  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
 
   // Sanitize all task content before embedding
@@ -213,7 +223,9 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const quotedSentinelPath = shellPath(sentinelPath);
   const claimTaskCommand = formatOmcCliInvocation(`team api claim-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const sendAckCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"ACK: ${workerName} initialized\\"}" --json`);
-  const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session\\"}" --json`);
+  const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
+  const prResultLine = prFlowBaseBranch === undefined ? '' : '\\\\nPR: <url>';
+  const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
   const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\"}" --json`);
   const readTaskCommand = formatOmcCliInvocation(`team api read-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\"}" --json`);
   const releaseClaimCommand = formatOmcCliInvocation(`team api release-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
@@ -229,6 +241,17 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
     : '- No tasks assigned yet. Check your inbox for assignments.';
   const cursorReviewer = agentType === 'cursor' && reviewerRole === true;
   const persistentCursor = agentType === 'cursor' && !cursorReviewer;
+  // Under the PR flow the publication step takes number 4 and the transition moves to 5.
+  const publishSteps = prFlowBaseBranch === undefined ? [] : [
+    '4. **Publish** the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):',
+    '   - Commit: stage the task\'s files by path, never AGENTS.md or .claude/ (the leader\'s overlay), then commit.',
+    '   - Push: `git push --no-follow-tags --no-recurse-submodules -u origin HEAD`',
+    `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
+    '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
+    '   - Never run `gh pr merge` and never push to the base branch; the leader merges.',
+    `   - If \`gh\` fails, send its stderr to leader-fixed with \`${sendHelpCommand}\` and transition the task to failed.`,
+  ];
+  const transitionStep = prFlowBaseBranch === undefined ? 4 : 5;
   const mandatoryWorkflow = cursorReviewer
     ? [
       'For an owner-adopted recovery task, follow Recovery Continuation in place of steps 1 and 2 only: do not claim the task again or send the startup ACK. Steps 3 onward still apply: resume the read-only review and write the structured verdict; leave the task transition to the leader.',
@@ -250,23 +273,24 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       'If no task is assigned, wait for an assignment without inventing a task; skip all numbered steps until a task is assigned.',
       persistentCursor
         ? 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. Transitioning the task does not end the session.'
-        : 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step 4.',
+        : `Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step ${transitionStep}.`,
       '',
       '1. **Claim** your task (run this command first):',
       `   \`${claimTaskCommand}\``,
-      '   Save the `claim_token` from the response — you need it for step 4.',
+      `   Save the \`claim_token\` from the response — you need it for step ${transitionStep}.`,
       '   For ordinary new tasks only: Only after a successful claim may you continue. If the claim fails, do not send the startup ACK or begin work; report the failure to leader-fixed and wait for instructions.',
       '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,
       '3. **Do the work** described in your task assignment below.',
+      ...publishSteps,
       persistentCursor
-        ? '4. **Transition** the task status when that task is done:'
-        : '4. **Transition** the task status (REQUIRED before exit):',
+        ? `${transitionStep}. **Transition** the task status when that task is done:`
+        : `${transitionStep}. **Transition** the task status (REQUIRED before exit):`,
       `   - On success: \`${completeTaskCommand}\``,
       `   - On failure: \`${failTaskCommand}\``,
       persistentCursor
-        ? `5. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
-        : '5. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.',
+        ? `${transitionStep + 1}. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
+        : `${transitionStep + 1}. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
     ].join('\n');
 
   return `# Team Worker Protocol
