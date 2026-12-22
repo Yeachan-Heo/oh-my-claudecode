@@ -38,6 +38,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       "const fs = require('node:fs');",
       'const home = process.env.HOME;',
       "fs.writeFileSync(home + '/fake.argv', JSON.stringify(process.argv.slice(2)));",
+      "const i = process.argv.indexOf('--settings'); if (i >= 0) fs.copyFileSync(process.argv[i + 1], home + '/fake.settings.json');",
       "fs.writeFileSync(home + '/fake.cfg', JSON.stringify(process.env.CLAUDE_CONFIG_DIR ?? null));",
       'process.exit(0);',
       '',
@@ -54,10 +55,11 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { cwd } = {}) => {
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
+      rmSync(join(home, 'fake.settings.json'), { force: true });
       const r = spawnSync(process.execPath, [WORKER_SCRIPT, ...args], { encoding: 'utf8', env, cwd, timeout: 60000 });
       let argv = null;
       try { argv = JSON.parse(readFileSync(join(home, 'fake.argv'), 'utf8')); } catch { /* claude not called */ }
-      const settings = argv && argv.lastIndexOf('--settings') >= 0 ? JSON.parse(readFileSync(argv[argv.lastIndexOf('--settings') + 1], 'utf8')) : null;
+      const settings = argv && argv.lastIndexOf('--settings') >= 0 ? JSON.parse(readFileSync(join(home, 'fake.settings.json'), 'utf8')) : null;
       let childConfigDir; // what the child saw in CLAUDE_CONFIG_DIR (null: not set); undefined when claude was not called
       try { childConfigDir = JSON.parse(readFileSync(join(home, 'fake.cfg'), 'utf8')); } catch { /* claude not called */ }
       return { status: r.status, stderr: r.stderr, argv, called: argv !== null, settings, childConfigDir };
