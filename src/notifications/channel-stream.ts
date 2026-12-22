@@ -200,9 +200,10 @@ function readNewRows(turn: Turn): ProgressRow[] {
 
 /**
  * The assistant's text entries written to the transcript since the turn's last read, main thread only. The turn keeps
- * a byte offset, so each second reads only the new complete lines, not the whole transcript.
+ * a byte offset, so each second reads only the new complete lines, not the whole transcript. An entry at or after
+ * `until` (the start time of the next turn) is left unread, so that turn reads it.
  */
-function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{ id: string; text: string }> {
+function readNewAssistantTexts(turn: Turn, path: string, since: string, until = Infinity): Array<{ id: string; text: string }> {
   const size = statSync(path).size;
   if (size < turn.transcriptOffset) turn.transcriptOffset = 0; // the transcript was rewritten
   if (size === turn.transcriptOffset) return [];
@@ -217,24 +218,28 @@ function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{
   }
   const lastNewline = chunk.subarray(0, read).lastIndexOf(0x0a);
   if (lastNewline === -1) return [];
-  turn.transcriptOffset += lastNewline + 1;
 
   const sinceMs = Date.parse(since);
   const texts: Array<{ id: string; text: string }> = [];
-  for (const line of chunk.subarray(0, lastNewline).toString('utf8').split('\n')) {
-    if (!line) continue;
-    let entry: Parameters<typeof textOf>[0];
+  let position = 0;
+  while (position <= lastNewline) {
+    const newline = chunk.indexOf(0x0a, position);
+    let entry: Parameters<typeof textOf>[0] | undefined;
     try {
-      entry = JSON.parse(line) as Parameters<typeof textOf>[0];
+      entry = JSON.parse(chunk.toString('utf8', position, newline)) as Parameters<typeof textOf>[0];
     } catch {
-      continue;
+      entry = undefined;
     }
+    if (entry && typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) >= until) break;
+    position = newline + 1;
+    if (!entry) continue;
     if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
     if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
     const text = redactTokens(textOf(entry).trim(), { keyShapes: true, tokenShapedAuthorization: true });
     if (!text) continue;
     texts.push({ id: typeof entry.uuid === 'string' ? entry.uuid : `${entry.timestamp}\n${text}`, text });
   }
+  turn.transcriptOffset += position;
   return texts;
 }
 
@@ -340,7 +345,7 @@ export class ChannelStream {
     for (const row of rows) {
       if (row.kind === 'start') {
         // A new turn starts. A turn that ended in the same read is finished first, so its last text still goes out.
-        if (turn.ended !== null) await this.finishBlocks(turn, now);
+        if (turn.ended !== null) await this.finishBlocks(turn, now, Date.parse(row.ts ?? ''));
         if (turn.drafts.size > 0) await this.closeDrafts(turn);
       }
       this.apply(turn, row, now);
@@ -486,11 +491,12 @@ export class ChannelStream {
   /**
    * Last step of a turn: the transcript is read once more, then the blocks not sent go out, then the last block.
    * The last block is the end row's text, except that a long text cut in the row is replaced by the newest
-   * transcript block. A block the transcript already gave is not sent twice.
+   * transcript block. A block the transcript already gave is not sent twice. With `until` (the start time of the next
+   * turn) the transcript is read only up to that time, so the text of the next turn stays unread for that turn.
    */
-  private async finishBlocks(turn: Turn, now: number): Promise<void> {
+  private async finishBlocks(turn: Turn, now: number, until?: number): Promise<void> {
     if (!this.options.flags.has('blocks')) return;
-    this.readBlocks(turn, now);
+    this.readBlocks(turn, now, until);
     let finalText: string | undefined;
     if (turn.ended === 'end') {
       const endText = turn.endText?.trim() ?? '';
@@ -510,11 +516,11 @@ export class ChannelStream {
   }
 
   /** Adds the transcript's new assistant text blocks to the queue. A missing or unreadable transcript adds none. */
-  private readBlocks(turn: Turn, now: number): void {
+  private readBlocks(turn: Turn, now: number, until?: number): void {
     if (turn.transcriptPath === null || !existsSync(turn.transcriptPath)) return;
     let texts: Array<{ id: string; text: string }>;
     try {
-      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.pointer.turnStartedAt);
+      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.pointer.turnStartedAt, until);
     } catch {
       return;
     }

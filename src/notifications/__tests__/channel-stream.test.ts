@@ -106,15 +106,6 @@ describe('channel stream progress draft over Telegram', () => {
     expect(existsSync(pointerPath('s2'))).toBe(false);
   });
 
-  it('deletes the draft after the silence limit when a turn stops without an end row', async () => {
-    const stream = makeStream();
-    await feed(stream, 'UserPromptSubmit', 's3', 0);
-    await feed(stream, 'PostToolUse', 's3', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
-    await feed(stream, 'PostToolUse', 's3', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
-    await stream.tick(22500);
-    expect(count('deleteMessage')).toBe(1);
-  });
-
   it('deletes the draft after twenty seconds without a row', async () => {
     const stream = makeStream();
     await feed(stream, 'UserPromptSubmit', 's4', 0);
@@ -312,7 +303,11 @@ describe('channel stream typing indicator over Telegram', () => {
     };
     const stream = typingStream(failing);
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't2', cwd: proj }, proj);
-    for (let at = 0; at <= 30000; at += 500) await stream.tick(at);
+    // A tool row every half second keeps the turn from its silence stop, so only the failure limit can end the action.
+    for (let at = 0; at <= 30000; at += 500) {
+      recordChannelStreamRow('PostToolUse', { session_id: 't2', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+      await stream.tick(at);
+    }
     expect(typingCalls()).toHaveLength(5);
   });
 
@@ -326,6 +321,10 @@ describe('channel stream typing indicator over Telegram', () => {
     expect(before).toBe(5);
     for (let at = t0 + DRAFT_SILENCE_MS + 4000; at <= t0 + DRAFT_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
     expect(typingCalls()).toHaveLength(before);
+    recordChannelStreamRow('Stop', { session_id: 't5', cwd: proj, last_assistant_message: 'done' }, proj);
+    await stream.tick(t0 + DRAFT_SILENCE_MS + 24000);
+    expect(typingCalls()).toHaveLength(before);
+    expect(existsSync(pointerPath('t5'))).toBe(false);
   });
 
   it('brings the action back when a tool row arrives after the silence stop', async () => {
@@ -350,6 +349,8 @@ describe('channel stream typing indicator over Telegram', () => {
     await stream.tick(t0);
     await stream.tick(t0 + 4000);
     expect(typingCalls()).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('t6'))).toBe(false);
   });
 
   it('stops at an error row', async () => {
@@ -576,6 +577,34 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     recordChannelStreamRow('UserPromptSubmit', { session_id: 'k1', cwd: proj }, proj);
     await stream.tick(1000);
     expect(sentMessages()).toEqual(['final old']);
+  });
+
+  it('does not send the old turn text twice when its end row and the next start row are read together', async () => {
+    const transcript = join(base, 'k2.jsonl');
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    const assistantLine = (uuid: string, timestamp: string, text: string) => `${JSON.stringify({
+      type: 'assistant',
+      uuid,
+      timestamp,
+      isSidechain: false,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    })}\n`;
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k2', cwd: proj, transcript_path: transcript }, proj);
+    await stream.tick(0);
+    recordChannelStreamRow('Stop', { session_id: 'k2', cwd: proj, last_assistant_message: 'old answer' }, proj);
+    appendFileSync(transcript, assistantLine('k2-a1', new Date().toISOString(), 'old answer'));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k2', cwd: proj, transcript_path: transcript }, proj);
+    appendFileSync(transcript, assistantLine('k2-a2', new Date(Date.now() + 60_000).toISOString(), 'new answer'));
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['old answer']);
+
+    recordChannelStreamRow('Stop', { session_id: 'k2', cwd: proj, last_assistant_message: 'new answer' }, proj);
+    await stream.tick(2000);
+    expect(sentMessages()).toEqual(['old answer', 'new answer']);
   });
 
   it('writes no row and sends nothing for an off-record session, and deletes a draft already sent', async () => {
