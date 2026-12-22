@@ -11,21 +11,13 @@
  * is never written.
  *
  *   breaker.json            {until, reason, since} in epoch ms: the open breaker;
- *                           with OMC_JEV_BREAKER_TIMEOUT_LOW=1 a breaker opened
- *                           only by no-response failures carries
- *                           {scope: "low", since_all}: scope "low" holds back
- *                           only low-priority points, and since_all is the start
- *                           of the stretch in which every point waited
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
  *                           that UTC minute, "-<token> 0" per release (see
  *                           foldMinute)
  *   noresp-<YYYYMMDDHHmm>   one line per request that got no HTTP: epoch ms first, then an optional token
  *                           response in that UTC minute
- *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
- *                           requests of points of medium or high priority only
- *                           (see recordFailure)
  *   openings/<id>.json      with OMC_JEV_BREAKER_TIMEOUT_LOW=1, one file per
- *                           opening of the breaker {ts, reason, scope, seconds,
+ *                           opening of the breaker {ts, reason, seconds,
  *                           until, since}, in the parent of the per-scope
  *                           directories (the daily guard counts the openings
  *                           caused by no-response failures)
@@ -726,9 +718,7 @@ export function failureLogFields(settings, failure, granted, classified) {
 
 /**
  * Requests without a response within the window, this one included, and the
- * newest time recorded: {count, importantCount, newest}. With
- * OMC_JEV_BREAKER_TIMEOUT_LOW a request of a medium- or high-priority point is
- * also appended to noresp-imp-<minute>, and importantCount counts those; the
+ * newest time recorded: {count, newest}. The
  * window ends at the newest time, not at this call's own clock: concurrent
  * processes sample their clock before they append, so a process may append a
  * time that is older than lines already in the file (or in the next minute's
@@ -772,12 +762,7 @@ function noteNoResponse(settings, now) {
  * it is after this failure when it is open (opened or extended now, or open
  * already), else undefined. Does nothing without OMC_JEV_BREAKER=1.
  *
- * With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a request without a response is counted
- * apart by its point's priority (medium or high is important; `point` absent
- * counts as important): three within a minute of important points hold back
- * every point, three within a minute of any point hold back the low-priority
- * points only (scope "low"). Without the switch every missing response counts
- * for one breaker of every point, as before.
+ * Three requests without a response within a minute open one breaker of every point.
  */
 export function recordFailure(settings, failure, now = Date.now()) {
   if (!settings?.breaker || !failure) return undefined;
@@ -923,9 +908,7 @@ export function outageMessage(breaker) {
  * Claim the notice for this session and outage: the first process to create
  * the claim file wins. Without a session id the claim is per outage for the
  * whole machine. Returns the notice text, or undefined when another process
- * already showed it, the claim cannot be made, or (behind
- * OMC_JEV_BREAKER_TIMEOUT_LOW=1) noticeWanted rejects a short outage of
- * no-response failures.
+ * already showed it, or the claim cannot be made.
  */
 export function claimOutageNotice(settings, sessionId, breaker, now = Date.now()) {
   if (!settings?.breaker || !breaker) return undefined;
