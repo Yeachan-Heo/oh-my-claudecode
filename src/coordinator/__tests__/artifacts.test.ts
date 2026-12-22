@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { updateRegistry } from '../registry.js';
@@ -125,7 +125,8 @@ describe('omcRootOf outside git', () => {
   });
 
   it('reads the state root of a workspace marker above the directory, when the directory is not a repository', () => {
-    const base = mkdtempSync(join(tmpdir(), 'coordinator-omc-workspace-'));
+    // The OS temp dir is a sensitive root for state anchors, so the workspace sits under the home directory instead.
+    const base = mkdtempSync(join(homedir(), 'coordinator-omc-workspace-'));
     const workspace = join(base, 'workspace');
     const dir = join(workspace, 'plain');
     mkdirSync(dir, { recursive: true });
