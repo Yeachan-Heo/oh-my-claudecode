@@ -133,7 +133,7 @@ describe('stage order of the rtk methods', () => {
       { source: 'user', file: 'rules.json' },
     );
     const out = applyCompressRules([rule0], { tool: 'Bash', command: 'x', text: 'noise\nabcdefgh\nkeep' });
-    expect(out?.text).toBe('abcde\nkeep');
+    expect(out?.text).toBe('abcd…\nkeep');
   });
 });
 
@@ -401,6 +401,7 @@ describe('omc compress rules test through the CLI parser', () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+    vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   });
 
