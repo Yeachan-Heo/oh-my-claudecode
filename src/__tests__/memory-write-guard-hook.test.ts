@@ -85,8 +85,12 @@ describe('memory-write-guard hook (native memory files)', () => {
       env,
       encoding: 'utf-8',
     });
-    // A call that gets no memory decision prints no hookSpecificOutput.
-    return stdout.trim() === '' ? null : (JSON.parse(stdout).hookSpecificOutput ?? null);
+    // A call with no memory decision prints no hookSpecificOutput, or only advisory additionalContext (the Write/Edit reminder of
+    // pre-tool-enforcer.mjs, generateMessage, which has no permissionDecision). The write guard only asks or denies; the one allow
+    // in that file is agent_yield's, not a memory decision.
+    if (stdout.trim() === '') return null;
+    const output = JSON.parse(stdout).hookSpecificOutput ?? null;
+    return output?.permissionDecision === undefined || output.permissionDecision === 'allow' ? null : output;
   }
 
   it('denies a Write to a native memory file whose content matches the blacklist', () => {

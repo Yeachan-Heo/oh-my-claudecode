@@ -19,6 +19,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
@@ -149,8 +150,10 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // Counted once per call, and only while the guard is on: memoryRootOf logs a warning for a linked worktree.
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
       // The page this ingest updates is not compared with the text that is written into it.
-      const decision = await judgeMemoryWrite(root, memoryRootOf(args.workingDirectory), {
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
@@ -169,7 +172,7 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
-      const settleNote = await settleAfterWrite(root, memoryRootOf(args.workingDirectory), result.created[0] ?? result.updated[0], decision);
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
@@ -517,7 +520,8 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
 
-      const decision = await judgeMemoryWrite(root, memoryRootOf(args.workingDirectory), {
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
@@ -533,7 +537,7 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
-      const settleNote = await settleAfterWrite(root, memoryRootOf(args.workingDirectory), result.created[0], decision);
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0], decision);
 
       return {
         content: [{

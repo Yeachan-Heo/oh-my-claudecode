@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
+import { notepadWritePriorityTool } from '../../../tools/notepad-tools.js';
 import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { readPage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../worktree-paths.js';
@@ -102,5 +103,19 @@ describe('memory guard writes from a linked worktree', () => {
 
     expect(textOf(reply)).toContain('newest_wins replaced the older side');
     expect(storedNotes().some(note => note.content === FRIDAY)).toBe(false);
+  });
+
+  it('does not warn about another root when the guard is off', async () => {
+    delete process.env.OMC_MEMORY_GUARD;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await addWikiPage();
+      await notepadWritePriorityTool.handler({ content: THURSDAY, workingDirectory: linked });
+
+      const messages = errors.mock.calls.map(args => String(args[0]));
+      expect(messages.filter(message => message.includes('different git worktree root'))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
