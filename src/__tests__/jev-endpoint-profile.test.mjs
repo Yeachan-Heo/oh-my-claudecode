@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { breakerSettings } from '../../scripts/lib/jev-breaker.mjs';
-import { jevEnvWithProfile, resolveJevProfile } from '../../scripts/lib/jev-profile.mjs';
+import { jevEnvWithProfile, jevRegistryText, resolveJevProfile } from '../../scripts/lib/jev-profile.mjs';
 import { jevMayAsk, resolveRequest } from '../../scripts/jev-resolve.mjs';
 import { jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { readConfig, resolveJevProfile as hookResolveJevProfile } from '../../hooks/jev-compaction.mjs';
@@ -99,6 +99,7 @@ describe('Jev profile resolution', () => {
       [{ OMC_JEV_ENDPOINT_PROFILE: 'nope' }, REGISTRY, false],
       [{ OMC_JEV_ENDPOINT_PROFILE: 'amb', ...KEYS }, REGISTRY, false],
       [{ OMC_JEV_FALLBACK_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' }, REGISTRY, true],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, null, false],
       [{ OMC_JEV_FALLBACK_PROFILE: 'nope', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, REGISTRY, true],
     ];
     for (const [env, text, open] of inputs) {
@@ -199,6 +200,24 @@ describe('Jev profile refusals and gates', () => {
     const result = await resolveRequest({ point: 'model-routing', spawnMode: 'active', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, env, fetchFn);
     expect(result.mode).toBe('off');
     expect(sent).toHaveLength(0);
+  });
+
+  it('a registry path that is a directory is registry_invalid and never throws: the gate is off with Jev on or off', () => {
+    const dir = box();
+    const env = { OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', ...KEYS, OMC_ENDPOINT_PROFILES_FILE: dir };
+    expect(resolveJevProfile(env, jevRegistryText(env), false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'registry_invalid' });
+    expect(jevMayAsk(env)).toBe(false);
+    expect(jevModeFor('model-routing', { ...env, OMC_JEV: 'model-routing:active' })).toBe('off');
+    expect(jevModeFor('model-routing', { ...env, OMC_JEV: 'off' })).toBe('off');
+  });
+
+  it('the hook reads a registry that exists but cannot be read as registry_invalid: Jev is off, with Jev on or off', async () => {
+    for (const OMC_JEV of ['compaction:active', 'off']) {
+      const run = fakeDollar({ env: { OMC_JEV, HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', ...KEYS } });
+      run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
+      run.$.fs.read = async () => { throw Object.assign(new Error('EISDIR'), { code: 'EISDIR' }); };
+      expect(await readConfig(run.$), OMC_JEV).toMatchObject({ mode: 'off', key: '' });
+    }
   });
 
   it('the hook reads the profile from the registry under HOME, and turns Jev off for a profile it cannot use', async () => {

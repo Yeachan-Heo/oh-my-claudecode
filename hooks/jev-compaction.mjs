@@ -1021,6 +1021,7 @@ function jevRegistryProfile(text, name) {
 
 function pickJevProfile(env, registryText, name, role) {
   if (registryText === undefined) return { reason: 'no_registry' };
+  if (registryText === null) return { reason: 'registry_invalid' };
   let profile;
   try {
     profile = jevRegistryProfile(registryText, name);
@@ -1085,11 +1086,12 @@ async function hookJevProfile($, env) {
   const home = String(profileEnv.HOME ?? '').trim() || (profileEnv.OS === 'Windows_NT' ? String(profileEnv.USERPROFILE ?? '').trim() : '');
   const configHome = String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || (home ? `${slash(home)}/.config` : '');
   const path = explicit || (configHome ? `${slash(configHome)}/claude-omc/endpoints.jsonc` : '');
+  // undefined when the file does not exist; null when it exists and cannot be read (a directory, no read permission), which is registry_invalid as in the scripts.
   let text;
   try {
-    text = path ? String(await $.fs.read(path)) : undefined;
+    text = path && (await $.fs.exists(path)) ? String(await $.fs.read(path)) : undefined;
   } catch {
-    text = undefined;
+    text = path ? null : undefined;
   }
   let chosen = resolveJevProfile(profileEnv, text, false);
   if (nonBlank(fallbackName)) {

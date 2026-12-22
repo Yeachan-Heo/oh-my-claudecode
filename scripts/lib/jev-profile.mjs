@@ -22,6 +22,7 @@ const nonEmpty = (value) => {
 // One named profile as a selection: {endpoint, model, key, profile} or {reason} when it cannot be used.
 function pick(env, registryText, name, role) {
   if (registryText === undefined) return { reason: 'no_registry' };
+  if (registryText === null) return { reason: 'registry_invalid' };
   let profile;
   try {
     profile = registryProfile(registryText, name);
@@ -74,10 +75,18 @@ export function jevEnvWithProfile(env, chosen) {
   return { ...env, OMC_JEV_ENDPOINT_PROFILE: '', OMC_JEV_FALLBACK_PROFILE: '', OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
 }
 
-/** Text of the registry file, or undefined when it does not exist. */
+/**
+ * Text of the registry file: undefined when it does not exist, null when it exists but cannot be read (a directory, no read
+ * permission). A null registry is registry_invalid, so an unreadable file never throws out of the gate, with Jev on or off.
+ */
 export function jevRegistryText(env) {
   const path = endpointProfilesFilePath(env);
-  return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+  if (!existsSync(path)) return undefined;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 /**
