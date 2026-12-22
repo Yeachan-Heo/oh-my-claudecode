@@ -506,8 +506,9 @@ describe('omc memory sync', () => {
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
 
+    // A pushes only: a pull here would meet B's folder, which A never pulled, so the both-changed rule would decide instead.
     writePage(a, page('tie.md', 'folder text\n', '2026-12-01T10:00:00.000Z'));
-    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await pageText(b, 'tie.md')).toBe('folder text\n');
     expect(conflictTexts(b)).toContain('base text');
