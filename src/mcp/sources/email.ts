@@ -40,6 +40,7 @@ import {
 import {
   acquireLease,
   holdsLease,
+  LEASE_TTL_MS,
   type LeaseOwner,
   processLeaseOwner,
   refreshLease,
@@ -85,6 +86,10 @@ class ReadFailed extends Error {}
 /** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
 const readFailures = new Map<number, number>();
 const MAX_READ_FAILURES = 3;
+/** Failed listings in a row per account lease. At MAX_LIST_FAILURES the lease is given up, and not taken back before its pause ends. */
+const listFailures = new Map<string, number>();
+const listPauses = new Map<string, number>();
+const MAX_LIST_FAILURES = 3;
 
 export interface EmailConfig {
   /** The agent's own address, lowercase. Mail from it is never sent to the session. */
@@ -198,15 +203,37 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   assertSafeAccount(poll.config.address);
   const owner = poll.lease ?? processLeaseOwner;
   const lease = leaseFile(poll.stateDir, poll.config.address);
+  const key = keepAliveKey(lease, owner);
+  // A session that gave the lease up after failed listings does not take it back before its pause has passed.
+  if (owner.now() < (listPauses.get(key) ?? 0)) return;
   // Without the account lease this session does not list the mailbox and does not touch the cursor. A session that lost the
   // lease stops refreshing it, and tries again on its next poll.
   if (!takeLease(lease, owner)) {
     stopKeepAlive(lease, owner);
     return;
   }
-  const key = keepAliveKey(lease, owner);
   if (!keepAlives.has(key)) keepAlives.set(key, startLeaseKeepAlive(lease, owner));
-  await pollLeased(poll, lease, owner);
+  let envelopes: EmailEnvelope[];
+  try {
+    envelopes = parseEnvelopeList(
+      await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
+    );
+  } catch (error) {
+    const failures = (listFailures.get(key) ?? 0) + 1;
+    if (failures < MAX_LIST_FAILURES) {
+      listFailures.set(key, failures);
+      throw error;
+    }
+    // Three listings in a row failed: the lease goes to another session, and this one waits one TTL before it takes it back.
+    listFailures.delete(key);
+    stopKeepAlive(lease, owner);
+    releaseLease(lease, owner);
+    listPauses.set(key, owner.now() + LEASE_TTL_MS);
+    poll.log(`mailbox listing failed ${failures} times in a row: the mail lease is given up for ${LEASE_TTL_MS / 1000} s`);
+    throw error;
+  }
+  listFailures.delete(key);
+  await pollLeased(poll, lease, owner, envelopes);
 }
 
 /** Takes the lease, or refreshes it when `owner` already holds it. A stale lease of a dead holder is replaced. */
@@ -214,10 +241,7 @@ function takeLease(path: string, owner: LeaseOwner): boolean {
   return refreshLease(path, owner) || acquireLease(path, owner);
 }
 
-async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): Promise<void> {
-  const envelopes = parseEnvelopeList(
-    await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
-  );
+async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, envelopes: EmailEnvelope[]): Promise<void> {
   // While the trigger is on it takes every envelope of the mailbox: one mail, one handler. Nothing goes to the session here.
   if (poll.trigger !== undefined) {
     await runTriggerPoll(poll.trigger, envelopes, poll.run);

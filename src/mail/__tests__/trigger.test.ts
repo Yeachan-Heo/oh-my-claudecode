@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
-import { acquireLease, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
-import { pollMailbox, runHimalaya } from '../../mcp/sources/email.js';
+import { acquireLease, LEASE_TTL_MS, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
+import { pollMailbox, releaseAccountLease, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
 import { cursorFile, handledFile, leaseFile, readCursor, readHandled, writeCursor } from '../cursor.js';
@@ -428,6 +428,64 @@ describe('mail trigger', () => {
     );
     // The run of the dead holder ends after the heir took over: it neither moves the cursor nor records its key.
     await waitFor(() => logged.some((line) => line.includes('no longer held')));
+  });
+
+  it('a lost lease drops the queued mail polls: the next holder runs them in UID order and the cursor waits for the unfinished one', async () => {
+    verified();
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 4 });
+    for (const id of [5, 6, 7]) {
+      writeMessage(id, ['From: szef@firma.pl', `Message-ID: <kol${id}@firma.pl>`, fresh()], `List ${id}.`);
+    }
+    writeFileSync(join(root, 'slow'), '1');
+    const holder: MailTrigger = { ...trigger, lease: session(4001) };
+    const envelopes = [{ id: 5 }, { id: 6 }, { id: 7 }];
+    await mailboxPoll(root, holder, envelopes);
+    await waitFor(() => runsOf(root).length === 1);
+    // Another session takes the lease while the run of mail 5 is in progress.
+    writeFileSync(leaseFile(trigger.stateDir, ACCOUNT), JSON.stringify({ pid: 4002, refreshedAt: Date.now() }));
+    await waitFor(() => logged.some((line) => line.includes('poll dropped')));
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 4 });
+    // The lease comes back to the holder: the dropped polls are listed again, and run in order.
+    rmSync(join(root, 'slow'));
+    rmSync(join(root, 'calls.log'), { force: true });
+    rmSync(leaseFile(trigger.stateDir, ACCOUNT), { force: true });
+    await mailboxPoll(root, holder, envelopes);
+    await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 7);
+    expect(callsOf(root).filter((call) => call.startsWith('message export'))).toEqual([
+      'message export 5 --full',
+      'message export 6 --full',
+      'message export 7 --full',
+    ]);
+  });
+
+  it('the account lease is kept while one mail takes longer than its TTL, so another session cannot take the poll', async () => {
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
+    const lease = leaseFile(trigger.stateDir, ACCOUNT);
+    const owner: LeaseOwner = { pid: 4101, now: () => Date.now(), isAlive: () => true };
+    const other: LeaseOwner = { pid: 4102, now: () => Date.now(), isAlive: () => true };
+    const takenByOther: boolean[] = [];
+    const raw = mail(['From: szef@firma.pl', 'Message-ID: <dlugi@firma.pl>', fresh()], 'Długi list.');
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      await pollMailbox({
+        config: normalConfig,
+        omcRoot: root,
+        stateDir: trigger.stateDir,
+        run: async (args) => (args[0] === 'envelope' ? listing([{ id: 2 }]) : raw),
+        emit: async () => {
+          await vi.advanceTimersByTimeAsync(LEASE_TTL_MS + 1_000);
+          takenByOther.push(acquireLease(lease, other));
+          return true;
+        },
+        log: (line) => logged.push(line),
+        lease: owner,
+      });
+      releaseAccountLease(trigger.stateDir, ACCOUNT, owner);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(takenByOther).toEqual([false]);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
   });
 
   it('does not run a mail twice when two UIDs carry the same Message-ID', async () => {

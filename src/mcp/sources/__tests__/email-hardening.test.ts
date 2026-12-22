@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { holdsLease, type LeaseOwner } from '../../channel-lease.js';
+import { holdsLease, LEASE_TTL_MS, type LeaseOwner } from '../../channel-lease.js';
 import type { ChannelEvent } from '../../channel-sources.js';
 import { cursorFile, leaseFile } from '../../../mail/cursor.js';
 import { replyMessage } from '../email-message.js';
@@ -211,13 +211,46 @@ describe('one poll per account', () => {
     setCursor(1);
     const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '[]' : ''));
     const listings = (): number => lists.mock.calls.filter(([args]) => args[0] === 'envelope').length;
-    await sessionPoll(owner(1001), lists, async () => undefined);
+    await sessionPoll(owner(1001), lists, async () => true);
     expect(holdsLease(leaseFile(stateDir(), AGENT), owner(1001))).toBe(true);
-    await sessionPoll(owner(1002), lists, async () => undefined);
+    await sessionPoll(owner(1002), lists, async () => true);
     expect(listings()).toBe(1);
     releaseAccountLease(stateDir(), AGENT, owner(1001));
-    await sessionPoll(owner(1002), lists, async () => undefined);
+    await sessionPoll(owner(1002), lists, async () => true);
     expect(listings()).toBe(2);
+  });
+
+  it('gives the lease up after three failed listings and takes it back only after one TTL', async () => {
+    setCursor(1);
+    let now = 1_000_000;
+    const clocked = (pid: number): LeaseOwner => ({ pid, now: () => now, isAlive: () => true });
+    const failing = vi.fn(async (args: readonly string[]) => {
+      if (args[0] === 'envelope') throw new Error('himalaya envelope list failed');
+      return '';
+    });
+    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '[]' : ''));
+    const listings = (): number => lists.mock.calls.filter(([args]) => args[0] === 'envelope').length;
+    const lease = leaseFile(stateDir(), AGENT);
+    const a = clocked(1001);
+    const b = clocked(1002);
+    for (let i = 0; i < 3; i += 1) {
+      await expect(sessionPoll(a, failing, async () => true)).rejects.toThrow(/envelope list/);
+    }
+    expect(holdsLease(lease, a)).toBe(false);
+    await sessionPoll(b, lists, async () => true);
+    expect(holdsLease(lease, b)).toBe(true);
+    releaseAccountLease(stateDir(), AGENT, b);
+    // The session that gave the lease up does not take it back before one TTL has passed.
+    await sessionPoll(a, lists, async () => true);
+    expect(listings()).toBe(1);
+    now += LEASE_TTL_MS - 1;
+    await sessionPoll(a, lists, async () => true);
+    expect(listings()).toBe(1);
+    now += 1;
+    await sessionPoll(a, lists, async () => true);
+    expect(listings()).toBe(2);
+    expect(holdsLease(lease, a)).toBe(true);
+    releaseAccountLease(stateDir(), AGENT, a);
   });
 
   it('a lease of a session that is gone does not block the poll', async () => {
