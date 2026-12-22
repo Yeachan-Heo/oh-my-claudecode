@@ -149,6 +149,37 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
     expect(host.$.session.messages.mock.calls.length).toBe(before);
   });
 
+  it('a request of a subagent during the pause does not end it', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    const handlers = hooksWith();
+    await turn(handlers, host, WROTE_5M);
+    await vi.advanceTimersByTimeAsync(100 * 1000);
+    await step(handlers, host, WROTE_5M, 'sub-1');
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+  });
+
+  it('a request of a subagent with a one-hour write before the turn ends does not stop the arming', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    const handlers = hooksWith();
+    await step(handlers, host, WROTE_5M);
+    await step(handlers, host, WROTE_1H, 'sub-1');
+    await handlers['turn.complete'](host.$, { isAborted: false }, async () => 'ok');
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+  });
+
+  it('a compaction of the main loop ends the pause', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_JEV: undefined });
+    const handlers = hooksWith();
+    await turn(handlers, host, WROTE_5M);
+    expect(host.$.clock.every).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100 * 1000);
+    await handlers['session.compact'](host.$, { trigger: 'host' }, async () => 'built-in');
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual([]);
+  });
+
   it.each([[{}], [{ OMC_CACHE_WARM: '0' }]])('without the switch set to 1 (%o) no clock is armed', async (env) => {
     const host = hostWith(env);
     await turn(hooksWith(), host, WROTE_5M);
