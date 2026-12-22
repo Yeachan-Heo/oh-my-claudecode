@@ -625,6 +625,12 @@ export function getWorkerEnv(
         workerEnv[key] = value;
       }
     }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does.
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
+    }
   }
 
   return workerEnv;
