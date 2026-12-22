@@ -7,13 +7,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 
 import {
   applyCompressRules,
   claimCompressNotice,
+  hashText,
   loadCompressRules,
   parseRulesText,
   readRulesFile,
@@ -22,6 +23,7 @@ import {
 } from '../../scripts/lib/compress-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { compressRulesExplainCommand, compressRulesValidateCommand, compressTrustCommand } from '../cli/commands/compress.js';
 
 const MAKE_RULE = { match: { tool: 'Bash', command: '^make ' }, chain: ['ansi', 'dedup', { cap: { head: 5, tail: 5 } }] };
@@ -37,18 +39,19 @@ const saved: Record<string, string | undefined> = {
   HOME: process.env.HOME,
   XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
   OMC_COMPRESS_OUTPUT: process.env.OMC_COMPRESS_OUTPUT,
+  OMC_OUTPUT_INDEX: process.env.OMC_OUTPUT_INDEX,
   USERPROFILE: process.env.USERPROFILE,
 };
 
-const projectFile = () => join(project, '.omc', 'compress-rules.json');
+const projectFile = () => join(stateRoot, 'compress-rules.json');
 const userFile = () => join(home, '.config', 'claude-omc', 'compress-rules.json');
-const trustFile = () => join(home, '.omc', 'state', 'compress-trust.json');
+const trustFile = () => join(home, '.config', 'claude-omc', 'compress-trust.json');
 const writeRules = (file: string, rules: unknown[]) => {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({ rules }));
 };
 const trustProject = () => trustRuleFile(projectFile(), trustFile());
-const load = () => loadCompressRules(ruleFilePaths({ projectDir: project }));
+const load = () => loadCompressRules(ruleFilePaths({ stateRoot }));
 // The applied rule; a test fails at this line when no rule applied.
 const applied = (result: ReturnType<typeof applyCompressRules>) => {
   if (result === null) throw new Error('no rule applied');
@@ -63,16 +66,18 @@ const bashData = (session: string, stdout: string) => ({
 });
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-compress-rules-'));
+  // Under homedir(), not tmpdir(): the state root is the one getOmcRoot gives for the project, the same call as the CLI makes.
+  root = mkdtempSync(join(homedir(), 'omc-compress-rules-'));
   home = join(root, 'home');
   project = join(root, 'project');
-  stateRoot = join(root, 'omc');
   mkdirSync(home, { recursive: true });
   mkdirSync(project, { recursive: true });
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_COMPRESS_OUTPUT;
+  delete process.env.OMC_OUTPUT_INDEX;
+  stateRoot = getOmcRoot(project);
 });
 
 afterEach(() => {
@@ -115,6 +120,14 @@ describe('compress rules: trust gate of the project file', () => {
     const { rules, notices } = load();
     expect(rules).toHaveLength(0);
     expect(notices).toHaveLength(1);
+  });
+
+  it('trust refuses a project file that changed after it was shown', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    const shown = hashText(readFileSync(projectFile(), 'utf8'));
+    writeRules(projectFile(), [{ match: { tool: 'Bash', command: '^npm ' }, chain: ['ansi'] }]);
+    expect(() => trustRuleFile(projectFile(), trustFile(), new Date(), shown)).toThrow(/changed after it was shown/);
+    expect(existsSync(trustFile())).toBe(false);
   });
 
   it('trusting the same bytes twice keeps the rule applied', () => {
@@ -223,13 +236,33 @@ describe('compress rules: validate, explain and trust commands', () => {
   it('trust refuses an invalid project file and writes no trust entry', () => {
     writeRules(projectFile(), [{ match: { tool: 'Bash' }, chain: ['cutt'] }]);
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(compressTrustCommand({ cwd: project })).toBe(1);
+    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(1);
     expect(existsSync(trustFile())).toBe(false);
   });
 
   it('trust returns 1 when the project has no rule file', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(compressTrustCommand({ cwd: project })).toBe(1);
+  });
+
+  it('trust without an interactive terminal asks nothing and writes no trust entry', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const answer = vi.fn(() => 'yes');
+    expect(compressTrustCommand({ cwd: project, interactive: false, answer })).toBe(1);
+    expect(answer).not.toHaveBeenCalled();
+    expect(existsSync(trustFile())).toBe(false);
+  });
+
+  it('trust stores the file only after a yes, and shows the rules as JSON lines', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'no' })).toBe(1);
+    expect(existsSync(trustFile())).toBe(false);
+    expect(compressTrustCommand({ cwd: project, interactive: true, answer: () => 'yes' })).toBe(0);
+    expect(load().rules).toHaveLength(1);
+    expect(log.mock.calls.map((call) => String(call[0])).join('\n')).toContain('"match"');
   });
 });
 
@@ -261,7 +294,7 @@ describe('compress rules: PostToolUse path', () => {
     expect(composed.savings).toEqual([]);
   });
 
-  it('finds the project rules file from a subdirectory of the project', () => {
+  it('reads the project rules of the state root for a call from a subdirectory', () => {
     process.env.OMC_COMPRESS_OUTPUT = '1';
     writeRules(projectFile(), [MAKE_RULE]);
     trustProject();
@@ -286,6 +319,33 @@ describe('compress rules: PostToolUse path', () => {
     expect(first.message).toContain('omc compress trust');
     const second = composeToolOutput(bashData('s-untrusted', makeTest()), '', { stateRoot });
     expect(second.message).toBe('');
+  });
+
+  it('shadow mode with the output index on writes no index file and no original', () => {
+    process.env.OMC_COMPRESS_OUTPUT = 'shadow';
+    process.env.OMC_OUTPUT_INDEX = '1';
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const composed = composeToolOutput(bashData('s-shadow-index', makeTest()), '', { stateRoot });
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1', shadow: true });
+    expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+    expect(existsSync(join(stateRoot, 'state', 'compress'))).toBe(false);
+  });
+
+  it('names the sha12 of an indexed JSON cut with its output_fetch call', () => {
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    process.env.OMC_OUTPUT_INDEX = '1';
+    // Two key sets of half the items each: no table; the cut keeps the first and the last three items and the outliers.
+    const items = Array.from({ length: 40 }, (_, i) => (i % 2 === 0
+      ? { id: i, name: `item ${i}`, detail: 'x'.repeat(200) }
+      : { code: i, label: `other ${i}`, note: 'y'.repeat(200) }));
+    const json = JSON.stringify(items);
+    const composed = composeToolOutput(bashData('s-json-index', json), '', { stateRoot });
+    const sha12 = hashText(json).slice(0, 12);
+    expect(composed.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(composed.updatedToolOutput.stdout).toContain(`output_fetch {sha: ${sha12}}`);
+    expect(composed.savings[0]).toMatchObject({ shadow: false });
   });
 });
 

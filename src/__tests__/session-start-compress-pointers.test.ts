@@ -93,6 +93,21 @@ describe('SessionStart after a compaction with OMC_COMPRESS_POINTERS=1', () => {
     expect(block).toContain('- Bash, ');
   });
 
+  it('leaves the outputs of a subagent out of the block, though it is the newest', () => {
+    const subagent = indexOriginal(stateRoot, {
+      session: SESSION,
+      agent: 'worker-1',
+      toolName: 'Bash',
+      text: `subagent output\n${'line of subagent output\n'.repeat(400)}`,
+    });
+    if (typeof subagent !== 'string') throw new Error('the output index is unavailable in this environment');
+    const block = blockOf(sessionStart('compact', { OMC_COMPRESS_POINTERS: '1' }));
+
+    expect(block).not.toContain(subagent);
+    expect(block.match(/output_fetch \{sha: /g)).toHaveLength(8);
+    for (const sha of shas.slice(OUTPUTS - 8)) expect(block).toContain(`output_fetch {sha: ${sha}}`);
+  });
+
   it('adds no block after a startup', () => {
     expect(blockOf(sessionStart('startup', { OMC_COMPRESS_POINTERS: '1' }))).toBe('');
   });
