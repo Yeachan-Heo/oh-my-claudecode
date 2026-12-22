@@ -19,7 +19,8 @@ export type ToolPruneQuiet = { ok: true } | { ok: false; message: string };
 
 export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; message: string };
 
-export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string };
+/** `unrecorded`: candidate rules that the settings deny while no record exists; restore leaves them in place. */
+export type ToolPruneRestore = { ok: true; removed: string[]; unrecorded: string[] } | { ok: false; message: string };
 
 /** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];

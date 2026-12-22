@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -452,6 +452,109 @@ describe('applyTools and restoreTools', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+  function writeSettings(repo, deny) {
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny } }));
+  }
+
+  function readDeny(repo) {
+    return JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny;
+  }
+
+  // The record that versions before the state root wrote inside the project.
+  function olderRecordPath(repo) {
+    return join(repo, '.omc', 'state', 'toolprune.json');
+  }
+
+  function writeOlderRecord(repo, tools) {
+    mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+    writeFileSync(olderRecordPath(repo), JSON.stringify({ schemaVersion: 1, tools }));
+  }
+
+  it('restore removes the rules an older version recorded in the project, and deletes that record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      writeOlderRecord(repo, ['NotebookEdit', LSP_RENAME]);
+
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME], unrecorded: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch']);
+      expect(existsSync(olderRecordPath(repo))).toBe(false);
+    });
+  });
+
+  it('apply takes over an older record: adds only the new rules, keeps the user entries and deletes that record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      writeOlderRecord(repo, ['NotebookEdit']);
+
+      expect(applyTools(repo, [LSP_RENAME])).toMatchObject({ ok: true, added: [LSP_RENAME] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(existsSync(olderRecordPath(repo))).toBe(false);
+
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(readDeny(repo)).toEqual(['WebFetch']);
+    });
+  });
+
+  it('apply with nothing new still moves the rules of an older record into the record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['NotebookEdit']);
+      writeOlderRecord(repo, ['NotebookEdit']);
+
+      expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual(['NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(false);
+    });
+  });
+
+  it('an older record takes only candidate names, so a foreign entry in deny stays', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit']);
+      writeOlderRecord(repo, ['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit']);
+
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['Bash(rm -rf *)', 'WebFetch']);
+    });
+  });
+
+  it('restore with no record removes nothing and names the candidate rules that settings deny', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read an older record that is a link, and leaves the link and its target alone', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['NotebookEdit']);
+      const target = join(repo, 'elsewhere.json');
+      writeFileSync(target, JSON.stringify({ schemaVersion: 1, tools: ['NotebookEdit'] }));
+      mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+      symlinkSync(target, olderRecordPath(repo));
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['NotebookEdit']);
+      expect(lstatSync(olderRecordPath(repo)).isSymbolicLink()).toBe(true);
+      expect(existsSync(target)).toBe(true);
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read an older record under a linked .omc directory', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['NotebookEdit']);
+      const elsewhere = join(repo, 'elsewhere');
+      mkdirSync(join(elsewhere, 'state'), { recursive: true });
+      writeFileSync(join(elsewhere, 'state', 'toolprune.json'), JSON.stringify({ schemaVersion: 1, tools: ['NotebookEdit'] }));
+      symlinkSync(elsewhere, join(repo, '.omc'));
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['NotebookEdit']);
+      expect(existsSync(join(elsewhere, 'state', 'toolprune.json'))).toBe(true);
     });
   });
 });
