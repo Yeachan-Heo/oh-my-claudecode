@@ -74,6 +74,7 @@ describe("remote observation capture", () => {
 
     expect(queueObservation(event, env)).toBe(true);
     expect(queuedFiles()).toHaveLength(1);
+    const [file] = queuedFiles();
     const queued = JSON.parse(readFileSync(join(outboxRoot(), file), "utf8"));
     expect(queued.kind).toBe("observation");
 
