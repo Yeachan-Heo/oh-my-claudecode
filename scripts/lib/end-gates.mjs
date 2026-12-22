@@ -74,6 +74,10 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
   if (verdict.verdict === 'NOT_CONFIGURED') {
     return release('[OMC] finalize: no finalize commands are configured, so completion is not checked. Run `omc finalize init`.');
   }
+  if (verdict.verdict === 'OWNER_CONFIRMATION_REQUIRED') {
+    // The owner decides this, not the agent: the stop is released with the reasons, so the owner sees the decision that is due.
+    return release(boundReason(`[OMC] finalize: ${verdict.reasons.join('; ')}. Completion is not verified until the owner decides.`));
+  }
   if (verdict.verdict !== 'BLOCKED') return null;
   if (reentry) {
     return release('[OMC] finalize: this stop follows a finalize block and is released. Run `omc finalize check`.');

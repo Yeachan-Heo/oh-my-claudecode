@@ -9,7 +9,7 @@ import { evaluateEndGates, requireFinalize } from '../../scripts/lib/end-gates.m
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { claimsCompletion } from '../../scripts/lib/completion-claim.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -185,6 +185,18 @@ describe('finalize end gate', () => {
     requireFinalize(omcRoot, 's7');
     await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd: repo, omcRoot });
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's7', data: CLAIM, reentry: false })).toBeNull();
+  });
+
+  it('an owner-confirmation review releases the stop with its reason, so the owner sees the decision', async () => {
+    const { repo, omcRoot } = makeProject();
+    requireFinalize(omcRoot, 's13');
+    await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd: repo, omcRoot });
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    recordReview(repoState(repo, omcRoot).dir, { head, verdict: 'OWNER_CONFIRMATION_REQUIRED', evidence: 'policy call', source: 'test' });
+    const result = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's13', data: CLAIM, reentry: false });
+    expect(result.decision).toBeUndefined();
+    expect(result.systemMessage).toMatch(/the review asks for an owner decision/);
+    expect(result.systemMessage).toMatch(/until the owner decides/);
   });
 });
 
