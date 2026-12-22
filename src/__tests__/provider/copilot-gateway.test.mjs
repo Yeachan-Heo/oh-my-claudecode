@@ -4,13 +4,16 @@
 // Node script named by OMC_COPILOT_PYTHON) that answers from a scripted file and records every request; no test reaches
 // GitHub or Copilot.
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import { PassThrough, Writable } from 'node:stream';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { makeTmp, runNode } from './_helpers.mjs';
-import { gatewayDir, startGateway } from '../../../scripts/provider/provider-copilot.mjs';
+import { fakeKeyFile, makeTmp, runNode, waitProcessGone } from './_helpers.mjs';
+import { gatewayDir, main, startGateway } from '../../../scripts/provider/provider-copilot.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
@@ -35,13 +38,19 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
   },
 }) + '\\n');
 const scripted = JSON.parse(fs.readFileSync(${JSON.stringify(scriptFile)}, 'utf8'));
+(async () => {
 for (const line of scripted[request.operation] ?? [{ error: 'no scripted answer', status: 500 }]) {
   if (line.hang === true) {
     setInterval(() => {}, 1000);
     break;
   }
+  if (line.delayMs !== undefined) {
+    await new Promise((done) => setTimeout(done, line.delayMs));
+    continue;
+  }
   process.stdout.write(JSON.stringify(line) + '\\n');
 }
+})();
 `);
   chmodSync(file, 0o755);
   return file;
@@ -106,6 +115,49 @@ async function waitFor(check, ms = 5000) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
+}
+
+// Server-sent event payloads of a Chat Completions stream, without the [DONE] line.
+const dataEvents = (text) => text.split('\n').filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]').map((line) => JSON.parse(line.slice(6)));
+// The text of an Anthropic stream as Claude Code gets it.
+const anthropicText = (text) => text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)))
+  .filter((event) => event.delta?.type === 'text_delta').map((event) => event.delta.text).join('');
+const rawProfiles = (s) => JSON.parse(readFileSync(s.env.OMC_PROVIDER_PROFILES_FILE, 'utf8'));
+const writeRawProfiles = (s, doc) => writeFileSync(s.env.OMC_PROVIDER_PROFILES_FILE, JSON.stringify(doc, null, 2));
+// The provider proxy keeps its state under the provider state directory, as provider-proxy.mjs does for a profile.
+const proxyDirOf = (s) => join(s.env.OMC_PROVIDER_STATE_DIR, 'proxy');
+const stopProxy = (s) => runNode(PROXY, ['stop', '--state-dir', proxyDirOf(s)], { env: s.env });
+
+// A loopback port that nothing listens on right now.
+function freePort() {
+  return new Promise((done, fail) => {
+    const server = net.createServer();
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => done(port));
+    });
+  });
+}
+
+// One Anthropic Messages request to the provider proxy, streamed, with the proxy's client token.
+function proxyMessage(port, token, text) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ model: 'gpt-x', max_tokens: 64, stream: true, messages: [{ role: 'user', content: text }] });
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
 }
 
 describeUnix('provider-copilot commands', () => {
@@ -318,6 +370,13 @@ describeUnix('gateway: Chat Completions over loopback', () => {
     expect(JSON.parse(res.text).error.message).toContain('Not signed in');
   });
 
+  it('keeps the adapter status: 400 for a missing SDK, 502 for a transient failure', async () => {
+    s.script({ call: [{ error: 'The Copilot SDK is not installed.', status: 400 }] });
+    expect((await httpCall(gw, { body: chat() })).status).toBe(400);
+    s.script({ call: [{ error: 'Copilot could not complete the request.', status: 502 }] });
+    expect((await httpCall(gw, { body: chat() })).status).toBe(502);
+  });
+
   it('lists the models of the adapter in OpenAI shape', async () => {
     s.script({ models: [MODELS] });
     const res = await httpCall(gw, { method: 'GET', path: '/v1/models', body: undefined });
@@ -350,9 +409,27 @@ describeUnix('gateway: Chat Completions over loopback', () => {
     s.script({ call: [{ delta: 'Hel' }, { error: 'Copilot could not complete the request.', status: 502 }] });
     const res = await httpCall(gw, { body: chat({ stream: true }) });
     expect(res.status).toBe(200);
-    expect(res.text).toContain('"content":"Hel"');
-    expect(res.text).toContain('Copilot could not complete the request.');
+    const events = dataEvents(res.text);
+    expect(events.some((event) => event.choices?.[0]?.delta?.content === 'Hel')).toBe(true);
+    expect(events.find((event) => event.error !== undefined)).toEqual({ error: { message: 'Copilot could not complete the request.', type: 'api_error' } });
+    expect(events.some((event) => event.choices?.[0]?.finish_reason)).toBe(false);
     expect(res.text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+  });
+
+  it('sends the 200 status and an SSE comment while a turn is silent, then the answer', async () => {
+    const own = setup();
+    const keepAliveGw = await startGateway({ dir: gatewayDir(own.env), port: 0, env: own.env, python: own.env.OMC_COPILOT_PYTHON, keepAliveMs: 50 });
+    try {
+      own.script({ call: [{ delayMs: 400 }, { delta: 'hi' }, { result: { text: 'hi', tool_calls: [], usage: { input_tokens: 1, output_tokens: 1 }, finish: 'stop' } }] });
+      const res = await httpCall(keepAliveGw, { body: chat({ stream: true }) });
+      expect(res.status).toBe(200);
+      expect(res.text.indexOf(': ping')).toBeGreaterThan(-1);
+      expect(res.text.indexOf(': ping')).toBeLessThan(res.text.indexOf('"content":"hi"'));
+      expect(res.text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+    } finally {
+      await keepAliveGw.close();
+      own.t.cleanup();
+    }
   });
 
   it('stops the adapter when the client disconnects before the answer', async () => {
@@ -434,6 +511,151 @@ describeUnix('gateway: streaming, profile and start', () => {
     expect(profile.contextWindow).toBe(128000);
     s.t.cleanup();
   });
+});
+
+describeUnix('gateway: profile merge, start and stop', () => {
+  const LOGIN_OK = { login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } };
+  const ANSWER = [{ delta: 'Hel' }, { delta: 'lo' }, { result: { text: 'Hello', tool_calls: [], usage: { input_tokens: 3, output_tokens: 2 }, finish: 'stop' } }];
+
+  it('answers 400, not 5xx, when the adapter cannot start, because the proxy retries every 5xx', async () => {
+    const s = setup();
+    const gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: join(s.t.dir, 'no-such-python') });
+    try {
+      const res = await httpCall(gw, { body: chat() });
+      expect(res.status).toBe(400);
+      expect(JSON.parse(res.text).error.message).toContain('could not start');
+    } finally {
+      await gw.close();
+      s.t.cleanup();
+    }
+  });
+
+  it('a second login keeps the proxy section of the copilot profile and the port of the first', () => {
+    const s = setup();
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '40003'], { env: s.env }).status).toBe(0);
+    const doc = rawProfiles(s);
+    doc.profiles.copilot.proxy = { maxConcurrency: 7 };
+    writeRawProfiles(s, doc);
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext'], { env: s.env }).status).toBe(0);
+    const after = rawProfiles(s).profiles.copilot;
+    expect(after.proxy).toEqual({ maxConcurrency: 7 });
+    expect(after.baseUrl).toBe('http://127.0.0.1:40003/v1');
+    s.t.cleanup();
+  });
+
+  it('a login beside the only profile makes that profile the default', () => {
+    const s = setup();
+    writeRawProfiles(s, { profiles: { acme: { baseUrl: 'https://acme.example.test/v1', apiKey: { file: fakeKeyFile(s.t.dir) }, models: { opus: { id: 'acme-opus' }, sonnet: { id: 'acme-sonnet' } } } } });
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '40004'], { env: s.env }).status).toBe(0);
+    expect(rawProfiles(s).defaultProfile).toBe('acme');
+    expect(loadProfile(s.env).profile.baseUrl).toBe('https://acme.example.test/v1');
+    expect(loadProfile(s.env, { name: 'copilot' }).profile.baseUrl).toBe('http://127.0.0.1:40004/v1');
+    s.t.cleanup();
+  });
+
+  it('answering no to the file question stops the login before the device code', async () => {
+    const s = setup();
+    s.script({ login: [LOGIN_OK, SIGNED_IN] });
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.end('n\n');
+    let stderr = '';
+    const sink = new Writable({ write: (_chunk, _enc, done) => done() });
+    const errors = new Writable({ write: (chunk, _enc, done) => { stderr += chunk; done(); } });
+    const status = await main(['login'], { env: s.env, stdin, stdout: sink, stderr: errors });
+    expect(status).toBe(1);
+    expect(stderr).toContain('did not agree');
+    expect(s.adapterRequests()).toEqual([]);
+    s.t.cleanup();
+  });
+
+  it('logout fails and keeps the status when the adapter still reports a signed-in account', () => {
+    const s = setup();
+    s.script({ login: [LOGIN_OK, SIGNED_IN], logout: [{ result: { authenticated: true, login: 'u' } }] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '40005'], { env: s.env }).status).toBe(0);
+    const logout = runNode(GATEWAY, ['logout'], { env: s.env });
+    expect(logout.status).toBe(1);
+    expect(logout.stdout).not.toContain('signed out');
+    expect(logout.stderr).toContain('environment variable');
+    const status = JSON.parse(readFileSync(join(gatewayDir(s.env), 'copilot-status.json'), 'utf8'));
+    expect(status.authenticated).toBe(true);
+    s.t.cleanup();
+  });
+
+  it('stop leaves a process alone when the pid record does not name a running gateway, and removes the record', async () => {
+    const s = setup();
+    const foreign = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      const dir = gatewayDir(s.env);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'gateway.pid'), `${foreign.pid}\n${await freePort()}\n`);
+      const run = runNode(GATEWAY, ['stop'], { env: s.env });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain('nothing was stopped');
+      expect(alive(foreign.pid)).toBe(true);
+      expect(existsSync(join(dir, 'gateway.pid'))).toBe(false);
+    } finally {
+      foreign.kill('SIGKILL');
+      s.t.cleanup();
+    }
+  });
+
+  it('start runs the gateway and the proxy on the profile port; a second start is already running; stop ends the gateway', async () => {
+    const s = setup();
+    const gatewayPort = await freePort();
+    const proxyPort = await freePort();
+    s.script({ login: [LOGIN_OK, SIGNED_IN], call: ANSWER });
+    try {
+      expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', String(gatewayPort), '--opus', 'gpt-x'], { env: s.env }).status).toBe(0);
+      const doc = rawProfiles(s);
+      doc.profiles.copilot.proxy = { port: proxyPort };
+      writeRawProfiles(s, doc);
+      const started = runNode(GATEWAY, ['start'], { env: s.env, timeoutMs: 60000 });
+      expect(started.status).toBe(0);
+      expect(started.stdout).toContain(`gateway started on 127.0.0.1:${gatewayPort}`);
+      expect(runNode(GATEWAY, ['start'], { env: s.env, timeoutMs: 60000 }).stdout).toContain('gateway already running');
+      const token = readFileSync(join(proxyDirOf(s), 'client-token'), 'utf8').trim();
+      const res = await proxyMessage(proxyPort, token, 'ping');
+      expect(res.status).toBe(200);
+      expect(res.text).toContain('event: message_stop');
+      expect(anthropicText(res.text)).toBe('Hello');
+      const pid = Number(readFileSync(join(gatewayDir(s.env), 'gateway.pid'), 'utf8').split('\n')[0]);
+      expect(runNode(GATEWAY, ['stop'], { env: s.env }).stdout).toContain('gateway stopped');
+      expect(await waitProcessGone(pid)).toBe(true);
+      expect(existsSync(join(gatewayDir(s.env), 'gateway.pid'))).toBe(false);
+    } finally {
+      runNode(GATEWAY, ['stop'], { env: s.env });
+      stopProxy(s);
+      s.t.cleanup();
+    }
+  }, 120000);
+
+  it('start --port writes the new port into the profile before the proxy starts, and the proxy answers from it', async () => {
+    const s = setup();
+    const loginPort = await freePort();
+    const gatewayPort = await freePort();
+    const proxyPort = await freePort();
+    s.script({ login: [LOGIN_OK, SIGNED_IN], call: ANSWER });
+    try {
+      expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', String(loginPort), '--opus', 'gpt-x'], { env: s.env }).status).toBe(0);
+      const doc = rawProfiles(s);
+      doc.profiles.copilot.proxy = { port: proxyPort };
+      writeRawProfiles(s, doc);
+      const started = runNode(GATEWAY, ['start', '--port', String(gatewayPort)], { env: s.env, timeoutMs: 60000 });
+      expect(started.status).toBe(0);
+      expect(rawProfiles(s).profiles.copilot.baseUrl).toBe(`http://127.0.0.1:${gatewayPort}/v1`);
+      const token = readFileSync(join(proxyDirOf(s), 'client-token'), 'utf8').trim();
+      const res = await proxyMessage(proxyPort, token, 'ping');
+      expect(anthropicText(res.text)).toBe('Hello');
+    } finally {
+      runNode(GATEWAY, ['stop'], { env: s.env });
+      stopProxy(s);
+      s.t.cleanup();
+    }
+  }, 120000);
 });
 
 describeUnix('gateway: context window and call counter', () => {
