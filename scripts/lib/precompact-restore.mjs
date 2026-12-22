@@ -21,7 +21,7 @@ import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 
-// Exported for the retention of the Jev checkpoint in jev-compaction-state.mjs.
+// Exported for the retention of a PreCompact checkpoint.
 export const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_MAX_BYTES = 256 * 1024;
 const RESTORE_CONTEXT_MAX_CHARS = 1200;

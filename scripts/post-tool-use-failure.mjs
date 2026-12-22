@@ -404,13 +404,6 @@ async function main() {
       } catch { /* best-effort */ }
     }
 
-    // Last tool error for the work-state registry of the opt-in Jev compaction point.
-    if ((process.env.OMC_JEV || '').includes('compaction') && !data?.is_interrupt) {
-      try {
-        (await import('./lib/jev-compaction-state.mjs')).recordCompactionState('failure', data);
-      } catch { /* never breaks the hook */ }
-    }
-
     // Opt-in tool error class (OMC_TOOL_ERROR_TRACE=1): one tool_error event in the session trace for each failed call,
     // interrupts included. The classifier and the flow tracer load only with the variable set. Never affects the hook.
     if (process.env.OMC_TOOL_ERROR_TRACE === '1' && data?.tool_name && typeof data?.error === 'string' && data.error) {

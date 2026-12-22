@@ -43,28 +43,6 @@ export interface JevPointVariant {
   sharedWith?: string;
 }
 
-/** The compaction module's question shapes (hooks/jev-compaction.mjs). */
-export interface JevCompactionHookVariant {
-  main: JevQuestionDef;
-  mainNamedTemplate: {
-    type: 'score';
-    instructions: {
-      question: string;
-      compare: string[];
-      focus: string;
-    };
-    criteria: Array<{ what: string }>;
-  };
-  pastes: JevQuestions;
-  blocks: {
-    question: string;
-    focus: string;
-    levels: string[];
-    rules: string;
-    sharedInstructionsTemplate: string;
-  };
-}
-
 export interface JevPoint {
   status: JevPointStatus;
   /** Version of the model the point's thresholds were calibrated on, or "not recorded". */
@@ -77,7 +55,7 @@ export interface JevPoint {
   hook: string;
   /** One-line decision summary (documentation). */
   summary: string;
-  variants: Record<string, JevPointVariant | JevCompactionHookVariant>;
+  variants: Record<string, JevPointVariant>;
 }
 
 export const REGISTRY_VERSION: number;

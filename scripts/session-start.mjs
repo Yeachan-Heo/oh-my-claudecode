@@ -1634,21 +1634,6 @@ async function checkHudInstallation(retryCount = 0) {
 }
 
 /**
- * Jev compaction bookkeeping (scripts/lib/jev-compaction-state.mjs). Loaded only when OMC_JEV
- * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
- * Returns {context?, systemMessage?}.
- */
-async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
-  if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
-  try {
-    const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot }) || {};
-  } catch {
-    return {};
-  }
-}
-
-/**
  * Deprecation notice for OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD. The setting was retired with
  * the agent-spawn preflight context gate and has no effect. Printed once per session here.
  * Returns the notice text or null when the variable is unset or blank.
@@ -1878,17 +1863,14 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
-      // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
-      const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
+      const noWorkspaceMessage = boundMessages(cleanBlock([guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
-        compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
         beads,
@@ -1952,12 +1934,8 @@ async function main() {
       }
     }
 
-    // Jev compaction (opt-in point `compaction`): move the hooks module's records to
-    // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
-    if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    let listLineAdded = false;
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
@@ -1969,7 +1947,6 @@ async function main() {
         }
       } catch { /* the list line is advisory: session start goes on without it */ }
     }
-    if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();

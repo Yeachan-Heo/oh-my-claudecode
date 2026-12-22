@@ -16,8 +16,7 @@ export type JudgmentPointName =
   | 'ralph-verdict'
   | 'learner-extraction'
   | 'slop-warning'
-  | 'simplifier-trigger'
-  | 'compaction';
+  | 'simplifier-trigger';
 
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,
