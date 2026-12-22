@@ -25,7 +25,7 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
+const { configDirOf, foreignBaseUrlIn, isAnthropicUrl } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
@@ -144,12 +144,6 @@ function runChild(claude, args, env, cleanup) {
 // The variables the process child must not keep: the base URL and the gateway markers of an account session (the account token goes to the
 // Anthropic address only, the child has no gateway).
 const PROCESS_CHILD_DROPS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL', 'OMC_ACCOUNTS_GUARD'];
-// The base URL in the env block of a settings file, when it names an address outside Anthropic: Claude Code applies that block over the environment,
-// so the account token would go there. The value is not printed.
-const foreignBaseUrlIn = (file) => (file && file.env && typeof file.env === 'object' && typeof file.env.ANTHROPIC_BASE_URL === 'string' && !isAnthropicUrl(file.env.ANTHROPIC_BASE_URL)
-  ? file.env.ANTHROPIC_BASE_URL
-  : null);
-
 function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);

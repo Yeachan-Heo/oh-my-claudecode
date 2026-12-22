@@ -19,7 +19,8 @@
 //     other teams from the profile (worker.model, worker.effort). A Claude role of a profile with accountPool.enabled takes a lease of an
 //     account of the pool for the run of the child: gateway transport (the lead's account session passes its keys on) or process transport
 //     (the leased account's token in the child environment only; refused with exit 2 when ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set in the
-//     environment or in the user or project settings, and when the lead is an account session on the gateway).
+//     environment or in the user or project settings, when an ANTHROPIC_BASE_URL outside Anthropic is set in the env block of those settings, and when the
+//     lead is an account session on the gateway).
 //     A limit or a rejected login that the StopFailure hook reports for such a child (rows of accounts/failures.jsonl with this start's
 //     worker id) ends the child and starts the session again with --resume on another account (process transport, two resumes per task).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
@@ -35,7 +36,7 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, foreignBaseUrlIn, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -104,12 +105,15 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
-// The credential of a settings file that takes precedence over the account token: an apiKeyHelper, or a credential variable in its env block (the
-// names the launcher refuses in its settings too). A missing file names none; an unreadable or unparsable one throws. Returns a short text or null.
-const settingsCredential = (file) => {
+// The parsed settings file for the process-transport check: null when the file is missing; an unreadable or unparsable one throws.
+const readSettingsFile = (file) => {
   let text;
   try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-  const data = JSON.parse(text);
+  return JSON.parse(text);
+};
+// The credential of a settings object that takes precedence over the account token: an apiKeyHelper, or a credential variable in its env block (the
+// names the launcher refuses in its settings too). Returns a short text or null.
+const settingsCredential = (data) => {
   if (!data || typeof data !== 'object') return null;
   if (data.apiKeyHelper) return 'an apiKeyHelper';
   const block = data.env && typeof data.env === 'object' ? data.env : {};
@@ -586,11 +590,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
       // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
-      // runs with the default setting sources). A credential there takes precedence over the account token too.
+      // runs with the default setting sources). A credential there takes precedence over the account token too, and a base URL outside Anthropic
+      // would receive it: the launcher refuses both the same way.
       for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
-        let found;
-        try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
+        let data;
+        try { data = readSettingsFile(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
+        const found = settingsCredential(data);
         if (found) refuse(`${found} is set in ${label} and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+        if (foreignBaseUrlIn(data)) refuse(`${label} sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
       }
     }
     const taken = takeAccount();

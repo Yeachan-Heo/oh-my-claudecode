@@ -250,6 +250,14 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The ANTHROPIC_BASE_URL of the env block of a settings object when it names an address outside Anthropic, else null. The account token must not go
+// there, so the launcher and the process-transport worker refuse a start with it. The caller prints nothing of the value.
+function foreignBaseUrlIn(settings) {
+  const block = settings && settings.env && typeof settings.env === 'object' ? settings.env : null;
+  const base = block ? block.ANTHROPIC_BASE_URL : undefined;
+  return typeof base === 'string' && !isAnthropicUrl(base) ? base : null;
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -267,4 +275,5 @@ module.exports = {
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  foreignBaseUrlIn,
 };
