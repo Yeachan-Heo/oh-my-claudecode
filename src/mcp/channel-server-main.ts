@@ -3,14 +3,9 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { parseAllowedSenders } from './channel-gate.js';
-import {
-  type ChannelRuntime,
-  planChannelSourcesFromEnv,
-  sourceInstructions,
-  startChannelSources,
-} from './channel-runtime.js';
+import { planChannelSourcesFromEnv, runChannelSources } from './channel-runtime.js';
 import { registerChannelSource } from './channel-sources.js';
-import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
+import { pollChannelInbox } from './channel-server.js';
 
 hardenWindowsExeSearch();
 
@@ -26,18 +21,10 @@ async function main(): Promise<void> {
     console.error(`[omc-channel] unknown channel source: ${name}`);
   }
 
-  const server = createChannelServer(sourceInstructions(plan));
-  let runtime: ChannelRuntime | undefined;
-  await runChannelServer({
-    server,
+  await runChannelSources({
+    plan,
     transport: new StdioServerTransport(),
-    // The sources start once the client has sent notifications/initialized: before that it does not listen for events.
-    onInitialized: () => {
-      runtime = startChannelSources(server, plan, {
-        allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
-      });
-    },
-    onShutdown: () => runtime?.close(),
+    allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
   });
   process.exit(0);
 }

@@ -11,7 +11,13 @@ import {
   releaseLease,
 } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
-import { registerChannelTool, sendChannelEvent } from './channel-server.js';
+import {
+  createChannelServer,
+  type RunChannelServerOptions,
+  registerChannelTool,
+  runChannelServer,
+  sendChannelEvent,
+} from './channel-server.js';
 import {
   type ChannelSourceContext,
   channelSourceNames,
@@ -176,4 +182,27 @@ export function startChannelSources(
       for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
     },
   };
+}
+
+/**
+ * Serves the channel until the process ends. The sources of `plan` start when the client sends notifications/initialized,
+ * and stop, releasing their leases, when the server shuts down. Resolves with the shutdown reason.
+ */
+export function runChannelSources(options: {
+  plan: ChannelSourcePlan;
+  transport: RunChannelServerOptions['transport'];
+  allowedSenders: ReadonlySet<string>;
+  processRef?: RunChannelServerOptions['processRef'];
+}): Promise<string> {
+  const server = createChannelServer(sourceInstructions(options.plan));
+  let runtime: ChannelRuntime | undefined;
+  return runChannelServer({
+    server,
+    transport: options.transport,
+    processRef: options.processRef,
+    onInitialized: () => {
+      runtime = startChannelSources(server, options.plan, { allowedSenders: options.allowedSenders });
+    },
+    onShutdown: () => runtime?.close(),
+  });
 }
