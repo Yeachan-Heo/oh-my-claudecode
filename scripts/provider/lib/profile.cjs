@@ -45,7 +45,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     disableJev: true,
     ruleFile: null,
   }),
-  launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
+  launch: Object.freeze({ disableJevInPrintMode: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
   limits: Object.freeze({ maxSessions: 4, slotWaitMs: 120000 }),
   quota: Object.freeze({
@@ -278,7 +278,6 @@ const SCHEMA = {
   },
   launch: {
     disableJevInPrintMode: rule.bool,
-    jevWithoutCompaction: rule.bool,
   },
   envPassthrough: {
     names: rule.strs,

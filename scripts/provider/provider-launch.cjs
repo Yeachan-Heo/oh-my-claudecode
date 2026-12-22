@@ -91,19 +91,10 @@ if (read.error) fail(3, read.error);
       proxyPort: endpoint.viaProxy ? new URL(endpoint.baseUrl).port : undefined,
     });
   } catch (e) { fail(2, `cannot prepare the provider settings (${e.message}); start aborted`); }
-  // Optional Jev switches of the profile (both off by default): in print mode compaction cannot run,
-  // so OMC_JEV=off; otherwise an inherited OMC_JEV keeps everything except the compaction point.
+  // Optional Jev switch of the profile (off by default): in print mode compaction cannot run, so OMC_JEV=off.
   // The value reaches the session twice: in the child process environment (explicit) and in the env block of the copy.
   const printOff = printMode && profile.launch.disableJevInPrintMode;
-  const fromProcess = process.env.OMC_JEV;
-  const fromFile = typeof settings.env.OMC_JEV === 'string' ? settings.env.OMC_JEV : '';
-  const inherited = fromProcess === undefined || fromProcess === '' ? fromFile : fromProcess;
-  // OMC_JEV_SESSION_STRICT is read the way OMC_JEV is: the process environment first, else the env block of the copy.
-  const strictFromProcess = process.env.OMC_JEV_SESSION_STRICT;
-  const strictFromFile = typeof settings.env.OMC_JEV_SESSION_STRICT === 'string' ? settings.env.OMC_JEV_SESSION_STRICT : '';
-  const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
-  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
   settingsLib.sweepCopies(dirname(source));
   writeFileSync(copy, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   chmodSync(copy, 0o600);

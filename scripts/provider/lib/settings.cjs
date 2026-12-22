@@ -653,20 +653,6 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
   return null;
 }
 
-// Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
-// compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
-// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
-function jevWithoutCompaction(value, strict = false) {
-  const text = String(value ?? '');
-  const master = strict ? text.trim().toLowerCase() : text.trim();
-  if (!text.trim() || master === 'off') return text;
-  const points = text.split(',').map((p) => p.trim()).filter(Boolean);
-  if (points.some((p) => p.split(':')[0] === 'compaction')) {
-    return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
-  }
-  return [...points, 'compaction:off'].join(',');
-}
-
 // Regular expression source that matches `text` literally.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
@@ -757,7 +743,6 @@ module.exports = {
   installShims,
   resolveClaudeBinary,
   workerArgs,
-  jevWithoutCompaction,
   guardEnv,
   mainCheckoutDir,
   projectSettingSources,
