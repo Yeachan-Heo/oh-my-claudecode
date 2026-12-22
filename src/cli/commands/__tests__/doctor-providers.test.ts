@@ -210,6 +210,14 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
       expect(codexRow(JSON.parse(logs.join('\n')) as Report)).toMatchObject({ modelListed: false });
     });
 
+    it('resolves a tier name in the routed codex model to the codex default, as the worker does', async () => {
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      mocks.loadConfig.mockReturnValue({ ...codexConfig('HIGH'), externalModels: { defaults: { codexModel: 'gpt-5.5' } } });
+
+      await doctorProvidersCommand({ json: true });
+      expect(codexRow(JSON.parse(logs.join('\n')) as Report)).toMatchObject({ model: 'gpt-5.5', modelListed: true });
+    });
+
     it('keeps the table and exit code 0 when codex never answers, and stops at the short limit', async () => {
       process.env.OMC_CODEX_DISCOVERY = '1';
       process.env.OMC_CODEX_DISCOVERY_TIMEOUT_MS = '300';

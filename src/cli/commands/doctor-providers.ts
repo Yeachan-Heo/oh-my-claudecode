@@ -11,6 +11,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { resolveExternalModel } from '../../team/stage-router.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -116,6 +117,8 @@ function cliAuth(provider: TeamRoleProvider, probe: CliProbeResult): string {
 function modelOf(provider: TeamRoleProvider, cfg: PluginConfig): string {
   const specs = Object.values(cfg.team?.roleRouting ?? {}) as Array<TeamRoleAssignmentSpec | undefined>;
   const routed = specs.find((spec) => spec?.provider === provider && nonEmpty(spec.model) !== null);
+  // A tier name (HIGH, MEDIUM, LOW) is the model the worker runs with, so it is resolved here the way the stage router resolves it.
+  if (provider === 'codex' && routed) return resolveExternalModel('codex', routed.model, cfg);
   return nonEmpty(routed?.model) ?? resolveDefaultWorkerModel(provider, process.env, cfg.externalModels?.defaults) ?? '-';
 }
 
