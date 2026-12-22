@@ -15,14 +15,20 @@ import {
   runChannelServer,
 } from '../channel-server.js';
 
-// A rename of the test can be made to fail, as a locked file or a read-only directory would.
+// A rename or a read of the test can be made to fail, as a locked file, a read-only directory or a busy file would.
 const fault = vi.hoisted(() => ({
   rename: (_from: string, _to: string): NodeJS.ErrnoException | null => null,
+  read: (_path: string): NodeJS.ErrnoException | null => null,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    readFileSync: (path: string, ...rest: unknown[]) => {
+      const error = fault.read(String(path));
+      if (error) throw error;
+      return (actual.readFileSync as (path: string, ...rest: unknown[]) => unknown)(path, ...rest);
+    },
     renameSync: (from: string, to: string) => {
       const error = fault.rename(String(from), String(to));
       if (error) throw error;
@@ -69,6 +75,7 @@ describe('omc-channel server', () => {
 
   afterEach(() => {
     fault.rename = () => null;
+    fault.read = () => null;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -209,6 +216,32 @@ describe('omc-channel server', () => {
 
     expect(existsSync(join(inbox, 'f.json'))).toBe(true);
     expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
+  });
+
+  it('moves an entry whose read fails for good to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'e.json'), JSON.stringify({ content: 'unreadable', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EACCES') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['e.json']);
+    expect(received).toHaveLength(0);
+  });
+
+  it('keeps an entry whose read fails for a moment in the inbox, and sends it on the next poll', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'f.json'), JSON.stringify({ content: 'busy', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    await expect(deliverChannelInbox(server, inbox)).rejects.toThrow('EMFILE');
+    expect(existsSync(join(inbox, 'f.json'))).toBe(true);
+    expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
+    expect(received).toHaveLength(0);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['f.json']);
   });
 
   it('moves an unparseable entry to done/ without a notification', async () => {

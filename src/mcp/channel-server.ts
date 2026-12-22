@@ -143,12 +143,19 @@ function moveRejected(path: string, name: string, reason: string, doneDir: strin
   }
 }
 
-/** The entry of a claimed file. A file that cannot be read is moved to done/ without a notification, so it does not hold up the inbox. */
+/** Read errors that repeat on every read of the file: a directory in place of the entry, or no permission to read it. */
+const PERSISTENT_READ_ERRORS = new Set(['EISDIR', 'EACCES']);
+
+/**
+ * The entry of a claimed file. A file that cannot be read for good is moved to done/ without a notification, so it does not hold up the
+ * inbox. Any other read error (a file locked or busy for a moment) is thrown: the claim goes back to the inbox and the next poll reads it again.
+ */
 function readEntry(claim: string, name: string): InboxEntry | null {
   let text: string;
   try {
     text = readFileSync(claim, 'utf8');
   } catch (error) {
+    if (!PERSISTENT_READ_ERRORS.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
     console.error(`[omc-channel] ${name} cannot be read: ${errorText(error)}; moved to done/ without a notification`);
     return null;
   }
