@@ -895,6 +895,27 @@ describe('document_read on epub files', () => {
     expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 |  |\n| 5 | Ibuprofen |');
   });
 
+  it('keeps a data table whose cell holds a div as a table, and an empty cell keeps its column', async () => {
+    const chapter = xhtml('<table><tr><th>Dawka</th><th>Lek</th></tr><tr><td><div>200</div></td><td></td></tr></table>');
+    const result = await readTool(epubOf('data-div.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 |  |');
+  });
+
+  it('keeps a data table whose cell holds two paragraphs as a table, with both in one cell', async () => {
+    const chapter = xhtml('<table><tr><th>Dawka</th><th>Lek</th></tr><tr><td><p>200</p><p>mg</p></td><td>Ibuprofen</td></tr></table>');
+    const result = await readTool(epubOf('data-two-paragraphs.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 mg | Ibuprofen |');
+  });
+
+  it('keeps a data table whose cell holds a list as a table, with the items in one cell', async () => {
+    const chapter = xhtml('<table><tr><th>Dawka</th><th>Lek</th></tr><tr><td><ul><li>200</li><li>400</li></ul></td><td>Ibuprofen</td></tr></table>');
+    const result = await readTool(epubOf('data-list.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 400 | Ibuprofen |');
+  });
+
   it('reads the caption of a table before its rows', async () => {
     const chapter = xhtml('<table><caption>Tabela 1. Dawki w mg</caption><tr><th>Lek</th><th>Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
     const result = await readTool(epubOf('caption.epub', chapter));

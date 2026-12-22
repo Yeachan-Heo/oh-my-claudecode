@@ -124,23 +124,16 @@ function holdsBlock(el: XmlElement): boolean {
 }
 
 /**
- * Whether a table is a layout table: a cell of it holds more than one block, or a block other than a paragraph (a heading,
- * a list, a nested table). A layout table is read block by block, so every paragraph has an offset of its own. A cell that
- * holds text or a single paragraph is a data cell.
+ * Whether a table is a layout table, a page built from a table: it is read block by block, so every paragraph has an offset
+ * of its own. Only a table in which no row has more than one cell of its own, or a table that holds a nested table, is a
+ * layout table. Any other table is a data table, whatever its cells hold.
  */
 function isLayoutTable(table: XmlElement): boolean {
-  return [...descendants(table, 'td'), ...descendants(table, 'th')].some((cell) => {
-    const blocks = blocksIn(cell);
-    return blocks.length > 1 || blocks.some((block) => block.name !== 'p');
-  });
+  if (descendants(table, 'table').length > 0) return true;
+  return ownRows(table).every((row) => cellsOf(row).length <= 1);
 }
 
-/** The block elements under an element, at any depth, in document order. */
-function blocksIn(el: XmlElement): XmlElement[] {
-  return elements(el).flatMap((child) => (BLOCK_NAMES.has(child.name) ? [child, ...blocksIn(child)] : blocksIn(child)));
-}
-
-/** A table: its caption is a text unit before its rows, which are row units. Its cells hold text or one paragraph each. */
+/** A table: its caption is a text unit before its rows, which are row units. The blocks of a cell make one text. */
 function addDataTable(out: Document, table: XmlElement): void {
   for (const caption of elements(table)) {
     if (caption.name === 'caption') addBlock(out, caption);
@@ -151,21 +144,25 @@ function addDataTable(out: Document, table: XmlElement): void {
 /** The rows of a table, in order, each as the text of its cells. The row groups (thead, tbody, tfoot) are entered. */
 function tableRows(table: XmlElement): string[][] {
   const rows: string[][] = [];
-  collectRows(table, rows);
+  for (const row of ownRows(table)) {
+    const cells = cellsOf(row);
+    if (cells.length > 0) rows.push(cells.map((cell) => finalLines(inlineText(cell))));
+  }
   return rows;
 }
 
-function collectRows(el: XmlElement, rows: string[][]): void {
+/** The tr elements of a table, in order. The row groups (thead, tbody, tfoot) are entered, nested tables are not. */
+function ownRows(el: XmlElement, rows: XmlElement[] = []): XmlElement[] {
   for (const child of elements(el)) {
-    if (child.name === 'tr') {
-      const cells = elements(child)
-        .filter((cell) => cell.name === 'td' || cell.name === 'th')
-        .map((cell) => finalLines(inlineText(cell)));
-      if (cells.length > 0) rows.push(cells);
-    } else if (ROW_GROUPS.has(child.name)) {
-      collectRows(child, rows);
-    }
+    if (child.name === 'tr') rows.push(child);
+    else if (ROW_GROUPS.has(child.name)) ownRows(child, rows);
   }
+  return rows;
+}
+
+/** The td and th elements of a row. */
+function cellsOf(row: XmlElement): XmlElement[] {
+  return elements(row).filter((cell) => cell.name === 'td' || cell.name === 'th');
 }
 
 function addInline(out: Document, text: string): void {
