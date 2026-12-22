@@ -10,7 +10,7 @@ The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot 
 
 ## Setup
 
-1. Install Chrome or Chromium, Node.js 22 or newer and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH. On macOS the launcher also finds the Chrome and Chromium applications in `/Applications`. On Windows it also finds `chrome.exe` on PATH and under Program Files. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
+1. Install Chrome or Chromium, Node.js 22 or newer and npm. The launcher looks for Chrome, Brave, Edge, Chromium or Chrome Canary on PATH and in the usual install folders (including the macOS applications and the Windows Program Files and LOCALAPPDATA folders), then in the Playwright browser cache. Set `CHROME_PATH` to a browser executable to choose one. It refuses a managed profile whose data dir is, lies in or contains a personal browser profile of Chrome, Chromium, Edge or Brave, also when it is reached through a symlink. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
 3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable` registers the server at user scope. Restart Claude Code to load it. Run `enable` again after a plugin update: the registration holds the script path of the installed version.
 

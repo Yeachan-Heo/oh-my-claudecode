@@ -1,0 +1,175 @@
+/* global process */
+/**
+ * Browser detection for the controlled browser launcher (scripts/browser-mcp.mjs).
+ *
+ * Only stat and readdir run here; no process is started. `fsRoot` is prefixed to the system
+ * directories (/usr/bin, /Applications, ...) so tests can search a temporary tree. Every other
+ * path (home, environment values) is used as given.
+ */
+import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve, win32 } from 'node:path';
+
+// Order of the search. The error message lists these names in this order.
+const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
+
+export function isExecutableFile(path) {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Find an executable on PATH; returns its full path or null. */
+export function findOnPath(name, env = process.env) {
+  for (const dir of (env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+// Per browser: command names looked up on PATH, and absolute system paths (fsRoot is prefixed).
+const LINUX = {
+  Chrome: {
+    names: ['google-chrome', 'google-chrome-stable'],
+    paths: ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/snap/bin/google-chrome', '/opt/google/chrome/chrome'],
+  },
+  Brave: {
+    names: ['brave-browser', 'brave-browser-stable'],
+    paths: ['/usr/bin/brave-browser', '/snap/bin/brave', '/opt/brave.com/brave/brave-browser'],
+  },
+  Edge: {
+    names: ['microsoft-edge', 'microsoft-edge-stable'],
+    paths: ['/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable'],
+  },
+  Chromium: {
+    names: ['chromium', 'chromium-browser'],
+    paths: [
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+      '/usr/lib/chromium/chromium',
+      '/usr/lib/chromium-browser/chromium-browser',
+    ],
+  },
+  // Linux packages no Chrome Canary.
+  'Chrome Canary': { names: [], paths: [] },
+};
+
+// macOS app bundles, looked up in /Applications and in ~/Applications.
+const DARWIN_APPS = {
+  Chrome: ['Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'],
+  Brave: ['Brave Browser.app', 'Contents', 'MacOS', 'Brave Browser'],
+  Edge: ['Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'],
+  Chromium: ['Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  'Chrome Canary': ['Google Chrome Canary.app', 'Contents', 'MacOS', 'Google Chrome Canary'],
+};
+
+// Windows install folders: environment variable names, then the executable path below them.
+const WINDOWS = {
+  Chrome: { roots: ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'], rel: ['Google', 'Chrome', 'Application', 'chrome.exe'] },
+  Brave: {
+    roots: ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'],
+    rel: ['BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'],
+  },
+  Edge: { roots: ['ProgramFiles', 'ProgramFiles(x86)'], rel: ['Microsoft', 'Edge', 'Application', 'msedge.exe'] },
+  Chromium: { roots: ['LOCALAPPDATA', 'ProgramFiles'], rel: ['Chromium', 'Application', 'chrome.exe'] },
+  'Chrome Canary': { roots: ['LOCALAPPDATA'], rel: ['Google', 'Chrome SxS', 'Application', 'chrome.exe'] },
+};
+
+// Executables inside a Playwright browser folder, per platform.
+const PLAYWRIGHT_BINARIES = {
+  linux: ['chrome-linux/chrome'],
+  darwin: [
+    'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+    'chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium',
+  ],
+  win32: ['chrome-win/chrome.exe'],
+};
+
+/** Candidate paths for one browser, in search order: PATH command names first, then fixed locations. */
+function candidatesFor(browser, { platform, fsRoot, home, env }) {
+  if (platform === 'linux') {
+    const spec = LINUX[browser];
+    return {
+      names: spec.names,
+      paths: spec.paths.map((path) => join(fsRoot, path)),
+    };
+  }
+  if (platform === 'darwin') {
+    const parts = DARWIN_APPS[browser];
+    return {
+      names: [],
+      paths: [join(fsRoot, '/Applications', ...parts), join(home, 'Applications', ...parts)],
+    };
+  }
+  if (platform === 'win32') {
+    const spec = WINDOWS[browser];
+    const paths = [];
+    for (const variable of spec.roots) {
+      if (env[variable]) paths.push(win32.join(env[variable], ...spec.rel));
+    }
+    return { names: [], paths };
+  }
+  return { names: [], paths: [] };
+}
+
+/** Playwright browsers: the folder from PLAYWRIGHT_BROWSERS_PATH, then XDG_CACHE_HOME or ~/.cache. Newest revision first. */
+function playwrightBinaries({ platform, home, env, cwd }) {
+  const base = env.INIT_CWD || cwd;
+  const configured = env.PLAYWRIGHT_BROWSERS_PATH;
+  let dir;
+  if (configured === '0') dir = join(base, 'node_modules', 'playwright-core', '.local-browsers');
+  else if (configured) dir = resolve(base, configured);
+  else dir = join(env.XDG_CACHE_HOME || join(home, '.cache'), 'ms-playwright');
+
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const revisions = entries
+    .map((name) => /^chromium-(\d+)$/.exec(name))
+    .filter((match) => match !== null)
+    .sort((a, b) => Number(b[1]) - Number(a[1]));
+  const binaries = PLAYWRIGHT_BINARIES[platform] ?? [];
+  return revisions.flatMap((match) => binaries.map((binary) => join(dir, match[0], binary)));
+}
+
+/**
+ * Find a browser executable: CHROME_PATH first, then the browsers in BROWSERS order, then Playwright's browser folder.
+ * Returns { name, path }. Throws when none is found, naming the browsers that were checked.
+ */
+export function detectBrowser({
+  fsRoot = '',
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+  cwd = process.cwd(),
+} = {}) {
+  if (env.CHROME_PATH) {
+    if (!isExecutableFile(env.CHROME_PATH)) throw new Error(`CHROME_PATH is not an executable file: ${env.CHROME_PATH}`);
+    return { name: 'CHROME_PATH', path: env.CHROME_PATH };
+  }
+  const context = { platform, fsRoot, home, env };
+  for (const browser of BROWSERS) {
+    const { names, paths } = candidatesFor(browser, context);
+    for (const name of names) {
+      const found = findOnPath(name, env);
+      if (found) return { name: browser, path: found };
+    }
+    for (const path of paths) {
+      if (isExecutableFile(path)) return { name: browser, path };
+    }
+  }
+  for (const path of playwrightBinaries({ platform, home, env, cwd })) {
+    if (isExecutableFile(path)) return { name: 'Playwright Chromium', path };
+  }
+  throw new Error(`no browser found (checked: ${BROWSERS.join(', ')}, Playwright Chromium); set CHROME_PATH to a browser executable`);
+}
