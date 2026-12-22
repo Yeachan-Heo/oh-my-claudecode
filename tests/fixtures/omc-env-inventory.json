@@ -1282,6 +1282,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
