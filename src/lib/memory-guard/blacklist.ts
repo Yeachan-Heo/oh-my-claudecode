@@ -3,7 +3,7 @@
  *
  * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list.
  * A substring entry matches without regard to case;
- * a regex entry is compiled case-insensitively and must pass safe-regex when it is added and again
+ * a regex entry is compiled case-insensitively and must pass safe-regex, when that package is installed, when it is added and again
  * when it is checked. safe-regex is a heuristic: it refuses nested repetition and too many
  * quantifiers, but some overlapping alternations under a repetition (for example (a|aa)+$) pass it,
  * so a regex entry can still run slowly. The pattern length is capped at MAX_REGEX_LENGTH.
@@ -13,7 +13,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
-import safe from 'safe-regex';
+import { createRequire } from 'module';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
 import { memoryGuardEnabled } from './config.js';
@@ -33,34 +33,38 @@ export interface BlacklistEntry {
 /** Longest regex pattern accepted; the limit used by loom's conflict rules. */
 export const MAX_REGEX_LENGTH = 256;
 
-/** blacklistRootOf of each directory, kept for the life of the process: the PreToolUse hook reads the list on every tool call. */
+/** blacklistRootOf of each directory whose git lookup answered, kept for the life of the process: the PreToolUse hook reads the list on every tool call. */
 const blacklistRootCache = new Map<string, string>();
 
 /**
  * The root every worktree of one repository shares: the top level of the main worktree, found from the git common dir.
  * A root that is not a worktree of a normal repository (a submodule, a directory outside git) stands for itself.
- * The answer is kept per directory for the life of the process, so git runs once for each directory.
+ * The answer is kept per directory for the life of the process once git has answered, so git runs once for each directory.
+ * A failed or slow git lookup returns root and is not kept: the next check asks git again.
  */
 export function blacklistRootOf(root: string): string {
   const key = resolve(root);
   const cached = blacklistRootCache.get(key);
   if (cached !== undefined) return cached;
   const shared = gitCommonRootOf(root);
+  if (shared === null) return root;
   blacklistRootCache.set(key, shared);
   return shared;
 }
 
-function gitCommonRootOf(root: string): string {
+/** The shared root from git, or null when git did not answer (not a repository, a missing directory, a failed or slow call). */
+function gitCommonRootOf(root: string): string | null {
   try {
     const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: 5000,
     }).trim();
     return basename(commonDir) === '.git' ? dirname(commonDir) : root;
   } catch {
-    return root;
+    return null;
   }
 }
 
@@ -87,6 +91,24 @@ function writeBlacklist(root: string, entries: BlacklistEntry[]): void {
   atomicWriteFileSync(blacklistPath(root), `${JSON.stringify(entries, null, 2)}\n`);
 }
 
+const requireFromHere = createRequire(import.meta.url);
+let safeRegexFunction: ((regex: RegExp) => boolean) | null | undefined;
+
+/**
+ * The safe-regex check of the package, or null when the package is not installed (a plugin cache without node_modules).
+ * Loaded on first use, so the hook can import this module without it: a regex entry then runs without the heuristic, as content-rules.mjs does.
+ */
+function safeRegexCheck(): ((regex: RegExp) => boolean) | null {
+  if (safeRegexFunction === undefined) {
+    try {
+      safeRegexFunction = requireFromHere('safe-regex') as (regex: RegExp) => boolean;
+    } catch {
+      safeRegexFunction = null;
+    }
+  }
+  return safeRegexFunction;
+}
+
 /** The compiled regex of a regex entry. Throws when the pattern is too long, invalid or unsafe. */
 function compileRegex(pattern: string): RegExp {
   if (pattern.length > MAX_REGEX_LENGTH) {
@@ -98,7 +120,8 @@ function compileRegex(pattern: string): RegExp {
   } catch {
     throw new Error('regex pattern does not compile');
   }
-  if (!safe(compiled)) {
+  const safe = safeRegexCheck();
+  if (safe && !safe(compiled)) {
     throw new Error('regex pattern is unsafe: nested repetition can run in exponential time');
   }
   return compiled;
@@ -182,21 +205,6 @@ const SCHEMA_KEYS = new Set([
   'priority', 'expiresAt',
 ]);
 
-/** Fields of a note or directive that the writers and the guard set: its id, time, source, priority, expiry and conflict flags. */
-const AUTO_ITEM_FIELDS = new Set(['timestamp', 'source', 'priority', 'id', 'expiresAt', 'conflicted', 'conflict_with']);
-
-/**
- * True for a field the tools fill in, by its path (array indexes read as []): the version, the scan time and the project
- * root; the directory map and the hot paths the trackers keep; the script names the detector reads; and the item fields above.
- */
-function isAutoFilled(path: string): boolean {
-  const shape = path.replace(/\[\d+\]/g, '[]');
-  if (shape === 'version' || shape === 'lastScanned' || shape === 'projectRoot') return true;
-  if (/^(directoryMap|hotPaths|build\.scripts)(\.|\[|$)/.test(shape)) return true;
-  const item = /^(?:customNotes|userDirectives)\[\]\.([A-Za-z_]+)/.exec(shape);
-  return item !== null && AUTO_ITEM_FIELDS.has(item[1]);
-}
-
 /** Every string value and every object key under `value`, with the path that holds it. */
 function storedTextsOf(value: unknown, path: string, out: StoredText[]): StoredText[] {
   if (typeof value === 'string') {
@@ -217,14 +225,18 @@ function storedTextsOf(value: unknown, path: string, out: StoredText[]): StoredT
  * Throws `BLACKLISTED:<id>` when a string value or an object key anywhere in `value` matches an entry.
  * Values are matched as text, not as the JSON that holds them, so an escaped quote or a newline still matches.
  * The message names the field and the way out. Only with the guard on.
+ * A path and text that the stored memory `previous` already holds are not new, so they do not refuse the write; every new or
+ * changed text does, and so does a text the caller writes into an auto-filled field such as a script name or a hot path.
  */
-export function assertNoBlacklistedField(root: string, value: unknown): void {
+export function assertNoBlacklistedField(root: string, value: unknown, previous: unknown = null): void {
   if (!memoryGuardEnabled()) return;
   const entries = readBlacklist(root);
   if (entries.length === 0) return;
+  const stored = new Set(storedTextsOf(previous, '', []).map(({ path, text, isKey }) => `${isKey}\n${path}\n${text}`));
   for (const { path, text, isKey } of storedTextsOf(value, '', [])) {
-    // A schema key name or a field the tools fill in is not text the user wrote, so it does not refuse the write.
-    if (isKey ? SCHEMA_KEYS.has(text) || isAutoFilled(path) : isAutoFilled(path)) continue;
+    // A schema key name is part of the schema, not text the user wrote, so it does not refuse the write.
+    if (isKey && SCHEMA_KEYS.has(text)) continue;
+    if (stored.has(`${isKey}\n${path}\n${text}`)) continue;
     for (const entry of entries) {
       let matched = false;
       try {

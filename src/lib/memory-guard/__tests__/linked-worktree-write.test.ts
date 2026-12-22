@@ -1,12 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { readPage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../worktree-paths.js';
+import { isAllowedPair, openConflicts, resolveConflict } from '../conflicts.js';
 
 const FRIDAY = 'Deploy runs every week on friday at noon in production.';
 const THURSDAY = 'Deploy runs every week on thursday at noon in production.';
@@ -39,6 +40,9 @@ describe('memory guard writes from a linked worktree', () => {
     execFileSync('git', ['init', '-q'], { cwd: main });
     execFileSync('git', ['-c', 'user.email=guard@example.com', '-c', 'user.name=guard', 'commit', '--allow-empty', '-q', '-m', 'init'], { cwd: main });
     execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linked], { cwd: main });
+    const memoryPath = getWorktreeProjectMemoryPath(main);
+    mkdirSync(dirname(memoryPath), { recursive: true });
+    writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: main, customNotes: [] }));
     process.chdir(main);
     clearWorktreeCache();
     process.env.OMC_MEMORY_GUARD = '1';
@@ -76,6 +80,18 @@ describe('memory guard writes from a linked worktree', () => {
     expect(textOf(reply)).toContain('Memory guard: conflict');
     expect(storedNotes().find(note => note.content === FRIDAY)?.conflicted).toBe(true);
     expect(readPage(linked, 'deploy-schedule.md')?.frontmatter.conflicted).toBe(true);
+  });
+
+  it('an allowed pair given from the linked worktree is allowed for the main worktree', async () => {
+    process.env.OMC_MEMORY_CONFLICT_POLICY = 'manual_review';
+    await addNote();
+    await addWikiPage();
+    const [conflict] = openConflicts(linked, main);
+    expect(conflict).toBeDefined();
+
+    await resolveConflict(linked, { id: conflict.a, other: conflict.b, resolution: 'allow' }, main);
+
+    expect(isAllowedPair(main, FRIDAY, THURSDAY)).toBe(true);
   });
 
   it('under newest_wins removes the older note when the wiki write is the newer side', async () => {

@@ -150,12 +150,12 @@ export const projectMemoryWriteTool: ToolDefinition<{
           finalMemory = memory as unknown as ProjectMemory;
         }
 
+        // The guard judges what the caller wrote, so the required fields the tool fills in are set after the settlement.
+        decisions = await settleChangedMemoryItems(root, root, previous, finalMemory);
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
         if (!finalMemory.projectRoot) finalMemory.projectRoot = root;
-
-        decisions = await settleChangedMemoryItems(root, root, previous, finalMemory);
         await saveProjectMemory(root, finalMemory);
       });
 

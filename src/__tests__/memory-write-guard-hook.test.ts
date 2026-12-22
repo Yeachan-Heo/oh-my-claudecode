@@ -109,6 +109,39 @@ describe('memory-write-guard hook (native memory files)', () => {
     expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-deadbeef');
   });
 
+  it('a memory ask does not hide a content-rule deny of the same call', () => {
+    writeFileSync(join(root, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-badregex',
+      pattern: '(',
+      kind: 'regex',
+      reason: 'broken',
+      createdAt: new Date().toISOString(),
+    }]));
+    mkdirSync(join(root, '.omc', 'rules'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'rules', 'no-force-push.md'), "---\ncondition: 'git\\s+push\\s+.*--force'\naction: deny\n---\nNever force push.\n");
+
+    const output = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'git push --force origin main' } }, '1', { OMC_CONTENT_RULES: '1' });
+
+    expect(output).toMatchObject({ permissionDecision: 'deny' });
+    expect(output.permissionDecisionReason).not.toContain('bl-badregex');
+  });
+
+  it('still asks on a wiki conflict when the plugin copy has no node_modules', () => {
+    const plugin = realpathSync(mkdtempSync(join(tmpdir(), 'memory-write-guard-plugin-')));
+    try {
+      cpSync(join(process.cwd(), 'scripts'), join(plugin, 'scripts'), { recursive: true });
+      cpSync(join(process.cwd(), 'dist'), join(plugin, 'dist'), { recursive: true });
+      writeDeploySchedulePage();
+
+      const output = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN } }, '1', {}, join(plugin, 'scripts', 'pre-tool-enforcer.mjs'));
+
+      expect(output).toMatchObject({ permissionDecision: 'ask' });
+      expect(output.permissionDecisionReason).toContain('conflicts with');
+    } finally {
+      rmSync(plugin, { recursive: true, force: true });
+    }
+  });
+
   it('denies a MultiEdit whose second edit carries the blacklisted text', () => {
     const output = run({
       tool_name: 'MultiEdit',

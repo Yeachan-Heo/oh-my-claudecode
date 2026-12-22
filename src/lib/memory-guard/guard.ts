@@ -221,7 +221,7 @@ export async function settleChangedMemoryItems(
   const clash = [...changedPerId].find(([, count]) => count > 1);
   if (clash) throw new Error(`two notes or directives share the id ${clash[0]}; give each one its own timestamp`);
   // A blacklisted text may not reach the memory through any field or key, so the whole memory is checked before anything is judged or changed.
-  assertNoBlacklistedField(root, next);
+  assertNoBlacklistedField(root, next, previous);
 
   const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
   for (const { id, item } of changed) {

@@ -3126,7 +3126,28 @@ async function declareAgentYield(data, omcRoot) {
   return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
+// The memory guard's ask, held until the call's output is known: it reaches the output unless a later guard denies the call.
+let pendingMemoryAsk = null;
+
+/**
+ * The output with the held memory ask. A deny of a later guard stays as it is; an allow takes the ask; an ask of another guard
+ * keeps its reason next to the memory reason.
+ */
+function withPendingMemoryAsk(output) {
+  if (!pendingMemoryAsk || output?.continue === false) return output;
+  const existing = output?.hookSpecificOutput;
+  if (existing?.permissionDecision === 'deny') return output;
+  const reason = existing?.permissionDecision === 'ask' && existing.permissionDecisionReason
+    ? `${pendingMemoryAsk.reason}\n${existing.permissionDecisionReason}`
+    : pendingMemoryAsk.reason;
+  return {
+    ...output,
+    hookSpecificOutput: { ...(existing ?? {}), hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason },
+  };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
+  output = withPendingMemoryAsk(output);
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
@@ -3687,13 +3708,21 @@ async function main() {
     }
 
     // Opt-in memory write guard (OMC_MEMORY_GUARD=1): a Write, Edit or MultiEdit of a Claude Code memory file is judged before it runs.
-    const memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
-    if (memoryWrite) {
+    // The memory guard has its own try: a failure asks and skips no other guard. A deny returns now; an ask is held in
+    // pendingMemoryAsk and reaches the output only when no later guard denies the call.
+    let memoryWrite = null;
+    try {
+      memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
+    } catch (error) {
+      memoryWrite = { decision: 'ask', reason: `Memory guard failed (${String(error?.message ?? error).slice(0, 300)}). The write needs confirmation.` };
+    }
+    if (memoryWrite?.decision === 'deny') {
       emitPreToolUseOutput({
-        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: memoryWrite.decision, permissionDecisionReason: memoryWrite.reason },
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: memoryWrite.reason },
       }, data);
       return;
     }
+    if (memoryWrite) pendingMemoryAsk = memoryWrite;
 
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
     // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.

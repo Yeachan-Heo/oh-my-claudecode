@@ -259,14 +259,14 @@ describe('memory_blacklist', () => {
     expect(existsSync(wikiFile('deploy-notes.md'))).toBe(false);
   });
 
-  it('does not refuse a write for a version, a schema key or a script name that matches an entry', async () => {
+  it('refuses a version or a script name that matches an entry, as text the caller wrote', async () => {
     await add('1.0');
     const version = await projectMemoryWriteTool.handler({
       memory: { version: '1.0.0', projectRoot: root, lastScanned: Date.now(), customNotes: [] },
       workingDirectory: root,
     });
-    expect(version.content[0].text).not.toContain('BLACKLISTED');
-    expect(savedMemory().version).toBe('1.0.0');
+    expect(version.content[0].text).toContain('BLACKLISTED:');
+    expect(existsSync(getWorktreeProjectMemoryPath(root))).toBe(false);
 
     await add('test');
     const scripts = await projectMemoryWriteTool.handler({
@@ -279,10 +279,10 @@ describe('memory_blacklist', () => {
       },
       workingDirectory: root,
     });
-    expect(scripts.content[0].text).not.toContain('BLACKLISTED');
+    expect(scripts.content[0].text).toContain('BLACKLISTED:');
   });
 
-  it('still refuses a user-written note text or key that matches an entry, but not an auto-filled source', async () => {
+  it('refuses a note source, text or key that matches an entry', async () => {
     await add('manual');
 
     const sourceOnly = await projectMemoryWriteTool.handler({
@@ -294,7 +294,7 @@ describe('memory_blacklist', () => {
       },
       workingDirectory: root,
     });
-    expect(sourceOnly.content[0].text).not.toContain('BLACKLISTED');
+    expect(sourceOnly.content[0].text).toContain('BLACKLISTED:');
 
     const keyWritten = await projectMemoryWriteTool.handler({
       memory: {
@@ -306,6 +306,78 @@ describe('memory_blacklist', () => {
       workingDirectory: root,
     });
     expect(keyWritten.content[0].text).toContain('BLACKLISTED:');
+  });
+
+  it('does not refuse a schema key name that matches an entry', async () => {
+    await add('customNotes');
+    const result = await projectMemoryWriteTool.handler({
+      memory: { version: '1.0.0', projectRoot: root, lastScanned: Date.now(), customNotes: [] },
+      workingDirectory: root,
+    });
+    expect(result.content[0].text).not.toContain('BLACKLISTED');
+  });
+
+  it('refuses a directory map and a hot path whose text matches an entry', async () => {
+    await add('api_key=');
+    const directoryMap = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        lastScanned: Date.now(),
+        directoryMap: { src: { path: 'src', purpose: 'api_key=abc', fileCount: 1, lastAccessed: 1, keyFiles: [] } },
+        customNotes: [],
+      },
+      workingDirectory: root,
+    });
+    expect(directoryMap.content[0].text).toContain('BLACKLISTED:');
+    const hotPaths = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        lastScanned: Date.now(),
+        hotPaths: [{ path: 'api_key=abc', accessCount: 1, lastAccessed: 1, type: 'file' }],
+        customNotes: [],
+      },
+      workingDirectory: root,
+    });
+    expect(hotPaths.content[0].text).toContain('BLACKLISTED:');
+  });
+
+  it('does not refuse a text the stored memory already holds at the same path, but refuses new text there', async () => {
+    await add('manual');
+    const path = getWorktreeProjectMemoryPath(root);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      customNotes: [{ timestamp: 1, source: 'manual', category: 'deploy', content: 'Keep this note.' }],
+    }));
+
+    const kept = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        lastScanned: Date.now(),
+        customNotes: [
+          { timestamp: 1, source: 'manual', category: 'deploy', content: 'Keep this note.' },
+          { timestamp: 2, source: 'learned', category: 'deploy', content: 'Another note.' },
+        ],
+      },
+      workingDirectory: root,
+    });
+    expect(kept.content[0].text).not.toContain('BLACKLISTED');
+
+    const changed = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        lastScanned: Date.now(),
+        customNotes: [{ timestamp: 1, source: 'manual', category: 'deploy', content: 'Changed to manual text.' }],
+      },
+      workingDirectory: root,
+    });
+    expect(changed.content[0].text).toContain('BLACKLISTED:');
   });
 
   it('sweeps the stored notes and directives that match, and keeps the others', async () => {
@@ -344,6 +416,19 @@ describe('memory_blacklist', () => {
     }
   });
 
+  it('does not keep a failed git lookup: a directory that becomes a worktree later maps to the repository', () => {
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+    const holder = realpathSync(mkdtempSync(join(tmpdir(), 'memory-blacklist-late-')));
+    const worktree = join(holder, 'linked');
+    try {
+      expect(blacklistRootOf(worktree)).toBe(worktree);
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: root });
+      expect(blacklistRootOf(worktree)).toBe(root);
+    } finally {
+      rmSync(holder, { recursive: true, force: true });
+    }
+  });
+
   it('keeps one blacklist for the worktrees of a repository', async () => {
     execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
     const holder = realpathSync(mkdtempSync(join(tmpdir(), 'memory-blacklist-linked-')));
@@ -359,6 +444,9 @@ describe('memory_blacklist', () => {
       expect(listed.content[0].text).toContain(id);
       const result = await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: root });
       expect(result.content[0].text).toContain(`BLACKLISTED:${id}`);
+      const fromLinked = await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: worktree });
+      expect(fromLinked.isError).toBe(true);
+      expect(fromLinked.content[0].text).toContain(`BLACKLISTED:${id}`);
     } finally {
       rmSync(holder, { recursive: true, force: true });
     }
