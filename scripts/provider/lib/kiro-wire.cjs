@@ -497,10 +497,10 @@ class KiroStream extends wire.AnthropicEvents {
   toolEvent(payload) {
     const id = typeof payload.toolUseId === 'string' ? payload.toolUseId : '';
     if (id === '') return;
-    const clientId = this.ids.toClient(id);
+    // One client id per tool call: it is minted on the frame that opens the call, not on every later fragment.
     if (!this.toolIndex.has(id)) {
       if (typeof payload.name !== 'string' || payload.name === '') return;
-      this.tool(id, clientId, payload.name);
+      this.tool(id, this.ids.toClient(id), payload.name);
       this.sawTool = true;
     }
     if (typeof payload.input === 'string') this.toolArgs(id, payload.input);
