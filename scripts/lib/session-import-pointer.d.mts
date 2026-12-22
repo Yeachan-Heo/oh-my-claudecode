@@ -15,7 +15,7 @@ export function documentSha256(bytes: Uint8Array | string): string;
 export function readPendingImport(
   importsDir: string,
   nowMs?: number,
-): { pendingPath: string; documentPath: string } | null;
+): { pendingPath: string; documentPath: string; markerSha256: string } | null;
 
-/** Remove the marker, best effort. */
-export function clearPendingImport(pendingPath: string): void;
+/** Remove the marker, best effort; with an expected digest, only while it still holds that generation. */
+export function clearPendingImport(pendingPath: string, expectedMarkerSha256?: string): void;
