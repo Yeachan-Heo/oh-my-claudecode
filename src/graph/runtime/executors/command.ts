@@ -44,11 +44,14 @@ const GROUP_POLL_MS = 50;
 /** Limit for the runtime call that removes a timed-out container or pod. */
 const REMOVE_TIMEOUT_MS = 30_000;
 
+/** Runtime answer for a container that is already gone (docker and podman). */
+const NO_SUCH_CONTAINER = /no such container/i;
+
 // Graph run signal cleanup. Active only when OMC_GRAPH_SIGNAL_CLEANUP is exactly "1";
 // any other value keeps the upstream behavior (no handlers, no AbortSignal, no child tracking).
 const graphSignalState = { interrupted: false };
 // Each target child carries the call that removes its container or pod, so an interrupt removes it too.
-const graphActiveChildren = new Map<ChildProcess, (() => Promise<void>) | undefined>();
+const graphActiveChildren = new Map<ChildProcess, (() => Promise<string | undefined>) | undefined>();
 
 function graphSignalCleanupEnabled(): boolean {
   return process.env.OMC_GRAPH_SIGNAL_CLEANUP === "1";
@@ -84,7 +87,7 @@ export function installGraphSignalCleanup(): AbortSignal | undefined {
       terminateProcessTree(child, "SIGTERM");
       const escalation = setTimeout(() => terminateProcessTree(child, "SIGKILL"), KILL_ESCALATION_MS);
       // A stopped client leaves its container or pod behind. The removal starts now and is bounded by REMOVE_TIMEOUT_MS.
-      const remnantsRemoved = removeRemnants?.() ?? Promise.resolve();
+      const remnantsRemoved = removeRemnants?.() ?? Promise.resolve<string | undefined>(undefined);
       child.once("close", () => {
         void remnantsRemoved.then(() => {
           // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
@@ -129,6 +132,8 @@ interface CommandRunResult {
   /** null when killed by a signal or the process never spawned. */
   readonly exit_code: number | null;
   readonly infra_error?: string;
+  /** Set when the removal of a timed-out container or pod failed: a sentence for the node result. */
+  readonly remnant_error?: string;
 }
 
 /** Keeps only the trailing STREAM_TAIL_CHARS of one output stream. */
@@ -211,18 +216,28 @@ function processGroupExists(child: ChildProcess): boolean {
 interface CommandLaunch {
   /** Starts the client; throws when it cannot be spawned. */
   readonly start: () => ChildProcess;
-  /** Removes the container or pod a stopped client may have left behind. Never rejects. */
-  readonly removeRemnants?: () => Promise<void>;
+  /** Removes the container or pod a stopped client may have left behind. Resolves with the failure sentence, never rejects. */
+  readonly removeRemnants?: () => Promise<string | undefined>;
 }
 
-/** Runtime call that removes a container or pod. A container that is already gone is not an error. */
-function removeTargetRemnants(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv): Promise<void> {
-  return new Promise<void>((done) => {
+/**
+ * Runtime call that removes a container or pod. Resolves with a sentence when the removal failed, so the node
+ * result tells that the container or pod may still run. A container that is already gone is not an error.
+ */
+function removeTargetRemnants(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  return new Promise<string | undefined>((done) => {
     execFile(
       launch.binary,
       [...launch.removeArgv],
       { env, windowsHide: true, timeout: REMOVE_TIMEOUT_MS },
-      () => done(),
+      (error, _stdout, stderr) => {
+        if (error === null) {
+          done(undefined);
+          return;
+        }
+        const detail = String(stderr).trim() || error.message;
+        done(NO_SUCH_CONTAINER.test(detail) ? undefined : `removing ${launch.name} failed, so it may still be running: ${detail}`);
+      },
     );
   });
 }
@@ -276,6 +291,7 @@ function runCommandProcess(
     let infraError: string | undefined;
     let escalationTimer: ReturnType<typeof setTimeout> | undefined;
     let remnantsRemoved: Promise<void> | undefined;
+    let remnantError: string | undefined;
 
     const settle = (): void => {
       if (settled) {
@@ -285,7 +301,7 @@ function runCommandProcess(
       graphActiveChildren.delete(child);
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       if (escalationTimer !== undefined) clearTimeout(escalationTimer);
-      resolve({ timed_out: timedOut, exit_code: exitCode, infra_error: infraError });
+      resolve({ timed_out: timedOut, exit_code: exitCode, infra_error: infraError, remnant_error: remnantError });
     };
 
     if (child.stdout) {
@@ -317,7 +333,9 @@ function runCommandProcess(
         // Soft kill refused; escalation below applies the hard kill.
       }
       if (launch.removeRemnants !== undefined) {
-        remnantsRemoved = launch.removeRemnants();
+        remnantsRemoved = launch.removeRemnants().then((detail) => {
+          remnantError = detail;
+        });
       }
       escalationTimer = setTimeout(() => {
         if (!settled) {
@@ -362,7 +380,7 @@ function runShellCommand(
 
 /**
  * Settings the container client needs to reach its daemon or cluster (kubeconfig, docker host and
- * credentials, the podman runtime directory). Only the client gets them: a container never does.
+ * credentials, the podman runtime directory and connection, the ssh agent, proxies). Only the client gets them: a container never does.
  */
 const TARGET_CLIENT_ENV_ALLOWLIST = [
   "KUBECONFIG",
@@ -372,6 +390,15 @@ const TARGET_CLIENT_ENV_ALLOWLIST = [
   "DOCKER_TLS_VERIFY",
   "DOCKER_CERT_PATH",
   "XDG_RUNTIME_DIR",
+  "CONTAINER_HOST",
+  "CONTAINER_CONNECTION",
+  "SSH_AUTH_SOCK",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
 ] as const;
 
 function targetClientEnv(): NodeJS.ProcessEnv {
@@ -405,6 +432,7 @@ function runTargetCommand(
       runId,
       nodeId: node.id,
       command: node.command,
+      timeoutMs: node.timeout_ms,
       envNames,
       ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
     });
@@ -486,6 +514,9 @@ export class CommandNodeExecutor implements NodeExecutor {
     const summaryParts: string[] = [];
     if (result.timed_out) {
       summaryParts.push(`timeout after ${node.timeout_ms}ms`);
+    }
+    if (result.remnant_error !== undefined) {
+      summaryParts.push(result.remnant_error);
     }
     if (result.infra_error) {
       summaryParts.push(`spawn infra error: ${result.infra_error}`);
