@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -201,6 +201,24 @@ describe('runChannelSources', () => {
       processRef.stdin.emit('end');
       await expect(stopped).resolves.toBe('stdin end');
       expect(wiringEnded).toBe(true);
+    } finally {
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('releases the leases of its plan when the process stops before the client sends initialized', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-uninitialized-'));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const lease = join(omcRoot, 'state', 'channel', 'durable-fake.lease');
+    try {
+      const plan = planChannelSources(['durable-fake'], { omcRoot });
+      expect(existsSync(lease)).toBe(true);
+      const [, serverTransport] = InMemoryTransport.createLinkedPair();
+      const stopped = runChannelSources({ plan, transport: serverTransport, allowedSenders: new Set(), processRef });
+
+      processRef.stdin.emit('end');
+      await expect(stopped).resolves.toBe('stdin end');
+      expect(existsSync(lease)).toBe(false);
     } finally {
       rmSync(omcRoot, { recursive: true, force: true });
     }

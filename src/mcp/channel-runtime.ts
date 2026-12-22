@@ -93,6 +93,11 @@ export function sourceInstructions(plan: ChannelSourcePlan): string[] {
   return lines;
 }
 
+/** Releases the leases that a plan took. Used on close and when the client never sent initialized. */
+function releasePlanLeases(plan: ChannelSourcePlan): void {
+  for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
+}
+
 /**
  * Runs the factory of each planned source and keeps the leases of singleton sources.
  * Call after the server is connected: events are sent as they come.
@@ -179,7 +184,7 @@ export function startChannelSources(
       for (const timer of refreshTimers) clearInterval(timer);
       for (const controller of controllers.values()) controller.abort();
       await Promise.allSettled(running);
-      for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
+      releasePlanLeases(plan);
     },
   };
 }
@@ -203,6 +208,7 @@ export function runChannelSources(options: {
     onInitialized: () => {
       runtime = startChannelSources(server, options.plan, { allowedSenders: options.allowedSenders });
     },
-    onShutdown: () => runtime?.close(),
+    // Without initialized no source started, but the plan still holds its leases: they are released here too.
+    onShutdown: () => (runtime ? runtime.close() : releasePlanLeases(options.plan)),
   });
 }
