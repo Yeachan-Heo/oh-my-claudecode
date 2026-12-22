@@ -184,6 +184,13 @@ describe('data-analysis quick_query.py', () => {
     expect(result.closed).toBe('closed');
   });
 
+  itPython('prints rows=0 without an output-cap warning when a query returns no rows', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT EMPTY_QUERY FROM t']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('output capped at --limit');
+    expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
+  });
+
   itPython('exits 1 with a diagnostic and closes the connection when the query fails', () => {
     const result = runQuery([dataFile('d.csv'), 'SELECT FAIL_QUERY FROM t']);
     expect(result.status).toBe(1);
