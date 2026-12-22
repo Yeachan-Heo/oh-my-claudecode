@@ -58,7 +58,23 @@ const RETIRED_SKILL_STUBS = [
   'omc-reference', 'omc-teams', 'writer-memory',
 ];
 
-function invokeSkill(skill: string, cwd: string) {
+// Each run gets a git repository and an isolated home under one temp root. The hook then writes its state inside that
+// root, where the assertions look; without the isolation it wrote to the real ~/.omc and the test searched an empty directory.
+function makeSkillFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+  const project = join(root, 'project');
+  const home = join(root, 'home');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
+  return {
+    root,
+    project,
+    env: { HOME: home, USERPROFILE: home, OMC_STATE_DIR: join(root, 'omc-state') },
+  };
+}
+
+function invokeSkill(skill: string, cwd: string, env: Record<string, string>) {
   const result = spawnSync('node', [hookScript], {
     input: JSON.stringify({
       hook_event_name: 'PreToolUse',
@@ -68,6 +84,7 @@ function invokeSkill(skill: string, cwd: string) {
       cwd,
     }),
     encoding: 'utf-8',
+    env: { ...process.env, ...env },
   });
   expect(result.status).toBe(0);
 }
@@ -82,22 +99,22 @@ function skillStateFiles(dir: string): string[] {
 
 describe('pre-tool-use template retired skill names', () => {
   it.each(RETIRED_SKILL_STUBS)('writes no skill state when the retired %s is invoked', (skill) => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+    const { root, project, env } = makeSkillFixture();
     try {
-      invokeSkill(skill, dir);
-      expect(skillStateFiles(dir)).toEqual([]);
+      invokeSkill(skill, project, env);
+      expect(skillStateFiles(root)).toEqual([]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
   it('still writes skill state for a live medium-protection skill', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+    const { root, project, env } = makeSkillFixture();
     try {
-      invokeSkill('plan', dir);
-      expect(skillStateFiles(dir)).toHaveLength(1);
+      invokeSkill('plan', project, env);
+      expect(skillStateFiles(root)).toHaveLength(1);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
