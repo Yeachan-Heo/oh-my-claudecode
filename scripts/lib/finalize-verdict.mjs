@@ -35,7 +35,7 @@ export function missingCommandReceipts(state, commands, lanes) {
   commands.forEach((command, index) => {
     if (commandProblems([command]).length > 0 || (command.lane != null && lanes && !lanes.includes(command.lane))) return;
     const receipt = readReceipt(state.dir, command.name);
-    if (isReceiptValid(receipt, state)) return;
+    if (isReceiptValid(receipt, state, command)) return;
     const failed = receipt && receipt.head === state.head && (receipt.timedOut || receipt.exitCode !== 0);
     const reason = failed
       ? `command ${command.name} failed (${receipt.timedOut ? 'timeout' : `exit ${receipt.exitCode}`})`
