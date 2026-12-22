@@ -193,33 +193,36 @@ function semanticItem(db: Database, hit: { path: string; startLine: number; endL
 }
 
 /**
- * The definition of the file that overlaps [startLine, endLine] best. A definition lying wholly inside the lines beats one
- * that only encloses them, so a chunk holding a method and the gap after it gives the method, not the class around it.
- * Among equals the larger overlap wins, then the innermost definition, then the earlier one. Null when none overlaps.
+ * The definition of the file that overlaps [startLine, endLine] best. A definition lying wholly inside the lines beats the
+ * definition that encloses it, so a chunk holding a method and the gap after it gives the method, not the class around it.
+ * Otherwise the larger overlap wins; among equals the innermost definition, then the earlier one. Null when none overlaps.
  */
 function bestOverlappingDef(db: Database, path: string, startLine: number, endLine: number): ChunkRow | null {
   let best: ChunkRow | null = null;
-  let bestInside = false;
   let bestOverlap = 0;
   for (const def of defsInFile(db, path)) {
     const overlap = Math.min(def.endLine, endLine) - Math.max(def.startLine, startLine) + 1;
     if (overlap <= 0) continue;
-    const inside = def.startLine >= startLine && def.endLine <= endLine;
-    const span = def.endLine - def.startLine;
     const replace =
       best === null ||
-      (inside !== bestInside
-        ? inside
-        : overlap !== bestOverlap
-          ? overlap > bestOverlap
-          : span < best.endLine - best.startLine);
+      insideEnclosed(def, best, startLine, endLine) ||
+      (!insideEnclosed(best, def, startLine, endLine) &&
+        (overlap !== bestOverlap ? overlap > bestOverlap : def.endLine - def.startLine < best.endLine - best.startLine));
     if (replace) {
       best = def;
-      bestInside = inside;
       bestOverlap = overlap;
     }
   }
   return best;
+}
+
+/** Whether `inner` lies wholly inside [startLine, endLine] and `outer` strictly encloses it. */
+function insideEnclosed(inner: ChunkRow, outer: ChunkRow, startLine: number, endLine: number): boolean {
+  const enclosed =
+    outer.startLine <= inner.startLine &&
+    inner.endLine <= outer.endLine &&
+    (outer.startLine < inner.startLine || inner.endLine < outer.endLine);
+  return enclosed && inner.startLine >= startLine && inner.endLine <= endLine;
 }
 
 /** A path as the index stores it: no leading `./`, forward slashes. */

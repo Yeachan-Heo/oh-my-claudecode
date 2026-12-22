@@ -152,6 +152,20 @@ describe('regressions of review round 2', () => {
     }
   });
 
+  it('a semantic chunk names the function it overlaps most, not a constant after it that the chunk holds whole', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/limits.ts': 'export function total(): number {\n  let sum = 0;\n  sum += 1;\n  sum += 2;\n  return sum;\n}\nexport const LIMIT = 5;\n',
+    });
+    try {
+      const fake = async (): Promise<SemanticSearchResult> =>
+        ({ state: 'ok', hits: [{ path: 'src/limits.ts', startLine: 3, endLine: 7, score: 0.9 }] }) as SemanticSearchResult;
+      const answer = await searchCode(repo, repoDb, { query: 'limit', mode: 'semantic', limit: 5 }, { searchSemantic: fake });
+      expect(answer.data[0]).toMatchObject({ path: 'src/limits.ts', name: 'total', kind: 'def', line: 1 });
+    } finally {
+      repoDb.close();
+    }
+  });
+
   it('hybrid mode lists a definition once when the lexical and the semantic list both find it', async () => {
     const fake = async (): Promise<SemanticSearchResult> =>
       ({ state: 'ok', hits: [{ path: 'uploads/retry.ts', startLine: 1, endLine: 12, score: 0.9 }] }) as SemanticSearchResult;
