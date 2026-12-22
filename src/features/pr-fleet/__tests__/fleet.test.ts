@@ -205,6 +205,21 @@ describe('PR fleet record', () => {
     expect(entry.rounds).toBe(0);
   });
 
+  it('posts the notification of a remote stop when only an earlier stop has a comment', () => {
+    const fake = fakeGh();
+    const stopAt = Date.now();
+    // The earlier stop's comment predates the label GitHub shows now, so it is not this stop's notification.
+    fake.comments.set(12, [{ body: `${NEEDS_HUMAN_MARKER}\n<!-- omc-fleet escalation:earlier -->`, createdAt: new Date(stopAt - 5 * 24 * 3600_000).toISOString() }]);
+    fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    fake.timeline.set(12, [{ event: 'labeled', label: { name: FLEET_NEEDS_HUMAN_LABEL }, created_at: new Date(stopAt - 1000).toISOString() }]);
+
+    const entry = record(fake.runner, 1, 'progress', stopAt);
+
+    expect(entry.escalationApplied).toBe(true);
+    const notifications = (fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER));
+    expect(notifications).toHaveLength(2);
+  });
+
   it('follows a rearm another state root performed', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');

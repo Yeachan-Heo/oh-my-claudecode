@@ -428,14 +428,14 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   const stored = readFleetState(ctx.stateDir).prs[key];
   if (stored?.rearmPending) {
     const adopted = finishRearmIntent(ctx, key, stored);
-    if (adopted) return adopted;
+    if (adopted) return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
   } else {
     // GitHub carries the shared truth across state roots: the remote label and comment outrank this root's counters.
     const labels = readPrLabels(ctx, input.repo, input.pr);
     if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && (!stored || stored.needsHumanAt === null)) {
       const adopted = adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
       // The other root may have added the label but lost its comment: finish that escalation here.
-        return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
+      return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
     }
     if (stored && stored.needsHumanAt !== null && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
       // A stop whose comment is on GitHub but whose label is gone was rearmed elsewhere: this registry follows.
@@ -855,16 +855,21 @@ function labelWasRemovedSince(ctx: FleetContext, repo: string, pr: number, since
   return false;
 }
 
-/** When the PR's newest needs-human marker comment was written, if any: the remote record of a notification. */
-function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number): number | null {
+/**
+ * When the PR's newest needs-human marker comment was written, if any: the remote record of a notification. With
+ * `stoppedAt` (GitHub's label time of the current stop), only a comment written for that stop counts; an earlier stop's
+ * comment was written before its own rearm and does not notify this one.
+ */
+function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number, stoppedAt?: number): number | null {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
+  const floor = stoppedAt === undefined ? Number.NEGATIVE_INFINITY : stoppedAt - COMMENT_CLOCK_TOLERANCE_MS;
   const times = (view.comments ?? [])
     .filter((comment) => (comment.body ?? '').includes(NEEDS_HUMAN_MARKER))
     .map((comment) => Date.parse(comment.createdAt ?? ''))
-    .filter((ms) => Number.isFinite(ms));
+    .filter((ms) => Number.isFinite(ms) && ms >= floor);
   return times.length > 0 ? Math.max(...times) : null;
 }
 
@@ -953,7 +958,10 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
 function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr: number, now: number): FleetEntry {
   // GitHub is read before the registry lock: a 60 s gh call inside it would time out every other writer.
-  const notifiedAt = latestEscalationCommentAt(ctx, repo, pr);
+  // A comment notifies this stop only when it was written after the stop's label. Without the label's time nothing can be
+  // attributed, so the notification is posted again: a duplicate comment is safer than a missing one.
+  const stoppedAt = latestStopLabeledAt(ctx, repo, pr);
+  const notifiedAt = stoppedAt === null ? null : latestEscalationCommentAt(ctx, repo, pr, stoppedAt);
   return updateFleetState(ctx, (state) => {
     const base: FleetEntry = state.prs[key] ?? {
       repo,
