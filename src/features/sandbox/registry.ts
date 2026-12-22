@@ -7,9 +7,10 @@
  * registry lock around each read-modify-write.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { z } from 'zod';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import {
   FIDELITY_TIERS,
   SandboxError,
@@ -133,12 +134,21 @@ const registrySchema: z.ZodType<SandboxRegistry, z.ZodTypeDef, unknown> = z.obje
 
 /** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 export function readRegistry(path: string): SandboxRegistry {
-  if (!existsSync(path)) {
-    return { snapshots: {}, branches: {}, pending_ref_removals: [], pending_module_pin_removals: [] };
+  let text: string;
+  try {
+    text = readRegularFile(path);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') {
+      return { snapshots: {}, branches: {}, pending_ref_removals: [], pending_module_pin_removals: [] };
+    }
+    throw new SandboxError(
+      'registry_invalid',
+      `sandbox registry ${path} is not a readable regular file (${(error as Error).message}); fix or remove it`,
+    );
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    parsed = JSON.parse(text);
   } catch (error) {
     throw new SandboxError('registry_invalid', `sandbox registry ${path} is not valid JSON (${(error as Error).message}); fix or remove it`);
   }

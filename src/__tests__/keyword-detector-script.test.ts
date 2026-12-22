@@ -1906,6 +1906,11 @@ const RALPLAN_GATE_NOTE = [
   'Or prefix with `force:` / `!` to bypass.',
 ].join('\n');
 
+// Prose words that can follow a declaration word ("class of bugs", "method for parsing"). They name nothing, so they are no ralph anchor.
+const PROSE_AFTER_DECLARATION_WORD = [
+  'of', 'for', 'us', 'that', 'these', 'those', 'your', 'my', 'our', 'in', 'on', 'with', 'at', 'by', 'from', 'is', 'are', 'and', 'or', 'you', 'we', 'about',
+];
+
 describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
   function ralphStatePresent(cwd: string, sessionId: string): boolean {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
@@ -2005,8 +2010,17 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     'ralph: rename the config loader across the whole repository and update every caller and every test so that nothing references the old name anymore please',
     'force: ralph fix this',
     '!ralph fix this',
+    'ralph fix function login in the parser',
+    '/ralph let me tidy the buttons a bit',
   ])('gates exactly when the TypeScript gate does for %j', (prompt) => {
     const gated = detectInFreshRepo(prompt, 'session-ralph-gate-parity').context.includes('[RALPLAN GATE]');
+
+    expect(gated).toBe(isUnderspecifiedForExecution(prompt));
+  });
+
+  it.each(PROSE_AFTER_DECLARATION_WORD)('gates exactly when the TypeScript gate does for "class %s" prose', (word) => {
+    const prompt = `ralph fix the class ${word} bugs in the parser`;
+    const gated = detectInFreshRepo(prompt, 'session-ralph-gate-parity-prose').context.includes('[RALPLAN GATE]');
 
     expect(gated).toBe(isUnderspecifiedForExecution(prompt));
   });
@@ -2058,6 +2072,315 @@ function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOn
     .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
     .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
 }
+
+describe('keyword-detector script: review findings on dev (pasted blocks, typography, questions)', () => {
+  // The template is an older build without the ralph gate, the typography patterns or the question check, so only the
+  // pasted-block cases run over both shipped hooks; the other cases run on SCRIPT_PATH.
+  // The question gate is on by default here (OMC_KEYWORD_QUESTION_GATE=1); the unset case has its own row at the end.
+  function detectInFreshCwd(
+    prompt: string,
+    sessionId: string,
+    detectorPath = SCRIPT_PATH,
+    env: NodeJS.ProcessEnv = { OMC_KEYWORD_QUESTION_GATE: '1' },
+  ) {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-review-'));
+    try {
+      const context = runKeywordDetector(prompt, cwd, sessionId, env, detectorPath).hookSpecificOutput?.additionalContext ?? '';
+      return {
+        context,
+        ralphState: existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json')),
+      };
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+
+  it('redirects ralph to ralplan when a declaration word is followed by an ordinary word', () => {
+    const { context, ralphState } = detectInFreshCwd('/ralph let me tidy the buttons a bit', 'session-review-ralph-declaration');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it('keeps ralph for a declaration word followed by a plain name', () => {
+    const { context, ralphState } = detectInFreshCwd('ralph fix function login in the parser', 'session-review-ralph-declaration-name');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
+  it.each(PROSE_AFTER_DECLARATION_WORD)('redirects ralph to ralplan when "class %s" is prose, not a name', (word) => {
+    const { context, ralphState } = detectInFreshCwd(`ralph fix the class ${word} bugs in the parser`, 'session-review-ralph-declaration-prose');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  // "ralph" followed by prose with no verb, colon, path or name is not an invocation on the script, so the ralph gate never
+  // runs for it. The parity table therefore pins only the slash form of "let me tidy"; this row pins what the plain form does.
+  it('does not start ralph for a plain "ralph" followed by prose with no invocation', () => {
+    const { context, ralphState } = detectInFreshCwd('ralph let me tidy the buttons a bit', 'session-review-ralph-plain-prose');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('keeps the magic-keyword footer after a pasted block from re-arming ralph (%s)', (_label, detectorPath) => {
+    const { context, ralphState } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\n\nUser request (compact echo; original prompt remains authoritative):\nPlease look at the login screen.\n\nIMPORTANT: Start the ralph workflow immediately.',
+      'session-review-pasted-footer',
+      detectorPath,
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('keeps the footer after a later paragraph of a pasted request from re-arming ralph (%s)', (_label, detectorPath) => {
+    const { context, ralphState } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\n\nUser request (compact echo; original prompt remains authoritative):\nPlease look at the login screen.\n\nAlso check the signup screen.\n\nIMPORTANT: Start the ralph workflow immediately.',
+      'session-review-pasted-footer-paragraph',
+      detectorPath,
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('keeps user text after a blank line under a pasted block visible (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\nUser request:\nPlease look at the login screen.\n\nralph fix src/auth.ts',
+      'session-review-pasted-user-text',
+      detectorPath,
+    );
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('keeps a cancelomc line typed under a pasted block without a blank line (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\nSkill: oh-my-claudecode:ralph\nUser request:\nralph fix parser\ncancelomc',
+      'session-review-pasted-cancel-payload',
+      detectorPath,
+    );
+
+    expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('keeps a cancelomc line typed under a pasted block with no request line (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd('[MAGIC KEYWORD: RALPH]\nthe loop is stuck\ncancelomc', 'session-review-pasted-cancel-bare', detectorPath);
+
+    expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  // The echo that cancel writes for a typed stop: the stop is the first line of the request payload, with no blank line before it.
+  const cancelEcho = `[MAGIC KEYWORD: CANCEL]
+
+Skill routing detected: cancel
+Preferred invocation: /oh-my-claudecode:cancel
+
+User request (compact echo; original prompt remains authoritative):
+cancelomc
+
+IMPORTANT: Start the cancel workflow immediately. If the slash invocation is unavailable, read the SKILL.md at the fallback path instead of relying on this compact guide.`;
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('does not arm cancel from a pasted cancel echo whose first payload line is the stop (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(cancelEcho, 'session-review-pasted-cancel-echo', detectorPath);
+
+    expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  // A cancelomc echo on the second payload line, with the template footer after it: the footer makes the stop part of the echo.
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('does not arm cancel from a cancelomc echo on the second payload line when a template footer follows (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\nSkill: oh-my-claudecode:ralph\nUser request:\nralph fix parser\ncancelomc\nIMPORTANT: Start the ralph workflow immediately. If the slash invocation is unavailable, read the SKILL.md at the fallback path instead of relying on this compact guide.',
+      'session-review-pasted-cancel-footer',
+      detectorPath,
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  it.each([
+    'stopomc it keeps looping, why is it still running?',
+    "cancelomc now, can't you see it loops?",
+  ])('does not let a question after the emergency stop drop it: %j', (prompt) => {
+    expect(detectInFreshCwd(prompt, 'session-review-cancel-question').context).toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  // Only a stop that opens its line is exempt from the question and informational checks. Mid-sentence it is an ordinary
+  // keyword, so a question about it does not clear the running mode state.
+  it.each([
+    'what does cancelomc do?',
+    'how do I use stopomc?',
+  ])('does not cancel for a question that asks about the emergency stop mid-sentence: %j', (prompt) => {
+    expect(detectInFreshCwd(prompt, 'session-review-cancel-mid-question').context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  it.each([
+    'ralph fix the flaky login test in src/auth and check the ci config, ok?',
+    'ralph fix the auth bug in src/auth ok?',
+    'ralph: the login tests in src/auth, ok?',
+    'use ralplan to plan this, thoughts?',
+  ])('does not let a question mark later on the line drop an explicit command: %j', (prompt) => {
+    const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-command');
+
+    expect(context).toMatch(/\[MAGIC KEYWORD: (?:RALPH|RALPLAN)\]/);
+    expect(ralphState).toBe(prompt.startsWith('ralph'));
+  });
+
+  it('starts ralph for an imperative "use ralph" with a command verb and no comma before the question mark', () => {
+    const { context, ralphState } = detectInFreshCwd('use ralph fix the auth bug in src/auth ok?', 'session-review-question-use-command');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
+  it.each([
+    '/omc:ralph fix the auth bug in src/auth ok?',
+    '!ralph the auth bug in src/auth ok?',
+    '$ralph the auth bug in src/auth ok?',
+  ])('keeps an omc, bang or dollar invocation prefix before a question mark: %j', (prompt) => {
+    expect(detectInFreshCwd(prompt, 'session-review-prefix').context).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it.each([
+    'does ralph fix the bug in src/auth, or is that too big?',
+    'does ralph handle merge conflicts?',
+    'can ralph run the tests?',
+    'will ralph plan before it builds?',
+  ])('does not start ralph for a question about it that has a command verb after the keyword: %j', (prompt) => {
+    const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-verb');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it('drops the code-editing skills for a typographic apostrophe or hyphen in "do not implement" or "read-only"', () => {
+    const apostrophe = detectInFreshCwd('don’t implement, ralph fix src/auth.ts', 'session-review-typography-apostrophe');
+    const readOnly = detectInFreshCwd('read‑only review, ralph fix src/auth.ts', 'session-review-typography-hyphen');
+
+    expect(apostrophe.context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(apostrophe.ralphState).toBe(false);
+    expect(readOnly.context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readOnly.ralphState).toBe(false);
+  });
+
+  it('still drops the code-editing skills for the ASCII form of the same request', () => {
+    const { context, ralphState } = detectInFreshCwd(
+      "don't implement anything, ralph fix the auth bug in src/auth.ts",
+      'session-review-typography-ascii',
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it('still starts ralph for a plain request without a negation', () => {
+    expect(detectInFreshCwd('ralph fix the auth bug in src/auth.ts', 'session-review-typography-control').context).toContain(
+      '[MAGIC KEYWORD: RALPH]',
+    );
+  });
+
+  it.each([
+    ['should I use tdd?', '<tdd-mode>'],
+    ['how do I search the codebase?', '<search-mode>'],
+  ])('does not start a mode for the question "%s"', (prompt, marker) => {
+    expect(detectInFreshCwd(prompt, 'session-review-question').context).not.toContain(marker);
+  });
+
+  it('still starts tdd for an imperative that uses the same keyword', () => {
+    expect(detectInFreshCwd('use tdd for the parser change', 'session-review-question-control').context).toContain('<tdd-mode>');
+  });
+
+  // Without OMC_KEYWORD_QUESTION_GATE=1 the question check is off, so a keyword in a question starts its mode as on dev.
+  // The env is passed per run (undefined drops an inherited value), so nothing in process.env needs restoring.
+  it.each([
+    ['unset', undefined],
+    ['0', '0'],
+  ])('starts tdd for the question "should I use tdd?" when OMC_KEYWORD_QUESTION_GATE is %s (dev behavior)', (_label, value) => {
+    const { context } = detectInFreshCwd('should I use tdd?', 'session-review-question-gate-off', SCRIPT_PATH, {
+      OMC_KEYWORD_QUESTION_GATE: value,
+    });
+
+    expect(context).toContain('<tdd-mode>');
+  });
+
+  // With the gate off (unset or '0') each question path starts its mode, or drops the stop, as on dev. One case per path:
+  // ralph (hasActionableRalphKeyword), ralplan, ultragoal (explicit), and the line-opening emergency stop.
+  describe.each([
+    ['unset', undefined],
+    ['0', '0'],
+  ])('with OMC_KEYWORD_QUESTION_GATE %s (dev behavior)', (_label, value) => {
+    const env = { OMC_KEYWORD_QUESTION_GATE: value };
+
+    it('starts ralph for the question "should I use ralph to fix src/auth.ts?"', () => {
+      const { context } = detectInFreshCwd('should I use ralph to fix src/auth.ts?', 'session-review-question-gate-off-ralph', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('starts ralplan for the question "should I use ralplan for the migration?"', () => {
+      const { context } = detectInFreshCwd('should I use ralplan for the migration?', 'session-review-question-gate-off-ralplan', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    });
+
+    it('starts ultragoal for the question "should I use ultragoal for the migration?"', () => {
+      const { context } = detectInFreshCwd('should I use ultragoal for the migration?', 'session-review-question-gate-off-ultragoal', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    });
+
+    it('drops the line-opening stop "stopomc it keeps looping, why is it still running?" as on dev', () => {
+      const { context } = detectInFreshCwd('stopomc it keeps looping, why is it still running?', 'session-review-cancel-gate-off', SCRIPT_PATH, env);
+
+      expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+    });
+
+    it('starts ralph for the imperative "ralph fix src/auth.ts, ok?" as on dev', () => {
+      const { context } = detectInFreshCwd('ralph fix src/auth.ts, ok?', 'session-review-gate-off-imperative', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('starts ralph for the comma before the question mark in "should I use ralph to fix src/auth.ts, ok?" as on dev', () => {
+      const { context } = detectInFreshCwd('should I use ralph to fix src/auth.ts, ok?', 'session-review-gate-off-comma', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('arms the mid-sentence stop in "the parser is stuck, so cancelomc it now" as on dev', () => {
+      const { context } = detectInFreshCwd('the parser is stuck, so cancelomc it now', 'session-review-cancel-gate-off-mid', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+    });
+  });
+});
 
 describe('Magic Keywords table in docs/REFERENCE.md', () => {
   const reference = readFileSync(join(root, 'docs', 'REFERENCE.md'), 'utf-8');
