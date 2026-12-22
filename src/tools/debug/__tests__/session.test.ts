@@ -5,10 +5,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import type { DapSpawnSpec } from '../dap-client.js';
 import {
   assertNoLiveSession,
+  beginSessionStart,
   currentSession,
   DebugSession,
   endSession,
   IDLE_TIMEOUT_MS,
+  releaseSessionStart,
   requireSession,
   setActiveSession,
   shutdownDebugSessions,
@@ -474,6 +476,30 @@ describe('debug session', () => {
     expect(() => assertNoLiveSession()).not.toThrow();
     expect(currentSession()).toBeNull();
     await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
+  it('refuses a second start while the first one is still opening', () => {
+    beginSessionStart();
+    try {
+      expect(() => beginSessionStart()).toThrow('already starting');
+      expect(() => assertNoLiveSession()).toThrow('already starting');
+    } finally {
+      releaseSessionStart();
+    }
+
+    expect(() => beginSessionStart()).not.toThrow();
+    releaseSessionStart();
+  });
+
+  it('refuses a start while a live session is open, and allows one after that session ends', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    expect(() => beginSessionStart()).toThrow('still active');
+
+    session.handleEvent({ event: 'terminated', body: {} });
+    expect(() => beginSessionStart()).not.toThrow();
+    releaseSessionStart();
   });
 
   it('a second session cannot replace a live active one, and is closed instead', async () => {
