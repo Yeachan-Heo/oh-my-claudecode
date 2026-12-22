@@ -185,6 +185,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const body = JSON.parse(upstream.body);
       expect(body.messages[0]).toEqual({ role: 'system', content: 'S' });
       expect(body.tools[0].function.name).toBe('Read');
+      expect(body.reasoning_effort).toBe('high');
       for (const field of ['thinking', 'cache_control', 'output_config', 'metadata', 'wireApi']) expect(upstream.body).not.toContain(`"${field}"`);
       const answer = reply.json();
       expect(answer.type).toBe('message');
@@ -294,6 +295,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(body.max_output_tokens).toBe(64);
       expect(body.reasoning).toEqual({ effort: 'high' });
       expect(body.instructions).toBe('S');
+      expect(body.store).toBe(false);
       expect(reply.json().content).toEqual([{ type: 'text', text: 'hello' }]);
       expect(reply.json().usage.input_tokens).toBe(7);
     } finally {
@@ -408,6 +410,154 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       await c.stop();
     }
   });
+
+  it('a server tool (a type other than custom) is refused with 400 and the tool name; no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('server-tool');
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }];
+      for (const model of ['chat-model', 'resp-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, tools, messages: [{ role: 'user', content: 'search' }] });
+        expect(reply.status).toBe(400);
+        expect(reply.text).toContain('web_search');
+      }
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a content block the translation cannot carry is refused with 400 and its type, also inside a tool_result; thinking blocks are dropped', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('blocks');
+    const port = await startProxy(c, fake.url);
+    try {
+      const pdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
+      const top = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [pdf, { type: 'text', text: 'summarize' }] }] });
+      expect(top.status).toBe(400);
+      expect(top.text).toContain('document');
+      const nested = await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_x', content: [pdf] }] }] });
+      expect(nested.status).toBe(400);
+      expect(nested.text).toContain('document');
+      expect(fake.requests).toHaveLength(0);
+
+      const kept = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'thinking', thinking: 'hm', signature: 'sig' }, { type: 'redacted_thinking', data: 'enc' }, { type: 'text', text: 'hello' }] },
+        { role: 'user', content: 'again' },
+      ] });
+      expect(kept.status).toBe(200);
+      expect(JSON.parse(fake.requests[0].body).messages).toEqual([
+        { role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'again' },
+      ]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a context overflow inside a stream carries the capability token of an HTTP overflow, with its type and message', async () => {
+    const error = { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' };
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      if (rec.url === '/responses') chunk(res, { type: 'response.failed', response: { status: 'failed', error } });
+      else chunk(res, { id: 'c1', error });
+      res.end();
+    });
+    const c = newCase('stream-overflow');
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const model of ['resp-model', 'chat-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'hi' }] });
+        expect(reply.status).toBe(200);
+        const failure = sseEvents(reply.text).find((e) => e.event === 'error');
+        expect(failure.data.error).toEqual({ type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${error.message}` });
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('chat-completions stream: tool calls without index are told apart by their ids', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c4', choices: [{ delta: { tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'Read', arguments: '{"a":1}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c4', choices: [{ delta: { tool_calls: [{ id: 'call_b', type: 'function', function: { name: 'Read', arguments: '{"b":2}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c4', choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('tools-no-index');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true, tools: [{ name: 'Read', input_schema: { type: 'object' } }] });
+      const events = sseEvents(reply.text);
+      expect(events.filter((e) => e.event === 'content_block_start').map((e) => e.data.content_block.name)).toEqual(['Read', 'Read']);
+      const inputOf = (index) => JSON.parse(events.filter((e) => e.event === 'content_block_delta' && e.data.index === index).map((e) => e.data.delta.partial_json).join(''));
+      expect(inputOf(0)).toEqual({ a: 1 });
+      expect(inputOf(1)).toEqual({ b: 2 });
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('responses stream: an answer cut at max_output_tokens ends with max_tokens, also when a function call was open', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_m', name: 'Read', arguments: '' } });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"pa' });
+      chunk(res, { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage: { input_tokens: 2, output_tokens: 50 } } });
+      res.end();
+    });
+    const c = newCase('responses-cut');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, stream: true, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'read' }] });
+      expect(sseEvents(reply.text).find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('max_tokens');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool ids of two answers that both number their call call_0 differ; a later tool_result maps back to the provider id', async () => {
+    const fake = await fakeProvider((rec, res, n) => json(res, 200, { id: `c${n}`, choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    const c = newCase('tool-ids');
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ name: 'Read', input_schema: { type: 'object' } }];
+      const first = (await post(port, '/v1/messages', { ...chatUser, tools })).json();
+      const second = (await post(port, '/v1/messages', { ...chatUser, tools })).json();
+      const idSecond = second.content[0].id;
+      expect(first.content[0].id).not.toBe(idSecond);
+      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [
+        { role: 'user', content: 'read' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: idSecond, name: 'Read', input: { path: 'a' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: idSecond, content: 'B' }] },
+      ] });
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(fake.requests[2].body).messages[2]).toEqual({ role: 'tool', tool_call_id: 'call_0', content: 'B' });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('the window probe runs without CLAUDE_CONFIG_DIR: its launcher sees it unset and never the owner config directory', async () => {
+    const dir = join(tmp.dir, 'probe');
+    mkdirSync(dir, { recursive: true });
+    const launcher = join(dir, 'launcher.sh');
+    writeFileSync(launcher, 'printf "config=%s\\n" "${CLAUDE_CONFIG_DIR-unset}"\n');
+    const probe = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
+    const owner = join(dir, 'owner-config');
+    const result = await new Promise((done) => {
+      const child = spawn('bash', [probe], { env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: owner, PROVIDER_LAUNCH: `bash ${launcher}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('close', (code) => done({ code, out }));
+    });
+    expect(result.code).toBe(0);
+    expect(result.out.match(/config=\S*/g)).toEqual(['config=unset', 'config=unset']);
+  }, 15000);
 
   it('a profile given by --profiles-file (no pool) is read by the server, with no profiles variable in its environment', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));

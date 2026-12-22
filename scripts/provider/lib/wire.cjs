@@ -16,6 +16,10 @@ const ERROR_TYPES = Object.freeze({
   413: 'request_too_large', 429: 'rate_limit_error',
 });
 const OVERFLOW = /context_length_exceeded|maximum context length/i;
+const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
+// Content blocks the translation carries, and the ones it drops on purpose. Any other block is refused by its type.
+const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
+const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
 // One server-sent ping frame; the caller sends it after a second without output.
 const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -31,6 +35,7 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
+const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
 
 // wireApi of the tier whose id is the requested model (opus, sonnet, haiku order); anthropic when no tier matches.
 function wireApiFor(models, modelId) {
@@ -47,25 +52,18 @@ function usesTranslation(models) {
   return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// Claude Code expects tool ids shaped toolu_...; a provider id is mapped to one and back. The table is
-// bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
+// Claude Code expects tool ids shaped toolu_...; each provider call id gets its own toolu_ id and the table maps it back.
+// The table is bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
 class ToolIds {
   constructor(limit = TOOL_ID_LIMIT) {
     this.limit = limit;
-    this.clientByProvider = new Map();
     this.providerByClient = new Map();
   }
 
+  // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
-    const known = this.clientByProvider.get(providerId);
-    if (known !== undefined) return known;
-    const clientId = `toolu_${createHash('sha256').update(providerId).digest('hex').slice(0, 24)}`;
-    if (this.clientByProvider.size >= this.limit) {
-      const [oldProvider, oldClient] = this.clientByProvider.entries().next().value;
-      this.clientByProvider.delete(oldProvider);
-      this.providerByClient.delete(oldClient);
-    }
-    this.clientByProvider.set(providerId, clientId);
+    if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
+    const clientId = `toolu_${randomBytes(12).toString('hex')}`;
     this.providerByClient.set(clientId, providerId);
     return clientId;
   }
@@ -75,10 +73,14 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block).
+// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry is
+// refused by its type, so its content never vanishes silently.
 function blocksOf(content) {
-  if (typeof content === 'string') return [{ type: 'text', text: content }];
-  return Array.isArray(content) ? content.filter(isObject) : [];
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
+  for (const block of blocks) {
+    if (!TRANSLATED_BLOCKS.has(block.type) && !DROPPED_BLOCKS.has(block.type)) throw new WireError(`content block "${block.type}" cannot be translated`);
+  }
+  return blocks;
 }
 
 function systemText(system) {
@@ -101,6 +103,10 @@ function imageUrl(block) {
 }
 
 function toolDefinition(tool) {
+  // Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+  if (typeof tool.type === 'string' && tool.type !== 'custom') {
+    throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
+  }
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -181,6 +187,7 @@ function toChatRequest(body, ids) {
   if (system !== '') messages.unshift({ role: 'system', content: system });
   const out = { model: body.model, messages, stream: body.stream === true };
   if (body.max_tokens !== undefined) out.max_tokens = body.max_tokens;
+  if (isObject(body.output_config) && typeof body.output_config.effort === 'string') out.reasoning_effort = body.output_config.effort;
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) out.stop = body.stop_sequences;
   if (Array.isArray(body.tools) && body.tools.length > 0) {
@@ -221,7 +228,8 @@ function toResponsesRequest(body, ids) {
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  // The history of each turn travels in full, so nothing is kept on the provider side.
+  const out = { model: body.model, input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -278,9 +286,10 @@ function chatToAnthropic(json, model, ids) {
   });
 }
 
+// Arguments cut at the output limit are incomplete, so the answer is max_tokens even when a call was started.
 function responsesStopReason(toolUsed, incompleteReason) {
-  if (toolUsed) return 'tool_use';
-  return incompleteReason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  if (incompleteReason === 'max_output_tokens') return 'max_tokens';
+  return toolUsed ? 'tool_use' : 'end_turn';
 }
 
 function responsesToAnthropic(json, model, ids) {
@@ -440,11 +449,19 @@ class AnthropicEvents {
     this.finished = true;
   }
 
-  fail(message) {
+  fail(message, type = 'api_error') {
     if (this.finished) return;
     this.closeAll();
-    this.emit('error', { error: { type: 'api_error', message } });
+    this.emit('error', { error: { type, message } });
     this.finished = true;
+  }
+
+  // A provider error (object or text) inside the stream. A context overflow gets the type and token of classifyUpstreamError.
+  failFrom(error) {
+    const message = messageOf(error);
+    const code = isObject(error) ? String(error.code ?? error.type ?? '') : '';
+    if (isOverflow(code, message)) this.fail(`${PROMPT_TOO_LONG} ${message}`, 'invalid_request_error');
+    else this.fail(message);
   }
 }
 
@@ -456,6 +473,7 @@ class ChatStream extends AnthropicEvents {
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
+    this.lastToolKey = null;
   }
 
   push(text) {
@@ -487,7 +505,7 @@ class ChatStream extends AnthropicEvents {
       return;
     }
     if (isObject(json.error)) {
-      this.fail(messageOf(json.error));
+      this.failFrom(json.error);
       return;
     }
     if (isObject(json.usage)) {
@@ -499,9 +517,15 @@ class ChatStream extends AnthropicEvents {
     const delta = isObject(choice.delta) ? choice.delta : {};
     if (typeof delta.content === 'string' && delta.content !== '') this.text(delta.content);
     for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-      const key = call.index ?? 0;
+      const hasId = typeof call.id === 'string' && call.id !== '';
+      // The index names the call. Without an index a new id opens a call, and a fragment without id continues the last one.
+      let key;
+      if (Number.isInteger(call.index)) key = call.index;
+      else if (hasId) key = `id:${call.id}`;
+      else key = this.lastToolKey ?? 0;
+      this.lastToolKey = key;
       if (!this.hasTool(key)) {
-        if (typeof call.id !== 'string' || call.id === '') {
+        if (!hasId) {
           this.fail('upstream tool call has no id');
           return;
         }
@@ -574,7 +598,7 @@ class ResponsesStream extends AnthropicEvents {
       }
       case 'response.failed':
       case 'error':
-        this.fail(messageOf(json.response?.error ?? json.error ?? json));
+        this.failFrom(json.response?.error ?? json.error ?? json);
         return;
       default:
         return;
@@ -607,8 +631,8 @@ function classifyUpstreamError(status, body) {
     ?? (isObject(json) && typeof json.message === 'string' && json.message !== '' ? json.message : null)
     ?? (text.trim().slice(0, 2000) || `upstream answered ${status}`);
   const code = error ? String(error.code ?? error.type ?? '') : '';
-  if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
-    return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${message}` } };
+  if (isOverflow(code, message)) {
+    return { status: 400, error: { type: 'invalid_request_error', message: `${PROMPT_TOO_LONG} ${message}` } };
   }
   return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message } };
 }
