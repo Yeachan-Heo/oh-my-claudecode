@@ -296,7 +296,7 @@ jobs:
         run: npm ci
 
       # The shipping gate requires bridge/repo-map-refresh.cjs; it is gitignored, so a clean checkout builds it here.
-      - name: Build repo map refresh bundle
+      - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify committed plugin shipping surface
@@ -610,7 +610,7 @@ jobs:
           test -s .github/release-body.md
           cp .github/release-body.md "$RUNNER_TEMP/release-notes.md"
 
-      - name: Build repo map refresh bundle
+      - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify plugin shipping surface
