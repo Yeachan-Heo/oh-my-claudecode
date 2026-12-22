@@ -10,10 +10,9 @@
  * the registry by the same test, so importing it cannot change what any path
  * sends.
  *
- * Variants are keyed by path:
- * - `ts`     - the TypeScript side (src/hooks/jev/points.ts);
- * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
- *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs.
+ * The variant `script` holds the questions of the plain-Node hook scripts
+ * (scripts/*.mjs), which send through scripts/lib/jev-shadow.mjs and
+ * scripts/jev-resolve.mjs.
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
@@ -102,8 +101,7 @@ const MODEL_ROUTING_BASE_QUESTIONS = {
   },
 };
 
-// Env-variant texts of the script-side model-routing questions (the TypeScript
-// side ignores the variables). With OMC_JEV_MODEL_ROUTING_HINTS=1 the suffixes
+// Env-variant texts of the script-side model-routing questions. With OMC_JEV_MODEL_ROUTING_HINTS=1 the suffixes
 // are appended; with OMC_JEV_MODEL_ROUTING_DATA_NOTE=1 the sentence is inserted
 // after the effort question's first sentence; with OMC_JEV_MODEL_ROUTING_FABLE=1
 // the fable criterion is added to the model-tier criteria.
@@ -147,7 +145,6 @@ export const JEV_POINTS = {
     hook: 'pre-tool-enforcer',
     summary: 'Which is the cheapest model that does the work well, and how much reasoning effort does it need?',
     variants: {
-      ts: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS] },
       script: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS], envVariants: MODEL_ROUTING_ENV_VARIANTS },
     },
   },

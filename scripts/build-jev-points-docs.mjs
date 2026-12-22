@@ -38,8 +38,6 @@ const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
 
 /** The table's names for the registry's variant keys, in display order. */
-const PATH_LABELS = { ts: 'ts', script: 'node' };
-const PATH_ORDER = ['ts', 'script'];
 
 /** The type labels of one question set, in set order. */
 function setTypes(set) {
@@ -63,20 +61,10 @@ function pathTypes(variant) {
 }
 
 /**
- * The Type cell. One label ("Noul + Score") when every sending path of the
- * point asks the same types; otherwise the types per path
- * ("ts: Noul + Score; node: Noul"), so a reader of one path sees the whole
- * contract.
+ * The Type cell: the question types the point's script sender asks.
  */
 function typeCell(point) {
-  const { variants } = JEV_POINTS[point];
-  const cells = PATH_ORDER.filter((path) => variants[path]).map((path) => {
-    const types = pathTypes(variants[path]);
-    return { types, shown: `${PATH_LABELS[path]}: ${types}` };
-  });
-  const distinct = new Set(cells.map((cell) => cell.types));
-  if (distinct.size === 1) return cells[0].types;
-  return cells.map((cell) => cell.shown).join('; ');
+  return pathTypes(JEV_POINTS[point].variants.script);
 }
 
 export function renderStatusBlock() {
