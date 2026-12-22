@@ -69,7 +69,7 @@ describe('OMC_JEV_PROFILE contents', () => {
   });
 
   it('a name that is not a profile has no points', () => {
-    for (const name of ['minimal', 'off', 'Evidenced', 'all', 'constructor']) {
+    for (const name of ['minimal', 'off', 'Evidenced', 'All-Shadow', 'all', 'constructor']) {
       expect(profilePoints(name), name).toBeUndefined();
     }
   });
@@ -124,7 +124,7 @@ describe('OMC_JEV_PROFILE unset, empty and unknown', () => {
     expect(statesOf({ OMC_JEV_PROFILE: value })).toEqual(statesOf({}));
   });
 
-  it.each(['minimal', 'off', 'Evidenced', 'all', ' all-shadow-x '])('unknown %j adds no points and is reported as unknown', (value) => {
+  it.each(['minimal', 'off', 'Evidenced', 'All-Shadow', 'all', ' all-shadow-x '])('unknown %j adds no points and is reported as unknown', (value) => {
     const config = configFor({ OMC_JEV_PROFILE: value });
     expect(config.profile).toBe(value.trim());
     expect(config.profileKnown).toBe(false);

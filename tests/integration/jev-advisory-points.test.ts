@@ -268,6 +268,7 @@ describe("jev model-routing: shared judgment mechanism", () => {
     const baseline = await run({});
     const output = await run({ OMC_JEV: "model-routing:active", OMC_JEV_ENDPOINT: "http://127.0.0.1:9" });
     expect(output.stdout).toBe(baseline.stdout);
+    await waitFor(() => expect(shadowRows()).toMatchObject([{ point: "model-routing", mode: "degraded" }]));
     expect(modelOf(output.stdout)).toBeUndefined();
   }, 30000);
 });
