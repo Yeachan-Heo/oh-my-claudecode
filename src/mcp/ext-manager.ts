@@ -113,6 +113,11 @@ function frameProxiedResult(text: string, tool: string): string {
   return frameUntrusted(capToolText(text, RESULT_LIMIT_BYTES - overhead), meta);
 }
 
+/** An error that came from a server (a call or a start): framed and capped like a result, and still an error. */
+function frameError(text: string, tool: string): ToolResult {
+  return { content: [{ type: 'text', text: frameProxiedResult(text, tool) }], isError: true };
+}
+
 function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
   return {
     name: hostName,
@@ -133,7 +138,7 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
           ...(result.isError === true ? { isError: true } : {}),
         };
       } catch (error) {
-        return errorResult(`Error: ${errorMessage(error)}`);
+        return frameError(`Error: ${errorMessage(error)}`, hostName);
       }
     },
   };
@@ -224,7 +229,7 @@ const extEnableTool: ToolDef = {
     try {
       server = await startServer(name, entry);
     } catch (error) {
-      return errorResult(`Error: ${name} did not start: ${errorMessage(error)}`);
+      return frameError(`Error: ${name} did not start: ${errorMessage(error)}`, 'ext_enable');
     } finally {
       starting.delete(name);
     }
