@@ -525,6 +525,24 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(one.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('keys a repository URL in GH_REPO by the same series as OWNER/REPO', () => {
+    const stateDir = join(root, 'gh-url-state');
+    const run = (ghRepo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const plain = run('alpha/one');
+    const url = run('https://github.com/alpha/one');
+    const withHost = run('github.com/alpha/one');
+    const other = run('https://ghe.one/alpha/one');
+    for (const result of [plain, url, withHost, other]) expect(result.status, result.stderr).toBe(0);
+    expect(url.stdout).toBe(plain.stdout);
+    expect(withHost.stdout).toBe(plain.stdout);
+    expect(other.stdout).not.toBe(plain.stdout);
+    expect(other.stdout).toContain('ghe_one_alpha_one-');
+    expect(readRows(url.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('resolves shared helpers from hooks/lib in a standalone install', () => {
     const config = join(root, 'standalone');
     const skillRoot = join(config, 'skills', 'repo-health');
