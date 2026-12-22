@@ -89,11 +89,11 @@ function reportFindingsShape(roundsOn: boolean) {
             .string()
             .regex(HEAD_SHA_PATTERN)
             .optional()
-            .describe('The head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
+            .describe('Required while OMC_REVIEW_ROUNDS=1: the head commit SHA of the pull request this review covers. A review of a new head starts a new round.'),
           profile: z
             .enum(REVIEW_PROFILES)
             .optional()
-            .describe('docs-nav when the diff only relabels one navigation file (rounds classify prints it); full for any other change. A clean docs-nav review is COMMENT, never APPROVE.'),
+            .describe('docs-nav when the diff only relabels one navigation file (rounds classify prints it); full for any other change. A clean docs-nav review is COMMENT, never APPROVE. A profile saved for a head stays when a later call for that head omits it.'),
         }
       : {}),
     findings: z
@@ -324,10 +324,26 @@ export function sortFindings(findings: StoredFinding[]): StoredFinding[] {
   });
 }
 
+/** The profile the saved review of this session has for the same head, or undefined. A missing or damaged file has none. */
+function savedProfileOfHead(reviewId: string, head: string): ReviewProfile | undefined {
+  let saved: StoredReview;
+  try {
+    saved = readStoredReview(reviewFilePath(reviewId));
+  } catch {
+    return undefined;
+  }
+  return saved.head === head ? saved.profile : undefined;
+}
+
 async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const parsed = z.object(reportFindingsShape(roundsEnabled())).safeParse(args ?? {});
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
+  }
+  if (roundsEnabled() && parsed.data.head === undefined) {
+    return fail(
+      'head is required while OMC_REVIEW_ROUNDS=1: pass head, the head commit SHA of the pull request this review covers (the head.sha field of GET repos/<owner>/<repo>/pulls/<n>).',
+    );
   }
   // The server keeps the id of the session it started in, which stays the same after /clear. A reviewer that knows its session
   // passes it as `session`, and the findings are saved under that id.
@@ -339,15 +355,17 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const problem = checkFindings(parsed.data.findings);
   if (problem !== undefined) return fail(problem);
 
+  const head = parsed.data.head;
+  const profile = parsed.data.profile ?? (head === undefined ? undefined : savedProfileOfHead(reviewId, head));
   const findings = sortFindings(parsed.data.findings.map(storeFinding));
   const review: StoredReview = {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
     ...(parsed.data.level ? { level: parsed.data.level } : {}),
-    ...(parsed.data.head ? { head: parsed.data.head } : {}),
-    ...(parsed.data.profile ? { profile: parsed.data.profile } : {}),
+    ...(head ? { head } : {}),
+    ...(profile ? { profile } : {}),
     updatedAt: new Date().toISOString(),
-    verdict: reviewVerdict(findings, parsed.data.profile),
+    verdict: reviewVerdict(findings, profile),
     openQuestions: openQuestionsOf(findings),
     findings,
   };

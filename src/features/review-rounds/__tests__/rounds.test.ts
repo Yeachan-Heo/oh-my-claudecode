@@ -12,6 +12,7 @@ import { reportFindingsTool, reviewFilePath, type ReviewVerdict, type StoredFind
 import { submitReview, type GhRunner } from '../../review-plan/submit.js';
 import { approachNote } from '../approach.js';
 import { classifyNavDiff, navGlobsSetting } from '../docs-nav.js';
+import { roundVerdict } from '../floor.js';
 import { readRoundsState, recordRound, roundsStatePath, type RecordResult } from '../index.js';
 
 const SAVED = {
@@ -152,6 +153,23 @@ describe('review rounds: the round state and the severity floor', () => {
 
     expect(() => recordRound({ pr: 99, artifactFile: artifact, srcLines: 10, floor: 'auto', cwd: base })).toThrow(/certifies-falsely/);
     expect(existsSync(roundsStatePath(99, base))).toBe(false);
+  });
+
+  it('a round that defers anything is COMMENT when its publish is clean; only a published blocking finding is REQUEST CHANGES', () => {
+    const openQuestion = finding('Q1', 'HIGH', { confidence: 'LOW' });
+    expect(roundVerdict([openQuestion], [finding('L1', 'LOW')])).toBe('COMMENT');
+    expect(roundVerdict([], [finding('L1', 'LOW')])).toBe('COMMENT');
+    expect(roundVerdict([openQuestion], [])).toBe('APPROVE');
+  });
+
+  it('record refuses a review without head and numbers no round', () => {
+    writeFileSync(
+      artifact,
+      JSON.stringify({ schemaVersion: 1, reviewId: 'sess-1', updatedAt: '2026-12-18T00:00:00.000Z', verdict: 'APPROVE', openQuestions: [], findings: [] }),
+    );
+
+    expect(() => recordRound({ pr: 88, artifactFile: artifact, srcLines: 10, floor: 'auto', cwd: base })).toThrow('has no head');
+    expect(existsSync(roundsStatePath(88, base))).toBe(false);
   });
 
   it('auto floor engages critical after two flat rounds and latches, then stays critical', () => {
@@ -372,7 +390,7 @@ describe('review rounds: report_findings, record, save-artifact and submit', () 
     expect(JSON.parse(post?.input ?? '{}')).toMatchObject({ event: 'COMMENT', commit_id: HEAD_A });
   });
 
-  it('a fails-closed new-surface finding deferred at the critical floor leaves the round unblocked, and submit publishes the round verdict', async () => {
+  it('a fails-closed new-surface finding deferred at the critical floor: the round is COMMENT, and submit keeps the saved review REQUEST CHANGES', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     writeReportFile();
     const deferred = {
@@ -393,62 +411,113 @@ describe('review rounds: report_findings, record, save-artifact and submit', () 
     expect(round.publish).toEqual([]);
     expect(round.deferred.map((item) => item.id)).toEqual(['D1']);
     expect(round.deferred[0].tags).toEqual(['fails-closed', 'new-surface']);
-    expect(round.verdict).toBe('APPROVE');
+    expect(round.verdict).toBe('COMMENT');
 
     log.mockClear();
     await reviewCommand(['rounds', 'status', '--pr', String(PR), '--json'], base);
     const status = JSON.parse(last(log)) as { rounds: Array<{ verdict: string; publish: unknown[]; deferred: Array<{ id: string }> }> };
-    expect(status.rounds[0]).toMatchObject({ verdict: 'APPROVE', publish: [] });
+    expect(status.rounds[0]).toMatchObject({ verdict: 'COMMENT', publish: [] });
     expect(status.rounds[0].deferred[0].id).toBe('D1');
 
     const calls: Array<{ args: string[]; input?: string }> = [];
-    expect(submitSavedReview(calls).event).toBe('APPROVE');
-    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'APPROVE' });
+    // The saved review counts the deferred finding in its own verdict, and submit takes the more cautious of the two.
+    expect(submitSavedReview(calls).event).toBe('REQUEST_CHANGES');
+    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'REQUEST_CHANGES' });
+  });
+
+  it('a profile added after a recorded review updates the round, and submit posts its COMMENT', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    writeReportFile();
+
+    expect(await report({ head: HEAD_A, findings: [] })).toContain('verdict APPROVE');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { verdict: string }).verdict).toBe('APPROVE');
+
+    expect(await report({ head: HEAD_A, profile: 'docs-nav', findings: [] })).toContain('verdict COMMENT');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect(JSON.parse(last(log))).toMatchObject({ round: 1, updated: true, verdict: 'COMMENT' });
+
+    log.mockClear();
+    await reviewCommand(['rounds', 'status', '--pr', String(PR), '--json'], base);
+    expect(JSON.parse(last(log))).toMatchObject({ rounds: [{ round: 1, profile: 'docs-nav', verdict: 'COMMENT' }] });
+
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    expect(submitSavedReview(calls).event).toBe('COMMENT');
+    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'COMMENT' });
+  });
+
+  it('a saved profile stays for the same head, so the outcomes call without a profile is still COMMENT and submit keeps REQUEST CHANGES', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    writeReportFile();
+
+    expect(await report({ head: HEAD_A, profile: 'docs-nav', findings: [HIGH] })).toContain('verdict REQUEST CHANGES');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { verdict: string }).verdict).toBe('REQUEST CHANGES');
+
+    const outcomes = [{ ...HIGH, outcome: 'fixed' }];
+    const refused = await reportFindingsTool.handler({ findings: outcomes });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('head is required');
+
+    expect(await report({ head: HEAD_A, findings: outcomes })).toContain('verdict COMMENT');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    expect(submitSavedReview(calls).event).toBe('REQUEST_CHANGES');
+    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'REQUEST_CHANGES' });
   });
 
   it('the direction and baseline fields say what their values mean', () => {
-    const item = z.object(reportFindingsTool.schema).shape.findings.element.shape;
+    // The findings element is a union of two shapes (with and without the axes): read the fields through a record type.
+    const item: Record<string, z.ZodTypeAny> = reportFindingsTool.schema.findings.element.shape;
 
-    expect(item.direction.description).toContain('certifies-falsely: the code reports a success that is not true');
-    expect(item.direction.description).toContain('fails-closed: the code refuses or stops where it should go on');
-    expect(item.baseline.description).toContain('regression: behavior that worked before now breaks');
-    expect(item.baseline.description).toContain('new-surface: behavior with no prior version is added');
+    expect(item.direction?.description).toContain('certifies-falsely: the code reports a success that is not true');
+    expect(item.direction?.description).toContain('fails-closed: the code refuses or stops where it should go on');
+    expect(item.baseline?.description).toContain('regression: behavior that worked before now breaks');
+    expect(item.baseline?.description).toContain('new-surface: behavior with no prior version is added');
   });
 });
 
 describe('review rounds: the approach signal', () => {
-  /** Rounds 1 to lastRound on one PR: round 1 has src0 lines, the last round has lastSrc lines and lastVerdict. */
-  function reachRound(pr: number, src0: number, lastRound: number, lastSrc: number, lastVerdict: ReviewVerdict): RecordResult {
+  /** Rounds 1 to lastRound on one PR: round 1 has src0 lines, the last round has lastSrc lines and lastFindings (LOW by default). */
+  function reachRound(pr: number, src0: number, lastRound: number, lastSrc: number, lastFindings?: StoredFinding[]): RecordResult {
     let result: RecordResult | undefined;
     for (let round = 1; round <= lastRound; round++) {
       const last = round === lastRound;
-      result = record(pr, batch(round, ['LOW']), { srcLines: round === 1 ? src0 : last ? lastSrc : src0, verdict: last ? lastVerdict : 'REQUEST CHANGES' });
+      result = record(pr, last && lastFindings ? lastFindings : batch(round, ['LOW']), { srcLines: round === 1 ? src0 : last ? lastSrc : src0 });
     }
     if (result === undefined) throw new Error('no rounds recorded');
     return result;
   }
 
   it('adds an advisory note at round 5 when the verdict is not APPROVE and the source diff reaches three times the base', () => {
-    const result = reachRound(90, 120, 5, 360, 'REQUEST CHANGES');
+    // Round 5 runs at the critical floor, so its LOW finding is deferred: nothing is published and the round is COMMENT.
+    const result = reachRound(90, 120, 5, 360);
     expect(result.round).toBe(5);
     expect(result.approachNote).toBeTypeOf('string');
-    expect(result.verdict).toBe('REQUEST CHANGES');
+    expect(result.verdict).toBe('COMMENT');
     expect(result.publish).toEqual([]);
   });
 
   it('gives no note one line below the threshold, at APPROVE, or before round 5', () => {
-    expect(reachRound(91, 120, 5, 359, 'REQUEST CHANGES').approachNote).toBeUndefined();
-    expect(reachRound(92, 120, 5, 360, 'APPROVE').approachNote).toBeUndefined();
-    expect(reachRound(93, 120, 4, 360, 'REQUEST CHANGES').approachNote).toBeUndefined();
+    expect(reachRound(91, 120, 5, 359).approachNote).toBeUndefined();
+    // An open question (HIGH at LOW confidence) is published and does not gate: the round is APPROVE.
+    const atApprove = reachRound(92, 120, 5, 360, [finding('Q1', 'HIGH', { confidence: 'LOW' })]);
+    expect(atApprove.verdict).toBe('APPROVE');
+    expect(atApprove.approachNote).toBeUndefined();
+    expect(reachRound(93, 120, 4, 360).approachNote).toBeUndefined();
   });
 
   it('gives no note when the diff is 100 lines or fewer, even at three times the base', () => {
-    expect(reachRound(94, 20, 5, 90, 'REQUEST CHANGES').approachNote).toBeUndefined();
+    expect(reachRound(94, 20, 5, 90).approachNote).toBeUndefined();
   });
 
   it('the round threshold is OMC_REVIEW_APPROACH_ROUNDS, default 5', () => {
     process.env.OMC_REVIEW_APPROACH_ROUNDS = '4';
-    expect(reachRound(95, 120, 4, 360, 'REQUEST CHANGES').approachNote).toBeTypeOf('string');
+    expect(reachRound(95, 120, 4, 360).approachNote).toBeTypeOf('string');
   });
 
   it('gives no note for a round without findings, whatever the verdict', () => {

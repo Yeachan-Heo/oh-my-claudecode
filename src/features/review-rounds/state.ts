@@ -8,7 +8,13 @@ import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { storedFindingSchema, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
+import {
+  REVIEW_PROFILES,
+  storedFindingSchema,
+  type ReviewProfile,
+  type ReviewVerdict,
+  type StoredFinding,
+} from '../../tools/review-findings-tools.js';
 import type { DeferredFinding, ReviewFloor } from './floor.js';
 
 export interface RoundRecord {
@@ -17,7 +23,9 @@ export interface RoundRecord {
   floor: ReviewFloor;
   /** The fingerprint of the saved review this round recorded (see reviewFingerprint); a review with the same one is refused. */
   fingerprint: string;
-  /** The verdict of this round, counted from publish alone. */
+  /** The review profile of the recorded review, when it has one. A profile added later updates the round. */
+  profile?: ReviewProfile;
+  /** The verdict of this round (roundVerdict): counted from publish, never APPROVE while anything is deferred. */
   verdict: ReviewVerdict;
   /** The findings this round publishes. */
   publish: StoredFinding[];
@@ -51,6 +59,7 @@ const stateSchema = z.object({
       fresh: z.number().int().min(0),
       floor: z.enum(['suggestion', 'critical']),
       fingerprint: z.string(),
+      profile: z.enum(REVIEW_PROFILES).optional(),
       verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
       publish: z.array(storedFindingSchema),
       deferred: z.array(storedFindingSchema.extend({ tags: z.array(z.string()) })),

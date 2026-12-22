@@ -82,6 +82,7 @@ describe('report_findings', () => {
       baseline: 'regression',
     };
     const fieldsOfFinding = () => Object.keys(reportFindingsTool.schema.findings.element.shape);
+    const HEAD = 'a'.repeat(40);
 
     afterEach(() => {
       if (savedSwitch === undefined) delete process.env.OMC_REVIEW_ROUNDS;
@@ -139,10 +140,20 @@ describe('report_findings', () => {
     it('with OMC_REVIEW_ROUNDS=1 a direction and a baseline are saved', async () => {
       process.env.OMC_REVIEW_ROUNDS = '1';
 
-      const reply = await call({ findings: [axisFinding] });
+      const reply = await call({ head: HEAD, findings: [axisFinding] });
 
       expect(reply.isError).toBeUndefined();
       expect(saved().findings[0]).toMatchObject({ direction: 'certifies-falsely', baseline: 'regression' });
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 a call without head is an error that names the head to pass', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBe(true);
+      expect(reply.content[0].text).toContain('head is required while OMC_REVIEW_ROUNDS=1');
+      expect(reply.content[0].text).toContain('pulls/<n>');
     });
   });
 

@@ -1,6 +1,7 @@
 /**
  * `omc review submit`: publishes the saved review of a pull request and dismisses the account's own superseded
- * CHANGES_REQUESTED reviews. The event is the verdict of the review round that recorded the review while the rounds are on, else the verdict stored in the review artifact; never a flag of the caller.
+ * CHANGES_REQUESTED reviews. The event is the more cautious of the verdict stored in the review artifact and, while the rounds
+ * are on, the verdict of the round that recorded the review (REQUEST CHANGES, then COMMENT, then APPROVE); never a flag of the caller.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). Dismissals run only when the posted event is COMMENT and the plan proves coverage for the
@@ -298,13 +299,20 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 }
 
 /**
- * The verdict to publish: the verdict of the round that recorded this review, while the rounds are on and the review still has
- * the fingerprint of that round. Otherwise the verdict stored with the review.
+ * The verdict to publish: the more cautious of the verdict stored with the review and, while the rounds are on, the verdict of
+ * the round that recorded this review (matched by fingerprint).
  */
 function publishedVerdict(review: StoredReview, pr: number, cwd: string): ReviewVerdict {
   if (!roundsEnabled()) return review.verdict;
   const fingerprint = reviewFingerprint(review);
-  return readRoundsState(pr, cwd).rounds.find((round) => round.fingerprint === fingerprint)?.verdict ?? review.verdict;
+  const recorded = readRoundsState(pr, cwd).rounds.find((round) => round.fingerprint === fingerprint)?.verdict;
+  return moreCautious(review.verdict, recorded);
+}
+
+function moreCautious(stored: ReviewVerdict, recorded: ReviewVerdict | undefined): ReviewVerdict {
+  if (stored === 'REQUEST CHANGES' || recorded === 'REQUEST CHANGES') return 'REQUEST CHANGES';
+  if (stored === 'COMMENT' || recorded === 'COMMENT') return 'COMMENT';
+  return 'APPROVE';
 }
 
 /**
