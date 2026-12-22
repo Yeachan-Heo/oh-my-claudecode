@@ -520,7 +520,9 @@ describe('ci sign', () => {
   it('refuses when a fresh collection no longer reproduces the bundle digest', () => {
     const { bundlePath, challengePath } = bundleAndChallenge();
     const fixtures = successFixtures();
-    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    for (const job of fixtures[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs) {
+      job.completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    }
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
     expect(signWith(bundlePath, challengePath)).toBe(2);
     expect(() => statSync(join(dir, 's.json'))).toThrow();
@@ -566,7 +568,9 @@ describe('ci sign', () => {
   it('releases the claim when the fresh collection fails, so the challenge can be signed afterwards', () => {
     const { bundlePath, challengePath } = bundleAndChallenge();
     const fixtures = successFixtures();
-    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    for (const job of fixtures[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs) {
+      job.completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    }
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
     expect(signWith(bundlePath, challengePath)).toBe(2);
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures()));
