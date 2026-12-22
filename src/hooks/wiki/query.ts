@@ -88,7 +88,7 @@ export function queryWiki(
     : readAllPages(root);
   const pages = includeInactive ? selected : selected.filter(isActivePage);
   const queryLower = queryText.toLowerCase();
-  const queryTerms = tokenize(queryText);
+  const queryTerms = [...new Set(tokenize(queryText))];
 
   const matches: WikiQueryMatch[] = [];
 
@@ -117,7 +117,7 @@ export function queryWiki(
 
     // Title matching (weight: 5)
     const titleLower = page.frontmatter.title.toLowerCase();
-    if (titleLower.includes(queryLower)) {
+    if (queryLower.trim().length > 0 && titleLower.includes(queryLower)) {
       score += 5;
     } else {
       for (const term of queryTerms) {
