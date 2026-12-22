@@ -82,15 +82,27 @@ export function claimsCompletion(message, { finalize = false } = {}) {
 // question after it, such as "Done, want me to push?", still counts as a claim.
 // A declaration in the same clause keeps it a claim: "Should be fixed now, can you
 // retry?" and "Have implemented all of it, want me to push?" are claims.
-// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. A question opening with a wh-word or "want" (What, Which, How, Why,
-// When, Where, Who, Want) is a question whatever follows its opener: "What still needs to be done?" is not a claim, while
+// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. A question opening with "want" is a question whatever follows. A question
+// opening with a wh-word (What, Which, How, Why, When, Where, Who) is a question only when an auxiliary follows its opener or "be"
+// comes before the completion word (see isEnglishQuestion): "What still needs to be done?" is not a claim, while
 // "Done, want me to push?" opens with the claim and stays one.
-const WH_OPENERS = new Set(['how', 'what', 'when', 'where', 'which', 'who', 'why', 'want']);
+const WH_OPENERS = new Set(['how', 'what', 'when', 'where', 'which', 'who', 'why']);
+// Words skipped before the opener: "OK, which bug should be fixed first?" is a question.
+const QUESTION_FILLERS = new Set(['and', 'also', 'now', 'ok', 'okay', 'so', 'but']);
+// "be" right before the completion word: "What's left to be done?", "Which bug should be fixed first?".
+const BE_COMPLETION_RE = new RegExp(String.raw`\bbe\s+(?:(?:still|yet|now|also)\s+)?${ENGLISH_COMPLETION_WORD}`, 'iu');
 function isEnglishQuestion(clause) {
   if (!QUESTION_END_RE.test(clause)) return false;
-  const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
-  const opener = first.toLowerCase();
-  if (WH_OPENERS.has(opener)) return true;
+  // Lower case, apostrophe endings dropped ("What's" is "what", "What’s" too).
+  const words = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?,]+/u)
+    .map((word) => word.toLowerCase().replace(/['’](?:s|re|d|ll|ve|m)$/u, ''))
+    .filter(Boolean);
+  while (QUESTION_FILLERS.has(words[0])) words.shift();
+  const [opener = '', second = ''] = words;
+  if (opener === 'want') return true;
+  // A wh-question is asked about the completion only when an auxiliary follows the opener or "be" comes before the completion
+  // word. "When all tests passed I marked it done, shall I push?" declares a completion before its question, so it is a claim.
+  if (WH_OPENERS.has(opener)) return ACTION_AUXILIARIES.has(second) || BE_COMPLETION_RE.test(clause);
   if (!ACTION_AUXILIARIES.has(opener)) return false;
   return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }

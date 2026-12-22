@@ -419,7 +419,7 @@ const run = () => {
         const canonStatus = parsed.state !== 'ok' && parsed.reason === 'empty' ? S.EMPTY_ANSWER_ON_ZERO_EXIT : parsed.state !== 'ok' && parsed.reason === S.NO_VERDICT ? S.NO_VERDICT : decision.status; // the parser reasons mapped to canonical statuses
         const printAnswer = () => process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
         // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
-        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
+        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO' && env.OMC_FINALIZE === '1') {
           // The GO approves only the task diff the advisor read: without a diff base dir or a diff hash nothing is recorded.
           if (!diffBaseDir || inputDiffHash === null) {
             console.error('provider-advisor: the GO is not recorded as an approval: the advisor got no task diff (set OMC_TEAM_WORKTREE_PATH or OMC_PROVIDER_FILE_ROOT, and OMC_PROVIDER_ADVISOR_DIFF_BASE to the base commit).');
@@ -427,9 +427,12 @@ const run = () => {
           } else {
             import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
               .then((core) => core.recordAdvisorGo(diffBaseDir, diffBaseRef))
-              .catch(() => false)
+              .catch((error) => {
+                console.error(`provider-advisor: recording the GO failed: ${error instanceof Error ? error.message : String(error)}`);
+                return false;
+              })
               .then((recorded) => {
-                if (!recorded) console.error('provider-advisor: the GO is not recorded as an approval: it needs OMC_FINALIZE=1, a clean working tree, and a commit between OMC_PROVIDER_ADVISOR_DIFF_BASE and HEAD.');
+                if (!recorded) console.error('provider-advisor: the GO is not recorded as an approval: it needs a clean working tree, a commit between OMC_PROVIDER_ADVISOR_DIFF_BASE and HEAD, and no manual review verdict for HEAD (omc finalize record-review).');
                 printAnswer();
               });
           }

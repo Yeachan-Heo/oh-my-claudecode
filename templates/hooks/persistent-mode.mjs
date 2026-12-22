@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { evaluateEndGates } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1566,7 +1567,9 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      // The finalize gate on re-entry releases with a message and never blocks.
+      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
       return;
     }
     const autopilot = readStateFileWithSession(
@@ -1901,8 +1904,15 @@ async function main() {
       }
     }
 
-    // No blocking needed
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    if (endGate?.decision === "block") {
+      endGate.count();
+      console.log(JSON.stringify({ decision: "block", reason: endGate.reason }));
+      return;
+    }
+    // No blocking needed. A finalize release keeps its system message.
+    console.log(JSON.stringify(endGate ?? { continue: true, suppressOutput: true }));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

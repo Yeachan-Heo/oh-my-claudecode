@@ -179,11 +179,13 @@ describe('finalize end gate', () => {
     requireFinalize(omcRoot, 's10');
     const question = { last_assistant_message: 'Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
-    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?']) {
+    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?', "What's left to be done?", 'What’s left to be done?', 'OK, which bug should be fixed first?']) {
       expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: { last_assistant_message: text }, reentry: false }), text).toBeNull();
     }
     const doneWantPush = { last_assistant_message: 'Done, want me to push?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: doneWantPush, reentry: false })).toMatchObject({ decision: 'block' });
+    const whenDone = { last_assistant_message: 'When all tests passed I marked it done, shall I push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: whenDone, reentry: false })).toMatchObject({ decision: 'block' });
     const claim = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: claim, reentry: false })).toMatchObject({ decision: 'block' });
   });
@@ -242,6 +244,7 @@ describe('omc finalize require', () => {
     const { repo, omcRoot } = makeProject();
     const lines: string[] = [];
     expect(finalizeRequire({ cwd: repo, session: 's8', out: (line: string) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual(['Finalize gate armed for session s8.']);
     const marker = join(omcRoot, 'state', 'sessions', 's8', 'finalize-required.json');
     expect(existsSync(marker)).toBe(true);
     expect(JSON.parse(readFileSync(marker, 'utf8')).session_id).toBe('s8');

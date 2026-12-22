@@ -138,9 +138,7 @@ export interface FinalizeRequireOptions {
   out?: (line: string) => void;
 }
 
-const FINALIZE_REQUIRE_WARNING = "The completion gate runs only with the plugin hooks (scripts/persistent-mode.mjs). The standalone install (templates/hooks/persistent-mode.mjs) has no finalize gate, so it does not check a completion claim in this session.";
-
-/** Arms the finalize gate for one session. The session defaults to CLAUDE_CODE_SESSION_ID. The warning about the hooks is always printed; --json gives it as the `warning` field. */
+/** Arms the finalize gate for one session. The session defaults to CLAUDE_CODE_SESSION_ID. */
 export function finalizeRequire({ cwd, session, json = false, out = console.log }: FinalizeRequireOptions): number {
   const sessionId = session ?? process.env.CLAUDE_CODE_SESSION_ID;
   if (!sessionId) {
@@ -154,10 +152,9 @@ export function finalizeRequire({ cwd, session, json = false, out = console.log 
     return 1;
   }
   if (json) {
-    out(JSON.stringify({ session: sessionId, armed: true, warning: FINALIZE_REQUIRE_WARNING }));
+    out(JSON.stringify({ session: sessionId, armed: true }));
   } else {
     out(`Finalize gate armed for session ${sessionId}.`);
-    out(`Warning: ${FINALIZE_REQUIRE_WARNING}`);
   }
   return 0;
 }
