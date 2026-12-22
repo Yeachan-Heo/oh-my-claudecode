@@ -351,6 +351,9 @@ describe('omc serve: sessions and idempotency', () => {
     await waitFor(() => (prompts.includes('hold') ? true : undefined), 'the hold prompt');
     controller.abort();
     await first;
+    // The turn is held, so only the server's disconnect handling could stop it. A new connection answered by the server
+    // comes after the aborted socket was processed, so release() runs once the disconnect has been seen.
+    await fetch(`${base}/health`);
     release();
 
     const second = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hold' }] }, headers);
