@@ -81,24 +81,39 @@ export function dropReason(headers: readonly EmailHeader[], ownAddress: string):
   return undefined;
 }
 
-/** Parses the output of `himalaya envelope list --output json`. Ids may be numbers or digit strings. */
-export function parseEnvelopeList(text: string): EmailEnvelope[] {
+/** One page of `himalaya envelope list --json`: its envelopes, and the page token of the next page when there is one. */
+export interface EnvelopeListPage {
+  envelopes: EmailEnvelope[];
+  nextPage: string | undefined;
+}
+
+/** Parses the output of `himalaya envelope list --json`. Ids are the digit strings of the backend, IMAP UIDs for this source. */
+export function parseEnvelopeList(text: string): EnvelopeListPage {
   const raw: unknown = JSON.parse(text);
-  if (!Array.isArray(raw)) throw new Error('himalaya envelope list did not print a JSON array');
-  return raw.map((item: unknown): EmailEnvelope => {
-    if (typeof item !== 'object' || item === null) throw new Error('himalaya envelope list has a non-object entry');
-    const record = item as Record<string, unknown>;
-    const id =
-      typeof record.id === 'number' ? record.id : typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : 0;
-    if (!Number.isSafeInteger(id) || id < 1) throw new Error('himalaya envelope has no usable id');
-    const from = typeof record.from === 'string' ? record.from : (record.from as { addr?: unknown } | undefined)?.addr;
-    return {
-      id,
-      from: typeof from === 'string' ? addressOf(from) : undefined,
-      subject: typeof record.subject === 'string' ? record.subject : '',
-      hasAttachment: record.has_attachment === true || record.hasAttachment === true,
-    };
-  });
+  const list = raw as { envelopes?: unknown; nextPage?: unknown } | null;
+  if (typeof list !== 'object' || list === null || !Array.isArray(list.envelopes)) {
+    throw new Error('himalaya envelope list did not print an envelopes array');
+  }
+  return {
+    envelopes: list.envelopes.map(parseEnvelope),
+    nextPage: typeof list.nextPage === 'string' ? list.nextPage : undefined,
+  };
+}
+
+function parseEnvelope(item: unknown): EmailEnvelope {
+  if (typeof item !== 'object' || item === null) throw new Error('himalaya envelope list has a non-object entry');
+  const record = item as Record<string, unknown>;
+  const id = typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : 0;
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error('himalaya envelope has no usable id');
+  // `from` lists the senders as { name, email }; an envelope with one sender keeps that address.
+  const senders = Array.isArray(record.from) ? (record.from as unknown[]) : [];
+  const sole = senders.length === 1 ? (senders[0] as Record<string, unknown> | null) : null;
+  return {
+    id,
+    from: typeof sole?.email === 'string' ? addressOf(sole.email) : undefined,
+    subject: typeof record.subject === 'string' ? record.subject : '',
+    hasAttachment: record.hasAttachment === true,
+  };
 }
 
 /**

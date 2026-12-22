@@ -2,7 +2,7 @@
 
 # himalaya commands for the agent mailbox
 
-`himalaya` is a terminal email client that uses IMAP to read and SMTP to send. The `email` channel source and the reply path call only the commands below.
+`himalaya` is a terminal email client that uses IMAP to read and SMTP to send. The `email` channel source and the reply path call only the commands below, with himalaya 3.0.0 or a later 3.x release. The source runs `himalaya --version` once at start and stops with one error when the version is not 3.x.
 
 ## Configuration
 
@@ -10,55 +10,42 @@ Create `~/.config/himalaya/config.toml`:
 
 ```toml
 [accounts.agent]
+default = true
 email = "agent@example.org"
 display-name = "Agent"
-default = true
 
-backend.type = "imap"
-backend.host = "imap.example.org"
-backend.port = 993
-backend.encryption.type = "tls"
-backend.login = "agent@example.org"
-backend.auth.type = "password"
-backend.auth.cmd = "pass show email/imap"
+imap.server = "imap.example.org"
+imap.sasl.plain.username = "agent@example.org"
+imap.sasl.plain.password.command = "pass show mail/agent"
 
-message.send.backend.type = "smtp"
-message.send.backend.host = "smtp.example.org"
-message.send.backend.port = 587
-message.send.backend.encryption.type = "start-tls"
-message.send.backend.login = "agent@example.org"
-message.send.backend.auth.type = "password"
-message.send.backend.auth.cmd = "pass show email/smtp"
-
-folder.aliases.inbox = "INBOX"
-folder.aliases.sent = "Sent"
-folder.aliases.drafts = "Drafts"
-folder.aliases.trash = "Trash"
+smtp.server = "smtp.example.org"
+smtp.sasl.plain.username = "agent@example.org"
+smtp.sasl.plain.password.command = "pass show mail/agent"
 ```
 
-Use `folder.aliases.<name>` directly under the account. The older `[accounts.NAME.folder.alias]` form is ignored by newer releases.
+IMAP is implicit TLS on 993 and SMTP implicit TLS on 465. The password comes from a command (`pass`, `secret-tool`), never from the file. Check the file with `himalaya -c ~/.config/himalaya/config.toml account check`.
 
 ## Commands the channel uses
 
 | Command | Purpose |
 |---|---|
-| `himalaya envelope list --output json --page-size 100` | New envelopes: id, sender, subject, attachment flag |
-| `himalaya message export <id> --full` | Raw MIME of one message: headers and body |
-| `himalaya attachment download <id> --downloads-dir <dir>` | Save the attachments of one message |
-| `himalaya template send` | Send a MIME message read from standard input |
+| `himalaya --version` | Must name 3.x; checked once at start |
+| `himalaya envelope list --page-size 100 --has-attachment --json` | One page of envelopes, newest first: `envelopes` (id, from, subject, hasAttachment) and `nextPage` |
+| `himalaya envelope list --page-size 100 --has-attachment --page-token <N> --json` | The next page, given by the `nextPage` of the previous one; `null` on the last page |
+| `himalaya message read <id> --raw` | Raw RFC 5322 message: headers, Authentication-Results and body. The flags stay as they are; `--seen` would mark the message |
+| `himalaya attachment download <id> --dir <dir>` | Save the attachments of one message; inline parts are skipped unless `--inline` is given |
+| `himalaya message send` | Send a raw MIME message read from standard input |
 
 ## Other useful commands
 
 ```bash
-himalaya folder list
-himalaya envelope list --folder Sent
-himalaya envelope list --page 1 --page-size 20
-himalaya envelope list from john@example.com subject meeting
-himalaya message read 42
-himalaya flag add 42 --flag seen
-himalaya message move Archive 42
-himalaya account list
-himalaya --account work envelope list
+himalaya mailbox list
+himalaya envelope list -m Sent --page-size 20
+himalaya envelope search "from:john@example.com subject:meeting"
+himalaya message read --raw 42
+himalaya flag add -f seen 42
+himalaya message move --to Archive 42
+himalaya -a work envelope list
 ```
 
 ## Sending a message by hand
@@ -66,7 +53,7 @@ himalaya --account work envelope list
 Pipe the message on standard input, so no editor opens:
 
 ```bash
-cat << 'EOF' | himalaya template send
+cat << 'EOF' | himalaya message send
 From: agent@example.org
 To: owner@example.com
 Subject: Status
@@ -79,7 +66,7 @@ A reply sets `In-Reply-To` to the Message-ID of the mail and `References` to the
 
 ## Output and debugging
 
-- `--output json` prints structured output; `--output plain` prints text.
-- `RUST_LOG=debug himalaya envelope list` prints the protocol log.
+- `--json` prints structured output; without it the output is text.
+- `himalaya --log-level debug envelope list` prints the protocol log.
 - `himalaya <command> --help` shows the full syntax of a command.
-- Message ids are relative to the folder. List again after a folder change.
+- Message ids are relative to the mailbox. List again after a mailbox change.

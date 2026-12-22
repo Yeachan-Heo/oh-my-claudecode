@@ -45,11 +45,13 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void
 const FAKE_HIMALAYA = `#!/bin/sh
 dir="$FAKE_HIMALAYA_DIR"
 printf '%s\\n' "$*" >> "$dir/calls.log"
-case "$1" in
-  envelope) cat "$dir/envelopes.json" ;;
-  message) cat "$dir/message-$3.eml" ;;
-  attachment) mkdir -p "$5" && printf 'file' > "$5/report.txt" ;;
-  template) cat > "$dir/last-template.eml" ;;
+case "$*" in
+  --version) echo "himalaya 3.0.0" ;;
+  "envelope list --page-size 100 --has-attachment --json") cat "$dir/envelopes.json" ;;
+  "message read "*" --raw") cat "$dir/message-$3.eml" ;;
+  "message send") cat > "$dir/last-send.eml" ;;
+  "attachment download "*" --dir "*) mkdir -p "$5" && printf 'file' > "$5/report.txt" ;;
+  *) echo "himalaya 3.0.0 has no such command: $*" >&2; exit 2 ;;
 esac
 `;
 
@@ -179,17 +181,23 @@ describe('email message helpers', () => {
     expect(bodyText(raw)).toBe('plain part');
   });
 
-  it('parses the envelope list with string or numeric ids', () => {
-    const envelopes = parseEnvelopeList(
-      JSON.stringify([
-        { id: '7', from: { name: 'Alice', addr: 'Alice@Example.com' }, subject: 'Re: x', has_attachment: true },
-        { id: 8, from: 'bob@example.com', subject: 'hi' },
-      ]),
+  it('parses one page of the envelope list: digit-string ids, the sole sender address and the next page', () => {
+    const page = parseEnvelopeList(
+      JSON.stringify({
+        envelopes: [
+          { id: '7', from: [{ name: 'Alice', email: 'Alice@Example.com' }], subject: 'Re: x', hasAttachment: true },
+          { id: '8', from: [], subject: 'hi', hasAttachment: null },
+        ],
+        nextPage: '2',
+      }),
     );
-    expect(envelopes).toEqual([
-      { id: 7, from: 'alice@example.com', subject: 'Re: x', hasAttachment: true },
-      { id: 8, from: 'bob@example.com', subject: 'hi', hasAttachment: false },
-    ]);
+    expect(page).toEqual({
+      envelopes: [
+        { id: 7, from: 'alice@example.com', subject: 'Re: x', hasAttachment: true },
+        { id: 8, from: undefined, subject: 'hi', hasAttachment: false },
+      ],
+      nextPage: '2',
+    });
   });
 
   it('builds a reply with the thread headers and no header injected from the body', () => {
@@ -248,7 +256,7 @@ describe('email source in the omc-channel runtime', () => {
     mkdirSync(fake);
     writeFileSync(join(bin, 'himalaya'), FAKE_HIMALAYA);
     chmodSync(join(bin, 'himalaya'), 0o755);
-    writeFileSync(join(fake, 'envelopes.json'), '[]');
+    writeFileSync(join(fake, 'envelopes.json'), '{"envelopes":[],"nextPage":null}');
     savedPath = process.env.PATH;
     savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
     process.env.PATH = `${bin}:${savedPath ?? ''}`;
@@ -273,7 +281,7 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   function writeEnvelopes(envelopes: unknown[]): void {
-    writeFileSync(join(fake, 'envelopes.json'), JSON.stringify(envelopes));
+    writeFileSync(join(fake, 'envelopes.json'), JSON.stringify({ envelopes, nextPage: null }));
   }
 
   function writeMessage(id: number, headers: string[], body: string): void {
@@ -311,7 +319,7 @@ describe('email source in the omc-channel runtime', () => {
   }
 
   it('starts at the newest envelope, then sends only mail that passes the checks and the sender gate', async () => {
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old body');
     const { runtime, received } = await startEmail('email:alice@example.com');
 
@@ -320,11 +328,11 @@ describe('email source in the omc-channel runtime', () => {
     writeMessage(4, ['From: Alice <alice@example.com>', 'List-Unsubscribe: <mailto:x@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'newsletter');
     writeMessage(5, ['From: Bob <bob@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'from bob');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'alice@example.com' }, subject: 'Re: x', has_attachment: false },
-      { id: 3, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
-      { id: 4, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
-      { id: 5, from: { addr: 'bob@example.com' }, subject: 'x', has_attachment: false },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'Re: x', hasAttachment: false },
+      { id: '3', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+      { id: '4', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+      { id: '5', from: [{ name: null, email: 'bob@example.com' }], subject: 'x', hasAttachment: false },
     ]);
 
     await waitFor(() => readState().lastId === 5);
@@ -338,13 +346,13 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   it('replies in the thread of an emitted message with one Re: and no other recipient', async () => {
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');
     const { received } = await startEmail('email:alice@example.com');
     writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: Re: x', 'Message-ID: <msg2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'alice@example.com' }, subject: 'Re: x', has_attachment: false },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'Re: x', hasAttachment: false },
     ]);
     await waitFor(() => received.length === 1);
 
@@ -353,13 +361,13 @@ describe('email source in the omc-channel runtime', () => {
       { config: null, http: unusedHttp },
     );
     expect(result).toBe('sent');
-    const sent = readFileSync(join(fake, 'last-template.eml'), 'utf8');
+    const sent = readFileSync(join(fake, 'last-send.eml'), 'utf8');
     expect(sent).toContain('Subject: Re: x\r\n');
     expect(sent).toContain('To: alice@example.com\r\n');
     expect(sent).toContain('In-Reply-To: <msg2@example.com>\r\n');
     expect(sent).toContain('From: agent@example.org\r\n');
     expect(sent.endsWith('Thanks\r\n')).toBe(true);
-    expect(calls().some((line) => line === 'template send')).toBe(true);
+    expect(calls().some((line) => line === 'message send')).toBe(true);
   });
 
   it('refuses a reply to a chat that the source did not emit', async () => {
@@ -374,28 +382,31 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   it('saves attachments under the state directory unless OMC_EMAIL_SKIP_ATTACHMENTS=1', async () => {
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     const { received } = await startEmail('email:alice@example.com');
     writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'see file');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'alice@example.com' }, subject: 'file', has_attachment: true },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'file', hasAttachment: true },
     ]);
     await waitFor(() => received.length === 1);
-    expect(calls()).toContain(`attachment download 2 --downloads-dir ${join(omcRoot, 'email', '2')}`);
+    expect(calls()).toContain('envelope list --page-size 100 --has-attachment --json');
+    expect(calls()).toContain('message read 2 --raw');
+    expect(calls().some((line) => line.includes('--seen'))).toBe(false);
+    expect(calls()).toContain(`attachment download 2 --dir ${join(omcRoot, 'email', '2')}`);
     expect(readFileSync(join(omcRoot, 'email', '2', 'report.txt'), 'utf8')).toBe('file');
   });
 
   it('skips attachments when OMC_EMAIL_SKIP_ATTACHMENTS=1', async () => {
     process.env.OMC_EMAIL_SKIP_ATTACHMENTS = '1';
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     const { received } = await startEmail('email:alice@example.com');
     writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <a3@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'see file');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'alice@example.com' }, subject: 'file', has_attachment: true },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'file', hasAttachment: true },
     ]);
     await waitFor(() => received.length === 1);
     expect(calls().some((line) => line.startsWith('attachment download'))).toBe(false);
@@ -411,15 +422,15 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   it('keeps the thread of a chat when a refused mail repeats its Message-ID', async () => {
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     const { received } = await startEmail('email:alice@example.com');
     writeMessage(2, ['From: Alice <alice@example.com>', 'Message-ID: <dup@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello');
     writeMessage(3, ['From: Bob <bob@example.com>', 'Message-ID: <dup@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Copy');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
-      { id: 3, from: { addr: 'bob@example.com' }, subject: 'x', has_attachment: false },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+      { id: '3', from: [{ name: null, email: 'bob@example.com' }], subject: 'x', hasAttachment: false },
     ]);
     await waitFor(() => readState().lastId === 3);
     await waitFor(() => received.length === 1);
@@ -427,17 +438,17 @@ describe('email source in the omc-channel runtime', () => {
       { action: 'send', channel: 'email', chat_id: '<dup@example.com>', message: 'Thanks' },
       { config: null, http: unusedHttp },
     );
-    expect(readFileSync(join(fake, 'last-template.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
+    expect(readFileSync(join(fake, 'last-send.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
   });
 
   it('saves no attachment from a sender the gate refuses', async () => {
-    writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
     await startEmail('email:alice@example.com');
     writeMessage(2, ['From: Mallory <mallory@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'file');
     writeEnvelopes([
-      { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-      { id: 2, from: { addr: 'mallory@example.com' }, subject: 'file', has_attachment: true },
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'mallory@example.com' }], subject: 'file', hasAttachment: true },
     ]);
     await waitFor(() => readState().lastId === 2);
     expect(calls().some((line) => line.startsWith('attachment download'))).toBe(false);
@@ -478,7 +489,7 @@ describe('email source in the omc-channel runtime', () => {
       { action: 'send', channel: 'email', chat_id: '<redelivered@example.com>', message: 'Thanks' },
       { config: null, http: unusedHttp },
     );
-    expect(readFileSync(join(fake, 'last-template.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
+    expect(readFileSync(join(fake, 'last-send.eml'), 'utf8')).toContain('To: alice@example.com\r\n');
   });
 
   it('registers the email source in the server entry point only with OMC_EMAIL=1', async () => {
