@@ -28,15 +28,23 @@ const SECTIONS_BY_TYPE = {
   bug: ['Summary', 'Environment', 'Reproduction', 'Expected', 'Actual'],
   feature: ['Summary', 'Environment'],
 };
-// Fragments a draft may hold: a GitHub link to an issue, pull request (with its files) or release, an OMC slash command, the shell
-// path that the environment report prints. Each is replaced by a plain word before the sanitizer runs, so only the rest of the text
-// is checked. A fragment starts at a token boundary, so a host or
+// Fragments a draft may hold, each replaced by a plain word before the sanitizer runs, so only the rest of the text is checked:
+// a GitHub link to an issue, pull request (with its files), release or file (blob), an OMC slash command, a built-in command of
+// Claude Code (written without a colon), the closing tags of a <details> block, a settings or memory file of Claude Code
+// (*.local.json, *.local.md), the standard Claude Code and OMC directories in the home directory (~/.claude, ~/.omc), the kernel
+// release of WSL2 and the shell path that the environment report prints. A fragment starts at a token boundary, so a host or
 // a directory inside a longer path (http://host:8080, /srv/x/bin/y) is not cut out.
 const TOKEN_START = '(?<![\\w/:.@~-])';
+const BUILT_IN_COMMANDS = 'clear|compact|config|cost|doctor|help|login|logout|memory|model|permissions|plugin|review';
 const ALLOWED_FRAGMENTS = [
-  [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest))?(?![\w/-])/g, 'link'],
+  [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest)|\/blob\/[\w.+-]+\/[\w./+-]+(?:#L\d+(?:-L\d+)?)?)?(?![\w/-])/g, 'link'],
+  [new RegExp(`${TOKEN_START}\\/(?:${BUILT_IN_COMMANDS})(?![\\w/-])`, 'gi'), 'command'],
   [new RegExp(`${TOKEN_START}\\/[a-z][\\w-]*:[\\w-]+(?![\\w/-])`, 'gi'), 'command'],
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
+  [/<\/[a-z][a-z0-9-]*>/gi, 'tag'],
+  [/(?<![\w.@~-])[\w-]+\.local\.(?:json|md)(?![\w.-])/gi, 'file'],
+  [/~\/\.(?:claude|omc)(?:\/[\w.-]+)?(?![\w/.-])/g, 'config-dir'],
+  [new RegExp(`${TOKEN_START}\\d+(?:\\.\\d+){3}-microsoft(?:-[\\w.]+)*(?![\\w.-])`, 'gi'), 'kernel'],
 ];
 
 // A full 40 or 64 character hex string is a secret. maskSecrets reads only a mixed letter-digit run, so a run of letters alone needs this check.
@@ -90,15 +98,15 @@ function installedPluginNames(text) {
 }
 
 /**
- * The environment report. `run` runs a command and returns its stdout; `fs` reads files; `root` is the plugin root.
- * A field that cannot be read is `Unavailable: <reason>`, and the other fields are still filled.
+ * The environment report. `run` runs a command and returns its stdout; `fs` reads files; `root` is the plugin root; `kernel` is the
+ * kernel release. A field that cannot be read is `Unavailable: <reason>`, and the other fields are still filled.
  */
-export function collect({ run = defaultRun, env = process.env, fs = { readFileSync }, root = PLUGIN_ROOT } = {}) {
+export function collect({ run = defaultRun, env = process.env, fs = { readFileSync }, root = PLUGIN_ROOT, kernel = release() } = {}) {
   const configDir = env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
   return {
     omc: readField(() => JSON.parse(fs.readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf-8')).version),
     claude: readField(() => String(run('claude', ['--version'])).split('\n')[0].trim()),
-    system: `${platform()} ${release()} ${arch()}`,
+    system: `${platform()} ${kernel} ${arch()}`,
     terminal: env.TERM
       ? `${env.TERM}${env.TERM_PROGRAM ? ` (${env.TERM_PROGRAM})` : ''}`
       : 'Unavailable: TERM is not set',
@@ -113,15 +121,17 @@ export function collect({ run = defaultRun, env = process.env, fs = { readFileSy
 
 /**
  * Up to EXCERPT_LINES lines of `text` around the first line that matches `around` (a regular expression), after the
- * sanitizer. Throws when no line matches or when the sanitizer refuses the excerpt.
+ * masks and the sanitizer. Throws when no line matches or when the sanitizer refuses the excerpt.
  */
 export function excerpt(text, around) {
   const pattern = new RegExp(around);
-  const lines = String(text).split('\n');
+  // The whole text is masked before the window is cut: a secret that starts above the window (its name or a key header on the
+  // line before it) is masked in the window too.
+  const lines = maskSecrets(homeAsPath(String(text))).split('\n');
   const hit = lines.findIndex((line) => pattern.test(line));
   if (hit === -1) throw new Error(`no line matches ${around}`);
   const start = Math.max(0, hit - Math.floor(EXCERPT_LINES / 2));
-  const clean = sanitizeCrashText(homeAsPath(lines.slice(start, start + EXCERPT_LINES).join('\n')));
+  const clean = sanitizeCrashText(lines.slice(start, start + EXCERPT_LINES).join('\n'));
   if (clean.refused) throw new Error(`excerpt withheld: ${clean.reason}`);
   return clean.text;
 }
