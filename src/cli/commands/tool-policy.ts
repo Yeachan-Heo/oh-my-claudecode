@@ -4,7 +4,8 @@ import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { POLICIES, bashPipelines } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { maskSecrets } from "../../../scripts/lib/jev-mask.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { packPolicyState, policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
@@ -31,6 +32,14 @@ const policies = POLICIES as PolicyInfo[];
 const homeOf = (ctx: ToolPolicyContext): string => ctx.home ?? homedir();
 
 const printerOf = (ctx: ToolPolicyContext): ((line: string) => void) => ctx.out ?? console.log;
+
+// The escape sequences and control characters of a pack manifest are removed before `show` prints them, so a foreign manifest cannot
+// move or hide the lines of the listing. The sequences are those of scripts/lib/report-metric.mjs, with the C1 controls added.
+// eslint-disable-next-line no-control-regex
+const ESCAPE_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]|\u009b[0-?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/g;
+const printable = (text: unknown): string => String(text).replace(ESCAPE_SEQUENCE, "").replace(CONTROL_CHARACTER, "");
 
 async function stateDirOf(cwd: string): Promise<string> {
   return join(await resolveOmcStateRoot(cwd), "state");
@@ -141,10 +150,11 @@ export async function toolPolicyPackShow(source: string, ctx: ToolPolicyContext)
       checksums: string;
       policies: PackPolicyInfo[];
     };
-    out(`${pack.name} ${pack.version} (minOmcVersion ${pack.minOmcVersion ?? "none"}); checksums ${pack.checksums}`);
+    out(`${printable(pack.name)} ${printable(pack.version)} (minOmcVersion ${printable(pack.minOmcVersion ?? "none")}); checksums ${pack.checksums}`);
     for (const policy of pack.policies) {
       const safe = policy.safeUnattended ? "safeUnattended" : "not safeUnattended";
-      out(`  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")}; ${safe}) ${policy.description}`);
+      const tools = policy.tools.map((tool) => printable(tool)).join(", ");
+      out(`  ${printable(policy.name)}  (${printable(policy.category)}; ${tools}; ${safe}) ${printable(policy.description)}`);
     }
     return 0;
   } catch (error) {
@@ -318,9 +328,15 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
       out(`omc tool-policy: ${name} failed on a Bash call (${result.decision}): ${result.reason}`);
       return 2;
     }
+    // A policy file whose module lists other events or tools than PreToolUse on Bash runs for no call: say so and stop.
+    if (result.skipped === true) {
+      out(`omc tool-policy: ${name} does not cover Bash calls on PreToolUse (its module lists other events or tools); nothing was replayed`);
+      return 1;
+    }
     if (result.decision === "allow") continue;
     hits += 1;
-    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${String(maskArgv(call.command)).slice(0, 200)}`);
+    // The Jev secret mask: a bearer token, the password in a URL and the -u password are replaced before the command is printed.
+    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${maskSecrets(call.command).slice(0, 200)}`);
   }
   out(`${hits} hit(s) in ${calls.length} Bash call(s)`);
   return 0;

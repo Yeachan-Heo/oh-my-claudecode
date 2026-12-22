@@ -230,11 +230,12 @@ export async function evaluatePackPolicies({ names, call, home = homedir(), time
 }
 
 // `omc tool-policy test --file`: one policy file for one call, without trust, since the owner names the file. Resolves to
-// { decision, policy, reason } with decision allow when the file does not refuse the call or does not run.
+// { decision, policy, reason, skipped } with decision allow when the file does not refuse the call or does not run. skipped is true
+// when the module does not list the call's event and tool, so the file did not look at the call at all.
 export async function testPolicyFile({ file, call, timeoutMs }) {
   const policy = basename(file);
   const outcome = outcomeOf(await runPolicySource(readFileSync(file, 'utf8'), call, timeoutMs), policy);
-  if (outcome === null) return { decision: 'allow', policy, reason: '' };
+  if (outcome === null) return { decision: 'allow', policy, reason: '', skipped: true };
   if (outcome.status === 'ok') return { decision: outcome.decision, policy, reason: outcome.reason };
   if (outcome.status === 'timeout') return { decision: 'timeout', policy, reason: 'the policy ran past the timeout' };
   return { decision: 'error', policy, reason: outcome.message };

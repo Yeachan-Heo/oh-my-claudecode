@@ -7,7 +7,7 @@
 
 import { createHash } from 'crypto';
 import process from 'node:process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,18 @@ const FOO_POLICY = `export default {
 
 const THROW_POLICY = `export default {
   name: 'boom',
+  description: 'Throws on every call.',
+  events: ['PreToolUse'],
+  tools: ['Bash'],
+  fn: () => {
+    throw new Error('boom');
+  },
+};
+`;
+
+// A pack policy that throws on every call, and loads.
+const THROW_GUARD = `export default {
+  name: 'guard',
   description: 'Throws on every call.',
   events: ['PreToolUse'],
   tools: ['Bash'],
@@ -292,6 +304,31 @@ describe('custom tool policies: a file runs only after trust', () => {
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'boom', decision: 'error' }));
   });
 
+  it('trusts a file reached through a linked directory under its real path, and runs it', () => {
+    const shared = join(tmp, 'shared-policies');
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'no-foo.mjs'), FOO_POLICY);
+    mkdirSync(join(projectDir, '.omc'), { recursive: true });
+    const link = join(projectDir, '.omc', 'tool-policies');
+    symlinkSync(shared, link, process.platform === 'win32' ? 'junction' : 'dir');
+    trustPolicyFile({ path: join(link, 'no-foo.mjs'), home: homeDir });
+    const trust = JSON.parse(readFileSync(join(homeDir, '.omc', 'tool-policy-trust.json'), 'utf8'));
+    expect(trust[realpathSync(join(shared, 'no-foo.mjs'))]).toBe(sha256(FOO_POLICY));
+    expect(trust[join(link, 'no-foo.mjs')]).toBeUndefined();
+    expect(decisionOf(callTool('Bash', { command: 'foo' }))).toBe('deny');
+  });
+
+  it('does not run the code of an untrusted policy file, and runs the trusted one', () => {
+    const untrustedMarker = join(tmp, 'untrusted-ran');
+    const trustedMarker = join(tmp, 'trusted-ran');
+    const withMarker = (marker) => `import { writeFileSync } from 'fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n${FOO_POLICY}`;
+    writeCustom('a-untrusted.mjs', withMarker(untrustedMarker));
+    trustPolicyFile({ path: writeCustom('b-trusted.mjs', withMarker(trustedMarker)), home: homeDir });
+    expect(decisionOf(callTool('Bash', { command: 'foo' }))).toBe('deny');
+    expect(existsSync(trustedMarker)).toBe(true);
+    expect(existsSync(untrustedMarker)).toBe(false);
+  });
+
   it('gives up on a policy that runs past OMC_TOOL_POLICY_TIMEOUT_MS and allows the call', async () => {
     const path = writeCustom('spin.mjs', SPIN_POLICY);
     trustPolicyFile({ path, home: homeDir });
@@ -362,6 +399,13 @@ describe('installed pack policy: a healthy policy, the manifest tools and a miss
     const bash = callTool('Bash', { command: 'ls' });
     expect(decisionOf(bash)).toBe('deny');
     expect(reasonOf(bash)).toContain('guard refuses');
+  });
+
+  it('a pack policy that throws allows the call and logs an error row, and does not deny', () => {
+    writePack('demo', PACK_MANIFEST, { 'guard.mjs': THROW_GUARD });
+    writeUser({ enabledPolicies: ['demo/guard'] });
+    expect(decisionOf(callTool('Bash', { command: 'ls' }))).toBe('allow');
+    expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'error' }));
   });
 
   it('does not start a pack policy for a tool its manifest does not list', () => {
