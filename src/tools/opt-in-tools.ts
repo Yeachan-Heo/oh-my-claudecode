@@ -21,6 +21,8 @@ import { binaryTools } from './binary/tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
+import { artifactTools } from './artifact-tools.js';
+import { artifactProviders } from './artifact/providers.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
