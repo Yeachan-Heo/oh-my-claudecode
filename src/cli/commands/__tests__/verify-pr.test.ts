@@ -52,9 +52,9 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
     errors.push(args.join(' '));
   });
-  vi.spyOn(process, 'exit').mockImplementation((code?: number) => {
+  vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
     throw new ExitSignal(code ?? 0);
-  });
+  }) as never);
 });
 
 afterEach(() => {
