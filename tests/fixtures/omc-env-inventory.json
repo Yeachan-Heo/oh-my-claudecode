@@ -442,6 +442,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SPACE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SUBSCRIPTION",
+      "class": "internal"
+    },
+    {
       "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
       "class": "public"
     },
@@ -460,18 +472,6 @@
     {
       "name": "OMC_GEOIP_DOWNLOAD",
       "class": "public"
-    },
-    {
-      "name": "OMC_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_GOOGLE_CHAT_SPACE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_GOOGLE_CHAT_SUBSCRIPTION",
-      "class": "internal"
     },
     {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
