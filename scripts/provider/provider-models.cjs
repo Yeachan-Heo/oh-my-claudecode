@@ -12,6 +12,9 @@ const { isKeyless, loadProfile, ProfileError } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
 
 const { mask } = require('./lib/redact.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
 // The answer of GET /models is read up to this size; a larger one is refused (an engine on a probed port cannot exhaust the memory).
