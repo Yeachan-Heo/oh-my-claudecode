@@ -357,29 +357,42 @@ function escalationMarker(generation: string): string {
 /** GitHub reports comment times to the second, so a comment written for a stop can look slightly older than it. */
 const COMMENT_CLOCK_TOLERANCE_MS = 1_000;
 
-/** True when a comment carrying the marker exists, optionally only one written since `since`. */
-function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since?: string | null): boolean {
+/** The PR's comments as gh reports them: the body, and the time GitHub wrote the comment. */
+function prComments(ctx: FleetContext, repo: string, pr: number): Array<{ body?: string; createdAt?: string }> {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
-  const sinceMs = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
-  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
+  return view.comments ?? [];
+}
+
+/** True when a comment carrying the marker exists. */
+function markerCommentExists(ctx: FleetContext, repo: string, pr: number, marker: string): boolean {
+  return prComments(ctx, repo, pr).some((comment) => (comment.body ?? '').includes(marker));
 }
 
 /**
- * Adds the stop's label and, when it is missing, one comment. A retry looks for any needs-human comment written since
- * this stop was recorded — another state root may have finished the notification under its own generation.
+ * True when GitHub dates a needs-human comment at or after the current stop's label: another state root finished this
+ * stop's notification under its own generation. Both times are GitHub's, so an earlier stop's comment, written before its
+ * rearm, cannot pass for this stop whatever the local clock reads.
+ */
+function notifiedSinceStopLabel(ctx: FleetContext, repo: string, pr: number): boolean {
+  const labeledAt = latestStopLabeledAt(ctx, repo, pr);
+  if (labeledAt === null) return false;
+  return prComments(ctx, repo, pr).some((comment) => (comment.body ?? '').includes(NEEDS_HUMAN_MARKER)
+    && Date.parse(comment.createdAt ?? '') >= labeledAt - COMMENT_CLOCK_TOLERANCE_MS);
+}
+
+/**
+ * Adds the stop's label and, when it is missing, one comment. A retry also accepts a needs-human comment that GitHub
+ * dates after this stop's label: another state root may have finished the notification under its own generation.
  */
 function escalate(ctx: FleetContext, entry: FleetEntry, retry: boolean): void {
   // Legacy entries predate the generation field; their armedAt still gives the marker a stable value.
   const marker = escalationMarker(entry.generation ?? entry.armedAt);
-  // This generation's marker is exact; the cross-root fallback allows for GitHub's second-level rounding.
-  const since = entry.needsHumanAt
-    ? iso(Date.parse(entry.needsHumanAt) - COMMENT_CLOCK_TOLERANCE_MS)
-    : undefined;
-  const alreadyNotified = markerCommentSince(ctx, entry.repo, entry.pr, marker)
-    || (retry && markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, since));
+  // This generation's marker is exact; the cross-root check compares GitHub's times, never the local stop time.
+  const alreadyNotified = markerCommentExists(ctx, entry.repo, entry.pr, marker)
+    || (retry && notifiedSinceStopLabel(ctx, entry.repo, entry.pr));
   if (!alreadyNotified) {
     const body = [
       NEEDS_HUMAN_MARKER,

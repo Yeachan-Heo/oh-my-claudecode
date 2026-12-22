@@ -220,6 +220,29 @@ describe('PR fleet record', () => {
     expect(notifications).toHaveLength(2);
   });
 
+  it('does not take an earlier stop comment for this stop when the local clock reads behind GitHub', () => {
+    const base = Date.now();
+    let github = base;
+    const fake = fakeGh(() => github);
+    for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress', base);
+    // A person rearms at GitHub's time; the earlier stop's comment stays on the PR.
+    github = base + 100_000;
+    rearmFleetPr(ctxWith(fake.runner, base), 'o/r', 12);
+    // This stop is labelled at GitHub's time, while the local clock still reads before the earlier comment.
+    github = base + 200_000;
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'comment' ? { status: 1, stdout: '', stderr: 'comment forbidden' } : fake.runner(args);
+    record(fake.runner, 1, 'blocked', base);
+    record(fake.runner, 2, 'blocked', base);
+    expect(() => record(failing, 3, 'blocked', base)).toThrow(/comment forbidden/);
+
+    record(fake.runner, 4, 'progress', base);
+
+    const notifications = (fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER));
+    expect(notifications).toHaveLength(2);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ escalationApplied: true });
+  });
+
   it('follows a rearm another state root performed', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
