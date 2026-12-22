@@ -1888,10 +1888,11 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
-      // The session journal of a session outside a repository lives under the state root its hooks resolved for that directory.
-      const looseOmcRoot = await resolveOmcStateRoot(rawDirectory);
-      await pruneSessionJournalsAtStart(looseOmcRoot);
-      const journalText = data.source === 'compact' && noWorkspaceSessionId && process.env.OMC_COMPACT_STATE === '1'
+      // The session journal of a session outside a repository lives under the state root its hooks resolved for that directory. With the
+      // switch off nothing here is read or pruned, as before.
+      const looseOmcRoot = process.env.OMC_COMPACT_STATE === '1' ? await resolveOmcStateRoot(rawDirectory) : null;
+      if (looseOmcRoot) await pruneSessionJournalsAtStart(looseOmcRoot);
+      const journalText = looseOmcRoot && data.source === 'compact' && noWorkspaceSessionId
         ? await journalStateBlock(looseOmcRoot, noWorkspaceSessionId, data)
         : '';
       // Jev compaction needs no workspace: a session outside a repository compacts too.
