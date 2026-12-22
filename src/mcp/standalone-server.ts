@@ -30,7 +30,6 @@ import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
-import { terminateActiveSshProcesses } from '../tools/ssh/transport.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
