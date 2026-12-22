@@ -23,6 +23,7 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -47,6 +48,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
@@ -3010,6 +3012,7 @@ const DENIAL_POLL_TOOLS = new Set(['BashOutput', 'TaskOutput']);
 const DENIAL_TEXT_NOT_DONE = 'Action NOT performed: do not write that it succeeded.';
 const DENIAL_TEXT_NO_REPEAT = 'Do not repeat the same call: do independent work or change the plan.';
 const DENIAL_WAY_OUT_GUARDS = new Set(['agent-pool', 'agent-type', 'ultragoal-goal', 'ultragoal-goal-missing']);
+const DENIAL_REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
 function denialWayOut(toolName) {
   return DENIAL_POLL_TOOLS.has(String(toolName || '').trim())
     ? 'Arm a monitor or wait for the notification.'
@@ -3032,7 +3035,12 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
       },
     });
     if (result.release) return null;
-    const texts = [DENIAL_TEXT_NOT_DONE, DENIAL_TEXT_NO_REPEAT, ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : [])];
+    // read-dedup names the identical repeat as its way out, so the do-not-repeat sentence would contradict its reason.
+    const texts = [
+      DENIAL_TEXT_NOT_DONE,
+      ...(DENIAL_REPEAT_IS_WAY_OUT.has(guard) ? [] : [DENIAL_TEXT_NO_REPEAT]),
+      ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : []),
+    ];
     const appended = [denialMarker(result.key, result.n), ...texts, result.text].filter(Boolean).join('\n\n');
     return appended ? `${reason}\n\n${appended}` : reason;
   } catch {
@@ -3801,6 +3809,15 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
     const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
     if (sandboxDeny) {
       sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3853,13 +3870,6 @@ async function main() {
       }
     }
 
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
-    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -4234,6 +4244,24 @@ async function main() {
       }
     }
 
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
+      }
+    }
+
     const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
@@ -4256,6 +4284,30 @@ async function main() {
         },
       }, data);
       return;
+    }
+
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): a Read of content the agent still holds is
+    // refused once, before the read budget; the identical call repeated right after the refusal goes through.
+    if (toolName === 'Read') {
+      const dedupReason = await readDedupDenial({
+        directory,
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+        toolInput: data.toolInput || data.tool_input || {},
+        cwd: directory,
+        loadConfig: loadOmcConfig,
+      });
+      if (dedupReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('read-dedup', dedupReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
     }
 
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only

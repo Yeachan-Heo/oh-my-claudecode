@@ -152,6 +152,16 @@ describe('jev-local-server answers', () => {
     expect(logLines.join('\n')).toContain('no-logprobs');
   });
 
+  it('without engine logprobs refuses an empty reply (502) instead of taking the first choice or score 0', async () => {
+    for (const content of ['', '\n', '   ', null]) {
+      engineHandler = (_body, res) => res.end(JSON.stringify(plainReply(content)));
+      const choice = await jevPost({ state: { task: 'x' }, questions: { route: ROUTE } });
+      expect(choice.status).toBe(502);
+      const score = await jevPost({ state: { task: 'x' }, questions: { effort: SCALE } });
+      expect(score.status).toBe(502);
+    }
+  });
+
   it('answers 504 when the engine stays silent past the per-question limit', async () => {
     engineHandler = () => {};
     const started = Date.now();
