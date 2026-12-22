@@ -180,8 +180,8 @@ function classifyPut(result: GbrainCommandResult, sentExtendedFlags: boolean): P
   return { kind: 'stop', reason };
 }
 
-/** Runs one command without a shell. The page goes on stdin; output is kept up to a fixed size. */
-export function runGbrainCommand(bin: string, args: string[], stdin: string): Promise<GbrainCommandResult> {
+/** Runs one command without a shell. The page goes on stdin; output is kept up to a fixed size. The command is killed after timeoutMs. */
+export function runGbrainCommand(bin: string, args: string[], stdin: string, timeoutMs = GBRAIN_REQUEST_TIMEOUT_MS): Promise<GbrainCommandResult> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -215,7 +215,7 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string): Pr
     timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish({ exitCode: null, ...text(), timedOut: true });
-    }, GBRAIN_REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
     child.stdout?.on('data', (chunk: Buffer) => { stdoutBytes = keep(stdout, stdoutBytes, chunk); });
     child.stderr?.on('data', (chunk: Buffer) => { stderrBytes = keep(stderr, stderrBytes, chunk); });
     child.on('error', (error: NodeJS.ErrnoException) => {
