@@ -138,6 +138,14 @@ function newUsageRecord(now: number): SkillUsageRecord {
 }
 
 /**
+ * The usage record of the file at a path. An archived record belongs to the file archived there, so a skill recreated
+ * at that path starts without it.
+ */
+export function liveUsageRecord(record: SkillUsageRecord | undefined): SkillUsageRecord | undefined {
+  return record?.state === 'archived' ? undefined : record;
+}
+
+/**
  * Counts one injection for each path once per session. Called by markSkillsInjected, and starts or continues the
  * observation run, so the idle clock has a start after the first injection. Without a session ID every call counts,
  * which keeps direct callers working.
@@ -147,7 +155,7 @@ export function recordSkillUsage(paths: string[], now: number, sessionId?: strin
   noteObservation(now);
   updateUsage((usage) => {
     for (const path of paths) {
-      const record = usage[path] ?? newUsageRecord(now);
+      const record = liveUsageRecord(usage[path]) ?? newUsageRecord(now);
       const sessionIds = record.sessionIds ?? [];
       if (sessionId !== undefined && sessionIds.includes(sessionId)) {
         // The count is once per session, but the skill was used just now: keep idle time and state current.
@@ -216,7 +224,7 @@ export function planCuration(
   config: CurationConfig = DEFAULT_CURATION_CONFIG,
 ): CurationEntry[] {
   return skills.map((skill): CurationEntry => {
-    const record = usage[skill.path];
+    const record = liveUsageRecord(usage[skill.path]);
     const lastUsed = record?.lastInjected ?? null;
     // A file written after the last injection is a new generation at this path; the old use must not archive it.
     const newGeneration = lastUsed === null || skill.mtimeMs > lastUsed;
@@ -409,19 +417,43 @@ export function restoreSkill(archive: string, path: string, now: number): void {
   });
 }
 
+const PURGE_STAGE_SUFFIX = '.purging';
+
+/**
+ * Settles a purge that stopped after its archive was staged. The ledger decides: a purge row for the archive means the
+ * purge was recorded, so the staged copy is removed and true is returned. Without that row the staged copy goes back to
+ * the archive, and the caller purges it from the start.
+ */
+function settleStagedPurge(archive: string): boolean {
+  const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
+  if (!existsSync(staged)) return false;
+  if (readLedger().some((row) => row.action === 'purge' && row.archive === archive)) {
+    unlinkSync(staged);
+    return true;
+  }
+  moveFileNoClobber(staged, archive);
+  return false;
+}
+
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
+    if (settleStagedPurge(archive)) return;
     const sha256 = sha256Hex(readFileSync(archive));
-    unlinkSync(archive);
-    appendLedger({ action: 'purge', path, archive, sha256, at: now });
-  });
-}
-
-export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
-  updateUsage((usage) => {
-    const record = usage[path];
-    if (record) record.state = state;
+    // The archive leaves its name until the purge is recorded, so a failed ledger write can put the file back.
+    const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
+    renameSync(archive, staged);
+    try {
+      appendLedger({ action: 'purge', path, archive, sha256, at: now });
+    } catch (error) {
+      try {
+        moveFileNoClobber(staged, archive);
+      } catch {
+        // The staged copy stays; the next purge of this archive settles it.
+      }
+      throw error;
+    }
+    unlinkSync(staged);
   });
 }
 
@@ -432,7 +464,7 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
 export function archiveSkill(path: string, now: number, options: { requireIdle?: boolean; trackingStartedAt?: number } = {}): string {
   return withCuratorLock(() => {
     // Recheck the protection flags under the lifecycle lock: a pin or lock that lands after planning must win.
-    const record = readSkillUsage()[path];
+    const record = liveUsageRecord(readSkillUsage()[path]);
     if (record?.pinned) throw new Error(`pinned skills are not archived: ${path}`);
     if (record?.locked) throw new Error(`locked skills are not archived: ${path}`);
     if (options.requireIdle) {
@@ -460,25 +492,51 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
       candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
     moveFile(path, candidate);
+    const compatName = omcLearnedCompatName(path);
+    let previousRecord: SkillUsageRecord | undefined;
+    let usageUpdated = false;
     try {
+      // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+      if (compatName !== null) {
+        removeClaudeCodeUserSkillCompat(compatName, path, candidate);
+        removeEmptyOmcLearnedSourceDir(path);
+      }
+      updateUsage((usage) => {
+        const record = usage[path];
+        previousRecord = record ? { ...record } : undefined;
+        if (record) record.state = 'archived';
+      });
+      usageUpdated = true;
       appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
     } catch (error) {
-      // An archive the ledger does not record cannot be restored, so the file goes back where it was. A skill that a
+      // A failed archive leaves the skill where it was: usage record, compat entry and file go back. A skill that a
       // concurrent learner recreated at that path is never overwritten; the archive copy is kept when the path is taken.
+      if (usageUpdated) {
+        try {
+          updateUsage((usage) => {
+            if (previousRecord) usage[path] = previousRecord;
+            else delete usage[path];
+          });
+        } catch {
+          // Best-effort rollback; the original error is reported below.
+        }
+      }
+      let restored = false;
       try {
         moveFileNoClobber(candidate, path);
+        restored = true;
       } catch {
-        // The path is occupied again: keep the archived copy and report the ledger failure.
+        // The path is occupied again: keep the archived copy and report the failure.
+      }
+      if (restored && compatName !== null) {
+        try {
+          ensureClaudeCodeUserSkillCompat(compatName, path);
+        } catch {
+          // Best-effort rollback; the original error is reported below.
+        }
       }
       throw error;
     }
-    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-    const compatName = omcLearnedCompatName(path);
-    if (compatName !== null) {
-      removeClaudeCodeUserSkillCompat(compatName, path, candidate);
-      removeEmptyOmcLearnedSourceDir(path);
-    }
-    setUsageState(path, 'archived');
     return candidate;
   });
 }
@@ -492,10 +550,12 @@ export function applyCuration(entries: CurationEntry[], now: number, trackingSta
   if (entries.some((entry) => entry.decision === 'stale' || entry.decision === 'active')) {
     updateUsage((usage) => {
       for (const entry of entries) {
-        const record = usage[entry.path];
-        if (!record) continue;
+        const current = usage[entry.path];
+        if (!current) continue;
+        const record = liveUsageRecord(current) ?? newUsageRecord(now);
         if (entry.decision === 'stale') record.state = 'stale';
         else if (entry.decision === 'active') record.state = 'active';
+        usage[entry.path] = record;
       }
     });
   }
@@ -519,17 +579,31 @@ export function setSkillFlag(
   now: number,
 ): void {
   withCuratorLock(() => {
+    let previousRecord: SkillUsageRecord | undefined;
     updateUsage((usage) => {
-      const record = usage[path] ?? newUsageRecord(now);
+      previousRecord = usage[path] ? { ...usage[path] } : undefined;
+      const record = liveUsageRecord(usage[path]) ?? newUsageRecord(now);
       record[flag] = value;
       usage[path] = record;
     });
-    appendLedger({ action: 'flag', path, at: now, flag, value });
+    try {
+      appendLedger({ action: 'flag', path, at: now, flag, value });
+    } catch (error) {
+      try {
+        updateUsage((usage) => {
+          if (previousRecord) usage[path] = previousRecord;
+          else delete usage[path];
+        });
+      } catch {
+        // Best-effort rollback; the original error is reported below.
+      }
+      throw error;
+    }
   });
 }
 
 export function isSkillLocked(path: string): boolean {
-  return readSkillUsage()[path]?.locked === true;
+  return liveUsageRecord(readSkillUsage()[path])?.locked === true;
 }
 
 // ---------------------------------------------------------------------------
