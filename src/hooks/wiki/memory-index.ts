@@ -28,7 +28,7 @@ import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './st
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 4;
+export const MEMORY_INDEX_SCHEMA_VERSION = 5;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -239,32 +239,47 @@ export function memoryIndexPath(root: string): string {
 
 /**
  * Fold text for indexing and matching: lowercase, diacritics removed, `ł` mapped to `l`.
- * Combining marks are dropped, so the result is the folded text without offsets.
+ * Combining marks are dropped.
  */
 export function foldText(text: string): string {
-  return foldWithOffsets(text).folded;
+  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
 }
+
+/** A CJK ideograph, kana or Hangul syllable: the ranges query.ts tokenize splits into bigrams. */
+const CJK_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
+/** A run of CJK characters, or a run of letters and digits that holds no CJK character. */
+const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
 
 /**
- * Fold text and report, for each folded character, the UTF-16 index of the
- * original character it came from. Used to map a hit back to the original text.
+ * Search tokens of raw text with the UTF-16 index where each starts. A letter and digit run is folded. A CJK run
+ * gives, for each character, the character and then the bigram that starts at it. A query for any substring of
+ * the run yields the same tokens in the same order, so phrase queries match too.
  */
-export function foldWithOffsets(text: string): { folded: string; starts: number[] } {
-  let folded = '';
-  const starts: number[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const piece = text[i].toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
-    for (let j = 0; j < piece.length; j++) {
-      folded += piece[j];
-      starts.push(i);
+function tokenSpans(text: string): Array<{ token: string; start: number }> {
+  const spans: Array<{ token: string; start: number }> = [];
+  for (const match of text.matchAll(TOKEN_RUN)) {
+    const run = match[0];
+    const start = match.index ?? 0;
+    if (CJK_RUN.test(run)) {
+      for (let i = 0; i < run.length; i++) {
+        spans.push({ token: run[i], start: start + i });
+        if (i + 1 < run.length) spans.push({ token: run.slice(i, i + 2), start: start + i });
+      }
+    } else {
+      for (const token of foldText(run).match(/[\p{L}\p{N}]+/gu) ?? []) spans.push({ token, start });
     }
   }
-  return { folded, starts };
+  return spans;
 }
 
-/** Letter and digit runs of folded text. */
-export function tokensOf(folded: string): string[] {
-  return folded.match(/[\p{L}\p{N}]+/gu) ?? [];
+/** Search tokens of raw text, in order. The index and the queries both use these tokens. */
+export function tokensOf(text: string): string[] {
+  return tokenSpans(text).map(span => span.token);
+}
+
+/** Index text of one field: its search tokens joined by spaces, so the FTS tokenizer keeps each apart. */
+function ftsTextOf(text: string): string {
+  return tokensOf(text).join(' ');
 }
 
 function sha256Hex(data: string | Buffer): string {
@@ -586,10 +601,10 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         expiresAt: doc.expiresAt,
       });
       insertFts.run(
-        foldText(doc.title),
-        foldText(doc.aliases.join(' ')),
-        foldText(doc.tags.join(' ')),
-        foldText(doc.content),
+        ftsTextOf(doc.title),
+        ftsTextOf(doc.aliases.join(' ')),
+        ftsTextOf(doc.tags.join(' ')),
+        ftsTextOf(doc.content),
         doc.key,
       );
     }
@@ -888,14 +903,10 @@ export function rankMatches(
   });
 }
 
-/** Character offset of the first query token in the content, matched as a whole letter/digit run like the index does, or 0 when none is found. */
+/** Character offset of the first query token in the content, or 0 when none is found. */
 function hitOffset(content: string, tokens: readonly string[]): number {
-  const { folded, starts } = foldWithOffsets(content);
   const wanted = new Set(tokens);
-  for (const run of folded.matchAll(/[\p{L}\p{N}]+/gu)) {
-    if (wanted.has(run[0])) return starts[run.index ?? 0];
-  }
-  return 0;
+  return tokenSpans(content).find(span => wanted.has(span.token))?.start ?? 0;
 }
 
 /** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
@@ -1038,7 +1049,7 @@ export async function searchMemoryWiki(
     throw error;
   }
   try {
-    const queryTokens = tokensOf(foldText(queryText));
+    const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
     const query = await embedQuery(store.db, queryText);
@@ -1093,7 +1104,7 @@ export async function searchMemoryWiki(
       candidates.push({
         doc,
         relevance,
-        tokens: new Set(tokensOf(foldText(`${doc.title} ${doc.content}`))),
+        tokens: new Set(tokensOf(`${doc.title} ${doc.content}`)),
         vector: vectors?.get(doc.key)?.vector,
       });
     }

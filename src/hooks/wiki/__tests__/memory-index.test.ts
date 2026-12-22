@@ -947,3 +947,44 @@ describe('memory index: scopes project, global and project-tagged', () => {
     expect(files((await query('gateway')).content[0].text)).toEqual(['late-runbook.md']);
   });
 });
+
+describe('memory index: search tokens, tag case, project memory entries and fallback', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-f-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+  const search = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
+
+  it('finds Japanese and Korean text by a substring, as query.ts does', async () => {
+    await wikiAddIndexTool.handler({ title: 'Auth', content: '認証設定を変更する', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Deploy', content: '배포를 중지한다', workingDirectory: root });
+
+    expect(titles((await search('認証')).content[0].text)).toEqual(['Auth']);
+    expect(titles((await search('배포')).content[0].text)).toEqual(['Deploy']);
+  });
+});
