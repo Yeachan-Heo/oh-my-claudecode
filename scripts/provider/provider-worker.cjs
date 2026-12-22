@@ -601,6 +601,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (slot) releaseSlot(slot.file);
     if (leased) localService.release(profile, env);
     releaseAccount();
+    if (leased) localService.release(profile, env);
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
@@ -735,6 +736,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (slot) releaseSlot(slot.file);
     if (leased) localService.release(profile, env);
     releaseAccount();
+    if (leased) localService.release(profile, env);
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
