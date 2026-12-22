@@ -207,18 +207,28 @@ describe('document_read on docx files', () => {
     expect(result.text).toContain('word/document.xml');
   });
 
-  it('cuts a unit larger than a page, and the unit after it starts the next page', async () => {
+  it('splits a paragraph larger than a page into units, so that every part of it has an offset', async () => {
     const path = writeFile(
       'huge-paragraph.docx',
-      buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara('x'.repeat(45 * 1024)) + docxPara('Short paragraph')) }]),
+      buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara(`${'x'.repeat(45 * 1024)}END`) + docxPara('Short paragraph')) }]),
     );
     const first = await readTool(path);
     expect(first.isError).toBe(false);
-    expect(first.text).toContain('[unit cut at');
     expect(Buffer.byteLength(first.text)).toBeLessThan(40 * 1024);
     expect(first.text).toContain('next_offset: 1');
-    const second = await readTool(path, { offset: 1 });
-    expect(second.text).toContain('Short paragraph');
+    let text = '';
+    let offset = 0;
+    for (let page = 0; page < 10; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      text += result.text;
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(text).toContain('xEND');
+    expect(text).toContain('Short paragraph');
+    expect(text).not.toContain('[unit cut');
   });
 
   it('cuts a page at 40 KB and gives the offset of the next unit', async () => {
@@ -465,14 +475,15 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     expect(result.text).toContain('next_offset:');
   });
 
-  it('does not write a table whose header is over 64 KB, because a value sits far to the right', async () => {
+  it('writes a header wider than 1024 columns as a list, because a value sits far to the right', async () => {
     const path = writeFile(
       'far.xlsx',
       buildZip(sheetWorkbook('<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>1</v></c></row>', '')),
     );
     const result = await readTool(path);
     expect(result.isError).toBe(false);
-    expect(result.text).toContain('a table of 16384 columns is not shown');
+    expect(result.text).toContain('- column 16384: 1');
+    expect(result.text).not.toContain('| --- |');
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
   });
 });
@@ -625,7 +636,7 @@ describe('document_read on OpenDocument files', () => {
 
   it('leaves the comments of a cell out of its value', async () => {
     const content = odfContent(
-      '<office:spreadsheet><table:table table:name="K"><table:table-row><table:table-cell><text:p>Wartosc</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1200"><text:p>1200<office:annotation><text:p>uwaga autora</text:p></office:annotation></text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
+      '<office:spreadsheet><table:table table:name="K"><table:table-row><table:table-cell><text:p>Wartosc</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1200"><office:annotation><text:p>uwaga autora</text:p></office:annotation><text:p>1200</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
     );
     const path = writeFile('comment.ods', buildZip([{ name: 'content.xml', data: content }]));
     const result = await readTool(path);
@@ -652,6 +663,26 @@ describe('document_read on OpenDocument files', () => {
       offset = Number(next[1]);
     }
     expect(seen).toEqual(names);
+  });
+
+  it('reads a row larger than a page as a list of its cells, and the rows after it stay reachable', async () => {
+    const row = (text: string): string => `<table:table-row><table:table-cell><text:p>${text}</text:p></table:table-cell></table:table-row>`;
+    const content = odfContent(`<office:text><table:table table:name="T">${row('name')}${row(`${'y'.repeat(60 * 1024)}END`)}${row('after')}</table:table></office:text>`);
+    const path = writeFile('big-row.odt', buildZip([{ name: 'content.xml', data: content }]));
+    let text = '';
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      text += result.text;
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(text).toContain('- column 1: yyy');
+    expect(text).toContain('END');
+    expect(text).toContain('| after |');
+    expect(text).not.toContain('is larger than a page');
   });
 
   it('writes a row wider than 1024 columns as a list, so that the rows after it stay reachable', async () => {
@@ -800,6 +831,33 @@ describe('document_read on epub files', () => {
     }
     expect(text).toContain('END');
     expect(text).not.toContain('[unit cut');
+  });
+
+  it('reads the paragraphs of a layout table cell by cell, so that each has an offset', async () => {
+    const paragraphs = Array.from({ length: 100 }, (_, n) => `<p>Akapit ${n} ${'x'.repeat(600)}</p>`).join('');
+    const path = epubOf('layout-cells.epub', xhtml(`<table><tr><td>${paragraphs}</td></tr></table>`));
+    const first = await readTool(path, { offset: 1 });
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('Akapit 0 ');
+    expect(first.text).toContain('\n\nAkapit 1 ');
+    const seen: string[] = [];
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      seen.push(...[...result.text.matchAll(/Akapit (\d+) /g)].map((match) => match[1]));
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(seen).toEqual(Array.from({ length: 100 }, (_, n) => String(n)));
+  });
+
+  it('reads the caption of a table before its rows', async () => {
+    const chapter = xhtml('<table><caption>Tabela 1. Dawki w mg</caption><tr><th>Lek</th><th>Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
+    const result = await readTool(epubOf('caption.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Tabela 1. Dawki w mg\n\n| Lek | Dawka |\n| --- | --- |\n| Ibuprofen | 200 |');
   });
 });
 
