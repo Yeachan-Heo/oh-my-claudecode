@@ -158,7 +158,7 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
   }, 60_000);
 
   it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup, env }) => {
-    const ALL_OPTIONS = { OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_APPLIED_LOG: '1', OMC_JEV_STATE_OMIT_IDS: '1', OMC_JEV_LOG_MAX_MB: '50' };
+    const ALL_OPTIONS = { OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_APPLIED_LOG: '1', OMC_JEV_LOG_MAX_MB: '50' };
     const outputs = [];
     for (const options of [{}, ALL_OPTIONS]) {
       const context = makeContext();

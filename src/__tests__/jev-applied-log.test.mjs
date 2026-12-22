@@ -709,7 +709,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
         reinforcement_count: ultragoalCount,
       }));
     }
-    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'model-routing', { OMC_JEV_LOOP_RELEASE_ONLY: '1', ...env });
+    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'model-routing', { ...env });
     stubQueue = [];
     stubModels = [];
     if (atLimit) expect(JSON.parse(readFileSync(ralphPath, 'utf8')).max_iterations).toBe(ralph.max_iterations + 10);
