@@ -293,6 +293,7 @@ import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STE
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
+import { compressJson, parseJsonDocument } from '../scripts/lib/tool-output-compress-json.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -9440,7 +9441,7 @@ async function compressRequestResult($, cfg, sessionId, result) {
   const masked = maskSecrets(result.text);
   const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
   let stored = false;
-  const cut = cutToolOutput({ toolName: result.name, text: masked, original: { pathOf: () => path, write: () => { stored = true; } } });
+  const cut = cutToolOutput({ toolName: result.name, text: masked, original: { pathOf: () => path, write: () => { stored = true; } }, json: { compressJson, parseJsonDocument } });
   if (!cut) return null;
   // A JSON document that is only minified needs no original: a table and a cut that drops items name one in their own marker.
   if (cut.kind === 'json' && !stored) return cut.text;
