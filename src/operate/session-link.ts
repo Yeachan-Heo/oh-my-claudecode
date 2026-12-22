@@ -130,6 +130,27 @@ function markersForPane(
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
+/**
+ * The markers of the program that holds the pane now. A marker written before that program started was left by an earlier
+ * one in the same pane. Every reader of the link uses this filter, so a stale marker beside the live one does not block a
+ * send. Without a known start time nothing is dropped, so two markers still refuse.
+ */
+function markersOfProgram(
+  omcRoot: string,
+  paneId: string,
+  socket: string,
+  programStartedAt: () => number | null,
+): StartMarker[] {
+  const markers = markersForPane(omcRoot, paneId, socket);
+  if (markers.length === 0) return markers;
+  const startedAt = programStartedAt();
+  if (startedAt === null) return markers;
+  return markers.filter((marker) => {
+    const started = Date.parse(marker.startedAt);
+    return Number.isFinite(started) && started >= startedAt;
+  });
+}
+
 /** The distinct sessions the markers name. More than one means the pane cannot be attributed to a session. */
 function sessionsOf(markers: StartMarker[]): string[] {
   return [...new Set(markers.map((marker) => marker.sessionId))];
@@ -194,18 +215,7 @@ export function findSessionForPane(
   socket: string,
   options: { programStartedAt?: () => number | null } = {},
 ): LinkResult {
-  let markers = markersForPane(omcRoot, paneId, socket);
-  // A marker written before the program that holds the pane started was left by an earlier session: it is not linked.
-  // Without a known start time nothing is dropped, so two markers still refuse.
-  if (markers.length > 0) {
-    const startedAt = (options.programStartedAt ?? (() => paneProgramStartedAt(paneId, socket)))();
-    if (startedAt !== null) {
-      markers = markers.filter((marker) => {
-        const started = Date.parse(marker.startedAt);
-        return Number.isFinite(started) && started >= startedAt;
-      });
-    }
-  }
+  const markers = markersOfProgram(omcRoot, paneId, socket, options.programStartedAt ?? (() => paneProgramStartedAt(paneId, socket)));
   const sessions = sessionsOf(markers);
   if (sessions.length === 0) return { ok: false, reason: `no session start marker names pane ${paneId} on tmux server ${socket}` };
   if (sessions.length > 1) return { ok: false, reason: ambiguousReason(paneId, socket, sessions) };
@@ -223,8 +233,9 @@ export function sessionMarkerForPane(
   omcRoot: string,
   paneId: string,
   socket: string,
+  options: { programStartedAt?: () => number | null } = {},
 ): { sessionId: string; tmuxSocket: string; transcriptPath: string | null } | null {
-  const markers = markersForPane(omcRoot, paneId, socket);
+  const markers = markersOfProgram(omcRoot, paneId, socket, options.programStartedAt ?? (() => paneProgramStartedAt(paneId, socket)));
   if (sessionsOf(markers).length !== 1) return null;
   const marker = markers[0];
   return { sessionId: marker.sessionId, tmuxSocket: socket, transcriptPath: marker.transcriptPath };
@@ -240,10 +251,11 @@ export function sessionMarkerForPane(
 export function verifySessionLink(
   omcRoot: string,
   link: SessionLink,
-  options: { checkPid?: boolean; allowRemovedMarker?: boolean } = {},
+  options: { checkPid?: boolean; allowRemovedMarker?: boolean; programStartedAt?: () => number | null } = {},
 ): LinkCheck {
   if (link.tmuxSocket === null) return { ok: false, reason: `the link of pane ${link.paneId} names no tmux server` };
-  const markers = markersForPane(omcRoot, link.paneId, link.tmuxSocket);
+  const socket = link.tmuxSocket;
+  const markers = markersOfProgram(omcRoot, link.paneId, socket, options.programStartedAt ?? (() => paneProgramStartedAt(link.paneId, socket)));
   const sessions = sessionsOf(markers);
   if (sessions.length === 0) {
     if (!options.allowRemovedMarker) return { ok: false, reason: `no session start marker names pane ${link.paneId}` };

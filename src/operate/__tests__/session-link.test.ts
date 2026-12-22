@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { defaultTmuxSocket, findSessionForPane, panePid, respawnPane, startClaudeSession, verifySessionLink } from '../session-link.js';
+import { defaultTmuxSocket, findSessionForPane, panePid, respawnPane, sessionMarkerForPane, startClaudeSession, verifySessionLink } from '../session-link.js';
 import { fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker } from './helpers.js';
 
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
@@ -128,6 +128,17 @@ describe('session link: stale markers and socket spelling', () => {
     writeMarker(omcRoot, 'sess-now', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:05.000Z' });
     const found = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted });
     expect(found).toMatchObject({ ok: true, link: { sessionId: 'sess-now', panePid: '4242' } });
+  });
+
+  it('the send check and the marker read drop the stale marker that linking drops, so it does not block a send', () => {
+    writeMarker(omcRoot, 'sess-ended', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
+    writeMarker(omcRoot, 'sess-now', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:05.000Z' });
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-now', transcriptPath: null };
+    // Without the start filter the two markers name two sessions and the check refuses.
+    expect(verifySessionLink(omcRoot, link, { checkPid: false, programStartedAt: () => null }).ok).toBe(false);
+    expect(verifySessionLink(omcRoot, link, { checkPid: false, programStartedAt: () => programStarted })).toEqual({ ok: true });
+    expect(sessionMarkerForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted })).toMatchObject({ sessionId: 'sess-now' });
+    expect(sessionMarkerForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => null })).toBeNull();
   });
 
   it('keeps the refusal when two sessions are newer than the program, and when the program start is unknown', () => {
