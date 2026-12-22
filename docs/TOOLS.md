@@ -21,6 +21,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
+- [Media Memory](#media-memory) — Recalls the OCR, probe and transcript text of media files a session read (registered with `OMC_MEDIA_MEMORY=1`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
@@ -998,6 +999,14 @@ recall_search(query="blue green deploy", scopes=["wiki"])
 
 ---
 
+## Media Memory
+
+Registered only when `OMC_MEDIA_MEMORY=1` is set when the MCP server starts. What is recorded, and when the policies run, is in [REFERENCE](./REFERENCE.md#media-memory-opt-in).
+
+### `media_memory_recall`
+
+Recalls what the session media memory holds for one media handle (`media:<8 hex>`) that a Read of the file issued: the type, size, OCR, probe and transcript text. The arguments are `handle`, an optional `session` that holds the handle, and `includeHistory` (default `false`, the current version only). Without `session` the tool looks in `CLAUDE_CODE_SESSION_ID` first, then in the other sessions of the project, and refuses when more than one of them holds the handle. Copies of one content are answered together, each under its name. An argument it does not know is refused. The answer is framed as untrusted data and bounded to 16 KB.
+
 ## CodeGraph
 
 Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
@@ -1651,6 +1660,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `output` | `output_search`, `output_fetch` |
 | `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
+| `media` | `media_memory_recall` (registered with `OMC_MEDIA_MEMORY=1`) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
