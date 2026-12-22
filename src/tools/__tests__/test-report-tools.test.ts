@@ -1,5 +1,5 @@
 /**
- * test_report_import and test_report_query: a Vitest JSON report becomes an immutable snapshot under .omc/test-reports/,
+ * test_report_import and test_report_query: a Vitest JSON report becomes an immutable snapshot in test-reports under the OMC state root,
  * and the query tool reads it in bounded pages. The reports come from a real Vitest run in a temporary project (the
  * JSON reporter of the repository's Vitest), plus synthetic reports in the same shape for the limits.
  */
@@ -137,6 +137,8 @@ beforeAll(() => {
   sandbox.root = join(base, 'project');
   cacheDir = join(sandbox.root, '.omc', 'test-reports');
   mkdirSync(join(sandbox.root, 'reports'), { recursive: true });
+  // The marker anchors the OMC state root at the sandbox, so snapshots stay under its .omc/ directory.
+  writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
 
   // A real Vitest run with three files: one passing, one with two failing assertions, one that fails to load.
   const fixture = join(base, 'fixture');
@@ -314,7 +316,10 @@ describe('test_report_query', () => {
     writeJson(join(sandbox.root, 'reports', 'corrupt.json'), vitestReport([]));
     const corruptId = payloadOf(await importPath('reports/corrupt.json')).reportId;
     const snapshotPath = join(cacheDir, `${corruptId}.json`);
-    const changed = readFileSync(snapshotPath, 'utf8').replace('"adapter"', '"adaptez"');
+    const original = readFileSync(snapshotPath, 'utf8');
+    // Only a count changes: the schema still accepts the file, so the checksum is what refuses it.
+    const changed = original.replace('"numTotalTests":0', '"numTotalTests":7');
+    expect(changed).not.toBe(original);
     writeFileSync(snapshotPath, changed);
     expect(errorCode(await query(corruptId, { kind: 'summary' }))).toBe('REPORT_UNAVAILABLE');
     const refused = await importPath('reports/corrupt.json');
@@ -341,6 +346,42 @@ describe('test_report_import refusals', () => {
     const before = snapshotFiles();
     expect(errorCode(await importPath('reports/dir.json'))).toBe('INVALID_REPORT');
     expect(snapshotFiles()).toEqual(before);
+  });
+
+  it('refuses 20001 assertions with REPORT_TOO_LARGE and stores no snapshot', async () => {
+    const tests = Array.from({ length: 20_001 }, (_, index) => ({ title: `case ${index}`, status: 'passed' as const }));
+    writeJson(join(sandbox.root, 'reports', 'assertions.json'), vitestReport([{ name: 'many.test.ts', tests }]));
+    const before = snapshotFiles();
+    expect(errorCode(await importPath('reports/assertions.json'))).toBe('REPORT_TOO_LARGE');
+    expect(snapshotFiles()).toEqual(before);
+  });
+
+  it('refuses a snapshot over 20 MiB from a report under 10 MiB with REPORT_TOO_LARGE', async () => {
+    // The file name is repeated in every assertion item of the snapshot, but appears once in the source report.
+    const tests = Array.from({ length: 19_000 }, (_, index) => ({ title: `case ${index}`, status: 'failed' as const }));
+    const report = vitestReport([{ name: `${'d'.repeat(1000)}.test.ts`, tests }]);
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(10 * 1024 * 1024);
+    writeJson(join(sandbox.root, 'reports', 'heavy.json'), report);
+    const before = snapshotFiles();
+    expect(errorCode(await importPath('reports/heavy.json'))).toBe('REPORT_TOO_LARGE');
+    expect(snapshotFiles()).toEqual(before);
+  }, 60_000);
+
+  it('refuses a cache directory that links outside the project with PATH_OUTSIDE_WORKSPACE and writes nothing', async () => {
+    const previous = sandbox.root;
+    sandbox.root = join(base, 'linked-project');
+    try {
+      mkdirSync(join(sandbox.root, '.omc'), { recursive: true });
+      writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
+      writeJson(join(sandbox.root, 'reports', 'vitest.json'), vitestReport([{ name: 'a.test.ts', tests: [{ title: 'ok', status: 'passed' }] }]));
+      const linked = join(outside, 'linked-cache');
+      mkdirSync(linked);
+      symlinkSync(linked, join(sandbox.root, '.omc', 'test-reports'));
+      expect(errorCode(await importPath('reports/vitest.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(readdirSync(linked)).toEqual([]);
+    } finally {
+      sandbox.root = previous;
+    }
   });
 
   it('refuses a file over 10 MiB with REPORT_TOO_LARGE and stores no partial snapshot', async () => {
