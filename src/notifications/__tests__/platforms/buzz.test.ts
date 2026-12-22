@@ -320,6 +320,20 @@ describe("buzz listener resilience", () => {
     expect(sinces[1]).toBeGreaterThanOrEqual(now - 300);
   });
 
+  it("never asks for messages from before the daemon started, also before any cursor is stored", async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const fake = fakeBuzz({
+      messages: { [HOME_CHANNEL]: [chatEvent("ev-first", ALICE, addressedToSelf)] },
+    });
+    await runSweeps(env(fake), 2, () => {});
+    const sinces = readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--since (\d+)/.exec(line)?.[1]));
+    expect(sinces).toHaveLength(2);
+    expect(sinces.every((since) => since >= before)).toBe(true);
+  });
+
   it("removes the abort listener once a wait is over", async () => {
     const controller = new AbortController();
     for (let i = 0; i < 5; i += 1) await delay(1, controller.signal);
