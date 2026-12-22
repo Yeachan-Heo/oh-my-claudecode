@@ -21,7 +21,7 @@ export type ExtEnv = Record<string, string | undefined>;
 const RESULT_LIMIT_BYTES = 64 * 1024;
 /** A proxied call that runs longer than this is answered with an error. */
 const CALL_LIMIT_MS = 60_000;
-/** Connecting to a started server, and listing its tools, may take this long. */
+/** Connecting to a started server, and listing its tools, may take this long unless the registry entry sets a timeout. */
 const START_LIMIT_MS = 15_000;
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -163,10 +163,12 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
 /** Starts a registry server, lists its tools and registers them under this server's names. */
 async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promise<ActiveServer> {
   // The whole start, pagination included, ends at one deadline; each request gets what is left of it.
-  const deadline = Date.now() + START_LIMIT_MS;
+  // The registry entry's timeout (seconds) sets the limit; without one, START_LIMIT_MS does.
+  const limitMs = entry.timeout !== undefined ? entry.timeout * 1000 : START_LIMIT_MS;
+  const deadline = Date.now() + limitMs;
   const remaining = (): number => {
     const ms = deadline - Date.now();
-    if (ms <= 0) throw new Error(`no answer within ${START_LIMIT_MS / 1000} s`);
+    if (ms <= 0) throw new Error(`no answer within ${limitMs / 1000} s`);
     return ms;
   };
   const client = new Client({ name: 'omc-ext-manager', version: '1.0.0' });

@@ -256,6 +256,14 @@ describe('extension manager', () => {
     expect(textOf(await toolNamed('ext__raw__structured').handler({}))).toContain('{"answer":42}');
   });
 
+  it('a registry timeout, in seconds, sets how long a server may take to start', async () => {
+    registerRawServer({ startDelayMs: 3000 }, { timeout: 1 });
+    const result = await toolNamed('ext_enable').handler({ name: 'raw' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('did not start');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('closeAllExtServers ends an enabled server without telling the host', async () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
