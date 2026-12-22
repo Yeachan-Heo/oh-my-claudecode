@@ -38,6 +38,7 @@
     "./skills/bro/",
     "./skills/cancel/",
     "./skills/co-change/",
+    "./skills/compress-file/",
     "./skills/configure-notifications/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
