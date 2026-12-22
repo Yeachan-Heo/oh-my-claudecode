@@ -2501,7 +2501,7 @@ async function main() {
     // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
     if (process.env.OMC_CHANNEL_STREAM) {
       try {
-        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('UserPromptSubmit', data, directory);
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('UserPromptSubmit', data, directory);
       } catch { /* never breaks the hook */ }
     }
 

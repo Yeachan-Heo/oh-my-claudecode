@@ -1984,7 +1984,7 @@ async function main() {
     clearDeckEntry(data.session_id || data.sessionId);
     if (process.env.OMC_CHANNEL_STREAM) {
       try {
-        channelStreamRows = await import(new URL("./lib/progress-draft.mjs", import.meta.url).href);
+        channelStreamRows = await import("./lib/progress-draft.mjs");
       } catch { /* never breaks the hook */ }
     }
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
