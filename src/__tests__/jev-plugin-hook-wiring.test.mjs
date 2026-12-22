@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -51,6 +51,48 @@ function runHook(context, script, input, point, overrides = {}) {
   return stdout.trim() ? JSON.parse(stdout) : null;
 }
 
+async function runHookWithProcessGroupTeardown(context, script, input, point) {
+  const loaderPath = join(context.root, 'delay-jev-resolver.mjs');
+  writeFileSync(loaderPath, `
+    if (process.argv.some((argument) => argument.endsWith('/scripts/jev-resolve.mjs'))) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    }
+  `);
+  const nodeOptions = [
+    process.env.NODE_OPTIONS,
+    `--import=${pathToFileURL(loaderPath).href}`,
+  ].filter(Boolean).join(' ');
+  const child = spawn(NODE, [join(ROOT, 'scripts', script)], {
+    cwd: context.cwd,
+    detached: true,
+    env: hookEnv(context, point, {
+      NODE_OPTIONS: nodeOptions,
+      TMPDIR: context.root,
+      TMP: context.root,
+      TEMP: context.root,
+      OMC_JEV_TIMEOUT_MS: '100',
+    }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.resume();
+  child.stdin.end(JSON.stringify(input));
+
+  const exit = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+
+  try {
+    // Simulate a host that tears down the hook's process group as soon as the
+    // hook exits. The resolver's startup delay keeps this deterministic.
+    process.kill(-child.pid, 'SIGTERM');
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
+  }
+  return exit;
+}
+
 function readPoint(context, point) {
   const logPath = join(context.logDir, 'shadow.jsonl');
   for (let i = 0; i < 120; i++) {
@@ -75,9 +117,6 @@ afterEach(() => {
 });
 
 describe('plugin hook script Jev wiring (#4120)', () => {
-
-
-
   it('records model-routing from the PreToolUse script', () => {
     const context = makeContext();
     runHook(context, 'pre-tool-enforcer.mjs', {
@@ -117,9 +156,24 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(existsSync(join(context.logDir, 'shadow.jsonl'))).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('lets the shadow resolver of the PreToolUse script survive process-group teardown', async () => {
+    const context = makeContext();
+    const exit = await runHookWithProcessGroupTeardown(context, 'pre-tool-enforcer.mjs', {
+      cwd: context.cwd,
+      tool_name: 'Task',
+      tool_input: {
+        subagent_type: 'oh-my-claudecode:executor',
+        description: 'Fix the regression',
+        prompt: 'Fix the regression and add a test.',
+        model: 'sonnet',
+      },
+    }, 'model-routing');
 
-
-
-
-
+    expect(exit.code).toBe(0);
+    expect(readPoint(context, 'model-routing')).toMatchObject({
+      point: 'model-routing',
+      heuristic: 'sonnet',
+    });
+    expect(readdirSync(context.root).filter((entry) => entry.startsWith('omc-jev-'))).toEqual([]);
+  });
 });
