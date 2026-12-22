@@ -73,6 +73,23 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     'echo `"tmux" kill-server`',
     'X=1 "tmux" kill-server',
     "env -S 'tmux kill-server'",
+    'flock /tmp/lock "tmux" kill-server',
+    'xargs "tmux" kill-server <<< x',
+    'find . -maxdepth 0 -exec "tmux" kill-server \\;',
+    `watch -n 1 '"tmux" kill-server'`,
+    `su root -c '"tmux" kill-server'`,
+    'doas -u root "tmux" kill-server',
+    'chroot / "tmux" kill-server',
+    'busybox "tmux" kill-server',
+    "echo '`' `\"tmux\" kill-server`",
+    "echo $'`' `\"tmux\" kill-server`",
+    '# `\necho `"tmux" kill-server`',
+    'X=$("tmux" kill-server)',
+    `watch '$(echo) "tmux"'`,
+    `watch '"$(echo)"t""mux'`,
+    // Blocked as their unquoted forms are: the raw tmux pattern reads the command text.
+    'grep tmux README.md',
+    'echo "tmux docs"',
   ])('blocks %s', async (command) => {
     const result = await processHook('pre-tool-use', {
       toolName: 'Bash',
@@ -91,6 +108,13 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     'timeout 5 grep team plan.md',
     "omc team api claim-task --input '{}' --json",
     'sudo -u root cat README.md',
+    'git commit -m "mention tmux"',
+    'echo "about tmux"',
+    `git commit -m '$(x) usage note'`,
+    'commit=$(git rev-parse HEAD)',
+    'X=$(date) echo hi',
+    'X=`date` touch x',
+    'A="$(date)" touch x',
   ])('still allows %s', async (command) => {
     const result = await processHook('pre-tool-use', {
       toolName: 'Bash',
@@ -99,6 +123,50 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     });
 
     expect(result.reason).not.toBe('team-worker-bash-blocked');
+  });
+});
+
+describe('team-worker Bash guard reads nested words with a depth limit', () => {
+  const originalEnv = process.env;
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-depth-'));
+    process.env = { ...originalEnv, OMC_TEAM_WORKER: 'demo-team/worker-1' };
+    delete process.env.OMX_TEAM_WORKER;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // Wraps `inner` in `levels` quoted `watch "..."` words, escaping the quotes and backslashes of each level.
+  const nestWatch = (inner: string, levels: number): string => {
+    let command = inner;
+    for (let level = 0; level < levels; level++) {
+      command = `watch "${command.replace(/["\\]/g, (char) => `\\${char}`)}"`;
+    }
+    return command;
+  };
+
+  it.each([
+    [nestWatch('"tmux" kill-server', 2), true],
+    [nestWatch('echo ok', 10), true],
+    [nestWatch('echo ok', 2), false],
+  ])('guards %s', async (command, blocked) => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Bash',
+      toolInput: { command },
+      directory: tempDir,
+    });
+
+    if (blocked) {
+      expect(result.continue).toBe(false);
+      expect(result.reason).toBe('team-worker-bash-blocked');
+    } else {
+      expect(result.reason).not.toBe('team-worker-bash-blocked');
+    }
   });
 });
 
