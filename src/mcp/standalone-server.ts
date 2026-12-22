@@ -88,10 +88,13 @@ const setStandaloneCallToolRequestHandler =
 
 setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
-  // A call that arrives during the start-up load waits for it, so a custom tool is not answered as unknown.
-  if (customToolsStartup) await customToolsStartup;
-
-  const tool = getStandaloneTools().find(t => t.name === name);
+  // Built-in tools answer at once. A name that is not loaded yet may be a custom tool still in the start-up load, so only then
+  // wait for that load and look again.
+  let tool = getStandaloneTools().find(t => t.name === name);
+  if (!tool && customToolsStartup) {
+    await customToolsStartup;
+    tool = getStandaloneTools().find(t => t.name === name);
+  }
   if (!tool) {
     return {
       content: [{ type: 'text', text: `Unknown tool: ${name}` }],
