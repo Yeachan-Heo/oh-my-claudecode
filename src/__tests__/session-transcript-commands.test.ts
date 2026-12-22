@@ -506,6 +506,24 @@ describe('omc session turns and timeline rows', () => {
     expect(out).not.toContain('Turn 2');
   });
 
+  it('an interruption row is not a prompt: it opens no turn, and a prompt that quotes the words stays one', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'start'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [toolUse('t1', 'Bash', { command: 'ls' })]),
+      { type: 'user', sessionId: SESSION, cwd: repoRoot, timestamp: '2026-03-09T10:00:02.000Z', message: { role: 'user', content: [text('[Request interrupted by user]')] } },
+      prompt(SESSION, '2026-03-09T10:00:03.000Z', '[Request interrupted by user for tool use]'),
+      assistant(SESSION, '2026-03-09T10:00:04.000Z', 'm2', [toolUse('t2', 'Read', { file_path: 'a.ts' })]),
+      prompt(SESSION, '2026-03-09T10:00:05.000Z', "Why did '[Request interrupted by user]' show up in the log?"),
+      assistant(SESSION, '2026-03-09T10:00:06.000Z', 'm3', [text('checking')]),
+    ]);
+    const logger = newLogger();
+    expect(await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot }, logger)).toBe(0);
+    const out = String(logger.log.mock.calls[0][0]);
+    expect(out).toContain('Turn 1: 2 tool calls');
+    expect(out).toContain('Turn 2');
+    expect(out).not.toContain('Turn 3');
+  });
+
   it('keeps one line per tool event: a multi-line command and control characters in its target are flattened', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
       prompt(SESSION, '2026-03-09T10:00:00.000Z', 'write it'),

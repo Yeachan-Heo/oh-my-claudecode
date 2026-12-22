@@ -5,7 +5,7 @@
 // Each record gives one entry per content block:
 //   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
-// such as command caveats and injected context, a task notification (origin kind task-notification), or isCompactSummary,
+// such as command caveats and injected context, a task notification (origin kind task-notification), the interruption row (INTERRUPT_ROW), or isCompactSummary,
 // the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
@@ -21,6 +21,9 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// The whole text of the row Claude Code writes when the user interrupts a turn. A prompt that quotes these words is not this row.
+const INTERRUPT_ROW = /^\[Request interrupted by user(?: for tool use)?\]$/;
 
 // Input fields that name what a tool call acts on; the first one present is the target.
 const TARGET_KEYS = ['file_path', 'path', 'notebook_path', 'command', 'pattern', 'url', 'description'];
@@ -64,7 +67,7 @@ export function entriesOf(record, agent = null) {
     if (!isObject(block)) continue;
     const base = { ts, role, model, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
-      entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
+      entries.push({ ...base, kind: role === 'user' ? ((meta || INTERRUPT_ROW.test(block.text)) ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
