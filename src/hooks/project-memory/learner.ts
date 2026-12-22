@@ -117,10 +117,7 @@ export async function learnFromToolOutput(
             }
           }
 
-          // Limit custom notes to 20 entries
-          if (memory.customNotes.length > 20) {
-            memory.customNotes = memory.customNotes.slice(-20);
-          }
+          memory.customNotes = keepRecentCustomNotes(memory.customNotes);
         }
 
         // Save if updated
@@ -145,6 +142,25 @@ function toolOutputText(output: unknown): string {
   if (output === null || typeof output !== 'object') return '';
   const { stdout, stderr } = output as { stdout?: unknown; stderr?: unknown };
   return [stdout, stderr].filter((part): part is string => typeof part === 'string').join('\n');
+}
+
+const CUSTOM_NOTE_LIMIT = 20;
+
+/**
+ * Keeps the newest custom notes up to the limit. Learned notes go first, so a manual
+ * note is dropped only when no learned note is left to drop.
+ */
+function keepRecentCustomNotes(notes: CustomNote[]): CustomNote[] {
+  let excess = notes.length - CUSTOM_NOTE_LIMIT;
+  if (excess <= 0) return notes;
+  const kept = notes.filter((note) => {
+    if (excess > 0 && note.source === 'learned') {
+      excess -= 1;
+      return false;
+    }
+    return true;
+  });
+  return kept.slice(-CUSTOM_NOTE_LIMIT);
 }
 
 /**
@@ -245,10 +261,7 @@ export async function addCustomNote(
           content,
         });
 
-        // Limit to 20 entries
-        if (memory.customNotes.length > 20) {
-          memory.customNotes = memory.customNotes.slice(-20);
-        }
+        memory.customNotes = keepRecentCustomNotes(memory.customNotes);
 
         await saveProjectMemory(projectRoot, memory);
       } catch (error) {
