@@ -4,7 +4,7 @@
  *
  * .mjs so vitest picks it up without typechecking the script. The plan tests run the CLI
  * against a temporary git repository. The request tests put a gh stub first on PATH: a
- * stateful script that records each call and answers pr view, pr edit and pr comment from a
+ * stateful script that records each call and answers pr view, the reviewer request (gh api) and pr comment from a
  * state file, so the readback after a write sees what that write did.
  */
 
@@ -182,6 +182,14 @@ describe('reviewer-plan plan', () => {
     expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice', 'bob']);
   });
 
+  it('reports a CODEOWNERS owner that is not a login, and keeps the other owners of the line', () => {
+    const team = makeRepo('owner-team', 'src/ @org/team @alice\n');
+    const result = runScript(['plan', '--repo-path', team.repo, '--base-ref', team.base, '--identity-map-json', identityPath]);
+    const json = JSON.parse(result.stdout);
+    expect(json.diagnostics).toEqual([{ code: 'codeowners_owner_unsupported', line: 1 }]);
+    expect(json.candidates[0]).toMatchObject({ login: 'alice', reasons: ['repository_codeowners_match'] });
+  });
+
   it('is off unless OMC_PR_REVIEWERS=1', () => {
     const result = runScript(['plan', '--repo-path', fixture.repo, '--base-ref', fixture.base], { enabled: false });
     expect(result.status).toBe(2);
@@ -232,11 +240,12 @@ describe('reviewer-plan plan', () => {
   }, 120000);
 });
 
-// gh stub: a stateful script that logs each call and answers pr view, pr edit and pr comment
-// from a state file. GH_STUB_EDIT_STDERR makes pr edit fail with that stderr text; GH_STUB_NO_RECORD
-// makes pr edit succeed without recording the request; GH_STUB_COMMENT_FAIL makes pr comment fail.
+// gh stub: a stateful script that logs each call and answers pr view, api (the reviewer request)
+// and pr comment from a state file. GH_STUB_REQUEST_STDERR makes the request fail with that stderr text,
+// which is in the form `gh api` prints for a REST error (`HTTP <status>: <message> (<url>)`);
+// GH_STUB_NO_RECORD makes the request succeed without recording it; GH_STUB_COMMENT_FAIL makes pr comment fail.
 const GH_STUB = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-const { GH_STUB_LOG, GH_STUB_STATE, GH_STUB_EDIT_STDERR, GH_STUB_NO_RECORD, GH_STUB_COMMENT_FAIL } = process.env;
+const { GH_STUB_LOG, GH_STUB_STATE, GH_STUB_REQUEST_STDERR, GH_STUB_NO_RECORD, GH_STUB_COMMENT_FAIL } = process.env;
 const args = process.argv.slice(2);
 appendFileSync(GH_STUB_LOG, JSON.stringify(args) + '\\n');
 const state = JSON.parse(readFileSync(GH_STUB_STATE, 'utf8'));
@@ -244,12 +253,13 @@ const save = () => writeFileSync(GH_STUB_STATE, JSON.stringify(state));
 const [group, verb] = args;
 if (group === 'pr' && verb === 'view') {
   process.stdout.write(JSON.stringify(state.view));
-} else if (group === 'pr' && verb === 'edit') {
-  if (GH_STUB_EDIT_STDERR) {
-    process.stderr.write(GH_STUB_EDIT_STDERR + '\\n');
+} else if (group === 'api') {
+  if (GH_STUB_REQUEST_STDERR) {
+    process.stderr.write(GH_STUB_REQUEST_STDERR + '\\n');
     process.exit(1);
   }
-  if (!GH_STUB_NO_RECORD) state.view.reviewRequests.push({ login: args[args.indexOf('--add-reviewer') + 1] });
+  const reviewer = args.find((arg) => arg.startsWith('reviewers[]=')).slice('reviewers[]='.length);
+  if (!GH_STUB_NO_RECORD) state.view.reviewRequests.push({ login: reviewer });
   save();
 } else if (group === 'pr' && verb === 'comment') {
   if (GH_STUB_COMMENT_FAIL) {
@@ -293,26 +303,31 @@ posixOnly('reviewer-plan request with a gh stub', () => {
     return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   }
 
+  // A reviewer request is a REST call (group api); a fallback comment is pr comment.
   function writesOf(calls) {
-    return calls.filter(([group, verb]) => group === 'pr' && (verb === 'edit' || verb === 'comment'));
+    return calls.filter(([group, verb]) => group === 'api' || (group === 'pr' && verb === 'comment'));
   }
 
-  function ghEnv({ editStderr = '', noRecord = false, commentFails = false } = {}) {
+  function kindsOf(calls) {
+    return calls.map(([group, verb]) => (group === 'api' ? 'request' : verb));
+  }
+
+  function ghEnv({ requestStderr = '', noRecord = false, commentFails = false } = {}) {
     return {
       PATH: `${binDir}${delimiter}${process.env.PATH}`,
       GH_STUB_LOG: logPath,
       GH_STUB_STATE: statePath,
-      GH_STUB_EDIT_STDERR: editStderr,
+      GH_STUB_REQUEST_STDERR: requestStderr,
       GH_STUB_NO_RECORD: noRecord ? '1' : '',
       GH_STUB_COMMENT_FAIL: commentFails ? '1' : '',
     };
   }
 
-  function request({ execute = false, editStderr = '', noRecord = false, commentFails = false, exclude = [] } = {}) {
+  function request({ execute = false, requestStderr = '', noRecord = false, commentFails = false, exclude = [] } = {}) {
     const args = ['request', '--pr', PR_URL, '--repo-path', fixture.repo, '--base-ref', fixture.base, '--identity-map-json', identityPath];
     for (const login of exclude) args.push('--exclude-reviewer', login);
     if (execute) args.push('--execute');
-    const result = runScript(args, { env: ghEnv({ editStderr, noRecord, commentFails }) });
+    const result = runScript(args, { env: ghEnv({ requestStderr, noRecord, commentFails }) });
     return { ...result, json: result.stdout ? JSON.parse(result.stdout) : null };
   }
 
@@ -329,7 +344,7 @@ posixOnly('reviewer-plan request with a gh stub', () => {
     const { status, json } = request({ execute: true });
     expect(status).toBe(0);
     expect(json).toMatchObject({ status: 'requested_verified', reviewer: 'alice' });
-    expect(writesOf(ghCalls())).toEqual([['pr', 'edit', PR_URL, '--add-reviewer', 'alice']]);
+    expect(writesOf(ghCalls())).toEqual([['api', '-X', 'POST', 'repos/owner/repo/pulls/7/requested_reviewers', '-f', 'reviewers[]=alice']]);
   });
 
   it('writes nothing on a second run once a reviewer is requested', () => {
@@ -344,11 +359,11 @@ posixOnly('reviewer-plan request with a gh stub', () => {
 
   it('comments with a mention only after a confirmed 403 and verifies the comment', () => {
     resetGh();
-    const { status, json } = request({ execute: true, editStderr: 'HTTP 403: Resource not accessible by integration' });
+    const { status, json } = request({ execute: true, requestStderr: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/owner/repo/pulls/7/requested_reviewers)' });
     expect(status).toBe(0);
     expect(json).toMatchObject({ status: 'commented_verified', reviewer: 'alice' });
     const writes = writesOf(ghCalls());
-    expect(writes.map(([, verb]) => verb)).toEqual(['edit', 'comment']);
+    expect(kindsOf(writes)).toEqual(['request', 'comment']);
     const comment = writes[1];
     expect(comment.slice(0, 3)).toEqual(['pr', 'comment', PR_URL]);
     expect(comment[comment.indexOf('--body') + 1]).toContain('@alice');
@@ -356,19 +371,27 @@ posixOnly('reviewer-plan request with a gh stub', () => {
 
   it('treats the visible fallback comment as the request already made', () => {
     resetGh();
-    request({ execute: true, editStderr: 'HTTP 404: Not Found' });
+    request({ execute: true, requestStderr: 'HTTP 404: Not Found (https://api.github.com/repos/owner/repo/pulls/7/requested_reviewers)' });
     writeFileSync(logPath, '');
-    const { json } = request({ execute: true, editStderr: 'HTTP 404: Not Found' });
+    const { json } = request({ execute: true, requestStderr: 'HTTP 404: Not Found (https://api.github.com/repos/owner/repo/pulls/7/requested_reviewers)' });
+    expect(json.status).toBe('already_requested');
+    expect(writesOf(ghCalls())).toEqual([]);
+  });
+
+  it('a fallback comment for another reviewer is a request already made', () => {
+    resetGh({ comments: [{ body: '@carol please review this pull request. A review request could not be added with the current account, so this comment asks for the review directly.' }] });
+    const { status, json } = request({ execute: true });
+    expect(status).toBe(0);
     expect(json.status).toBe('already_requested');
     expect(writesOf(ghCalls())).toEqual([]);
   });
 
   it('does not comment after a network error', () => {
     resetGh();
-    const { status, json } = request({ execute: true, editStderr: 'error connecting to api.github.com: dial tcp: i/o timeout' });
+    const { status, json } = request({ execute: true, requestStderr: 'error connecting to api.github.com: dial tcp: i/o timeout' });
     expect(status).toBe(1);
     expect(json.status).toBe('request_failed');
-    expect(writesOf(ghCalls()).map(([, verb]) => verb)).toEqual(['edit']);
+    expect(kindsOf(writesOf(ghCalls()))).toEqual(['request']);
   });
 
   it('never recommends the pull request author', () => {
@@ -405,7 +428,7 @@ posixOnly('reviewer-plan request with a gh stub', () => {
 
   it('a human comment that names a reviewer is not a request made', () => {
     resetGh({ comments: [{ body: '@alice thanks for the review of the first draft' }] });
-    const { status, json } = request({ execute: true, editStderr: 'HTTP 403: Resource not accessible by integration' });
+    const { status, json } = request({ execute: true, requestStderr: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/owner/repo/pulls/7/requested_reviewers)' });
     expect(status).toBe(0);
     expect(json).toMatchObject({ status: 'commented_verified', reviewer: 'alice' });
   });
@@ -419,18 +442,18 @@ posixOnly('reviewer-plan request with a gh stub', () => {
 
   it('a failed fallback comment is request_failed', () => {
     resetGh();
-    const { status, json } = request({ execute: true, editStderr: 'HTTP 403: Resource not accessible by integration', commentFails: true });
+    const { status, json } = request({ execute: true, requestStderr: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/owner/repo/pulls/7/requested_reviewers)', commentFails: true });
     expect(status).toBe(1);
     expect(json.status).toBe('request_failed');
-    expect(writesOf(ghCalls()).map(([, verb]) => verb)).toEqual(['edit', 'comment']);
+    expect(kindsOf(writesOf(ghCalls()))).toEqual(['request', 'comment']);
   });
 
   it('a 403 from a rate limit is not a permission refusal: no comment', () => {
     resetGh();
-    const { status, json } = request({ execute: true, editStderr: 'HTTP 403: You have exceeded a secondary rate limit' });
+    const { status, json } = request({ execute: true, requestStderr: 'HTTP 403: You have exceeded a secondary rate limit' });
     expect(status).toBe(1);
     expect(json.status).toBe('request_failed');
-    expect(writesOf(ghCalls()).map(([, verb]) => verb)).toEqual(['edit']);
+    expect(kindsOf(writesOf(ghCalls()))).toEqual(['request']);
   });
 
   it('a requested team counts as coverage', () => {
@@ -443,7 +466,11 @@ posixOnly('reviewer-plan request with a gh stub', () => {
   it('a review by a person counts as coverage, a bot review does not', () => {
     resetGh({ reviews: [{ author: { login: 'carol' } }] });
     expect(request({ execute: true }).json.status).toBe('already_requested');
+    resetGh({ reviews: [{ author: { login: 'github-actions', is_bot: true } }] });
+    expect(request().json).toMatchObject({ status: 'preview', reviewer: 'alice' });
     resetGh({ reviews: [{ author: { login: 'github-actions[bot]' } }] });
+    expect(request().json).toMatchObject({ status: 'preview', reviewer: 'alice' });
+    resetGh({ reviewRequests: [{ login: 'coderabbitai', is_bot: true }] });
     expect(request().json).toMatchObject({ status: 'preview', reviewer: 'alice' });
   });
 

@@ -104,6 +104,13 @@ function gh(args) {
   return { status: result.error ? null : result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
+// The REST endpoint, not `gh pr edit --add-reviewer`: a REST refusal prints its HTTP status (`HTTP 403: ...`), while the
+// GraphQL error of the edit prints no status, so a permission refusal would never earn the fallback comment.
+function requestReviewerApi(prUrl, login) {
+  const [, owner, repo, number] = /\/([^/]+)\/([^/]+)\/pull\/(\d+)$/.exec(prUrl);
+  return gh(['api', '-X', 'POST', `repos/${owner}/${repo}/pulls/${number}/requested_reviewers`, '-f', `reviewers[]=${login}`]);
+}
+
 /**
  * CODEOWNERS common subset, GitHub semantics: `*` and `**` match every path; a pattern with no
  * slash except a trailing one matches that name at any depth; a pattern with a slash is anchored
@@ -142,8 +149,10 @@ function readCodeowners(repoPath, baseRef, changedFiles) {
         diagnostics.push({ code: 'codeowners_pattern_unsupported', line: index + 1 });
         return;
       }
-      const logins = owners.filter((owner) => owner.startsWith('@')).map(normalizeLogin).filter((login) => login !== null);
-      rules.push({ match, logins });
+      // An owner that is not a GitHub login (a team, an e-mail address) cannot be ranked; the line keeps its other owners.
+      const owned = owners.map((owner) => (owner.startsWith('@') ? normalizeLogin(owner) : null));
+      if (owned.includes(null)) diagnostics.push({ code: 'codeowners_owner_unsupported', line: index + 1 });
+      rules.push({ match, logins: owned.filter((login) => login !== null) });
     });
   return { rules, diagnostics };
 }
@@ -312,9 +321,21 @@ function loginOf(actor) {
   return typeof actor?.login === 'string' ? actor.login.toLowerCase() : null;
 }
 
+// gh reports the account type as is_bot. The [bot] suffix is the REST form of a bot login, which the GraphQL login lacks.
+function isBotAccount(actor) {
+  return actor?.is_bot === true || (typeof actor?.login === 'string' && actor.login.endsWith('[bot]'));
+}
+
 // Only the fallback comment this script posts counts as a request made; a human comment that names a reviewer does not.
 function mentionsReviewRequest(body, login) {
   return typeof body === 'string' && body.trim() === fallbackCommentBody(login);
+}
+
+// The fallback comment of any reviewer: the mention in it is the login this script wrote.
+function isFallbackComment(body) {
+  const text = typeof body === 'string' ? body.trim() : '';
+  const mention = /^@([a-z0-9][a-z0-9-]{0,38})/.exec(text);
+  return mention !== null && text === fallbackCommentBody(mention[1]);
 }
 
 function fallbackCommentBody(login) {
@@ -324,14 +345,16 @@ function fallbackCommentBody(login) {
 function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes }) {
   const before = pullRequest(prUrl);
   const author = loginOf(before.author);
-  const isOtherPerson = (login) => login !== null && login !== author && !login.endsWith('[bot]');
+  const isOtherPerson = (actor) => {
+    const login = loginOf(actor);
+    return login !== null && login !== author && !isBotAccount(actor);
+  };
   // A requested team has no login and still counts as coverage.
-  const requested = (before.reviewRequests ?? []).some((request) => {
-    const login = loginOf(request);
-    return login === null || isOtherPerson(login);
-  });
-  const reviewed = (before.reviews ?? []).some((review) => isOtherPerson(loginOf(review.author)));
-  if (requested || reviewed) return { data: { schema: REQUEST_SCHEMA, status: 'already_requested', pr: prUrl }, exitCode: 0 };
+  const requested = (before.reviewRequests ?? []).some((request) => loginOf(request) === null || isOtherPerson(request));
+  const reviewed = (before.reviews ?? []).some((review) => isOtherPerson(review.author));
+  // A fallback comment for any reviewer is a request already made, so it is checked before the ranking.
+  const commented = (before.comments ?? []).some((comment) => isFallbackComment(comment.body));
+  if (requested || reviewed || commented) return { data: { schema: REQUEST_SCHEMA, status: 'already_requested', pr: prUrl }, exitCode: 0 };
 
   // The ranking reads the local checkout, so it must be the head of this pull request.
   const head = git(repoPath, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
@@ -344,18 +367,15 @@ function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identiti
 
   const top = plan.candidates[0];
   const reviewer = top.login;
-  if ((before.comments ?? []).some((comment) => mentionsReviewRequest(comment.body, reviewer))) {
-    return { data: { schema: REQUEST_SCHEMA, status: 'already_requested', pr: prUrl, reviewer }, exitCode: 0 };
-  }
   if (!execute) {
     return { data: { schema: REQUEST_SCHEMA, status: 'preview', pr: prUrl, reviewer, reasons: top.reasons }, exitCode: 0 };
   }
 
   let channel = 'request';
-  const edit = gh(['pr', 'edit', prUrl, '--add-reviewer', reviewer]);
-  if (edit.status !== 0) {
+  const write = requestReviewerApi(prUrl, reviewer);
+  if (write.status !== 0) {
     // Only a confirmed permission or visibility refusal earns the comment; network, rate-limit and unknown errors stop here.
-    if (!/\bHTTP (?:403|404)\b/.test(edit.stderr) || /rate limit|abuse/i.test(edit.stderr)) {
+    if (!/\bHTTP (?:403|404)\b/.test(write.stderr) || /rate limit|abuse/i.test(write.stderr)) {
       return { data: { schema: REQUEST_SCHEMA, status: 'request_failed', pr: prUrl, reviewer }, exitCode: 1 };
     }
     const comment = gh(['pr', 'comment', prUrl, '--body', fallbackCommentBody(reviewer)]);

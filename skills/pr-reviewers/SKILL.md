@@ -32,7 +32,7 @@ Recommend who should review a pull request and, with consent, request exactly on
    - `--identity-map-json`: a JSON object from commit e-mail to GitHub login. Only mapped history authors can be recommended.
    - `--maintainers-json`: `{"routes":[{"path_prefix":"src/","primary":["login"],"fallback":["login"]}]}`. The most specific prefix applies; an empty prefix is the repository-wide fallback.
 
-2. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking.
+2. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking. Report any `codeowners_owner_unsupported` diagnostic: that owner (a team or an e-mail address) is not in the ranking; the other owners of the line still are.
 3. Preview the request. This makes no write:
 
    ```sh
