@@ -93,6 +93,13 @@ function forceSafeExit(message) {
   writeSafeContinue(() => process.exit(0));
 }
 
+// Skip before the runtime imports and the Stop work (stdin wait) so DISABLE_OMC
+// and OMC_SKIP_HOOKS exit on the hook's own clock.
+if (shouldSkipPersistentModeHook()) {
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
+}
+
 const safetyTimeout = setTimeout(() => {
   forceSafeExit("[persistent-mode] Safety timeout reached, forcing exit");
 }, getSafetyTimeoutMs());
