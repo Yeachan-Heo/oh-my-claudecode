@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { wikiQueryIndexTool } from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { appendObservation } from '../../../lib/memory-utility/observations.js';
+import { OBSERVATION_SCHEMA } from '../../../lib/memory-utility/types.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { runRecall } from '../../memory-recall/recall.js';
+import { searchMemoryWiki } from '../memory-index.js';
 import { lintWiki } from '../lint.js';
 import { readPage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../types.js';
@@ -132,5 +135,38 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
 
     expect(issues.map(issue => issue.page)).toEqual(['a.md']);
     expect(readPage(root, 'a.md')).not.toBeNull();
+  });
+
+  describe('from a subdirectory of the git root', () => {
+    let sub: string;
+
+    beforeEach(() => {
+      // The subdirectory keeps its own wiki pages; the owner's verdict is stored at the git root.
+      sub = join(root, 'src');
+      mkdirSync(sub);
+      writePage(sub, deployPage('a.md'));
+      writePage(sub, deployPage('b.md'));
+      appendObservation(root, {
+        schema: OBSERVATION_SCHEMA,
+        observation_id: 'o-sub-harmful',
+        scope: 'item',
+        memory_ids: ['wiki:a'],
+        label: 'harmful',
+        evidence: 'owner_correction',
+        created_at: '2026-12-18T10:00:00.000Z',
+      });
+    });
+
+    it('ranks the search of the subdirectory with the verdict stored at the git root', async () => {
+      const result = await searchMemoryWiki(sub, 'deploy', { limit: 5 });
+
+      expect(result?.matches.map(match => match.doc.id)).toEqual(['wiki:b', 'wiki:a']);
+    });
+
+    it('reports the page of the subdirectory the verdict attenuated as low-utility', () => {
+      const issues = lintWiki(sub).issues.filter(issue => issue.type === 'low-utility');
+
+      expect(issues.map(issue => issue.page)).toEqual(['a.md']);
+    });
   });
 });

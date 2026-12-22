@@ -24,6 +24,7 @@ import {
   type EmbedConfig,
 } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
+import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
@@ -1106,7 +1107,7 @@ export async function searchMemoryWiki(
         vector: vectors?.get(doc.key)?.vector,
       });
     }
-    const effects = utilityEnabled() ? utilityEffects(root) : null;
+    const effects = utilityEnabled() ? utilityEffects(resolveMemoryUtilityRoot(root)) : null;
     const matches = rankMatches(candidates, {
       limit: options.limit,
       now,
