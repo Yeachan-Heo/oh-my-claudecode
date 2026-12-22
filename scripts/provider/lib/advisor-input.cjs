@@ -74,7 +74,7 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   const pathApi = platform === 'win32' ? win32Path : posixPath;
   const resolveReal = realpathFn || realpathFor(platform);
   const credentials = credentialPatterns(env);
-  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: REFUSAL_CREDENTIAL };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
@@ -83,8 +83,21 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   // Containment is separator-aware the way the platform names paths (native Windows realpath returns backslashes and
   // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
   if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
-  // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
-  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  const refusal = resolvedRefusal(real, baseReal, platform, credentials);
+  return refusal ? { refusal } : { real };
+}
+
+// The refusal reasons of a named file or a target (verifyPath, verifyTarget).
+const REFUSAL_CREDENTIAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
+const REFUSAL_COMPONENT = 'component .git, .claude or .omc (shared repository state and session configuration)';
+const REFUSAL_KEY = 'key file (.env*, *.pem, id_rsa*)';
+
+// Checks of a resolved path under the real base, shared by verifyPath and verifyTarget: the credential pattern on the resolved
+// path (a symlink target or an 8.3 alias can spell a protected name the raw form hid), the components .git, .claude and .omc,
+// and the key names; all without case. Returns the refusal reason, or null when the path passes.
+function resolvedRefusal(real, baseReal, platform, credentials) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
+  if (credentials.some((re) => caseless(re).test(real))) return REFUSAL_CREDENTIAL;
   const rel = pathApi.relative(baseReal, real);
   // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
   // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
@@ -93,9 +106,35 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
     const lower = name.toLowerCase();
     return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
   };
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
-  return { real };
+  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return REFUSAL_COMPONENT;
+  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return REFUSAL_KEY;
+  return null;
+}
+
+// Verification of the target of a write (generate): the target need not exist yet. Its directory must resolve, symlinks followed,
+// under the real base, and the name is then checked by resolvedRefusal, joined to that real directory. The write replaces the
+// entry at the name (rename), so a link at the name is replaced and never followed. Returns { real } (the path to write) or
+// { refusal: reason }. Fail-closed, as verifyPath.
+function verifyTarget(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
+  const resolveReal = realpathFn || realpathFor(platform);
+  const credentials = credentialPatterns(env);
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: REFUSAL_CREDENTIAL };
+  const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
+  const lexical = pathApi.relative(base, absolute);
+  if (lexical === '' || lexical === '..' || lexical.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(lexical)) {
+    return { refusal: `outside the worktree (${base})` };
+  }
+  let baseReal;
+  let parent;
+  try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  try { parent = resolveReal(pathApi.dirname(absolute)); } catch { return { refusal: 'the directory of the target does not exist or cannot be resolved' }; }
+  if (!pathWithin(parent, baseReal, platform, { caseInsensitive: false })) {
+    return { refusal: `the directory of the target leads outside the worktree (${base}) through a symlink` };
+  }
+  const real = pathApi.join(parent, pathApi.basename(absolute));
+  const refusal = resolvedRefusal(real, baseReal, platform, credentials);
+  return refusal ? { refusal } : { real };
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -516,4 +555,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };
