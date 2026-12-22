@@ -117,7 +117,6 @@ const localService = require('./lib/local-service.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
-const localService = require('./lib/local-service.cjs');
 
 const fail = (code, text) => { console.error(`provider-task: ${mask(text)}`); process.exit(code); }; // messages go through the redaction
 const argv = process.argv.slice(2);
