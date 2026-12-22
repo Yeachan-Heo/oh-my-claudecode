@@ -248,7 +248,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const sub = join(repo, 'src');
       const statsFile = join(repo, 'stats.json');
       // The quiet sessions were recorded under the subdirectory; the live one under the project root.
-      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
       stats.sessions.live = session(repo, { Read: 1 }, 600);
       writeFileSync(statsFile, JSON.stringify(stats));
       expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();

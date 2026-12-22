@@ -63,9 +63,9 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The repo needs a sweep for defects provable from its own code | `repo-hygiene`; the CI example workflow runs `/oh-my-claudecode:repo-hygiene` (no local mode) |
 | A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity); run `/oh-my-claudecode:agent-reproduce-feature` and `/oh-my-claudecode:agent-reproduce-align` manually |
 | An unfamiliar repo must be read in full before work starts | `learn-codebase` — run `/oh-my-claudecode:learn-codebase` manually |
-| Docs went stale after a change shipped | `doc-sync` |
-| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
-| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
+| Docs went stale after a change shipped | `doc-sync`; run `/oh-my-claudecode:doc-sync` manually |
+| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
+| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
@@ -76,7 +76,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
-| A project's design needs an audit against a fixed rubric | `design-audit` |
+| A project's design needs an audit against a fixed rubric | `design-audit`; run `/oh-my-claudecode:design-audit` manually |
 
 ## Utilities
 
@@ -100,7 +100,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
-| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 
 ## Rules
