@@ -8,10 +8,10 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -27,6 +27,7 @@ import {
   resolveExecutable,
 } from '../../scripts/lib/browser-profiles.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
+import { releaseBrowser } from '../../scripts/lib/browser-session.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
@@ -44,8 +45,32 @@ function writeExecutable(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
+// Sandboxes write OMC state, so they live under the home directory and are removed after the file.
+const sandboxRoots: string[] = [];
+
+afterAll(() => {
+  for (const root of sandboxRoots) rmSync(root, { recursive: true, force: true });
+});
+
+// The `ps` of this host. The no-/proc test links it into its sandbox PATH, because the macOS start-time probe runs ps.
+const PS = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim() || undefined;
+
+// Preloaded into the launcher and its children: /proc reads fail and the platform reads as macOS, so start times come from ps.
+const NO_PROC_PRELOAD = `
+const fs = require('fs');
+const Module = require('module');
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+const readFileSyncReal = fs.readFileSync;
+fs.readFileSync = function readFileSync(file, ...rest) {
+  if (String(file).startsWith('/proc/')) throw Object.assign(new Error('ENOENT: no such file or directory, open ' + file), { code: 'ENOENT' });
+  return readFileSyncReal.call(this, file, ...rest);
+};
+Module.syncBuiltinESMExports();
+`;
+
 function makeSandbox(options: { chrome: boolean }): Sandbox {
-  const root = mkdtempSync(join(tmpdir(), 'omc-browser-test-'));
+  const root = mkdtempSync(join(homedir(), 'omc-browser-test-'));
+  sandboxRoots.push(root);
   const bin = join(root, 'bin');
   const home = join(root, 'home');
   const state = join(root, 'state');
@@ -129,6 +154,25 @@ function startSession(sb: Sandbox, extra: Record<string, string>) {
   return { child, done };
 }
 
+// Two `run` sessions on one profile share one Chrome, which stops with the last lease.
+async function sharesOneChrome(sb: Sandbox, extra: Record<string, string>): Promise<void> {
+  const first = startSession(sb, { ...extra, FAKE_NPX_ID: 'd1', FAKE_NPX_RELEASE: join(sb.root, 'release-1') });
+  await waitFor(() => existsSync(join(sb.root, 'npx-d1.json')));
+  const second = startSession(sb, { ...extra, FAKE_NPX_ID: 'd2', FAKE_NPX_RELEASE: join(sb.root, 'release-2') });
+  await waitFor(() => existsSync(join(sb.root, 'npx-d2.json')));
+
+  expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+  const chromePid = stateFile(sb).chromePid;
+
+  writeFileSync(join(sb.root, 'release-1'), '');
+  expect(await first.done).toBe(0);
+  expect(isAlive(chromePid)).toBe(true);
+
+  writeFileSync(join(sb.root, 'release-2'), '');
+  expect(await second.done).toBe(0);
+  await waitFor(() => !isAlive(chromePid));
+}
+
 async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
@@ -160,6 +204,19 @@ function isAlive(pid: number): boolean {
 function stateFile(sb: Sandbox, profile = 'omc'): { chromePid: number; webSocketDebuggerUrl: string } {
   const path = join(sb.state, 'non-git', 'state', 'browser', `${profile}.json`);
   return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+// Records a managed Chrome as an earlier run would have. Port 1 answers nothing, so a reuse attempt through it fails.
+function recordManagedState(sb: Sandbox, chromePid: number, startTime: string): void {
+  const stateDir = join(sb.state, 'non-git', 'state', 'browser');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'omc.json'), JSON.stringify({
+    chromePid,
+    port: 1,
+    webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+    startedAt: new Date().toISOString(),
+    startTime,
+  }));
 }
 
 function occupyPort(port: number): Promise<Server> {
@@ -301,22 +358,15 @@ describe('launcher run, enable, disable, doctor', () => {
   });
 
   it('two run sessions on one profile start one Chrome; it stops with the last lease', async () => {
+    await sharesOneChrome(makeSandbox({ chrome: true }), {});
+  }, 90_000);
+
+  it.runIf(PS !== undefined)('without /proc the start identity comes from ps: two sessions share one Chrome and the last one stops it', async () => {
     const sb = makeSandbox({ chrome: true });
-    const first = startSession(sb, { FAKE_NPX_ID: 'd1', FAKE_NPX_RELEASE: join(sb.root, 'release-1') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-d1.json')));
-    const second = startSession(sb, { FAKE_NPX_ID: 'd2', FAKE_NPX_RELEASE: join(sb.root, 'release-2') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-d2.json')));
-
-    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
-    const chromePid = stateFile(sb).chromePid;
-
-    writeFileSync(join(sb.root, 'release-1'), '');
-    expect(await first.done).toBe(0);
-    expect(isAlive(chromePid)).toBe(true);
-
-    writeFileSync(join(sb.root, 'release-2'), '');
-    expect(await second.done).toBe(0);
-    await waitFor(() => !isAlive(chromePid));
+    symlinkSync(PS as string, join(sb.bin, 'ps'));
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    await sharesOneChrome(sb, { NODE_OPTIONS: `--require "${preload}"` });
   }, 90_000);
 
   it('a lock without an owner file is recovered once it is older than a few seconds', () => {
@@ -343,15 +393,21 @@ describe('launcher run, enable, disable, doctor', () => {
     const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
     const pid = bystander.pid ?? 0;
     try {
-      const stateDir = join(sb.state, 'non-git', 'state', 'browser');
-      mkdirSync(stateDir, { recursive: true });
-      writeFileSync(join(stateDir, 'omc.json'), JSON.stringify({
-        chromePid: pid,
-        port: 1,
-        webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
-        startedAt: new Date().toISOString(),
-      }));
+      recordManagedState(sb, pid, 'not-the-recorded-start');
       expect(launcher(sb, ['run'], { FAKE_NPX_ID: 'pr' }).status).toBe(0);
+      expect(isAlive(pid)).toBe(true);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('releasing the last lease does not signal a recorded pid with another start identity', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      recordManagedState(sb, pid, 'not-the-recorded-start');
+      await releaseBrowser({ profile: { name: 'omc', mode: 'managed' }, omcRoot: join(sb.state, 'non-git') });
       expect(isAlive(pid)).toBe(true);
     } finally {
       bystander.kill();
@@ -578,26 +634,32 @@ describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)
   }, 180_000);
 });
 
-describe('launcher files work without node_modules', () => {
+describe('launcher without the ws package stops at load, before any browser can start', () => {
   let plain: string;
 
   beforeAll(() => {
     // A copy of scripts/ outside the repo: no node_modules directory is on its resolution path.
     plain = mkdtempSync(join(tmpdir(), 'omc-browser-plain-'));
     cpSync(join(REPO, 'scripts'), join(plain, 'scripts'), { recursive: true });
+    // A stub jsonc-parser, so the first package the launcher fails to load is ws, imported by the dialog guard.
+    const stub = join(plain, 'node_modules', 'jsonc-parser');
+    mkdirSync(stub, { recursive: true });
+    writeFileSync(join(stub, 'package.json'), JSON.stringify({ name: 'jsonc-parser', type: 'module', main: 'index.js' }));
+    writeFileSync(join(stub, 'index.js'), 'export function parse() { return {}; }\n');
   });
 
   afterAll(() => {
     rmSync(plain, { recursive: true, force: true });
   });
 
-  it('without node_modules the launcher stops at load, so no browser runs without the dialog guard', () => {
-    const result = spawnSync(process.execPath, [join(plain, 'scripts', 'browser-mcp.mjs'), 'doctor'], {
+  it('run fails on the missing ws package, so no browser starts without the dialog guard', () => {
+    const result = spawnSync(process.execPath, [join(plain, 'scripts', 'browser-mcp.mjs'), 'run'], {
       cwd: plain,
       encoding: 'utf8',
     });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('ERR_MODULE_NOT_FOUND');
+    expect(result.stderr).toContain("Cannot find package 'ws'");
   });
 
 });

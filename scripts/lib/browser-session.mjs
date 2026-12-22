@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unl
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { browserDataDir, buildChromeArgs, findFreePort, parseCdpUrl, redactUrl, resolveExecutable } from './browser-profiles.mjs';
+import { processStartIdentity } from './state-lock.mjs';
 
 const START_TIMEOUT_MS = 20_000;
 const LOCK_TIMEOUT_MS = 30_000;
@@ -36,19 +37,18 @@ export function isAlive(pid) {
   }
 }
 
-/** Start time of a process (field 22 of /proc/<pid>/stat), or null without /proc. Tells a recycled pid apart. */
-function processStartTime(pid) {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
-  } catch {
-    return null;
-  }
+/**
+ * Start identity of a process: /proc on Linux, `ps lstart` on macOS, Get-Process StartTime on Windows (all from
+ * state-lock.mjs), or null when it cannot be read. It tells a recycled pid apart on every system.
+ */
+function startIdentity(pid) {
+  const identity = processStartIdentity(pid);
+  return identity === 'absent' ? null : identity;
 }
 
 /** True when `pid` is alive and is still the process that was recorded with `startTime`. */
 function isRecordedProcess(pid, startTime) {
-  return Boolean(startTime) && isAlive(pid) && processStartTime(pid) === startTime;
+  return Boolean(startTime) && isAlive(pid) && startIdentity(pid) === startTime;
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -247,7 +247,7 @@ async function startChrome(profile, env) {
   child.on('error', (error) => startErrors.push(error));
   child.unref();
   const webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors);
-  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString(), startTime: processStartTime(child.pid) };
+  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString(), startTime: startIdentity(child.pid) };
 }
 
 /** A recorded managed Chrome is reusable when its process is still the recorded one and its DevTools endpoint answers. */
