@@ -541,7 +541,8 @@ describe('omc memory sync', () => {
     const outside = tempDir('omc-sync-push-link-outside-');
     writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    const [deviceId] = readdirSync(shared);
+    // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
     const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
     const before = readFileSync(pushed, 'utf8');
     expect(before.endsWith('\n---\nlint v1\n')).toBe(true);
