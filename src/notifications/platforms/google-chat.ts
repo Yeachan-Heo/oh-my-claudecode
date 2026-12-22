@@ -29,6 +29,8 @@ const TOKEN_RENEW_MARGIN_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** A received message published longer ago than this is dropped: a command from a stopped listener must not reach a session. */
 const MAX_MESSAGE_AGE_MS = 60 * 60 * 1000;
+/** A pull ends after this long or when the listener stops. It is longer than the 60 s a long poll may take, so a legitimate poll is not cut short; a stalled pull ends and the loop retries it. */
+const PULL_TIMEOUT_MS = 70_000;
 const PULL_MAX_MESSAGES = 10;
 /** Pause after a pull that returned no messages; the REST pull call returns at once. */
 const EMPTY_POLL_MS = 3000;
@@ -177,16 +179,22 @@ export function choiceCards(payload: NotificationPayload): unknown[] {
   ];
 }
 
-async function createdMessageName(response: Response): Promise<string | undefined> {
+/** The name and thread of the message the Chat API created; a field the response lacks is undefined. */
+async function createdMessage(response: Response): Promise<{ messageId?: string; threadId?: string }> {
   try {
-    const body = (await response.json()) as { name?: unknown };
-    return typeof body.name === "string" ? body.name : undefined;
+    const body = (await response.json()) as { name?: unknown; thread?: { name?: unknown } };
+    const name = body.name;
+    const thread = body.thread?.name;
+    return {
+      messageId: typeof name === "string" ? name : undefined,
+      threadId: typeof thread === "string" ? thread : undefined,
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
-/** Post the payload to the configured space as one or more messages; stops at the first failed post. */
+/** Post the payload to the configured space as one or more messages; stops at the first failed post. Returns the name and thread of the last message posted. */
 export async function sendGoogleChat(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -203,6 +211,7 @@ export async function sendGoogleChat(
   const cards = choiceCards(payload);
   const parts = splitForGoogleChat(payload.message);
   let messageId: string | undefined;
+  let threadId: string | undefined;
   for (let i = 0; i < parts.length; i++) {
     const body: Record<string, unknown> = { text: parts[i] };
     if (i === parts.length - 1 && cards.length > 0) body.cardsV2 = cards;
@@ -216,12 +225,12 @@ export async function sendGoogleChat(
       if (!response.ok) {
         return { platform: PLATFORM, success: false, error: `google chat publish failed: HTTP ${response.status}` };
       }
-      messageId = await createdMessageName(response);
+      ({ messageId, threadId } = await createdMessage(response));
     } catch (error) {
       return { platform: PLATFORM, success: false, error: `google chat publish failed: ${errorText(error)}` };
     }
   }
-  return { platform: PLATFORM, success: true, messageId };
+  return { platform: PLATFORM, success: true, messageId, threadId };
 }
 
 interface ChatUser {
@@ -275,7 +284,8 @@ export function parseChatEvent(data: string, messageId: string): InboundMessage 
       sender: senderName,
       messageId,
       text: (message.argumentText ?? message.text ?? "").trim(),
-      replyTo: message.quotedMessageMetadata?.name,
+      // A reply in a thread without a quote names the thread; the registry matches it to the notification that started it.
+      replyTo: message.quotedMessageMetadata?.name ?? message.thread?.name,
     };
   }
   if (event.type === "CARD_CLICKED" && event.message?.name && event.action?.actionMethodName === GOOGLE_CHAT_CHOICE_FUNCTION) {
@@ -316,15 +326,26 @@ class GoogleChatHttpError extends Error {
 
 async function pullMessages(settings: GoogleChatSettings, fetchImpl: typeof fetch, signal: AbortSignal): Promise<ReceivedMessage[]> {
   const token = await accessToken(settings.serviceAccountFile, fetchImpl);
-  const response = await fetchImpl(`${PUBSUB_API}/${settings.subscription}:pull`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ maxMessages: PULL_MAX_MESSAGES }),
-    signal,
-  });
-  if (!response.ok) throw new GoogleChatHttpError(response.status);
-  const body = (await response.json()) as { receivedMessages?: unknown };
-  return Array.isArray(body.receivedMessages) ? (body.receivedMessages as ReceivedMessage[]) : [];
+  // The pull ends at PULL_TIMEOUT_MS or when the listener stops; a timed-out pull throws and the loop retries it.
+  const pull = new AbortController();
+  const stop = (): void => pull.abort();
+  const timer = setTimeout(stop, PULL_TIMEOUT_MS);
+  signal.addEventListener("abort", stop, { once: true });
+  if (signal.aborted) stop();
+  try {
+    const response = await fetchImpl(`${PUBSUB_API}/${settings.subscription}:pull`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ maxMessages: PULL_MAX_MESSAGES }),
+      signal: pull.signal,
+    });
+    if (!response.ok) throw new GoogleChatHttpError(response.status);
+    const body = (await response.json()) as { receivedMessages?: unknown };
+    return Array.isArray(body.receivedMessages) ? (body.receivedMessages as ReceivedMessage[]) : [];
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 async function acknowledge(settings: GoogleChatSettings, fetchImpl: typeof fetch, ackIds: string[]): Promise<void> {

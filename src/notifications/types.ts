@@ -272,6 +272,8 @@ export interface NotificationResult {
   success: boolean;
   error?: string;
   messageId?: string; // NEW: platform message ID for reply correlation
+  /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
+  threadId?: string;
 }
 
 /** Result of dispatching notifications for an event */

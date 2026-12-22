@@ -369,6 +369,7 @@ export async function notify(
             registerMessage({
               platform: r.platform,
               messageId: r.messageId,
+              threadId: r.threadId,
               sessionId: payload.sessionId,
               tmuxPaneId: payload.tmuxPaneId ?? "",
               tmuxSessionName: payload.tmuxSession || "",

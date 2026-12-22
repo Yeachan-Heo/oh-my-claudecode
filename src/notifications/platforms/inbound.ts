@@ -41,13 +41,6 @@ export class MessageDeduper {
       this.remembered.delete(oldest);
     }
   }
-
-  /** True the first time `key` is seen inside the window, and remembers it; false for a repeat. */
-  firstSeen(key: string): boolean {
-    if (this.has(key)) return false;
-    this.remember(key);
-    return true;
-  }
 }
 
 /** The key a message is remembered under: the platform and the message id. */

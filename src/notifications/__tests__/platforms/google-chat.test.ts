@@ -1,5 +1,5 @@
 import { generateKeyPairSync, createVerify } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -14,7 +14,8 @@ import {
   splitForGoogleChat,
   type GoogleChatSettings,
 } from "../../platforms/google-chat.js";
-import { decideAdapterMessage, senderAllowed, MessageDeduper } from "../../platforms/inbound.js";
+import { adapterMessageKey, decideAdapterMessage, recordAdapterMessage, senderAllowed, MessageDeduper } from "../../platforms/inbound.js";
+import { lookupByMessageId, registerMessage } from "../../session-registry.js";
 import type { NotificationPayload, ReplyRoute } from "../../types.js";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -344,10 +345,11 @@ describe("google chat inbound", () => {
         const decision = decideAdapterMessage(message, {
           routes: [route],
           allowed: (platform, senderId) => senderAllowed(platform, senderId, inboundEnv, pairingFile),
-          firstSeen: (platform, messageId) => deduper.firstSeen(`${platform}:${messageId}`),
+          firstSeen: (platform, messageId) => !deduper.has(adapterMessageKey(platform, messageId)),
           lookupReply: () => null,
           paneOfSession: () => undefined,
         });
+        recordAdapterMessage(deduper, message, "handled");
         decisions.push(`${message.senderId}:${decision.action}`);
       },
     });
@@ -357,6 +359,56 @@ describe("google chat inbound", () => {
     ]);
     expect(decisions).toEqual(["alice@example.com:route", "mallory@example.com:drop"]);
     expect(acked).toEqual([["ack-a", "ack-m"]]);
+  });
+
+  it("answers a thread reply with the session of the notification that started the thread, and not a message that starts a thread of its own", async () => {
+    const { file } = serviceAccountFile();
+    const root = mkdtempSync(join(tmpdir(), "gchat-thread-"));
+    const previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
+    process.env.OMC_TEST_REGISTRY_DIR = root;
+    try {
+      const fetchImpl = (async (url: string) => {
+        if (url === TOKEN_URL) return json({ access_token: "ya29.thread", expires_in: 3600 });
+        if (url === CHAT_URL) return json({ name: "spaces/AAA/messages/M1", thread: { name: "spaces/AAA/threads/T1" } });
+        throw new Error(`unexpected ${url}`);
+      }) as unknown as typeof fetch;
+      const sent = await sendGoogleChat({ ...payload, message: "done" }, env(file), fetchImpl);
+      expect(sent).toEqual({ platform: "google-chat", success: true, messageId: "spaces/AAA/messages/M1", threadId: "spaces/AAA/threads/T1" });
+      registerMessage({
+        platform: "google-chat",
+        messageId: sent.messageId ?? "",
+        threadId: sent.threadId,
+        sessionId: "s1",
+        tmuxPaneId: "%1",
+        tmuxSessionName: "",
+        event: "session-idle",
+        createdAt: new Date().toISOString(),
+      });
+      const chatEvent = (messageName: string, thread: string): string =>
+        Buffer.from(
+          JSON.stringify({
+            type: "MESSAGE",
+            space: { name: "spaces/AAA" },
+            user: { email: "alice@example.com" },
+            message: { name: messageName, text: "continue", thread: { name: thread } },
+          }),
+        ).toString("base64");
+      const context = {
+        routes: [],
+        allowed: () => true,
+        firstSeen: () => true,
+        lookupReply: (platform: string, messageId: string) => lookupByMessageId(platform, messageId),
+        paneOfSession: () => undefined,
+      };
+      const inThread = parseChatEvent(chatEvent("spaces/AAA/messages/U1", "spaces/AAA/threads/T1"), "pubsub-thread");
+      const ownThread = parseChatEvent(chatEvent("spaces/AAA/messages/U2", "spaces/AAA/threads/U2"), "pubsub-own");
+      expect(decideAdapterMessage(inThread!, context)).toMatchObject({ action: "reply", mapping: { sessionId: "s1" } });
+      expect(decideAdapterMessage(ownThread!, context)).toEqual({ action: "none" });
+    } finally {
+      if (previousRegistryDir === undefined) delete process.env.OMC_TEST_REGISTRY_DIR;
+      else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("drops a message published over an hour ago, logs it, and still acknowledges it with a timeout", async () => {
