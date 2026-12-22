@@ -50,7 +50,7 @@ function context(): PrepareContext {
     headSha: 'a'.repeat(40),
     baseSha: 'b'.repeat(40),
     registrationNonce: 'reg-1',
-    productionCommits: null,
+    productionCommits: [],
     executionApproval: { mode: 'container', source: 'container-recipe', basis: 'isolation-gate', by: 'omc', permission: 'container', head: 'a'.repeat(40), round: 1, reason: 'container execution' },
   };
 }

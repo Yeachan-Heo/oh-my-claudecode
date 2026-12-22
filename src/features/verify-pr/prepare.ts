@@ -61,8 +61,8 @@ export interface PrepareContext {
   headSha: string;
   baseSha: string;
   registrationNonce: string;
-  /** Non-merge commits of base..head, listed before any PR code runs; null when git cannot list them. */
-  productionCommits: string[] | null;
+  /** Non-merge commits of base..head, listed before any PR code runs. */
+  productionCommits: string[];
   executionApproval: Approval;
 }
 
@@ -127,26 +127,28 @@ function assertCloneUrl(url: string): void {
   throw new Error(`clone URL must be https://, git@ or an existing local path: ${url}`);
 }
 
-function ensureCache(cloneUrl: string, cacheDir: string, pr: number): void {
+/** Fetches the PR head and the PR's base commit. The base moves on the repository, so every round fetches it again. */
+function ensureCache(cloneUrl: string, cacheDir: string, pr: number, baseSha: string): void {
   if (!existsSync(cacheDir)) git(['clone', '--bare', '-q', '--', cloneUrl, cacheDir]);
   git(['-C', cacheDir, 'fetch', '-q', '--', cloneUrl, `+refs/pull/${pr}/head:refs/omc/pr/${pr}`]);
+  try {
+    git(['-C', cacheDir, 'fetch', '-q', '--', cloneUrl, `+${baseSha}:refs/omc/base/${pr}`]);
+  } catch {
+    throw new Error(`base commit ${baseSha} of PR ${pr} could not be fetched from ${cloneUrl}`);
+  }
 }
 
 function cloneRound(cacheDir: string, clone: string, pr: number, head: string): void {
   // The clone is PR-writable: with hardlinks its object files would be the cache's files, and a write would reach the cache.
   git(['clone', '-q', '--no-checkout', '--no-hardlinks', cacheDir, clone]);
-  git(['-C', clone, 'fetch', '-q', cacheDir, `+refs/omc/pr/${pr}:refs/omc/pr/${pr}`]);
+  git(['-C', clone, 'fetch', '-q', cacheDir, `+refs/omc/pr/${pr}:refs/omc/pr/${pr}`, `+refs/omc/base/${pr}:refs/omc/base/${pr}`]);
   git(['-C', clone, 'checkout', '-q', '--detach', head]);
 }
 
 /** Lists base..head of the fresh clone now, so the checker never reads the clone once the PR code can write to it. */
-function productionCommits(clone: string, baseSha: string, headSha: string): string[] | null {
-  try {
-    return git(['--no-replace-objects', '-C', clone, 'log', '--no-merges', '--format=%H', `${baseSha}..${headSha}`])
-      .split('\n').filter(Boolean).sort();
-  } catch {
-    return null;
-  }
+function productionCommits(clone: string, baseSha: string, headSha: string): string[] {
+  return git(['--no-replace-objects', '-C', clone, 'log', '--no-merges', '--format=%H', `${baseSha}..${headSha}`])
+    .split('\n').filter(Boolean).sort();
 }
 
 /** Ids of every issue comment on the PR, in API order. */
@@ -199,7 +201,7 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
   mkdirSync(roundDir, { recursive: true });
   mkdirSync(options.cacheRoot, { recursive: true });
-  ensureCache(cloneUrl, cacheDir, options.pr);
+  ensureCache(cloneUrl, cacheDir, options.pr, pr.baseRefOid);
   const clone = join(roundDir, 'clone');
   cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
   writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);

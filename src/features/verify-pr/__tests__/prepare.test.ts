@@ -130,15 +130,34 @@ describe('verify-pr prepare', () => {
     expect(context.productionCommits).toEqual([merged.sideSha, origin.headSha].sort());
   });
 
-  it('records null, not an error, when git cannot list base..head', () => {
+  it('refuses a round whose base commit cannot be fetched, instead of recording no commit list', () => {
     setGhRules(binDir, [
       { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: 'd'.repeat(40) }) },
       { match: 'api user', stdout: 'alice\n' },
       { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
       { match: 'issues/7/comments', stdout: '11\n' },
     ]);
-    const result = prepareRound(options({ trustPrHead: true }));
-    expect(result.context.productionCommits).toBeNull();
+    expect(() => prepareRound(options({ trustPrHead: true }))).toThrow(/base commit d{40} of PR 7 could not be fetched/);
+    expect(existsSync(join(root, 'context.json'))).toBe(false);
+  });
+
+  it('fetches the base again for a second round, so a base that moved after the cache was made is in the clone', () => {
+    const first = prepareRound(options({ trustPrHead: true, now: new Date('2026-12-22T10:00:00Z') }));
+    // main moves on after the cache exists; the PR head does not contain the new commit.
+    writeFileSync(join(origin.url, 'next.txt'), 'next\n');
+    git(origin.url, ['add', 'next.txt']);
+    git(origin.url, ['commit', '-q', '-m', 'next']);
+    const newBase = git(origin.url, ['rev-parse', 'HEAD']);
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: newBase }) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+    ]);
+    const second = prepareRound(options({ trustPrHead: true, now: new Date('2026-12-22T10:00:01Z') }));
+    expect(second.roundDir).not.toBe(first.roundDir);
+    expect(second.context.productionCommits).toEqual([origin.headSha]);
+    execFileSync('git', ['-C', join(second.roundDir, 'clone'), 'cat-file', '-e', `${newBase}^{commit}`]);
   });
 
   it('checks out the PR head in the round clone', () => {
