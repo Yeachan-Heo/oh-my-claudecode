@@ -22,10 +22,6 @@ const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 
-// Wires by the name batch.wireApi takes. DEFAULT_WIRE is the wire used when batch.wireApi is absent; none is the default yet.
-const WIRES = Object.freeze({ [anthropic.name]: anthropic });
-const DEFAULT_WIRE = null;
-
 const USAGE = 'usage: provider-batch <check|run|collect|retry|cancel|list|clean> [arguments]';
 const SHAPE = Object.freeze({
   check: { positional: 0, flags: [], values: [] },
