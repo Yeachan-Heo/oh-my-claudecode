@@ -108,6 +108,10 @@ interface Run {
   session: AgentSession;
   /** A session the run created for itself is closed when the run ends. */
   ownsSession: boolean;
+  /** Steer texts waiting for the turn in progress to end. Each goes to the session as the next prompt, in arrival order. */
+  steerBuffer: string[];
+  /** Set when the run is cancelled: from then on it takes no steer. */
+  stopping: boolean;
 }
 
 class HttpError extends Error {
@@ -202,7 +206,7 @@ class ServeApp {
   async close(server: Server): Promise<void> {
     this.closing = true;
     // A running turn is interrupted first, so the SDK does not keep working after the server is gone.
-    for (const run of this.runs.values()) if (run.state === 'running') void run.session.cancel().catch(() => undefined);
+    for (const run of this.runs.values()) if (run.state === 'running') void cancelRun(run).catch(() => undefined);
     for (const session of this.named.values()) session.close();
     for (const job of this.jobs.values()) this.scheduler.clearInterval(job.handle);
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
@@ -239,7 +243,7 @@ class ServeApp {
       tools: [...READ_ONLY_TOOLS],
       hooks: { PreToolUse: [{ hooks: [readOnlyGuard(this.cwd)] }] },
       withoutMcpServers: true,
-      // Attachments off: an `@path` in client text must not paste that file's contents into the session.
+      // Attachments off: no @path in client text and no nested CLAUDE.md is pasted into the session.
       env: { ...process.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' },
       ...(resume !== undefined ? { resume } : {}),
     });
@@ -272,10 +276,22 @@ class ServeApp {
       approvals: new Map(),
       session,
       ownsSession,
+      steerBuffer: [],
+      stopping: false,
     };
     this.runs.set(run.id, run);
-    session
-      .prompt(neutralizeAt(prompt), {
+    this.runTurn(run, neutralizeClientText(prompt), askClient);
+    return run;
+  }
+
+  /**
+   * Sends one prompt of the run and waits for its result. The session takes one message per turn, so a steer text waits
+   * in the buffer until the turn in progress ends, then goes out as the next prompt. The run ends at the result of the last
+   * one. A cancelled turn ends the run at once; cancelRun has already cleared the buffer.
+   */
+  private runTurn(run: Run, text: string, askClient: boolean): void {
+    run.session
+      .prompt(text, {
         onEvent: (event) => {
           const [name, data] = eventFrame(event);
           emit(run, name, data);
@@ -283,10 +299,13 @@ class ServeApp {
         onPermission: (request) => (askClient ? askApproval(run, request, this.scheduler) : Promise.resolve(false)),
       })
       .then(
-        (stopReason) => finish(run, stopReason),
+        (stopReason) => {
+          const next = stopReason === 'cancelled' ? undefined : run.steerBuffer.shift();
+          if (next !== undefined) this.runTurn(run, next, askClient);
+          else finish(run, stopReason);
+        },
         (error: unknown) => finish(run, error instanceof Error ? error : new Error(String(error))),
       );
-    return run;
   }
 
   private events(run: Run, req: IncomingMessage, res: ServerResponse): void {
@@ -318,18 +337,17 @@ class ServeApp {
   private async steer(run: Run, req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
     const text = requireString(body, 'text');
-    if (run.state !== 'running') throw new HttpError(409, 'run_not_accepting_steer', 'the run is not running');
-    try {
-      run.session.steer(neutralizeAt(text));
-    } catch {
-      throw new HttpError(409, 'run_not_accepting_steer', 'the run is not running');
+    // 200 means the text is in the buffer of a live run, which sends it after the turn in progress.
+    if (run.state !== 'running' || run.stopping) {
+      throw new HttpError(409, 'run_not_accepting_steer', 'the run is not running or is being cancelled');
     }
+    run.steerBuffer.push(neutralizeClientText(text));
     send(res, 200, { status: 'accepted' });
   }
 
   private async stop(run: Run, res: ServerResponse): Promise<void> {
     if (run.state !== 'running') throw new HttpError(409, 'run_not_running', 'the run is not running');
-    await run.session.cancel();
+    await cancelRun(run);
     send(res, 200, { status: 'cancelling' });
   }
 
@@ -405,7 +423,7 @@ class ServeApp {
     for (const runId of job.runIds) {
       const run = this.runs.get(runId);
       if (run === undefined) continue;
-      if (run.state === 'running') void run.session.cancel().catch(() => undefined);
+      if (run.state === 'running') void cancelRun(run).catch(() => undefined);
       this.runs.delete(runId);
     }
     send(res, 200, { status: 'deleted' });
@@ -584,7 +602,7 @@ class ServeApp {
 
   /** A chat, responses or streamed turn. A tool that needs a decision is denied. Resolves with why the turn stopped. */
   private runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<StopReason> {
-    return session.prompt(neutralizeAt(prompt), {
+    return session.prompt(neutralizeClientText(prompt), {
       onEvent,
       onPermission: () => Promise.resolve(false),
     });
@@ -629,10 +647,18 @@ function redactDeep(value: unknown): unknown {
   return value;
 }
 
+/** Cancels the run's turn. The steer texts not yet sent are dropped, and the run takes no more steer. */
+function cancelRun(run: Run): Promise<boolean> {
+  run.stopping = true;
+  run.steerBuffer.length = 0;
+  return run.session.cancel();
+}
+
 function finish(run: Run, outcome: StopReason | Error): void {
   if (run.state !== 'running') return;
   for (const decide of run.approvals.values()) decide(false);
   run.approvals.clear();
+  run.steerBuffer.length = 0;
   if (outcome instanceof Error) {
     run.state = 'failed';
     emit(run, 'run.failed', { error: outcome.message });
@@ -692,9 +718,13 @@ function contentText(content: unknown): string | undefined {
   return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
 }
 
-/** Client text with a space after every `@`, so the SDK reads an `@path` in it as plain text. */
-function neutralizeAt(text: string): string {
-  return text.replace(/@/g, '@ ');
+/**
+ * Client text as the SDK may read it. A space after every `@` keeps an `@path` in it from being read as a file. A text that
+ * starts with `/` (after its leading spaces) would run a CLI command, so it gets a marker in front.
+ */
+function neutralizeClientText(text: string): string {
+  const spaced = text.replace(/@/g, '@ ');
+  return /^\s*\//.test(spaced) ? `[client] ${spaced}` : spaced;
 }
 
 /** The prompt for a responses request: a string input is the prompt, a list of messages goes through chatPrompt. */

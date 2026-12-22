@@ -1,6 +1,6 @@
 /**
  * One conversation with the Claude Agent SDK. A single long-lived query() reads user messages from
- * a queue, so a running turn can be interrupted (interrupt() needs streaming input) and steered.
+ * a queue, so a running turn can be interrupted (interrupt() needs streaming input).
  * SDK messages become AgentEvents for the turn that is running; the protocol layers (ACP, HTTP)
  * only translate those events.
  */
@@ -79,8 +79,6 @@ export class AgentSession {
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
-  /** User messages sent to the SDK whose result has not arrived: the prompt plus each steer. */
-  private pendingResults = 0;
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
@@ -127,16 +125,8 @@ export class AgentSession {
     return new Promise<StopReason>((resolve, reject) => {
       this.turn = { handlers, resolve, reject };
       this.cancelling = false;
-      this.pendingResults += 1;
       this.queue.push(this.userMessage(text));
     });
-  }
-
-  /** Adds text to the running turn; the SDK reads it as the next user message. */
-  steer(text: string): void {
-    if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
-    this.pendingResults += 1;
-    this.queue.push(this.userMessage(text));
   }
 
   /** Interrupts the running turn. Its prompt then resolves as cancelled. Resolves false when nothing runs. */
@@ -216,9 +206,8 @@ export class AgentSession {
         }
         return;
       case 'result':
-        // One result comes per user message; an interrupted turn ends at its first result.
-        this.pendingResults = Math.max(0, this.pendingResults - 1);
-        if (this.pendingResults === 0 || this.cancelling) this.finishTurn(message);
+        // A turn is one prompt and ends at its result.
+        this.finishTurn(message);
         return;
     }
   }
@@ -227,7 +216,6 @@ export class AgentSession {
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;
-    this.pendingResults = 0;
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
@@ -238,7 +226,6 @@ export class AgentSession {
 
   private fail(error: Error): void {
     this.ended = error;
-    this.pendingResults = 0;
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;

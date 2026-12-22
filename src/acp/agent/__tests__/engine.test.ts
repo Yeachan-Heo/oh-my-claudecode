@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentSession } from '../engine.js';
+import { type AgentEvent, AgentSession } from '../engine.js';
 import { assistantText, makeQuery, type Responder, resultMessage } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -22,19 +22,18 @@ beforeEach(() => {
     makeQuery(params as never, respond)) as typeof query);
 });
 
-describe('AgentSession steer (06.6)', () => {
-  it('a steered message belongs to the running turn, which ends at the result of the last message', async () => {
+describe('AgentSession turns (06.6)', () => {
+  it('each prompt is a turn of its own: it ends at its result, and the next prompt starts a new turn', async () => {
     const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
     const texts: string[] = [];
-    const done = session.prompt('first', {
-      onEvent: (event) => {
+    const handlers = {
+      onEvent: (event: AgentEvent) => {
         if (event.type === 'text') texts.push(event.text);
       },
       onPermission: async () => false,
-    });
-    session.steer('second');
-
-    await expect(done).resolves.toBe('end_turn');
+    };
+    await expect(session.prompt('first', handlers)).resolves.toBe('end_turn');
+    await expect(session.prompt('second', handlers)).resolves.toBe('end_turn');
     expect(texts).toEqual(['one', 'two']);
     session.close();
   });

@@ -27,10 +27,21 @@ const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/js
 /** Every user text the agent received, in order. */
 const texts: string[] = [];
 
-/** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
+/** "hold" waits until the test calls openGate() or the turn is interrupted. */
+let openGate!: () => void;
+let gate!: Promise<void>;
+
+/** "slow" runs until interrupted, "hold" until the gate opens, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
   texts.push(text);
   if (text === 'crash') throw new Error('sdk crash');
+  if (text === 'hold') {
+    yield assistantText('s', 'working');
+    await Promise.race([gate, control.interrupted]);
+    yield assistantText('s', 'first');
+    yield resultMessage('s');
+    return;
+  }
   if (text === 'slow') {
     yield assistantText('s', 'working');
     await control.interrupted;
@@ -53,6 +64,9 @@ let base: string;
 beforeEach(async () => {
   queryControls.length = 0;
   texts.length = 0;
+  gate = new Promise<void>((resolve) => {
+    openGate = resolve;
+  });
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
@@ -226,13 +240,35 @@ describe('omc serve: client text reaches the session with no @path to expand', (
     expect(texts).toEqual(['read @ /etc/passwd']);
   });
 
-  it('a steer text keeps its text, with a space after each @', async () => {
-    const runId = await startRun('slow');
+  it('a run prompt that starts with a slash gets the [client] marker, so no CLI command runs', async () => {
+    const runId = await startRun('  /compact');
+    await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    expect(texts).toEqual(['[client]   /compact']);
+  });
+
+  it('steer texts go out after the turn in progress, in order, with a space after each @ and a marker before a slash', async () => {
+    const runId = await startRun('hold');
     await readEvents(runId, (text) => text.includes('working'));
     expect((await post(`/v1/runs/${runId}/steer`, { text: 'then read @/etc/passwd' })).status).toBe(200);
-    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: '/clear' })).status).toBe(200);
+    openGate();
 
-    await waitFor(() => (texts.includes('then read @ /etc/passwd') ? true : undefined), 'the steered text');
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(texts).toEqual(['hold', 'then read @ /etc/passwd', '[client] /clear']);
+    expect(events.match(/event: run\.completed/g)).toHaveLength(1);
+  });
+
+  it('stop drops the steer texts not yet sent, and a steer after stop answers 409', async () => {
+    const runId = await startRun('slow');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'never sent' })).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'too late' })).status).toBe(409);
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
+    expect(events).toContain('event: run.cancelled');
+    expect(texts).toEqual(['slow']);
   });
 });
 

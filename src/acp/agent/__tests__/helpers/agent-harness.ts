@@ -133,9 +133,37 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     },
   };
   queryControls.push(control);
-  async function* run(): AsyncGenerator<Message, void> {
+  // Like the CLI with attachments off: a message that reaches the prompt stream during a turn is read and dropped, so it
+  // gets no result. Between turns the next message waits here until the generator takes it.
+  const waiting: Message[] = [];
+  let inTurn = false;
+  let ended = false;
+  let wake: (() => void) | undefined;
+  void (async () => {
     for await (const message of params.prompt) {
-      yield* respond(userText(message), control);
+      if (inTurn) continue;
+      waiting.push(message);
+      wake?.();
+      wake = undefined;
+    }
+    ended = true;
+    wake?.();
+    wake = undefined;
+  })();
+  async function* run(): AsyncGenerator<Message, void> {
+    for (;;) {
+      while (waiting.length === 0 && !ended) await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+      const message = waiting.shift();
+      if (message === undefined) return;
+      inTurn = true;
+      for await (const out of respond(userText(message), control)) {
+        // The turn is over once its result is yielded: a message sent from then on starts the next turn.
+        if (out.type === 'result') inTurn = false;
+        yield out;
+      }
+      inTurn = false;
     }
   }
   return Object.assign(run(), {

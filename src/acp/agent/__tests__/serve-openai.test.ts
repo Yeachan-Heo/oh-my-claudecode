@@ -466,6 +466,15 @@ describe('omc serve: client text reaches the session with no @path to expand', (
     await finishLatestJobRun();
     expect(prompts).toEqual(['read @ /etc/passwd']);
   });
+
+  it('a chat, responses or job prompt that starts with a slash gets the [client] marker, so no CLI command runs', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: '/compact' }] });
+    await postJson('/v1/responses', { model: 'omc', input: '/compact' });
+    await post('/api/jobs', { interval_seconds: 60, prompt: '/compact' });
+    scheduler.advance(60_000);
+    await finishLatestJobRun();
+    expect(prompts).toEqual(['[client] /compact', '[client] /compact', '[client] /compact']);
+  });
 });
 
 describe('omc serve: read-only sessions', () => {
