@@ -32,7 +32,6 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
-- [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
