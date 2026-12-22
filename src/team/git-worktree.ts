@@ -693,10 +693,25 @@ function isAncestorCommit(cwd: string, ancestor: string, descendant: string): bo
 }
 
 /**
+ * The ref that holds a base worker's commits: the branch recorded when its worktree was created (a resumed branch
+ * keeps its own name), else the commit at the head of its live worktree, else the generated worker branch.
+ * Returns undefined when none of them exists.
+ */
+function resolveWorkerBaseRef(repoRoot: string, teamName: string, workerName: string): string | undefined {
+  const recorded = readMetadata(repoRoot, teamName).find(entry => entry.workerName === workerName);
+  if (recorded && recorded.branch && localBranchExists(repoRoot, recorded.branch)) return recorded.branch;
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  const head = existsSync(wtPath) ? workerWorktreeHead(wtPath) : undefined;
+  if (head) return head;
+  const generated = getBranchName(teamName, workerName);
+  return localBranchExists(repoRoot, generated) ? generated : undefined;
+}
+
+/**
  * Fast-forward a clean worker worktree onto the branch of the worker that owns its base task, so a stacked
  * task starts from that worker's commits. Throws stack_base_unavailable when the worktree is missing or dirty,
- * the base branch does not exist, or HEAD and the base have diverged. A worktree that already holds the base
- * commit is left as it is. Never rebases or merges.
+ * the base worker has no branch or worktree, or HEAD and the base have diverged. A worktree that already holds
+ * the base commit is left as it is. Never rebases or merges.
  */
 export function advanceWorkerWorktreeToBase(
   teamName: string,
@@ -719,30 +734,32 @@ export function advanceWorkerWorktreeToBase(
     const agentsPath = join(wtPath, 'AGENTS.md');
     const current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const partialInstall = backup.hadOriginal && current === (backup.originalContent ?? '');
-    if (current !== undefined && current !== backup.installedContent && !partialInstall) {
+    // A deleted overlay is a change too: git does not report an ignored AGENTS.md, so it must be checked here.
+    if (current === undefined) fail(`agents_dirty: ${workerName} deleted the managed root AGENTS.md`);
+    if (current !== backup.installedContent && !partialInstall) {
       fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
     }
   }
-  const baseBranch = getBranchName(teamName, baseWorkerName);
-  if (!localBranchExists(repoRoot, baseBranch)) fail(`base branch ${baseBranch} does not exist`);
-  if (isAncestorCommit(wtPath, baseBranch, 'HEAD')) return;
-  if (!isAncestorCommit(wtPath, 'HEAD', baseBranch)) fail(`HEAD of ${workerName} has diverged from ${baseBranch}`);
+  const baseRef = resolveWorkerBaseRef(repoRoot, teamName, baseWorkerName)
+    ?? fail(`base worker ${baseWorkerName} has no branch or worktree`);
+  if (isAncestorCommit(wtPath, baseRef, 'HEAD')) return;
+  if (!isAncestorCommit(wtPath, 'HEAD', baseRef)) fail(`HEAD of ${workerName} has diverged from ${baseRef}`);
   // A root AGENTS.md change in the base would block the fast-forward over the overlay: restore the original before
   // merging, then reinstall the overlay over the base's AGENTS.md, whether the merge succeeds or throws.
   const baseChangesAgents = backup !== null
-    && git(repoRoot, ['diff', '--name-only', 'HEAD', baseBranch, '--'], wtPath).split('\n').includes('AGENTS.md');
+    && git(repoRoot, ['diff', '--name-only', 'HEAD', baseRef, '--'], wtPath).split('\n').includes('AGENTS.md');
   if (backup && baseChangesAgents) {
     if (!restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath).restored) {
       fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
     }
     try {
-      git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
+      git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
     } finally {
       installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
     }
     return;
   }
-  git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
+  git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
 }
 
 /**
@@ -773,7 +790,8 @@ export function checkWorkerWorktreeRemovalSafety(
     validateResolvedPath(agentsPath, wtPath);
     const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
-    if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
+    // A deleted overlay (currentContent undefined) is a change to a tracked or managed file and blocks removal too.
+    if (currentContent !== backup.installedContent && !isPartialInstallOriginal) {
       const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
       (error as Error & { code?: string }).code = 'agents_dirty';
       throw error;

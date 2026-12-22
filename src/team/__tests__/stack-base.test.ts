@@ -190,7 +190,11 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
         subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
       }, repo);
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
-      expect(claimed).toMatchObject({ ok: false, error: 'stack_base_unavailable' });
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/base worker worker-1 has no branch or worktree/),
+      });
     });
   });
 
@@ -251,9 +255,60 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(claimed).toMatchObject({ ok: true });
       expect(git(worker.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
+
+    it('claims a stacked task for another worker when the base worker resumed a named branch', async () => {
+      writeTeamConfig(repo, 'named');
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+        resumeBranch: 'feat/layer-1',
+      })!;
+      const dependent = ensureWorkerWorktree(teamName, 'worker-2', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+      })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const baseCommit = commitFile(base.path, 'base.txt', 'base\n', 'Base work');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      await teamCreateTask(teamName, {
+        subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    });
   });
 
   describe('managed root AGENTS.md on a stacked claim', () => {
+    it('withdraws the claim when the worker deleted the managed root AGENTS.md', async () => {
+      const { dependent } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      rmSync(join(dependent.path, 'AGENTS.md'));
+      const headBefore = git(dependent.path, ['rev-parse', 'HEAD']);
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/agents_dirty/),
+      });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    });
+
+    it('withdraws the claim when the worker deleted a tracked root AGENTS.md', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      const { dependent } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      rmSync(join(dependent.path, 'AGENTS.md'));
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/agents_dirty/),
+      });
+    });
+
     it('withdraws the claim when the worker edited the managed root AGENTS.md', async () => {
       const { dependent } = await completedBaseWithDependent();
       installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
