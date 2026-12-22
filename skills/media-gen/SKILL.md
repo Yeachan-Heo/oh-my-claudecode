@@ -28,7 +28,7 @@ Routes one request to one of three generation paths. Runs only when the user inv
 | `music` | `generate_music` with `output_path` ending in `.mp3` | `references/music.md` |
 | `video` | `video_generate` (`action: generate`), then `status` | `references/video.md` |
 
-Read the reference for the chosen kind before the first call. Use `--out <file>` as `output_path`; without it choose a name in the project from the description.
+Read the reference for the chosen kind before the first call. Use `--out <file>` as `output_path` for speech and music; without it choose a name in the project from the description. `video_generate` has no output path: for `--out` with video, copy the file at `outputPath` to `<file>` after `status` reports `succeeded`.
 
 ## Output
 
@@ -40,5 +40,6 @@ Read the reference for the chosen kind before the first call. Use `--out <file>`
 
 - 402 (credits): tell the user the organization needs more Letta credits. Do not retry.
 - 400: show the message. Correct the field it names and try once.
-- 500: the tool already retried once. Report the failure.
+- 500: the tool retries once for speech and music only. Report the failure.
+- Video: the job's `error` is a code, not a message. `provider_error` means Letta refused or failed the job (the text is not kept): suggest a changed prompt or model. Also `timeout`, `too_large`, `cancelled`, `worker_lost`, `no_provider`, `config_error`, `worker_error`. Do not call `generate` again without the user's consent: each new job is a new paid video.
 - Never print the key, put it in a file name, or pass it on a command line.

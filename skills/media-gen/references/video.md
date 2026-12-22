@@ -8,16 +8,14 @@ Written for this plugin. The API facts come from the video-generation skill of l
 2. A detached worker submits the job to Letta, polls it until it completes, and saves the MP4 under `.omc/media/`.
 3. `video_generate` with `action: "status"` and the `job_id` reports the state: `queued`, `running`, `succeeded` or `failed`, with `outputPath` once it succeeds.
 
-A failed Letta job reports `provider_error`. The Letta error text is not kept in the job file, so tell the user the job failed and suggest a changed prompt or model.
-
 ## Parameters
 
-- `duration`, `resolution`, `aspect_ratio`: optional. The provider sends them only when the chosen model lists the value. A value outside the list stops the job before any submit. Other providers ignore these fields.
-- `idempotency_key`: a repeated `generate` with the same key and prompt returns the same job.
+- `duration`, `resolution`, `aspect_ratio`: optional. Setting any of them limits the call to letta: without letta in the provider chain the call is refused before a job exists. The values are checked against the model's lists (`/v1/videos/models`) before the job is created; a value outside the list is refused with the allowed values, and nothing is sent. Other providers never receive these fields.
+- `idempotency_key`: a repeated `generate` with the same key, prompt, parameters and providers returns the same job. A failed job is not reused: a new `generate` starts a new job.
 
 ## Models
 
-The model id is set in `.omc-config.json` as `media.models.video.letta`. When the call sets `duration`, `resolution` or `aspect_ratio`, the provider reads `/v1/videos/models` before it submits and refuses a model that the list does not contain; a call with only a prompt makes no such check. Model lists change often, so do not reuse an id from memory without checking. Some providers filter prompts more strictly than others; if one refuses a prompt, a different listed model can be tried instead of rewording to get around the filter.
+The model id is set in `.omc-config.json` as `media.models.video.letta`. Model lists change often, so do not reuse an id from memory without checking. Some providers filter prompts more strictly than others; if one refuses a prompt, a different listed model can be tried instead of rewording to get around the filter.
 
 ## Writing the prompt
 
@@ -25,8 +23,18 @@ The model id is set in `.omc-config.json` as `media.models.video.letta`. When th
 - For several shots, list them in order with timestamps and end on the payoff shot.
 - Describe sound only when the chosen model supports audio.
 
+## Output
+
+- `--out <file>` is not a field of `video_generate`. After `status` reports `succeeded`, copy the file at `outputPath` to `<file>`.
+
 ## Errors
 
-- 402: the organization lacks credits for the video. Tell the user; do not resubmit.
-- 400, 404, 500: the body carries a `message`; show it.
-- Expired or cancelled jobs are reported as `failed`.
+The job's `error` is a code, and the Letta error text is not kept in the job file. Codes:
+
+- `provider_error`: Letta refused the request or the render failed. The status and message are not visible here, so say the job failed and suggest a changed prompt or model. A 402 (not enough credits) also arrives as `provider_error`: tell the user to check the organization credits.
+- `timeout`: the job did not finish within the timeout (300 s by default).
+- `too_large`: the video is over `maxMb` (16 MB by default).
+- `cancelled`, `worker_lost`: the job was stopped, or its worker stopped without a result.
+- `no_provider`, `config_error`, `worker_error`: the configuration or the worker is broken; check the settings.
+
+Do not call `generate` again for the same request without the user's consent: a repeat after a paid job starts another paid video. A `provider_error` after a request was sent is not retried on another provider.
