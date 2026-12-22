@@ -875,7 +875,7 @@ omc mcp search github --limit 5 --json
 - Up to three result pages are read; results are sorted by use count, highest first
 - Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
 - Each request times out after 15 seconds; a response larger than 2 MB is rejected
-- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `--json` prints the full result list; exit code `1` when the registry answers with an error, or when every server-details read fails and nothing matches
 - `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
 
 ### `omc mcp add`
