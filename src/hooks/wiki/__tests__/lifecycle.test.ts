@@ -230,6 +230,97 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(receipt.undoneBy).toBeUndefined();
   });
 
+  it('carries to the replacement the relations whose quote the new content still holds', () => {
+    seed('billing.md', 'Billing', 'Billing text.');
+    seed('auth.md', 'Auth', 'Billing is kept. Login is old.', {
+      relations: [
+        { rel: 'USES', to: 'billing.md', source: 'notes.md', evidence: 'Billing is kept.' },
+        { rel: 'USES', to: 'billing.md', source: 'notes.md', evidence: 'Login is old.' },
+      ],
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'Billing is kept.',
+      expectedRevision: 1,
+      requestId: 'req-correct-relations',
+      reason: 'login removed',
+    });
+
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.relations).toEqual([
+      { rel: 'USES', to: 'billing.md', source: 'notes.md', evidence: 'Billing is kept.' },
+    ]);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.relations).toHaveLength(2);
+  });
+
+  it('finishes a correct that an interruption stopped after it wrote the replacement, when the request comes again', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const input = {
+      action: 'correct' as const,
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-resume-1',
+      reason: 'fixed the flow',
+    };
+    // The interrupted run wrote the replacement and stopped before it superseded the page.
+    writePage(tempDir, {
+      filename: 'auth-v2.md',
+      frontmatter: {
+        title: 'Auth v2',
+        tags: ['memory'],
+        created: T0,
+        updated: T0,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        supersedes: ['auth.md'],
+      },
+      content: '\n# Auth v2\n\nnew text\n',
+    });
+
+    const receipt = runWikiLifecycle(tempDir, input);
+
+    expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(receipt.effects.map(effect => effect.kind)).toEqual(['create', 'write']);
+    expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
+  });
+
+  it('finishes a correct that an interruption stopped before its receipt, and undo of it restores the page', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const input = {
+      action: 'correct' as const,
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-resume-2',
+      reason: 'fixed the flow',
+    };
+    runWikiLifecycle(tempDir, input);
+    // The receipt is the last thing a correct writes: without it the same request has to finish the operation.
+    fs.rmSync(wikiPath('.receipts/req-correct-resume-2.json'));
+
+    const receipt = runWikiLifecycle(tempDir, input);
+
+    expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
+    expect(receipt.effects.map(effect => effect.kind)).toEqual(['create', 'write']);
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-resume-2',
+      requestId: 'req-undo-resume-2',
+      reason: 'not needed',
+    });
+    expect(listPages(tempDir)).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.content).toContain('old text');
+  });
+
   it('refuses a merge whose archive target is taken, before any page changes', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');

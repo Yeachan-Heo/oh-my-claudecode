@@ -9,7 +9,8 @@
  *
  * Every operation runs under the wiki lock and writes through writePageUnsafe, so each
  * replaced version stays in the history. The receipt, .receipts/<requestId>.json, lists
- * the effects. A repeated request id returns that receipt and changes nothing.
+ * the effects. A repeated request id returns that receipt and changes nothing; a correct that an interruption stopped
+ * before its receipt is completed by the repeat.
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
@@ -183,6 +184,57 @@ function writeTracked(root: string, page: WikiPage, requestId: string, op: strin
   effects.push(effect);
 }
 
+/** A replacement an interrupted correct left behind: it supersedes the page and holds the content the request gives. */
+function isInterruptedReplacement(replacement: WikiPage, original: WikiPage, content: string): boolean {
+  const supersedes = replacement.frontmatter.supersedes ?? [];
+  return supersedes.length === 1 && supersedes[0] === original.filename && replacement.content.trim() === content.trim();
+}
+
+/** True when the page's last write superseded it for this request, so the interrupted correct got that far. */
+function supersededByRequest(root: string, page: WikiPage, by: string, requestId: string): boolean {
+  if (page.frontmatter.superseded_by !== by) return false;
+  const rows = readHistoryRows(getWikiDir(root), page.filename);
+  const last = rows[rows.length - 1];
+  return last?.op === 'correct' && last.requestId === requestId;
+}
+
+/**
+ * Complete a correct that an interruption stopped after it wrote the replacement. The replacement is not written again:
+ * the superseded version is written when it was not yet, and the effects are rebuilt from the files as they stand.
+ */
+function finishCorrect(
+  root: string,
+  original: WikiPage,
+  replacement: WikiPage,
+  requestId: string,
+  reason: string,
+  effects: WikiLifecycleEffect[],
+): void {
+  effects.push({
+    kind: 'create',
+    filename: replacement.filename,
+    sha256After: sha256Hex(readFileSync(join(getWikiDir(root), replacement.filename))),
+  });
+  if (isActivePage(original)) {
+    writeTracked(root, supersededPage(original, replacement.filename, replacement.frontmatter.created, reason), requestId, 'correct', effects);
+    return;
+  }
+  // The interrupted run wrote the superseded version last, so only its receipt is missing.
+  if (!supersededByRequest(root, original, replacement.filename, requestId)) requireActive(original);
+  const revisionAfter = original.frontmatter.revision ?? 1;
+  effects.push({
+    kind: 'write',
+    filename: original.filename,
+    revisionBefore: revisionAfter - 1,
+    revisionAfter,
+    sha256After: sha256Hex(readFileSync(join(getWikiDir(root), original.filename))),
+  });
+}
+
+/**
+ * The replacement takes the relations whose quote the new content still holds. The others stay with the replaced page.
+ * A repeat of a request that an interruption stopped is completed by finishCorrect.
+ */
 function correct(
   root: string,
   request: Extract<WikiLifecycleInput, { action: 'correct' }>,
@@ -190,14 +242,20 @@ function correct(
   effects: WikiLifecycleEffect[],
 ): void {
   const original = loadPage(root, request.page);
+  const filename = resolvePageFilename(root, request.title);
+  const existing = filename === original.filename ? null : readPage(root, filename);
+  const content = `\n# ${request.title}\n\n${request.content}\n`;
+  if (existing && isInterruptedReplacement(existing, original, content)) {
+    finishCorrect(root, original, existing, requestId, request.reason, effects);
+    return;
+  }
   requireActive(original);
   requireRevision(original, request.expectedRevision);
-  const filename = resolvePageFilename(root, request.title);
   if (filename === original.filename) throw new Error('the replacement needs another title than the page it replaces');
-  if (readPage(root, filename)) throw new Error(`a page already exists: ${filename}`);
+  if (existing) throw new Error(`a page already exists: ${filename}`);
 
   const now = nowIso();
-  const content = `\n# ${request.title}\n\n${request.content}\n`;
+  const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));
   const aliases = (original.frontmatter.aliases ?? []).filter(alias => alias !== request.title);
   const replacement: WikiPage = {
     filename,
@@ -215,6 +273,7 @@ function correct(
       ...(aliases.length > 0 ? { aliases } : {}),
       ...(original.frontmatter.valid_from ? { valid_from: original.frontmatter.valid_from } : {}),
       ...(original.frontmatter.valid_until ? { valid_until: original.frontmatter.valid_until } : {}),
+      ...(relations.length > 0 ? { relations } : {}),
       supersedes: [original.filename],
     },
     content,
