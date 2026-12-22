@@ -714,6 +714,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },
