@@ -94,7 +94,8 @@ export class TaskStore {
 
   /**
    * The task of this messageId, created when it is new. A messageId used by another peer is refused, and so is a contextId
-   * that another peer created.
+   * that another peer created. A task of a known contextId runs in the directory of that context's first task, where its claude session
+   * lives, so the directory the server had now is not used for it.
    */
   open(input: { peer: string; messageId: string; contextId?: string; cwd: string }): { task: TaskRecord; created: boolean } {
     const tasks = this.load();
@@ -103,16 +104,19 @@ export class TaskStore {
       if (same.peer !== input.peer) throw new MessageOwnershipError('that messageId belongs to another peer');
       return { task: same, created: false };
     }
+    let cwd = input.cwd;
     if (input.contextId !== undefined) {
       const owner = tasks.find((task) => task.contextId === input.contextId);
       if (owner && owner.peer !== input.peer) throw new ContextOwnershipError('that contextId belongs to another peer');
+      // A legacy owner has no recorded directory: the new task then has none either, and approve refuses it.
+      if (owner) cwd = owner.cwd;
     }
     const task: TaskRecord = {
       taskId: randomUUID(),
       contextId: input.contextId ?? randomUUID(),
       messageId: input.messageId,
       peer: input.peer,
-      cwd: input.cwd,
+      cwd,
       state: 'queued',
       updatedAt: new Date().toISOString(),
     };

@@ -33,6 +33,13 @@ describe('task contract', () => {
     expect(store.open({ peer: 'alpha', messageId: 'm3', contextId: 'ctx-1', cwd: CWD }).created).toBe(true);
   });
 
+  it('runs a later task of a context in the directory of the context, not in the one it arrived in', () => {
+    const store = new TaskStore(storeFile());
+    store.open({ peer: 'alpha', messageId: 'm1', contextId: 'ctx-1', cwd: CWD });
+    const later = store.open({ peer: 'alpha', messageId: 'm2', contextId: 'ctx-1', cwd: '/elsewhere' });
+    expect(later.task.cwd).toBe(CWD);
+  });
+
   it('keeps tasks for the next store on the same file', () => {
     const file = storeFile();
     const taskId = new TaskStore(file).open({ peer: 'alpha', messageId: 'm1', cwd: CWD }).task.taskId;
