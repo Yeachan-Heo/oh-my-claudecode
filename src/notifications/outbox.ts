@@ -380,10 +380,11 @@ function settle(file: string, outcome: DeliveryOutcome): void {
 }
 
 /**
- * Sends the queued deliveries, oldest first, 16 at a time. Each file is claimed
- * first, so concurrent drains send each delivery once. 2xx removes the file;
- * 400, 413 and 422 move it to corrupt/; a delivery older than seven days moves to
- * expired/ without a request; anything else returns to the queue for the next drain.
+ * Sends the queued deliveries, oldest first, 16 at a time. Each batch is claimed
+ * just before it is sent, so concurrent drains send each delivery once, and a drain
+ * that runs long never holds claims old enough to look abandoned. 2xx removes the
+ * file; 400, 413 and 422 move it to corrupt/; a delivery older than seven days moves
+ * to expired/ without a request; anything else returns to the queue for the next drain.
  * A claim that a drain left unfinished for ten minutes returns to the queue too.
  */
 export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: number } = {}): Promise<DrainReport> {
@@ -394,28 +395,37 @@ export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: num
   const fetchImpl = options.fetchImpl ?? fetch;
   releaseStaleClaims(Date.now());
 
-  const due: Array<{ file: string; entry: OutboxEntry }> = [];
+  // Lists the queue without claiming it. An unreadable file is claimed and quarantined here;
+  // a file that is gone (another drain took it) fails the claim and is left alone.
+  const queued: Array<{ file: string; entry: OutboxEntry }> = [];
   for (const name of readdirSync(root)) {
     if (!name.endsWith(".json")) continue;
-    const file = claim(join(root, name));
-    if (file === null) continue;
+    const file = join(root, name);
     const entry = readEntry(file);
-    if (!entry) {
-      quarantine(file, "corrupt");
+    if (entry) {
+      queued.push({ file, entry });
+      continue;
+    }
+    const claimed = claim(file);
+    if (claimed !== null) {
+      quarantine(claimed, "corrupt");
       report.corrupt += 1;
-      continue;
     }
-    if (now - Date.parse(entry.queuedAt) > MAX_AGE_MS) {
-      quarantine(file, "expired");
-      report.expired += 1;
-      continue;
-    }
-    due.push({ file, entry });
   }
-  due.sort((a, b) => Date.parse(a.entry.queuedAt) - Date.parse(b.entry.queuedAt));
+  queued.sort((a, b) => Date.parse(a.entry.queuedAt) - Date.parse(b.entry.queuedAt));
 
-  for (let start = 0; start < due.length; start += DRAIN_CONCURRENCY) {
-    const batch = due.slice(start, start + DRAIN_CONCURRENCY);
+  for (let start = 0; start < queued.length; start += DRAIN_CONCURRENCY) {
+    const batch: Array<{ file: string; entry: OutboxEntry }> = [];
+    for (const { file, entry } of queued.slice(start, start + DRAIN_CONCURRENCY)) {
+      const claimed = claim(file);
+      if (claimed === null) continue;
+      if (now - Date.parse(entry.queuedAt) > MAX_AGE_MS) {
+        quarantine(claimed, "expired");
+        report.expired += 1;
+        continue;
+      }
+      batch.push({ file: claimed, entry });
+    }
     const outcomes = await Promise.all(
       batch.map(async ({ file, entry }) => {
         const outcome = await deliver(entry, fetchImpl);

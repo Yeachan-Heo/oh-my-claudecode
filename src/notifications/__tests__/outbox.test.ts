@@ -289,6 +289,33 @@ describe("notification outbox", () => {
     expect(receiver.received.map((item) => item.requestId)).toEqual(["old-1"]);
   });
 
+  it("claims each batch just before sending it, so a second drain does not take a long drain's claims", async () => {
+    receiver.status = 200;
+    const ids = Array.from({ length: 40 }, (_, index) => `batch-${String(index).padStart(2, "0")}`);
+    ids.forEach((id, index) => enqueueDelivery(id, queuedInput(receiver.url), Date.now() - (ids.length - index) * 1000));
+
+    // Only Date is faked. Eleven minutes pass during the first batch; the second drain starts while the
+    // second batch is in flight. Claims older than ten minutes would be released by that drain.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let requests = 0;
+    let concurrent: Promise<DrainReport> | undefined;
+    const fetchImpl: typeof fetch = (input, init) => {
+      requests += 1;
+      if (requests === 16) vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+      if (requests === 17) concurrent = drainOutbox();
+      return fetch(input, init);
+    };
+
+    try {
+      const first = await drainOutbox({ fetchImpl });
+      const second = await concurrent;
+      expect(first.sent + (second?.sent ?? 0)).toBe(ids.length);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(receiver.received.map((item) => item.requestId).sort()).toEqual([...ids].sort());
+  });
+
   it("returns a claim left by a stopped drain to the queue only after ten minutes", async () => {
     enqueueDelivery("claimed-1", queuedInput(receiver.url));
     const sending = join(outboxRoot(), "sending");
