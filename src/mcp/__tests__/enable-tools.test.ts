@@ -200,6 +200,16 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
+    expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
+  });
+
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
     const registry = buildAllTools(ALL_GATES);
     for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
