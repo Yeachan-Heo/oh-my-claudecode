@@ -13,6 +13,8 @@ export interface TempEntry {
   category: TempCategory;
   trackedAt: string;
   sessionId: string;
+  // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
+  tmpRoot?: string;
 }
 
 export interface TempTrackedFile {

@@ -167,6 +167,7 @@ describe('sweepTempCleanup', () => {
     expect(result.deleted).toEqual([]);
     expect(existsSync(file)).toBe(true);
     expect(entriesOf('sA').map((entry) => entry.path)).toContain(real);
+    expect(entriesOf('sA')[0]?.tmpRoot).toBe(realpathSync(tmpdir()));
   });
 
   it('deletes the test files of the ending session and logs the decision', () => {

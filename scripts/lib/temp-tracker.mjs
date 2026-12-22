@@ -167,7 +167,8 @@ export function writeTempTracked(file, data) {
  */
 export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir, projectDir });
+  const root = realpathOr(tmpRoot ?? tmpdir());
+  const hit = classifyTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
@@ -179,6 +180,7 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     category: hit.category,
     trackedAt: now.toISOString(),
     sessionId,
+    tmpRoot: root,
   });
   // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
   writeTempTracked(file, { endedAt: null, entries: data.entries });
@@ -248,9 +250,18 @@ function dropReason(entry, tmpRoot) {
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
   const hit = classifyTempFile(entry.path, { tmpRoot });
   if (!hit || hit.path !== entry.path || hit.category !== entry.category) {
-    return isInside(realpathOr(tmpRoot), entry.path) ? 'out of scope' : OTHER_TEMP_ROOT;
+    if (isInside(realpathOr(tmpRoot), entry.path)) return 'out of scope';
+    return trackedInOtherRoot(entry) ? OTHER_TEMP_ROOT : 'out of scope';
   }
   return null;
+}
+
+// True when a row was tracked under another temp folder (its tmpRoot) and its file still lies there as a tracked file would.
+// A hand-written row, or one written before tmpRoot was recorded, has no tmpRoot and is refused.
+function trackedInOtherRoot(entry) {
+  if (typeof entry.tmpRoot !== 'string' || entry.tmpRoot === '') return false;
+  const hit = classifyTempFile(entry.path, { tmpRoot: entry.tmpRoot });
+  return hit !== null && hit.path === entry.path && hit.category === entry.category;
 }
 
 /**
