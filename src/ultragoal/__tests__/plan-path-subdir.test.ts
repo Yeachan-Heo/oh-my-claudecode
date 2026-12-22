@@ -8,10 +8,12 @@ import {
   buildClaudeGoalInstruction,
   createUltragoalPlan,
   planPathFromCwd,
+  recordSessionPlanId,
   startNextUltragoal,
   ultragoalGoalsPath,
   ultragoalLedgerPath,
 } from '../artifacts.js';
+import { readModeState, writeModeState } from '../../lib/mode-state-io.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 
 describe('ultragoal plan paths shown from a git subdirectory', () => {
@@ -29,6 +31,7 @@ describe('ultragoal plan paths shown from a git subdirectory', () => {
 
   afterEach(async () => {
     delete process.env.OMC_STATE_DIR;
+    delete process.env.OMC_SESSION_ID;
     clearWorktreeCache();
     await rm(repo, { recursive: true, force: true });
     if (stateDir) await rm(stateDir, { recursive: true, force: true });
@@ -52,6 +55,17 @@ describe('ultragoal plan paths shown from a git subdirectory', () => {
     expect(planPathFromCwd(subdir, 'feature-a', 'brief')).toBe('../../.omc/ultragoal/plans/feature-a/brief.md');
     expect(planPathFromCwd(subdir, 'feature-a', 'goals')).toBe('../../.omc/ultragoal/plans/feature-a/goals.json');
     expect(planPathFromCwd(subdir, 'feature-a', 'ledger')).toBe('../../.omc/ultragoal/plans/feature-a/ledger.jsonl');
+  });
+
+  it('records the plan of a multi-plan when the command runs from a git subdirectory', async () => {
+    const sessionId = 'ultragoal-subdir-plan-id';
+    await createUltragoalPlan(repo, { brief: '- Build the CLI\n- Add tests', planId: 'feature-a' });
+    writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing' }, repo, sessionId);
+
+    process.env.OMC_SESSION_ID = sessionId;
+    recordSessionPlanId(subdir, 'feature-a');
+
+    expect(readModeState('ultragoal', subdir, sessionId)).toMatchObject({ plan_id: 'feature-a' });
   });
 
   it('points at the real plan files when the state lives under OMC_STATE_DIR', async () => {

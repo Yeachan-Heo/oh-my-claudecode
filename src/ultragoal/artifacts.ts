@@ -343,7 +343,7 @@ export function recordSessionPlanId(cwd: string, planId: string | undefined): vo
     if (!state?.active) continue;
     // Only a plan directory that exists is recorded. The legacy plan (no id) clears the field, so the Stop hook never reads a
     // plan that is no longer the one the command worked on.
-    const recorded = planId && existsSync(join(getOmcRoot(cwd), 'ultragoal', 'plans', planId)) ? planId : undefined;
+    const recorded = planId && existsSync(join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', 'plans', planId)) ? planId : undefined;
     if (state.plan_id === recorded) return;
     if (!writeModeState('ultragoal', { ...state, plan_id: recorded }, cwd, sessionId)) {
       console.warn(`[ultragoal] could not record plan_id ${recorded ?? '(none)'} in the state of session ${sessionId}; the Stop hook keeps the previous plan.`);
