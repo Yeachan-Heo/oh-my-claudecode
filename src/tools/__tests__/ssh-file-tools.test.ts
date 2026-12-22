@@ -63,6 +63,17 @@ function registerHosts(entries: unknown[]): void {
   writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), JSON.stringify(entries));
 }
 
+// Runs the remote program through a python3 on the remote PATH that first runs a preamble of Python statements (the remote
+// command is `python3 -I -c CODE`). A test uses it to stand in for what the test machine does not have: a file system that
+// folds case, or an account other than the owner of a .git directory.
+function stubRemotePython(preamble: string): void {
+  const real = execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim();
+  const wrapper = join(bin, 'python3');
+  writeFileSync(wrapper, `#!/bin/sh\nexec '${real}' -I -c "${preamble}; $3"\n`);
+  chmodSync(wrapper, 0o755);
+  process.env.FAKE_SSH_REMOTE_PATH = `${bin}${delimiter}${process.env.PATH}`;
+}
+
 function callCount(): number {
   return existsSync(callsLog) ? readFileSync(callsLog, 'utf8').split('\n').filter((line) => line.length > 0).length : 0;
 }
@@ -408,6 +419,76 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
     expect(result.content[0].text).toContain('src/app.txt:1: needle here');
     expect(result.content[0].text).not.toContain('node_modules');
+  });
+
+  it('finds the files of a root whose .git is a file directly under the repository, as a submodule or a worktree is', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    // The parent index lists the root as a gitlink: ls-files then names the root itself and no file under it.
+    execFileSync('git', ['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},srv-app`], { cwd: base });
+    writeFileSync(join(rootDir, '.git'), 'gitdir: ../.git/modules/srv-app\n');
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+  });
+
+  it('respects the .gitignore of the repository when the root lies two levels below its top', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), 'node_modules/\n');
+    const deep = join(base, 'packages', 'web');
+    mkdirSync(join(deep, 'node_modules'), { recursive: true });
+    mkdirSync(join(deep, 'src'));
+    writeFileSync(join(deep, 'node_modules', 'vendor.txt'), 'needle vendored\n');
+    writeFileSync(join(deep, 'src', 'app.txt'), 'needle here\n');
+    registerHosts([{ name: 'prod', host: 'example.com', root: deep }]);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.content[0].text).toContain('src/app.txt:1: needle here');
+    expect(result.content[0].text).not.toContain('node_modules');
+  });
+
+  it('reports incomplete when an entry leaves the root through a link, and does not read it', async () => {
+    writeFileSync(join(base, 'outside.txt'), 'needle outside\n');
+    symlinkSync(join(base, 'outside.txt'), join(rootDir, 'out-link.txt'));
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(result.content[0].text).not.toContain('needle outside');
+    expect(result.content[0].text).toContain('incomplete: true');
+  });
+
+  it('refuses a write into the metadata directory by a name that differs only in case, where the file system makes the two names one directory', async () => {
+    // Linux keeps .bare and .BARE apart, so the stub stands in for a case-folding file system: samefile is true for two names
+    // that differ only in case, and the text of the path alone does not show it.
+    stubRemotePython('import os.path; os.path.samefile = lambda a, b: os.path.realpath(a).lower() == os.path.realpath(b).lower()');
+    mkdirSync(join(rootDir, '.bare'));
+    writeFileSync(join(rootDir, '.bare', 'config'), '[core]\n');
+    mkdirSync(join(rootDir, '.BARE'));
+    writeFileSync(join(rootDir, '.BARE', 'config'), '[core]\n');
+    writeFileSync(join(rootDir, '.git'), 'gitdir: .bare\n');
+    for (const path of ['.BARE/config', '.BARE/hooks/pre-commit']) {
+      const written = await tool('ssh_write').handler({ host: 'prod', path, content: 'x\n' });
+      expect(written.isError, path).toBe(true);
+      expect(written.content[0].text, path).toContain('git_metadata');
+    }
+    expect(readFileSync(join(rootDir, '.BARE', 'config'), 'utf8')).toBe('[core]\n');
+    expect(existsSync(join(rootDir, '.BARE', 'hooks'))).toBe(false);
+  });
+
+  it('runs no git, and walks the files, when the .git of the root belongs to another account than the ssh user', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const gitLog = join(base, 'git-calls.log');
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$@" >> '${gitLog}'\nexit 0\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    // The program runs as an account other than the one that owns the .git directory.
+    stubRemotePython(`import os; os.geteuid = lambda: ${process.geteuid() + 1}`);
+    // Control: a command run remotely reaches the git stub, so an empty log after the search means no git ran.
+    execFileSync(join(bin, 'ssh'), ['--', 'prod', 'git control']);
+    expect(readFileSync(gitLog, 'utf8')).toBe('control\n');
+    rmSync(gitLog);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(existsSync(gitLog)).toBe(false);
   });
 
   it('stops a search whose regex runs past its time budget, and reports it truncated', () => {
