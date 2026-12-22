@@ -11,7 +11,6 @@
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { loadSecretsHelper } from '../notifications/secrets-helper.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -152,8 +151,6 @@ registerStandaloneShutdownHandlers({
 
 // Start the server
 async function main() {
-  // The server is long-lived: its helper gets its configured timeout, not the 1 s hook budget.
-  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
   if (unknownGroups.length > 0) {
     console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
