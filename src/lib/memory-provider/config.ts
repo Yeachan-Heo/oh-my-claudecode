@@ -109,8 +109,10 @@ function repositoryRootOf(raw: string): string {
 }
 
 /**
- * Whether a .git file links a submodule: its `gitdir:` names a directory under a `.git/modules` of the superproject.
- * A linked worktree's .git file names a `.git/worktrees` directory and is not a submodule link.
+ * Whether a .git file links a submodule: its `gitdir:` names a `modules` directory of a repository, either directly under
+ * `.git` or under `.git/worktrees/<id>` (git keeps the submodules of a linked worktree there). A nested submodule lies
+ * under its parent's `modules` directory and matches the same way. A linked worktree of the superproject names
+ * `.git/worktrees/<id>` with no `modules` below it, so it is not a submodule link.
  */
 function isSubmoduleLink(gitFile: string): boolean {
   let text: string;
@@ -122,7 +124,9 @@ function isSubmoduleLink(gitFile: string): boolean {
   const match = /^gitdir:\s*(\S.*?)\s*$/m.exec(text);
   if (!match) return false;
   const parts = resolve(dirname(gitFile), match[1]).split(sep);
-  return parts.some((part, index) => part === '.git' && parts[index + 1] === 'modules');
+  return parts.some((part, index) => part === '.git' && (
+    parts[index + 1] === 'modules' || (parts[index + 1] === 'worktrees' && parts[index + 3] === 'modules')
+  ));
 }
 
 /**

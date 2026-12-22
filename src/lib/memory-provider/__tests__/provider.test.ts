@@ -136,6 +136,58 @@ describe('administrator configuration', () => {
     }
   });
 
+  it('takes the linked worktree as the project of a submodule inside it', () => {
+    const superproject = join(dir, 'super');
+    const worktree = join(dir, 'worktree');
+    mkdirSync(join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub'), { recursive: true });
+    mkdirSync(join(worktree, 'sub'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    // git keeps the submodules of a linked worktree under the worktree's own gitdir, linked by a relative path.
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    // Named by the superproject's settings inside the worktree: refused in the submodule, inside the worktree.
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(join(worktree, 'sub'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('takes the superproject, or the linked worktree, as the project of a nested submodule', () => {
+    const superproject = join(dir, 'super');
+    const sub = join(superproject, 'sub');
+    const inner = join(sub, 'inner');
+    mkdirSync(join(superproject, '.git', 'modules', 'sub', 'modules', 'inner'), { recursive: true });
+    mkdirSync(inner, { recursive: true });
+    writeFileSync(join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+    writeFileSync(join(inner, '.git'), 'gitdir: ../../.git/modules/sub/modules/inner\n');
+    const worktree = join(dir, 'worktree');
+    const innerGitdir = join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub', 'modules', 'inner');
+    mkdirSync(innerGitdir, { recursive: true });
+    mkdirSync(join(worktree, 'sub', 'inner'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    writeFileSync(join(worktree, 'sub', 'inner', '.git'), 'gitdir: ../../../super/.git/worktrees/worktree/modules/sub/modules/inner\n');
+    const inSuperproject = writeProviderFiles(join(superproject, '.claude'), 'https://memory.example.com');
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(inner);
+      expect(loadProviderConfig(inSuperproject)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+      process.chdir(join(worktree, 'sub', 'inner'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
   it('accepts a configuration outside the project, and a link inside the project that leads outside', () => {
     const project = join(dir, 'project');
     mkdirSync(project, { recursive: true });
