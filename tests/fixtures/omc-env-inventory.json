@@ -982,6 +982,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
