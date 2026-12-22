@@ -203,8 +203,9 @@ describe('answers of the local decision server', () => {
 
   it('gives a truncated score no score, and the same answer unmarked a score', () => {
     const score = { type: 'score', score: 2, confidence: 0.5 };
-    expect(scoreOf(score)).toBeDefined();
-    expect(scoreOf({ ...score, truncated: true })).toBeUndefined();
+    // scoreOf needs the score range; 0..3 is the four-level scale the removed compaction helper read.
+    expect(scoreOf(score, 0, 3)).toBeDefined();
+    expect(scoreOf({ ...score, truncated: true }, 0, 3)).toBeUndefined();
   });
 });
 
