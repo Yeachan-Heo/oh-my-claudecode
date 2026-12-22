@@ -27,7 +27,7 @@ Follows one program of pull requests spread over several repositories. Each run 
 
 ## Steps
 
-1. Check that the project `.gitignore` contains `.omc/`. Without it the monitor refuses to write (`not_ignored`); add the line first.
+1. Check that the project `.gitignore` contains `.omc/`. Without it the monitor refuses to write (`not_ignored`) when the state directory is inside a git repository; add the line first. A state directory outside every repository (`OMC_STATE_DIR`, a workspace without a repository, `~/.omc`) is not checked.
 2. Ask for the state directory from the project root, then take the snapshot into it:
 
    ```
@@ -36,7 +36,7 @@ Follows one program of pull requests spread over several repositories. Each run 
    node ${CLAUDE_SKILL_DIR}/scripts/collect-snapshot.mjs --repos <list> [--author <login>] [--states <list>] [--since <ISO date>] [--limit <n>] [--priorities <file>] > <state>/current.json
    ```
 
-   `<state>` is the path printed by the first command: the `.omc` root of the git repository, then `state/pr-program/<id>`.
+   `<state>` is the path printed by the first command.
 
    If the command fails (gh missing, not logged in, repository not visible), report the error text and stop. Do not guess rows.
 3. Record the run and compare with the baseline:
