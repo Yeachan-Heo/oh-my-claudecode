@@ -48,6 +48,9 @@ const ROW_GROUPS: ReadonlySet<string> = new Set(['thead', 'tbody', 'tfoot']);
 /** The most characters of one text unit. A longer text is split, so that every part of it has an offset of its own. */
 const MAX_UNIT_CHARS = 8192;
 
+/** The most columns of a table grid. A span that reaches past it is cut there, so that a huge colspan takes no memory. */
+const MAX_GRID_COLUMNS = 1024;
+
 /** The units of an epub package. The package must be a zip, opened by the caller. */
 export async function readEpub(archive: OpenArchive): Promise<Document> {
   const load = partLoader(archive);
@@ -124,13 +127,16 @@ function holdsBlock(el: XmlElement): boolean {
 }
 
 /**
- * Whether a table is a layout table, a page built from a table: it is read block by block, so every paragraph has an offset
- * of its own. Only a table in which no row has more than one cell of its own, or a table that holds a nested table, is a
- * layout table. Any other table is a data table, whatever its cells hold.
+ * Whether a table is a layout table, a page built from a table: it is read block by block, so every paragraph and every line
+ * of a preformatted block has an offset of its own. A table is a layout table when it holds a nested table, when a cell of
+ * its own holds a preformatted block (pre), whose line breaks and indentation a data table would lose, or when no row has
+ * more than one cell of its own. Any other table is a data table, whatever its cells hold.
  */
 function isLayoutTable(table: XmlElement): boolean {
   if (descendants(table, 'table').length > 0) return true;
-  return ownRows(table).every((row) => cellsOf(row).length <= 1);
+  const rows = rowGroups(table).flat();
+  if (rows.some((row) => cellsOf(row).some((cell) => descendants(cell, 'pre').length > 0))) return true;
+  return rows.every((row) => cellsOf(row).length <= 1);
 }
 
 /** A table: its caption is a text unit before its rows, which are row units. The blocks of a cell make one text. */
@@ -141,23 +147,66 @@ function addDataTable(out: Document, table: XmlElement): void {
   addTable(out, tableRows(table));
 }
 
-/** The rows of a table, in order, each as the text of its cells. The row groups (thead, tbody, tfoot) are entered. */
+/**
+ * The rows of a table, in order, each as the text of its cells on the table grid. A cell takes the first column of its row
+ * that no span of an earlier row covers, and a column that a span covers is empty. A rowspan stays in its row group, and a
+ * span is cut at MAX_GRID_COLUMNS. A row without cells of its own adds no row.
+ */
 function tableRows(table: XmlElement): string[][] {
   const rows: string[][] = [];
-  for (const row of ownRows(table)) {
-    const cells = cellsOf(row);
-    if (cells.length > 0) rows.push(cells.map((cell) => finalLines(inlineText(cell))));
+  for (const group of rowGroups(table)) {
+    // coveredUntil[column]: the index in the group of the first row in which the column is free again.
+    const coveredUntil: number[] = [];
+    for (const [index, tr] of group.entries()) {
+      const cells = cellsOf(tr);
+      const row: string[] = [];
+      let column = 0;
+      for (const cell of cells) {
+        while (coveredUntil[column] > index) row[column++] = '';
+        const colspan = wholeNumber(cell.attrs.get('colspan'));
+        const rowspan = wholeNumber(cell.attrs.get('rowspan'));
+        const width = column < MAX_GRID_COLUMNS ? Math.min(colspan >= 1 ? colspan : 1, MAX_GRID_COLUMNS - column) : 1;
+        // A rowspan of 0 runs to the end of the row group.
+        const span = rowspan === 0 ? group.length - index : rowspan >= 1 ? rowspan : 1;
+        const until = Math.min(index + span, group.length);
+        const text = finalLines(inlineText(cell));
+        for (let covered = column; covered < column + width; covered++) {
+          coveredUntil[covered] = until;
+          row[covered] = covered === column ? text : '';
+        }
+        column += width;
+      }
+      if (cells.length > 0) rows.push(row);
+    }
   }
   return rows;
 }
 
-/** The tr elements of a table, in order. The row groups (thead, tbody, tfoot) are entered, nested tables are not. */
-function ownRows(el: XmlElement, rows: XmlElement[] = []): XmlElement[] {
-  for (const child of elements(el)) {
-    if (child.name === 'tr') rows.push(child);
-    else if (ROW_GROUPS.has(child.name)) ownRows(child, rows);
+/** A colspan or rowspan attribute as a whole number, or NaN when its value is not one. */
+function wholeNumber(value: string | undefined): number {
+  return value !== undefined && /^\s*\d+\s*$/.test(value) ? Number(value) : NaN;
+}
+
+/**
+ * The row groups of a table in document order: the rows of each thead, tbody and tfoot, and each run of rows that are direct
+ * children of the table. Nested tables are not entered.
+ */
+function rowGroups(table: XmlElement): XmlElement[][] {
+  const groups: XmlElement[][] = [];
+  let loose: XmlElement[] | undefined;
+  for (const child of elements(table)) {
+    if (child.name === 'tr') {
+      if (loose === undefined) {
+        loose = [];
+        groups.push(loose);
+      }
+      loose.push(child);
+    } else if (ROW_GROUPS.has(child.name)) {
+      loose = undefined;
+      groups.push(elements(child, 'tr'));
+    }
   }
-  return rows;
+  return groups;
 }
 
 /** The td and th elements of a row. */

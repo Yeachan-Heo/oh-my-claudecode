@@ -916,6 +916,53 @@ describe('document_read on epub files', () => {
     expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 400 | Ibuprofen |');
   });
 
+  it('keeps the line breaks and indentation of preformatted blocks in the cells of a table, as a layout table', async () => {
+    const chapter = xhtml('<table><tr><td><pre>1\n2</pre></td><td><pre>def f():\n    return 1</pre></td></tr></table>');
+    const result = await readTool(epubOf('listing.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('1\n2');
+    expect(result.text).toContain('def f():\n    return 1');
+    expect(result.text).not.toContain('|');
+  });
+
+  it('places a cell that a rowspan covers in the next row as an empty cell, under its own column', async () => {
+    const chapter = xhtml('<table><tr><th>Lek</th><th>Grupa</th><th>Dawka</th></tr><tr><td rowspan="2"><p>Ibuprofen</p><p>tabl.</p></td><td>dorośli</td><td>400</td></tr><tr><td>dzieci</td><td>200</td></tr></table>');
+    const result = await readTool(epubOf('rowspan.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Lek | Grupa | Dawka |');
+    expect(result.text).toContain('| dorośli | 400 |');
+    expect(result.text).toContain('|  | dzieci | 200 |');
+  });
+
+  it('ends a rowspan of 0 at the end of its row group, and a rowspan does not go into the next group', async () => {
+    const chapter = xhtml('<table><thead><tr><th>Lek</th><th>Dawka</th></tr></thead><tbody><tr><td rowspan="0">Ibuprofen</td><td>200</td></tr><tr><td>400</td></tr></tbody><tfoot><tr><td>Suma</td><td>600</td></tr></tfoot></table>');
+    const result = await readTool(epubOf('rowspan-group.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Ibuprofen | 200 |\n|  | 400 |\n| Suma | 600 |');
+  });
+
+  it('lays a colspan in a header over the columns it spans, and the cells after it on the columns after that', async () => {
+    const chapter = xhtml('<table><tr><th colspan="2">Dawka</th><th>Lek</th></tr><tr><td>200</td><td>mg</td><td>Ibuprofen</td></tr></table>');
+    const result = await readTool(epubOf('colspan.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Dawka |  | Lek |\n| --- | --- | --- |\n| 200 | mg | Ibuprofen |');
+  });
+
+  it('reads a colspan or rowspan that is not a whole number from 1 as 1', async () => {
+    const chapter = xhtml('<table><tr><th colspan="0">Lek</th><th colspan="2x">Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
+    const result = await readTool(epubOf('spans-invalid.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Lek | Dawka |\n| --- | --- |\n| Ibuprofen | 200 |');
+  });
+
+  it('cuts a colspan that is far too large at the grid limit, and keeps the cell after it', async () => {
+    const chapter = xhtml('<table><tr><th colspan="100000">Lek</th><th>Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
+    const result = await readTool(epubOf('spans-huge.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('- column 1: Lek');
+    expect(result.text).toContain('- column 1025: Dawka');
+  });
+
   it('reads the caption of a table before its rows', async () => {
     const chapter = xhtml('<table><caption>Tabela 1. Dawki w mg</caption><tr><th>Lek</th><th>Dawka</th></tr><tr><td>Ibuprofen</td><td>200</td></tr></table>');
     const result = await readTool(epubOf('caption.epub', chapter));
