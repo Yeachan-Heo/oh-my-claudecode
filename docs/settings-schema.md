@@ -128,7 +128,6 @@ Jev reads the variables below from the process environment first. A variable tha
 | `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or plain http to a loopback host (`localhost`, `127.0.0.1`, `[::1]`). The key rule counts only the literal addresses `127.0.0.1` and `[::1]` as loopback: no key is needed or sent there. When the process environment leaves it unset or empty, the value of the settings is used. A key from the process environment is then sent to that address, unless it is a literal loopback one. |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in each request. Pin a version when a threshold was tuned to one version. |
 | `OMC_JEV_TIMEOUT_MS` | `2000` | Timeout of one call, in milliseconds. The doctor's probe uses the same value. |
-| `OMC_JEV_MAX_REQUESTS` | `0` (no limit) | Request cap of one process. |
 | `OMC_JEV_BREAKER` | off | `1` turns on the circuit breaker shared by every process of the machine. After a 429 or 5xx response it holds requests back for 60 seconds, and after 401, 402 or 403 for 600 seconds, unless the response gives a usable `Retry-After` (capped at 1800 seconds). |
 | `OMC_JEV_MAX_RPM` | none (no limit) | Requests per UTC minute for the whole machine, by point priority. |
 | `OMC_JEV_BREAKER_DIR` | `~/.omc/state/jev/breaker` | Replaces the breaker's state directory; meant for tests. |

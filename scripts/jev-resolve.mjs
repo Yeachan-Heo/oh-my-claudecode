@@ -109,7 +109,7 @@ const MAX_LOG_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 /**
  * Size limit of one Jev log file in bytes: OMC_JEV_LOG_MAX_MB megabytes
  * (MiB). 0 when the variable is unset or not a canonical positive integer,
- * which turns rotation off. Mirror of logMaxBytes in config.ts.
+ * which turns rotation off.
  */
 export function resolveJevLogMaxBytes(env = process.env) {
   return positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB;
@@ -654,7 +654,7 @@ async function writeJevDiag(env, row) {
 }
 
 /**
- * Mirror of the resolver's shadow-log entry (ShadowLogEntry): the jev-eval
+ * Appends one line to the shadow log. The jev-eval
  * tool compares lines regardless of which side wrote them. maxBytes is the
  * rotation limit (resolveJevLogMaxBytes, from this process's environment
  * when not given); 0 appends as before.

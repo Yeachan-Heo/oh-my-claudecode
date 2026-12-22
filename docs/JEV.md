@@ -39,7 +39,6 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 | `OMC_JEV` | (absent) | Per-point opt-in: `point`, `point:active`, `all` (every point, shadow), `all:active` (every point, active), `point:shadow` (that point in shadow, also under `all:active`, when it is the last entry naming the point), or `point:off` (that point off, also under `all` and `all:active`). Comma-separated; unknown point names are ignored. Released reading: an entry with another suffix (`point:abc`) is a plain entry, a later entry of a name keeps an earlier `point:active`, and only `off` is the master switch. `OMC_JEV_SESSION_STRICT=1` changes these three rules (see that row). |
 | `OMC_JEV_PROFILE` | (absent) | Opts a set of points in, in shadow: `all-shadow` (every point except the named-only ones). Applied before the `OMC_JEV` entries, which decide the points they name. No profile enables active; a key or a literal loopback endpoint is still required. An unknown value adds no points and is reported once per process. |
 | `OMC_JEV_TIMEOUT_MS` | `2000` | Per-call timeout in milliseconds (single round-trip measured at 465–605 ms; default allows margin). In active mode the requests of one hook process add up: each waits up to this value plus the resolver buffer (500 ms; 3500 ms for `model-routing`), and the resolver process needs time to start (0.5-1.2 s on a busy Windows laptop). The timeout in `hooks/hooks.json` of the hook that waits for Jev (`pre-tool-enforcer`) is sized for the default. If you raise this value, check that the sum over the requests of one hook still fits the hook timeout minus the `run.cjs` cushion (0.5 s POSIX, 1.5 s Windows); otherwise `run.cjs` stops the hook and drops its whole output. |
-| `OMC_JEV_MAX_REQUESTS` | `0` (unlimited) | Maximum Jev requests per process. When reached, heuristic twins run for remaining calls. |
 | `OMC_JEV_POOL` | (unset) | Set to `1` to enable the agent pool: `pre-tool-enforcer.mjs` refuses `Agent` and `Task` calls while the pool is full (see `OMC_JEV_POOL_MAX_AGENTS`), with a message that tells the caller to do the work itself. The check only reads the pool; the reservation of an allowed call is taken when the hook emits its allow, so a call that a later guard denies (the skill-versus-agent check, model routing, the `/goal` guard, the handoff and the others) never holds a slot, and a call that finds the pool full by then is refused like one that found it full at the check. Each allowed call holds a reservation that the `SubagentStart` and `SubagentStop` handling in `subagent-tracker.mjs` and the `PostToolUseFailure` handling in `post-tool-use-failure.mjs` commit or release; those scripts import the pool module only when the variable is `1`, and run that step even when the tracker or the failure hook is skipped with `DISABLE_OMC` or `OMC_SKIP_HOOKS`. Reservations and `pool.jsonl` live in the Jev log directory. Every change of the reservations (reserve, commit, release) runs under one lock, `.pool.lock` in that directory, with a wait of at most 0.7 s: when the lock is not obtained in time the call is let through without a reservation, and a commit or release does nothing (the reservation then ends by its time limit: 2 minutes pending, 24 hours alive); this is never a refusal. Any other value, or unset: no check, no reservation, no line. `subagent-tracker.mjs` and `post-tool-use-failure.mjs` cap the pool step at 1 s; past the cap the hook goes on without waiting for the step, so the step's effect on the reservations is not guaranteed for that event. |
 | `OMC_JEV_POOL_MAX_AGENTS` | `0` (no limit) | Ceiling on the agents of the pool (pending and alive reservations together). A positive integer; `0` or a value that is not an integer means no limit. |
 | `OMC_JEV_POOL_MAX_SESSIONS` | `0` (no limit) | Ceiling on the main sessions counted by `OMC_JEV_POOL_SESSION_COUNTER`; `0` or a value that is not an integer means no limit. It is checked only when `scripts/jev-session.mjs` starts a session (the start is refused at the ceiling); `Agent` and `Task` calls are not refused because of it. The count is the running sessions plus the launches in flight: a launch holds a reservation (`pool-sessions/` in the Jev log directory, taken under the pool lock, given back when the launch ends, fails or is a dry run, and ignored after 5 minutes when the launcher died, longer with an `OMC_JEV_TIMEOUT_MS` above 20 s: two starts of 120 s, the query and a margin), so launchers that start at the same moment cannot all pass the ceiling. A refusal row of `sessions.jsonl` then shows `pool.starting`. |
@@ -75,7 +74,7 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 | `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. Any endpoint that implements the same API works, for example a proxy or gateway in front of it, or a stub server in tests. `TYPESAFE_API_KEY` is sent to this address as a bearer token, except when the address is a literal loopback one (`127.0.0.1` or `[::1]`): then no key is sent, and none is needed. |
 | `OMC_JEV_LOCAL_BACKEND` | (absent) | Base URL of the OpenAI-compatible engine that the local Jev server (`scripts/jev-local-server.mjs`) asks, for example `http://127.0.0.1:11434/v1` for Ollama. The server exits without it. Any http(s) URL is accepted, and the question state goes to that URL, so give a local engine. See [Local engine on loopback](#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model name the local Jev server sends to the engine in each chat completion. Read by the local server only. |
-| `OMC_JEV_MODEL` | `jev-latest` | Model named in the `model` field of every request body (script hooks and the TypeScript resolver alike). Surrounding whitespace is trimmed; unset or empty asks for the default alias. Pin a version (for example `jev-2026.2`) instead of the alias when a threshold is tuned to one version: the alias can move to a newer model and leave the tuning without its ground. |
+| `OMC_JEV_MODEL` | `jev-latest` | Model named in the `model` field of every request body (script hooks and `scripts/jev-resolve.mjs` alike). Surrounding whitespace is trimmed; unset or empty asks for the default alias. Pin a version (for example `jev-2026.2`) instead of the alias when a threshold is tuned to one version: the alias can move to a newer model and leave the tuning without its ground. |
 | `OMC_JEV_LOG_DIR` | `.omc/state/jev` | Directory of the Jev logs: `shadow.jsonl` and the files the hook scripts write next to it. The default is `state/jev` under the project's state root, so it follows `OMC_STATE_DIR`; set this variable to keep the logs of every project in one place. `scripts/run.cjs` (`OMC_HOOK_TIMING`) does not resolve a state root: its default is `~/.omc/state/jev` in your home directory. |
 | `OMC_JEV_LOG_MAX_MB` | (unset) | Size limit in megabytes (MiB) for each Jev log file. Before a line is appended, a file larger than the limit is renamed and the line starts a new file. Unset, `0`, a value that is not a canonical positive integer (a sign, spaces, a decimal point, an exponent or a leading zero), or a value above `8589934591`: no rotation, the log grows as before. See [Log rotation](#log-rotation). |
 | `OMC_JEV_LOG_CONTEXT` | (unset) | Set to `1` or `true` to add the ids of the hook call to every Jev log line (`tool_use_id`, `session_id`, `cwd`, `agent_id`, `agent_type`, `prompt_id`, and a `request_id` for each request), to log active-mode resolver processes that end without a line, and to log `jev` and `confidence` for the first question only. The ids stay in the local log and are never sent to Jev. See [Call ids and resolver failures](#call-ids-and-resolver-failures). |
@@ -151,7 +150,7 @@ export OMC_JEV_PLAN_MODE="shadow"
 export OMC_JEV_PLAN_MODE="off"
 ```
 
-The plugin hook scripts read `permission_mode` from each hook payload and apply `OMC_JEV_PLAN_MODE` only when it is `plan`. It narrows existing `OMC_JEV` opt-ins and never enables a point. The TypeScript resolver behind `bridge.ts` receives no permission mode and ignores this variable.
+The plugin hook scripts read `permission_mode` from each hook payload and apply `OMC_JEV_PLAN_MODE` only when it is `plan`. It narrows existing `OMC_JEV` opt-ins and never enables a point.
 
 ### Shadow vs. Active Mode
 
@@ -264,7 +263,7 @@ A key name does three things and no more: it makes the value under it a secret (
 
 The mask removes these shapes and does not guarantee that a state holds no secret. A secret that is none of these shapes is not removed (the new password of `mysqladmin password ...`, which is a command and no option, is one), and neither is one under a key with an encoded or non-English name or in a name and value pair that uses such names. A string that is exactly 40 or 64 hexadecimal characters (a git object id, which the judgment may need) is left as it is wherever it stands unless its key names a secret, so a secret of that shape, such as a hexadecimal signing key, is left too; the general text patterns are those of `scripts/lib/jev-mask.mjs`, and widening them is separate work.
 
-A state is not sent when it cannot be masked (a cycle, more than 64 levels or 50 000 nodes, more than 4 000 000 characters to read, a missing mask module) or when a non-empty string of it is a secret path whole. The call then ends like a failed one: the heuristic twin answers, and `shadow.jsonl` gets one `degraded` line whose `state` is `[state not sent: mask failed]` or `[state not sent: secret path]`. Such a call counts for neither `OMC_JEV_MAX_REQUESTS`, the shared breaker nor the circuit of the point. The request file that a hook script writes for a detached resolver is not masked; the resolver reads it, deletes it and masks the state.
+A state is not sent when it cannot be masked (a cycle, more than 64 levels or 50 000 nodes, more than 4 000 000 characters to read, a missing mask module) or when a non-empty string of it is a secret path whole. The call then ends like a failed one: the heuristic twin answers, and `shadow.jsonl` gets one `degraded` line whose `state` is `[state not sent: mask failed]` or `[state not sent: secret path]`. Such a call counts for neither the shared breaker nor the circuit of the point. The request file that a hook script writes for a detached resolver is not masked; the resolver reads it, deletes it and masks the state.
 
 #### Private paths
 
@@ -302,13 +301,13 @@ It runs after the other rules, in time linear in the length of the text. With it
 Jev never blocks the workflow:
 
 - **Timeout**: If a call exceeds `OMC_JEV_TIMEOUT_MS`, the heuristic twin runs immediately.
-- **Over budget**: If `OMC_JEV_MAX_REQUESTS` is reached, all remaining calls use heuristic twins.
+- **Over budget**: If `OMC_JEV_MAX_RPM` is set and the limit of the current UTC minute is reached, the call is held back and the heuristic twin answers.
 - **Unavailable**: If the API is unreachable or returns an error, heuristic twin is used and the failure is logged.
 - **Blocking points**: Even in active mode, if Jev fails, the heuristic twin's decision is used and the workflow continues.
 
 ### Shared breaker and request limit
 
-Each plugin hook runs as a fresh process, so the resolver's own breaker (three consecutive failures of a point) and `OMC_JEV_MAX_REQUESTS` count one hook call at a time. During an outage every opted-in point of every hook keeps sending requests to an endpoint that already refuses them. Two opt-in variables share the protection between all processes of the machine through small files in `~/.omc/state/jev/breaker/<scope>/`, where `<scope>` is a hash of `OMC_JEV_ENDPOINT` and `TYPESAFE_API_KEY` (the key itself is never written, and a new key or another endpoint starts with a closed breaker). The hook scripts and the TypeScript resolver read and write the same state.
+Each plugin hook runs as a fresh process, so the resolver's own breaker (three consecutive failures of a point) counts one hook call at a time. During an outage every opted-in point of every hook keeps sending requests to an endpoint that already refuses them. Two opt-in variables share the protection between all processes of the machine through small files in `~/.omc/state/jev/breaker/<scope>/`, where `<scope>` is a hash of `OMC_JEV_ENDPOINT` and `TYPESAFE_API_KEY` (the key itself is never written, and a new key or another endpoint starts with a closed breaker). The hook scripts and `scripts/jev-resolve.mjs` read and write the same state.
 
 `OMC_JEV_BREAKER=1` opens the breaker when a response or a missing response shows that the endpoint cannot serve requests:
 
@@ -485,9 +484,6 @@ Without the variable no file is read or written and the hooks behave exactly as 
 Set limits to control cost and latency:
 
 ```bash
-# Limit to 100 requests per process
-export OMC_JEV_MAX_REQUESTS=100
-
 # Raise timeout for slow networks
 export OMC_JEV_TIMEOUT_MS=5000
 
@@ -527,7 +523,7 @@ When evidence shows Jev outperforms heuristics on all points:
 ```bash
 export TYPESAFE_API_KEY="sk-..."
 export OMC_JEV="all:active"  # All points, active; Jev decides
-export OMC_JEV_MAX_REQUESTS=1000  # Cost control
+export OMC_JEV_MAX_RPM=60  # Cost control: requests per UTC minute
 ```
 
 #### Disable Jev Globally

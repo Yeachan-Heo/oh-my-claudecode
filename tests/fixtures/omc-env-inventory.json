@@ -458,10 +458,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_MAX_REQUESTS",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_MAX_RPM",
       "class": "public"
     },
