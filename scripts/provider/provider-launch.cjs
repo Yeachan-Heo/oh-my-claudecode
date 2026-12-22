@@ -18,7 +18,8 @@
 // Test-only variables: OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_BASE_URL (loopback only, only together
 // with the key file) and OMC_PROVIDER_CLAUDE_BIN.
 //
-// Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 127 `claude`
+// Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 6 the local model service of the profile is not
+// ready (its last stderr lines follow the message), 127 `claude`
 // cannot be started, otherwise the exit code of `claude` (128 + signal number after a signal).
 const { chmodSync, readFileSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
@@ -31,6 +32,7 @@ const settingsLib = require('./lib/settings.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { resolveEndpoint } = require('./lib/proxy-state.cjs');
+const localService = require('./lib/local-service.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -51,6 +53,11 @@ try {
   throw e;
 }
 const profile = loaded.profile;
+// A background session (--bg) outlives this launcher, and the lease of the local service ends with the launcher. An idle stop would
+// then stop the server under a running session, so --bg needs idleStopMs 0 (the service runs until `provider-local-service stop`).
+if (profile.localService && argv.includes('--bg') && profile.localService.idleStopMs > 0) {
+  fail(2, '--bg with localService.idleStopMs above 0 is refused: the background session outlives the launcher and its lease; set idleStopMs to 0 for --bg');
+}
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
 if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
@@ -91,8 +98,12 @@ if (read.error) fail(3, read.error);
   const fromProcess = process.env.OMC_JEV;
   const fromFile = typeof settings.env.OMC_JEV === 'string' ? settings.env.OMC_JEV : '';
   const inherited = fromProcess === undefined || fromProcess === '' ? fromFile : fromProcess;
+  // OMC_JEV_SESSION_STRICT is read the way OMC_JEV is: the process environment first, else the env block of the copy.
+  const strictFromProcess = process.env.OMC_JEV_SESSION_STRICT;
+  const strictFromFile = typeof settings.env.OMC_JEV_SESSION_STRICT === 'string' ? settings.env.OMC_JEV_SESSION_STRICT : '';
+  const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
-  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited);
+  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
   settingsLib.sweepCopies(dirname(source));
   writeFileSync(copy, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   chmodSync(copy, 0o600);
@@ -112,7 +123,19 @@ if (read.error) fail(3, read.error);
   // spawn, not spawnSync: SIGTERM/SIGINT/SIGHUP sent to the launcher go to the child, and the launcher ends only after the child
   // (with its exit code or 128 + the signal number); the slot is released when the child ends. A launcher killed with SIGKILL
   // passes nothing on and leaves the child orphaned: the quota guard ends the tree at STOP.
-  const release = () => { try { releaseSlot(slot.file); } catch { /* a failed release does not change the exit code */ } };
+  // A managed local model service of the profile (localService) must answer before the child starts: the start takes a lease for it,
+  // and the release below (child end or start error) gives the lease back together with the slot.
+  const release = () => {
+    try { releaseSlot(slot.file); } catch { /* a failed release does not change the exit code */ }
+    if (profile.localService) localService.release(profile, process.env);
+  };
+  if (profile.localService) {
+    const service = await localService.acquire(profile, process.env);
+    if (!service.ok) {
+      release();
+      fail(6, `${service.reason}; start aborted${service.tail ? `\n${service.tail}` : ''}`);
+    }
+  }
   let child;
   const startError = (e) => { release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
