@@ -383,7 +383,7 @@ const manifestMember = () => {
   return tarMember({ name: 'manifest.json', size: body.length }, body);
 };
 // A GNU sparse member: one stored byte, and a file of SPARSE_BYTES.
-const sparseMember = (name) => tarMember({ name, type: 'S', size: 1, realsize: SPARSE_BYTES }, Buffer.from('x'));
+const sparseMember = (name, realsize = SPARSE_BYTES) => tarMember({ name, type: 'S', size: 1, realsize }, Buffer.from('x'));
 
 // The archive is refused by its unpacked size, installs nothing, and the unpack directory is removed (TMPDIR is pointed at a scratch
 // directory that must be empty afterwards).
@@ -435,6 +435,22 @@ describe('tool policy packs: sparse members', () => {
     const zeroSize = tarMember({ name: 'PaxHeader/big.bin', type: 'x', size: zero.length }, zero);
     const declared = tarMember({ name: 'big.bin', size: 8 * 1024 ** 3 - 1 });
     await expectSizeRefusal(writeRawArchive('pax-size.tar.gz', [manifestMember(), zeroSize, declared, sparseMember('hidden.bin')]));
+  });
+
+  it('accepts a small sparse member whose checksum holds, since the limit counts size and not the sparse type', async () => {
+    // The member is four bytes: its stored byte, then three zeros that the sparse map leaves out of the archive.
+    const body = Buffer.concat([Buffer.from('x'), Buffer.alloc(3)]);
+    const all = { 'manifest.json': JSON.stringify(PACK), ...FILES, 'big.bin': body };
+    const sums = sumsOf(all);
+    const members = [
+      manifestMember(),
+      tarMember({ name: 'SHA256SUMS', size: Buffer.byteLength(sums) }, Buffer.from(sums)),
+      ...Object.entries(FILES).map(([name, text]) => tarMember({ name, size: text.length }, Buffer.from(text))),
+      sparseMember('big.bin', body.length),
+    ];
+    const result = await addPack({ source: writeRawArchive('sparse-small.tar.gz', members), home, cwd: project, env: {} });
+    expect(result.name).toBe('demo-pack');
+    expect(readFileSync(join(installedDir(), 'big.bin'))).toEqual(body);
   });
 });
 
