@@ -10,6 +10,7 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { loadUnifiedMcpRegistry, type UnifiedMcpRegistryEntry } from '../installer/mcp-registry.js';
+import { redactTokens } from '../notifications/redact.js';
 import { capToolText, frameUntrusted } from '../tools/tool-output.js';
 import type { ToolDef } from './tool-registry.js';
 
@@ -24,6 +25,10 @@ const CALL_LIMIT_MS = 60_000;
 const START_LIMIT_MS = 15_000;
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** Names of flags and NAME=value pairs whose value is hidden when a registry entry is shown to the model. */
+const SECRET_NAME_PATTERN = /pass|secret|token|key|auth|credential|dsn|webhook/i;
+/** A URL in a registry entry: its userinfo, path, query and fragment are hidden; the scheme and host stay. */
+const URL_PATTERN = /([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/@]*@)?([^\s/?#]*)\S*/gi;
 
 interface ActiveServer {
   client: Client;
@@ -62,8 +67,26 @@ function errorResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
+/** Hides the secret in one part of a registry entry: URL userinfo, path and query, and the value of a secret-named NAME=value. */
+function maskPart(part: string): string {
+  const masked = redactTokens(part, { keyShapes: true }).replace(URL_PATTERN, '$1$2/...');
+  const eq = masked.indexOf('=');
+  return eq > 0 && SECRET_NAME_PATTERN.test(masked.slice(0, eq)) ? `${masked.slice(0, eq + 1)}****` : masked;
+}
+
+/**
+ * The entry as the model sees it: the command (or URL) and the arguments, secrets hidden. ext_search matches this text,
+ * so a query cannot find a hidden value.
+ */
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
-  return [entry.command ?? entry.url ?? '', ...(entry.args ?? [])].join(' ');
+  let maskNext = false;
+  return [entry.command ?? entry.url ?? '', ...(entry.args ?? [])]
+    .map((part) => {
+      const shown = maskNext ? '****' : maskPart(part);
+      maskNext = part.startsWith('-') && !part.includes('=') && SECRET_NAME_PATTERN.test(part);
+      return shown;
+    })
+    .join(' ');
 }
 
 function invalidArgs(error: z.ZodError): ToolResult {

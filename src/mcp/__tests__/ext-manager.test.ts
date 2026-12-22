@@ -42,6 +42,10 @@ describe('extension manager', () => {
   let onChange: Mock<() => void>;
   let originalRegistryPath: string | undefined;
 
+  function writeRegistry(entries: Record<string, unknown>): void {
+    writeFileSync(join(root, 'mcp-registry.json'), JSON.stringify(entries));
+  }
+
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-ext-manager-'));
     pidFile = join(root, 'echo.pid');
@@ -82,6 +86,22 @@ describe('extension manager', () => {
   it('ext_search does not list servers that are already in the host config', async () => {
     const result = await toolNamed('ext_search').handler({ query: 'gitnexus' });
     expect(textOf(result)).not.toContain('- gitnexus');
+  });
+
+  it('ext_search shows the arguments with their secrets hidden, and does not match a hidden value', async () => {
+    writeRegistry({
+      pg: {
+        command: 'npx',
+        args: ['-y', 'server-postgres', 'postgresql://admin:HASLO@db/prod', '--password', 'PASSVAL'],
+        dormant: true,
+      },
+    });
+    const shown = textOf(await toolNamed('ext_search').handler({ query: 'pg' }));
+    expect(shown).toContain('postgresql://db/...');
+    expect(shown).not.toContain('HASLO');
+    expect(shown).not.toContain('PASSVAL');
+    const probe = textOf(await toolNamed('ext_search').handler({ query: 'HASLO' }));
+    expect(probe).toContain('No dormant servers match');
   });
 
   it('ext_enable adds the server tool to the list and tells the host once', async () => {
