@@ -240,6 +240,19 @@ export function signalMessageFromEvent(
   };
 }
 
+/** A data message whose envelope has no sourceNumber: there is no number to answer, so it is not delivered. */
+function lacksSenderNumber(data: string, settings: SignalSettings): boolean {
+  const root = asRecord(parseJson(data));
+  const envelope = asRecord(root?.envelope);
+  return (
+    envelope !== undefined &&
+    (root?.account === undefined || isAccount(root.account, settings.account)) &&
+    envelope.syncMessage === undefined &&
+    asRecord(envelope.dataMessage) !== undefined &&
+    nonEmptyText(envelope.sourceNumber) === undefined
+  );
+}
+
 function parseJson(data: string): unknown {
   try {
     return JSON.parse(data);
@@ -333,6 +346,7 @@ export async function runSignalInbound(options: SignalInboundOptions): Promise<v
       await readEvents(response.body, (data) => {
         const message = signalMessageFromEvent(data, settings, Date.now(), options.sentFile);
         if (message) onMessage(message);
+        else if (lacksSenderNumber(data, settings)) log("WARN: signal message without a sender number was not delivered");
       });
     } catch (error) {
       if (signal.aborted) return;
