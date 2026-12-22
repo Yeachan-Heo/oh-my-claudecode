@@ -72,3 +72,9 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
     expect(stateOf('task-size', 'task-size:shadow,task-size:active', extra)).toBe('active');
   });
 });
+
+describe('OMC_JEV=compaction:active: the removed compaction point is an unknown name, so no point of the registry turns on', () => {
+  it.each(['task-size', 'model-routing', 'skill-trigger', 'learner-extraction', 'loop-continuation'])('keeps %s off', (point) => {
+    expect(stateOf(point, 'compaction:active')).toBe('off');
+  });
+});
