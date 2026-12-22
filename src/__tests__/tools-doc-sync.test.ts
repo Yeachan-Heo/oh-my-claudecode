@@ -15,14 +15,17 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
+const SAVED_WIKI_GRAPH = process.env.OMC_WIKI_GRAPH;
 const SAVED_MEETINGS = process.env.OMC_MEETINGS;
 
 // OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
-async function loadRegistry(taskList: string | undefined, enableTools?: string, meetings: string | null = '1') {
+async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, meetings: string | null = '1') {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
   else process.env.OMC_TASK_LIST = taskList;
   if (enableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = enableTools;
+  if (wikiGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+  else process.env.OMC_WIKI_GRAPH = wikiGraph;
   if (meetings === null) delete process.env.OMC_MEETINGS;
   else process.env.OMC_MEETINGS = meetings;
   vi.resetModules();
@@ -34,14 +37,16 @@ afterEach(() => {
   else process.env.OMC_TASK_LIST = SAVED;
   if (SAVED_ENABLE === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
+  if (SAVED_WIKI_GRAPH === undefined) delete process.env.OMC_WIKI_GRAPH;
+  else process.env.OMC_WIKI_GRAPH = SAVED_WIKI_GRAPH;
   if (SAVED_MEETINGS === undefined) delete process.env.OMC_MEETINGS;
   else process.env.OMC_MEETINGS = SAVED_MEETINGS;
   vi.resetModules();
 });
 
 describe('docs/TOOLS.md', () => {
-  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1 and every opt-in group enabled', async () => {
-    const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','));
+  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, every opt-in group and graph mode enabled', async () => {
+    const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','), '1');
     const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
     const registered = registry.allTools.map((t) => t.name).sort();
     expect(documented).toEqual(registered);
