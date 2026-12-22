@@ -2,7 +2,9 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { writeBudgetPlan } from '../../scripts/lib/budget-plan.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { callSignature } from '../../scripts/tool-loop-warning.mjs';
 
 const root = process.cwd();
@@ -127,6 +129,13 @@ describe('budget-gate hook: hard token budget', () => {
     const fx = makeFixture([1200]);
     const customDir = join(fx.dir, 'd'.repeat(150));
     const env = { ...HARD, OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json'), OMC_STATE_DIR: customDir };
+    // Under OMC_STATE_DIR the hook reads the unattended mode from the centralized root, not from <fixture>/.omc,
+    // so the active ralph state must be written there; otherwise the hook allows the call and prints no reason.
+    vi.stubEnv('OMC_STATE_DIR', customDir);
+    const central = await resolveOmcStateRoot(fx.dir);
+    vi.unstubAllEnvs();
+    mkdirSync(join(central, 'state'), { recursive: true });
+    writeFileSync(join(central, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
     const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), env);
     const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
     expect(Buffer.byteLength(reason, 'utf8')).toBeLessThanOrEqual(400);
@@ -134,6 +143,19 @@ describe('budget-gate hook: hard token budget', () => {
     expect(reportPath.startsWith(customDir)).toBe(true);
     const write = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: reportPath } }), env);
     expect(write.stdout.trim()).toBe('');
+  });
+});
+
+describe('budget-gate hook: budget plan from a subdirectory', () => {
+  it('denies a call from a subdirectory under the plan written at the project root', async () => {
+    const fx = makeFixture([]);
+    const sub = join(fx.dir, 'pkg', 'api');
+    mkdirSync(sub, { recursive: true });
+    writeBudgetPlan(join(fx.dir, '.omc'), { total: 1000, goals: {}, paused: true });
+    const result = await runHook(base(fx, { cwd: sub, tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard' });
+    const decision = decisionOf(result.stdout);
+    expect(decision.permissionDecision).toBe('deny');
+    expect(decision.permissionDecisionReason).toContain('Budget plan');
   });
 });
 
