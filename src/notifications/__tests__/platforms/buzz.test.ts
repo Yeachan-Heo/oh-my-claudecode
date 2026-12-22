@@ -38,7 +38,7 @@ interface FakeBuzz {
  * argv (and whether the key reached its environment) in a log, and stores stdin of `messages send` in a file.
  */
 function fakeBuzz(
-  options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean; usersFailures?: number } = {},
+  options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean; usersFailures?: number; limitCap?: number; rejectLimitAbove?: number } = {},
 ): FakeBuzz {
   const dir = mkdtempSync(join(tmpdir(), "omc-buzz-"));
   const log = join(dir, "argv.log");
@@ -51,20 +51,33 @@ function fakeBuzz(
   for (const [channel, events] of Object.entries(options.messages ?? {})) {
     writeFileSync(join(dir, `get-${channel}.json`), JSON.stringify(events));
   }
-  const script = `#!/bin/sh
-echo "$*" >> '${log}'
-if [ -n "$BUZZ_PRIVATE_KEY" ]; then echo key-in-environment >> '${log}'; fi
-case "$1 $2" in
-  "users get")
-    n=$(cat '${usersCount}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${usersCount}'
-    if [ $n -le ${options.usersFailures ?? 0} ]; then exit 1; fi
-    cat '${users}' ;;
-  "dms list") cat '${dms}' ;;
-  "messages get")
-    ${options.failGet ? "exit 1" : `f='${dir}'/get-"$4".json; if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi`} ;;
-  "messages send") cat > '${sent}'; echo '{"accepted":true,"event_id":"sent-1"}' ;;
-  *) exit 2 ;;
-esac
+  const script = `#!${process.execPath}
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+appendFileSync(${JSON.stringify(log)}, args.join(" ") + "\n");
+if (process.env.BUZZ_PRIVATE_KEY) appendFileSync(${JSON.stringify(log)}, "key-in-environment\n");
+const [command, subcommand] = args;
+if (command === "users" && subcommand === "get") {
+  const count = existsSync(${JSON.stringify(usersCount)}) ? Number(readFileSync(${JSON.stringify(usersCount)}, "utf-8")) : 0;
+  writeFileSync(${JSON.stringify(usersCount)}, String(count + 1));
+  if (count + 1 <= ${options.usersFailures ?? 0}) process.exit(1);
+  process.stdout.write(readFileSync(${JSON.stringify(users)}));
+} else if (command === "dms" && subcommand === "list") {
+  process.stdout.write(readFileSync(${JSON.stringify(dms)}));
+} else if (command === "messages" && subcommand === "get") {
+  // Like the CLI: --limit is the page size, and a CLI that caps silently returns fewer events than asked for.
+  const limit = Number(flag("--limit"));
+  if (${options.failGet ?? false} || limit > ${options.rejectLimitAbove ?? Infinity}) process.exit(1);
+  const file = ${JSON.stringify(dir)} + "/get-" + flag("--channel") + ".json";
+  const events = existsSync(file) ? JSON.parse(readFileSync(file, "utf-8")) : [];
+  process.stdout.write(JSON.stringify(events.slice(0, Math.min(limit, ${options.limitCap ?? Infinity}))));
+} else if (command === "messages" && subcommand === "send") {
+  writeFileSync(${JSON.stringify(sent)}, readFileSync(0, "utf-8"));
+  process.stdout.write('{"accepted":true,"event_id":"sent-1"}');
+} else {
+  process.exit(2);
+}
 `;
   const bin = join(dir, "buzz");
   writeFileSync(bin, script);
@@ -407,7 +420,41 @@ describe("buzz backlog after a restart", () => {
     await runSweeps(fakeEnv, 1, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
 
     expect(resumed.messages).toHaveLength(120);
-    expect(logs.filter((message) => message.startsWith("WARN"))).toEqual([]);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 120 events"))).toHaveLength(1);
+    expect(homeLimits(fake)).toEqual([50, 500]);
+  });
+
+  it("retries a refused resume once with the live limit, warns, and reads the channel again on the next sweep", async () => {
+    const fake = fakeBuzz({ rejectLimitAbove: 50 });
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(120)));
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 2, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    // The first run reads with 50; the resume with 500 is refused, the same read with 50 succeeds, and the next sweep reads with 50.
+    expect(homeLimits(fake)).toEqual([50, 500, 50, 50]);
+    expect(resumed.messages.map((message) => message.messageId)).toEqual(backlog(120).slice(0, 50).map((event) => event.id));
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home failed"))).toHaveLength(1);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 50 events"))).toHaveLength(1);
+  });
+
+  it("warns when the CLI returns fewer events than the resume limit but at least the live limit, since the backlog may be cut", async () => {
+    const fake = fakeBuzz({ limitCap: 100 });
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(120)));
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 1, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    expect(resumed.messages).toHaveLength(100);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 100 events"))).toHaveLength(1);
     expect(homeLimits(fake)).toEqual([50, 500]);
   });
 

@@ -30,7 +30,8 @@ const DM_REFRESH_EVERY = 5;
 const FETCH_LIMIT = 50;
 /**
  * Events requested from the first `messages get` of a channel after a restart. The CLI is called without pages, so the
- * backlog comes in one call; a call that returns this many events is logged, because the rest of the backlog is not fetched.
+ * backlog comes in one call. A failed call is retried once with FETCH_LIMIT; a call that returns FETCH_LIMIT events or more
+ * is logged, because the rest of the backlog may not have been fetched.
  */
 const RESUME_FETCH_LIMIT = 500;
 /** A CLI call that takes longer is killed. */
@@ -412,16 +413,22 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
       // A stored cursor is resumed one overlap before it, with the resume limit; a live cursor never reaches back before the daemon's start.
       const resumed = resuming.has(channel);
       const since = resumed ? cursor - CURSOR_OVERLAP_S : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
-      const limit = resumed ? RESUME_FETCH_LIMIT : FETCH_LIMIT;
-      const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(limit), "--since", String(since)], env);
+      const messagesGet = (limit: number) =>
+        runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(limit), "--since", String(since)], env);
+      let result = await messagesGet(resumed ? RESUME_FETCH_LIMIT : FETCH_LIMIT);
+      if (resumed && result.code !== 0) {
+        // The same read is retried once with the live limit; when that fails too, the channel is resumed on the next sweep.
+        log(`WARN: buzz resume of ${channel} failed, retrying with limit ${FETCH_LIMIT}: ${cliFailure(settings, result)}`);
+        result = await messagesGet(FETCH_LIMIT);
+      }
       if (result.code !== 0) {
         log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
         continue;
       }
       resuming.delete(channel);
       const events = parseObjects(result.stdout);
-      if (resumed && events.length >= RESUME_FETCH_LIMIT) {
-        log(`WARN: buzz resume of ${channel} returned ${events.length} events, the resume limit; the rest of the backlog is not fetched`);
+      if (resumed && events.length >= FETCH_LIMIT) {
+        log(`WARN: buzz resume of ${channel} returned ${events.length} events; the backlog may be cut, the rest is not fetched`);
       }
       for (const event of events) {
         deliver(event, channel, directMessages.has(channel), delivery);
