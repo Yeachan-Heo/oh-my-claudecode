@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
+import { projectOmcDir, projectReferencesFile } from './state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const BLOCK_MAX_BYTES = 800;
@@ -134,7 +135,7 @@ export function referenceProjectRoot(cwd) {
 export function loadReferences(cwd, { strict = false } = {}) {
   const root = referenceProjectRoot(cwd);
   const sources = [
-    [join(root, '.omc', 'references.json'), join(root, '.omc'), false],
+    [projectReferencesFile(root), projectOmcDir(root), false],
     [join(getOmcConfigDir(), 'references.json'), getOmcConfigDir(), true],
   ];
   const seen = new Set();
@@ -328,7 +329,7 @@ export function referenceSpecFromTarget(target, options = {}) {
 
 // The file a command edits: the project's .omc/references.json (at the project root), or the user's references.json.
 export function referenceConfigFile(cwd, scope) {
-  return scope === 'user' ? join(getOmcConfigDir(), 'references.json') : join(referenceProjectRoot(cwd), '.omc', 'references.json');
+  return scope === 'user' ? join(getOmcConfigDir(), 'references.json') : projectReferencesFile(referenceProjectRoot(cwd));
 }
 
 // Reads a config file for editing. A file that is not a JSON object is an error, never overwritten.
@@ -358,7 +359,7 @@ export function addReference(cwd, scope, alias, spec) {
     if (scope !== 'user') throw new Error('a repository reference goes to the user file: add it with --user');
   }
   if (typeof spec.branch === 'string' && spec.branch.startsWith('-')) throw new Error(`refused branch: ${spec.branch}`);
-  const projectOmc = join(referenceProjectRoot(cwd), '.omc');
+  const projectOmc = projectOmcDir(referenceProjectRoot(cwd));
   const stored = typeof spec.path === 'string' && !isAbsolute(spec.path) && !spec.path.startsWith('~')
     ? { ...spec, path: scope === 'user' ? resolve(cwd, spec.path) : relative(projectOmc, resolve(cwd, spec.path)) }
     : spec;
