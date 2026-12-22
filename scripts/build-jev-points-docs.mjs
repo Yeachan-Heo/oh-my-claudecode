@@ -96,7 +96,7 @@ export function renderStatusBlock() {
     '',
     ...rows,
     '',
-    `Excerpt default: the maximum string length sent in state when neither \`OMC_JEV_EXCERPT_CHARS_<POINT>\` nor, for a point without its own default, \`OMC_JEV_EXCERPT_CHARS\` is set (global default ${DEFAULT_EXCERPT_CHARS}). Priority: the share of a machine-wide \`OMC_JEV_MAX_RPM\` limit the point may use before it is held back (high ${PRIORITY_SHARE.high * 100}%, medium ${PRIORITY_SHARE.medium * 100}%, low ${PRIORITY_SHARE.low * 100}%), together with the shared breaker pauses (${BREAKER_SECONDS.transient}/${BREAKER_SECONDS.account}/${BREAKER_SECONDS.noResponse} s, capped at ${BREAKER_MAX_SECONDS} s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).`,
+    `Excerpt default: the maximum string length sent in state when neither \`OMC_JEV_EXCERPT_CHARS_<POINT>\` nor, for a point without its own default, \`OMC_JEV_EXCERPT_CHARS\` is set (global default ${DEFAULT_EXCERPT_CHARS}). Priority: the share of a machine-wide \`OMC_JEV_MAX_RPM\` limit the point may use before it is held back (high ${PRIORITY_SHARE.high * 100}%, medium ${PRIORITY_SHARE.medium * 100}%), together with the shared breaker pauses (${BREAKER_SECONDS.transient}/${BREAKER_SECONDS.account}/${BREAKER_SECONDS.noResponse} s, capped at ${BREAKER_MAX_SECONDS} s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).`,
   ].join('\n');
 }
 

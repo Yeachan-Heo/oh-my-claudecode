@@ -50,7 +50,7 @@ function run(f, extra = [], env = {}) {
 describe('account probe', () => {
   it('rule B: an open breaker with reason http-402 gives exit 3 and an alarm file with a fresh write time', () => {
     const f = fixture();
-    breaker(f, { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN, since_all: NOW - 20 * MIN });
+    breaker(f, { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN });
     opening(f, NOW - 5 * MIN, { since: NOW - 20 * MIN });
     const result = run(f);
     expect(result.code).toBe(3);
@@ -221,7 +221,7 @@ describe('account probe with empty state variables', () => {
     const state = join(home, '.omc', 'state', 'jev', 'breaker');
     const cwd = join(root, 'empty-cwd');
     mkdirSync(cwd, { recursive: true });
-    writeJson(join(state, 'abcdef0123456789', 'breaker.json'), { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN, since_all: NOW - 20 * MIN });
+    writeJson(join(state, 'abcdef0123456789', 'breaker.json'), { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN });
     const result = spawnSync(process.execPath, [PROBE, '--now', String(NOW)], {
       cwd,
       env: { ...process.env, HOME: home, OMC_JEV_BREAKER_DIR: '', OMC_JEV_LOG_DIR: '' },

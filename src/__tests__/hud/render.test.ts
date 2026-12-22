@@ -8,7 +8,7 @@ import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRend
 import { renderJev } from '../../hud/elements/jev.js';
 import type { JevLiveState } from '../../hooks/jev/live-state.js';
 import { stringWidth, stripAnsi } from '../../utils/string-width.js';
-import { red, yellow } from '../../hud/colors.js';
+import { red } from '../../hud/colors.js';
 
 // Force non-local so the OMC banner omits the "L" local-build suffix under test.
 vi.mock('../../lib/version.js', async (importOriginal) => ({
@@ -1123,12 +1123,10 @@ describe('Jev element', () => {
     ).toBe('jev:0 active 1 shadow');
   });
 
-  it('colors an open breaker yellow when only low-priority points wait, red otherwise', () => {
+  it('colors an open breaker red', () => {
     const points: JevLiveState['points'] = [{ name: 'delegation', state: 'active' }];
-    const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
-    const all = { until: NOW + 600_000, reason: 'transient', since: NOW };
-    expect(renderJev({ points, breaker: undefined, open: low })).toBe(`jev:1 active 0 shadow ${yellow('breaker open until 12:10')}`);
-    expect(renderJev({ points, breaker: undefined, open: all })).toBe(`jev:1 active 0 shadow ${red('breaker open until 12:10')}`);
+    const open = { until: NOW + 600_000, reason: 'transient', since: NOW };
+    expect(renderJev({ points, breaker: undefined, open })).toBe(`jev:1 active 0 shadow ${red('breaker open until 12:10')}`);
   });
 
   it('adds the local date only when the breaker runs past midnight', () => {
@@ -1208,8 +1206,8 @@ describe('Jev element', () => {
 
   it('renders plain ASCII text once the color codes are removed', () => {
     const points: JevLiveState['points'] = [{ name: 'delegation', state: 'active' }];
-    const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
-    const text = stripAnsi(renderJev({ points, breaker: undefined, open: low }) ?? '');
+    const open = { until: NOW + 600_000, reason: 'transient', since: NOW };
+    const text = stripAnsi(renderJev({ points, breaker: undefined, open }) ?? '');
     expect(text).toMatch(/^[\x20-\x7e]+$/);
   });
 });

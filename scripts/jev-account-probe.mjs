@@ -7,7 +7,7 @@
  *   node scripts/jev-account-probe.mjs [--state-dir <dir>] [--log-dir <dir>] [--alarm-file <file>] [--json] [--now <epoch ms>]
  *
  * The endpoint has no balance endpoint or balance headers, so the probe reads the traces of a 402 left in local files:
- *   <state>/<scope>/breaker.json  the shared breaker {until, reason, since[, since_all]} (scripts/lib/jev-breaker.mjs);
+ *   <state>/<scope>/breaker.json  the shared breaker {until, reason, since} (scripts/lib/jev-breaker.mjs);
  *                       it is never deleted, only overwritten by the next opening; after Jev is back the old one stays
  *                       with `until` in the past. One directory per endpoint and key.
  *   <state>/openings/<ms>-*.json  one file per opening of the breaker {ts, reason, ...}; a 402 has reason "http-402"

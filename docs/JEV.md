@@ -361,7 +361,7 @@ Every registered judgment point with its status, lifecycle hook, decision, and b
 | `delegation`* | `experimental` | PreToolUse | pre-tool-enforcer (coordinator sessions) | Should this task go to an agent in this session or to a separate background session? | Choice | No | 200 | medium | not recorded |
 | `session-routing`* | `experimental` | session start | jev-session launcher | Which model and effort should a launched background session run with? | Choice + Score | No | 200 | medium | not recorded |
 
-Excerpt default: the maximum string length sent in state when neither `OMC_JEV_EXCERPT_CHARS_<POINT>` nor, for a point without its own default, `OMC_JEV_EXCERPT_CHARS` is set (global default 200). Priority: the share of a machine-wide `OMC_JEV_MAX_RPM` limit the point may use before it is held back (high 100%, medium 85%, low 60%), together with the shared breaker pauses (60/600/60 s, capped at 1800 s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).
+Excerpt default: the maximum string length sent in state when neither `OMC_JEV_EXCERPT_CHARS_<POINT>` nor, for a point without its own default, `OMC_JEV_EXCERPT_CHARS` is set (global default 200). Priority: the share of a machine-wide `OMC_JEV_MAX_RPM` limit the point may use before it is held back (high 100%, medium 85%), together with the shared breaker pauses (60/600/60 s, capped at 1800 s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).
 <!-- jev-points:end -->
 
 Statuses: `experimental` (shadow or opt-in, still collecting evidence). Known negative results and the evidence behind each status live in [docs/jev](./jev/negative-results/README.md).

@@ -478,10 +478,8 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.
   const breakerSettings = hookBreakerSettings();
-  // A breaker of scope "low" (opt-in, OMC_JEV_BREAKER_TIMEOUT_LOW=1) holds back only
-  // low-priority points: for any other point the hook keeps its mode.
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
-  const heldBack = Boolean(openBreaker) && jevBreaker.breakerCovers(openBreaker, point);
+  const heldBack = Boolean(openBreaker);
   if (heldBack) armOutageNotice(breakerSettings, openBreaker);
   const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
 

@@ -52,7 +52,7 @@ const applied = (id, source, ms = NOW - 3 * HOUR) => JSON.stringify({ ts: iso(ms
 const meta = (id, fields) => writeFileSync(join(configDir, 'projects', 'proj', 'sess', 'subagents', `agent-${id}.meta.json`), JSON.stringify({ toolUseId: id, ...fields }));
 const opening = (ms, fields) => {
   mkdirSync(join(breakerDir, 'openings'), { recursive: true });
-  writeFileSync(join(breakerDir, 'openings', `${ms}-x.json`), JSON.stringify({ ts: ms, scope: 'all', seconds: 60, until: ms + 60_000, since: ms, ...fields }));
+  writeFileSync(join(breakerDir, 'openings', `${ms}-x.json`), JSON.stringify({ ts: ms, seconds: 60, until: ms + 60_000, since: ms, ...fields }));
 };
 
 function writeLogs() {
@@ -195,18 +195,17 @@ describe('OMC_JEV_GUARD_USE_MARKER', () => {
 describe('OMC_JEV_GUARD_TIMEOUTS_ALARM', () => {
   const env = () => ({ OMC_JEV_GUARD_TIMEOUTS_ALARM: '1', OMC_JEV_BREAKER_DIR: breakerDir });
 
-  it('counts openings by no-response, all-point ones apart, other reasons apart, and the union of their time', async () => {
+  it('counts openings by no-response, other reasons apart, and the union of their time', async () => {
     const since = NOW - 24 * HOUR;
-    opening(NOW - 5 * HOUR, { reason: 'no-response', scope: 'low', until: NOW - 5 * HOUR + 60_000 });
+    opening(NOW - 5 * HOUR, { reason: 'no-response', until: NOW - 5 * HOUR + 60_000 });
     opening(NOW - 5 * HOUR + 30_000, { reason: 'no-response', until: NOW - 5 * HOUR + 90_000 }); // overlaps the first
     opening(NOW - 3 * HOUR, { reason: 'http-429' });
-    opening(NOW - 2 * HOUR, { reason: 'no-response', scope: 'panel' }); // a breaker of one point: not counted
     opening(since - 10 * MIN, { reason: 'no-response', until: since + 5 * MIN }); // began before the window, reaches into it
     const out = countOpenings(join(breakerDir, 'openings'), since, NOW);
-    expect(out).toMatchObject({ timeouts: 2, timeoutsAll: 1, other: 1 });
+    expect(out).toMatchObject({ timeouts: 2, other: 1 });
     expect(out.minutes).toBe(6.5);
     const result = await computeDelivery({ logDir, configDir, now: NOW, env: env() });
-    expect(result).toMatchObject({ breakerOpenings: 2, breakerOpeningsAll: 1, breakerOpeningsOther: 1, breakerHeldMinutes: 6.5 });
+    expect(result).toMatchObject({ breakerOpenings: 2, breakerOpeningsOther: 1, breakerHeldMinutes: 6.5 });
   });
 
   it('alarms above the thresholds only', () => {
@@ -362,14 +361,14 @@ describe('default breaker directory', () => {
     const home = join(root, 'home');
     const dir = join(home, '.omc', 'state', 'jev', 'breaker', 'openings');
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, `${NOW - HOUR}-x.json`), JSON.stringify({ ts: NOW - HOUR, reason: 'no-response', scope: 'all', seconds: 60, until: NOW - HOUR + 60_000, since: NOW - HOUR }));
+    writeFileSync(join(dir, `${NOW - HOUR}-x.json`), JSON.stringify({ ts: NOW - HOUR, reason: 'no-response', seconds: 60, until: NOW - HOUR + 60_000, since: NOW - HOUR }));
     const source = `import { computeDelivery } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'jev-delivery-guard.mjs')).href)};`
       + ` const r = await computeDelivery({ logDir: ${JSON.stringify(logDir)}, configDir: ${JSON.stringify(configDir)}, now: ${NOW}, env: { OMC_JEV_GUARD_TIMEOUTS_ALARM: '1' } });`
-      + ' process.stdout.write(JSON.stringify({ openings: r.breakerOpenings, all: r.breakerOpeningsAll }));';
+      + ' process.stdout.write(JSON.stringify({ openings: r.breakerOpenings }));';
     const out = execFileSync(process.execPath, ['--input-type=module', '-e', source], {
       encoding: 'utf8',
       env: { ...process.env, HOME: home, USERPROFILE: home },
     });
-    expect(JSON.parse(out)).toEqual({ openings: 1, all: 1 });
+    expect(JSON.parse(out)).toEqual({ openings: 1 });
   });
 });

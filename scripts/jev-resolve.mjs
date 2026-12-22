@@ -889,13 +889,13 @@ export async function resolveRequest(
   const durationMs = Date.now() - startedAt;
   // Tell the breaker before the log write, so concurrent callers see it at once.
   const failureClass = guard && failure ? guard.breaker.classifyFailure(failure) : undefined;
-  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now(), request.point) : undefined;
+  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now()) : undefined;
   await writeJevDiag(env, () => ({
     point: request.point,
     event: entryMode === "degraded" ? "failure" : "sent",
     ...logContext,
     ...(guard && failure ? guard.breaker.failureLogFields(guard.settings, failure, granted, failureClass) : {}),
-    ...(opened ? { breaker_until: new Date(opened.until).toISOString(), breaker_reason: opened.reason, ...(opened.scope ? { breaker_scope: opened.scope } : {}) } : {}),
+    ...(opened ? { breaker_until: new Date(opened.until).toISOString(), breaker_reason: opened.reason } : {}),
     ...(granted !== undefined ? { rpm_count: granted } : {}),
     durationMs,
   }));

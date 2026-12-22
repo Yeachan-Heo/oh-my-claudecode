@@ -57,7 +57,7 @@ export const POINT_PRIORITY = {
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
-export const PRIORITY_SHARE = { high: 1, medium: 0.85, low: 0.6 };
+export const PRIORITY_SHARE = { high: 1, medium: 0.85 };
 
 /**
  * Seconds the shared breaker stays open when the response gives no usable
