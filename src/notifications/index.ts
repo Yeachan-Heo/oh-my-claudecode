@@ -193,7 +193,8 @@ export async function notify(
   try {
     // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
     let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
-    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
+    // A hook-less notification has no shared budget: each source keeps its own timeout (PowerShell 5 s).
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence({ budgetMs: Number.POSITIVE_INFINITY }));
 
     let profileName = data.profileName;
     if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {

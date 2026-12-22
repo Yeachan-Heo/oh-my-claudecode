@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
+import { readPresence, readSessionEndPresence, sessionEndPresenceNeeded } from "../../lib/presence.js";
+import { runSessionEndDeferredAction } from "../../hooks/session-end/callbacks.js";
 
 vi.mock("../session-registry.js", () => ({
   registerMessage: vi.fn(),
@@ -148,17 +150,80 @@ describe("notify() presence gate and profile choice", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("sends a session-end notification with an unknown reading while the source hangs", async () => {
+  it("sends a session-end notification after a hanging source, with the reading taken within its budget", async () => {
     vi.stubEnv("OMC_PRESENCE_GATE", "1");
     vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "session-end");
     vi.stubEnv("OMC_PRESENCE_CMD", "sleep 30");
 
-    await notify("session-end", {
-      sessionId: "presence-passed-unknown",
-      presence: { state: "unknown", source: "none" },
-    });
+    const readStartedAt = Date.now();
+    const reading = await readSessionEndPresence(Date.now() + 10_000);
+    const readMs = Date.now() - readStartedAt;
+    expect(reading).toEqual({ state: "unknown", source: "none" });
+    expect(readMs).toBeGreaterThanOrEqual(1_400);
+    expect(readMs).toBeLessThan(2_000);
 
+    const sentAt = Date.now();
+    await notify("session-end", { sessionId: "presence-hanging-source", presence: reading });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(Date.now() - sentAt).toBeLessThan(2_000);
+  });
+
+  it("reads a session-end job only when a switch needs the reading", () => {
+    vi.stubEnv("OMC_NOTIFY_PROFILE", "");
+    expect(sessionEndPresenceNeeded("callback")).toBe(false);
+    expect(sessionEndPresenceNeeded("notification")).toBe(false);
+
+    vi.stubEnv("OMC_PRESENCE_GATE", "1");
+    vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "session-end");
+    expect(sessionEndPresenceNeeded("callback")).toBe(false);
+    expect(sessionEndPresenceNeeded("notification")).toBe(true);
+
+    vi.stubEnv("OMC_PRESENCE_PROFILE_ACTIVE", "work");
+    vi.stubEnv("OMC_PRESENCE_PROFILE_AWAY", "tel");
+    expect(sessionEndPresenceNeeded("callback")).toBe(true);
+
+    vi.stubEnv("OMC_NOTIFY_PROFILE", "explicit");
+    expect(sessionEndPresenceNeeded("callback")).toBe(false);
+  });
+
+  it("gives PowerShell its full timeout when the reading has no shared budget", async () => {
+    const timeouts: number[] = [];
+    await readPresence({
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      budgetMs: Number.POSITIVE_INFINITY,
+      run: async (_file, _args, options) => {
+        timeouts.push(options.timeoutMs);
+        return "900000";
+      },
+    });
+    expect(timeouts).toEqual([5000]);
+  });
+
+  it("returns skipped, not a failed delivery, for a session-end notification the gate skips", async () => {
+    vi.stubEnv("OMC_PRESENCE_GATE", "1");
+    vi.stubEnv("OMC_PRESENCE_SKIP_EVENTS", "session-end");
+
+    const outcome = await runSessionEndDeferredAction(
+      {
+        name: "notification",
+        class: "best-effort",
+        payload: { presence: { state: "active", source: "cmd", idleSeconds: 3 } },
+        budgetMs: 2_000,
+      },
+      {
+        directory: "/tmp/omc-gate-skip",
+        sessionId: "gate-skip",
+        transcriptPath: "",
+        metrics: {},
+        input: { session_id: "gate-skip", cwd: "/tmp/omc-gate-skip" },
+        deadlineAt: new Date(Date.now() + 2_000).toISOString(),
+        action: { name: "notification", class: "best-effort", payload: {}, budgetMs: 2_000 },
+      } as never,
+    );
+
+    expect(outcome.status).toBe("skipped");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("uses the active profile while the user is at the terminal", async () => {
