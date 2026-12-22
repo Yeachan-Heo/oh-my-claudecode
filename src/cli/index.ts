@@ -75,6 +75,13 @@ import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
@@ -89,13 +96,6 @@ import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
-import {
-  backupCompareCommand,
-  backupExportCommand,
-  backupReceiptCommand,
-  backupRestoreCommand,
-  backupVerifyCommand,
-} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
