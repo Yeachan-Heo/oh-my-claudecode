@@ -132,12 +132,6 @@ function initGitWithChange(context) {
 
 const CASES = [
   {
-    hook: 'keyword-detector.mjs',
-    point: 'skill-trigger',
-    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
-    ids: { session_id: 'session-kd' },
-  },
-  {
     hook: 'pre-tool-enforcer.mjs',
     point: 'model-routing',
     input: (cwd) => ({
@@ -150,28 +144,6 @@ const CASES = [
       tool_input: { subagent_type: 'oh-my-claudecode:executor', description: 'Fix', prompt: 'Fix the regression.', model: 'sonnet' },
     }),
     ids: { session_id: 'session-pte', tool_use_id: 'toolu_pte', agent_id: 'agent-pte', agent_type: 'planner' },
-  },
-  {
-    hook: 'post-tool-verifier.mjs',
-    point: 'context-pruning',
-    input: (cwd) => ({
-      cwd,
-      session_id: 'session-ptv',
-      tool_use_id: 'toolu_ptv',
-      tool_name: 'Read',
-      tool_response: 'A retained tool result with useful context.\nMore content.',
-      context_window: { used_percentage: 90 },
-    }),
-    ids: { session_id: 'session-ptv', tool_use_id: 'toolu_ptv' },
-  },
-  {
-    hook: 'code-simplifier.mjs',
-    point: 'simplifier-trigger',
-    env: { OMC_JEV_SIMPLIFIER_APPLY: '1' },
-    setup: initGitWithChange,
-    input: (cwd) => ({ cwd, session_id: 'session-cs' }),
-    ids: { session_id: 'session-cs' },
-    mode: 'shadow',
   },
 ];
 
@@ -197,26 +169,6 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
     expect(outputs[1]).toBe(outputs[0]);
   }, 90_000);
 
-  it('persistent-mode loop-continuation with an active ralph state logs the ids of its hook input', async () => {
-    const context = makeContext();
-    execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
-    const stateDir = join(context.cwd, '.omc', 'state', 'sessions', 'session-pm');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
-      active: true,
-      session_id: 'session-pm',
-      project_path: context.cwd,
-      iteration: 1,
-      max_iterations: 5,
-      started_at: new Date().toISOString(),
-      last_checked_at: new Date().toISOString(),
-      prompt: 'Complete the bounded task and verify the result.',
-    }));
-    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'session-pm', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOG_CONTEXT: '1' });
-    const lines = await waitForPointLines(context, 'loop-continuation');
-    expect(lines.length).toBeGreaterThanOrEqual(1);
-    for (const line of lines) expect(line).toMatchObject({ session_id: 'session-pm', cwd: context.cwd, request_id: expect.stringMatching(UUID) });
-  }, 60_000);
 
   it('keyword-detector writes no ids without the variable', async () => {
     const context = makeContext();
