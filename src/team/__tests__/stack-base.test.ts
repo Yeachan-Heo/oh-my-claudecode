@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   cleanupTeamWorktrees,
   ensureWorkerWorktree,
@@ -346,6 +346,124 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
         error: 'stack_base_unavailable',
         reason: expect.stringMatching(/does not contain the base commit/),
       });
+    });
+  });
+
+  describe('completion checks of the base worktree', () => {
+    it('refuses a base that completes in an unfinished rebase, before committing or recording HEAD', async () => {
+      const { base, baseCommit } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        mkdirSync(resolve(worker.path, git(worker.path, ['rev-parse', '--git-path', 'rebase-merge'])), { recursive: true });
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+      const task = await teamReadTask(teamName, '1', repo);
+      expect(task?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/rebase in progress \(rebase-merge\)/),
+      });
+      expect(task?.metadata?.worktree_completion_commit).toBeUndefined();
+    });
+
+    it('refuses a base whose worktree the leader paused with .hook-paused, and commits nothing', async () => {
+      const { base, baseCommit } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        writeFileSync(join(worker.path, '.hook-paused'), '');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+      const task = await teamReadTask(teamName, '1', repo);
+      expect(task?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/\.hook-paused/),
+      });
+      expect(task?.metadata?.worktree_completion_commit).toBeUndefined();
+    });
+
+    it('keeps the .omc/state bookkeeping of a worktree without a .gitignore out of the completion commit', async () => {
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        mkdirSync(join(worker.path, '.omc', 'state', 'sessions'), { recursive: true });
+        writeFileSync(join(worker.path, '.omc', 'state', 'sessions', 'session.json'), '{}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('does not refuse a base whose only untracked work is .omc/state bookkeeping', async () => {
+      await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.omc', 'state', 'sessions'), { recursive: true });
+        writeFileSync(join(worker.path, '.omc', 'state', 'sessions', 'session.json'), '{}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: expect.any(String) },
+      });
+    });
+
+    it('refuses a base whose worker edited a tracked root AGENTS.md', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'AGENTS.md'), '# worker edits\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_refusal: expect.stringMatching(/uncommitted changes/) },
+      });
+    });
+
+    it('does not refuse a base whose root AGENTS.md is still the installed overlay', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      await completedBaseWithDependent((worker) => {
+        installWorktreeRootAgents(teamName, 'worker-1', repo, worker.path, '# managed overlay\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: expect.any(String) },
+      });
+    });
+
+    it('refuses a base whose worker changed a tracked file under .claude', async () => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      commitFile(repo, '.claude/settings.json', '{}\n', 'Project settings');
+      await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"edited":true}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_refusal: expect.stringMatching(/uncommitted changes/) },
+      });
+    });
+
+    it('retries the completion commit while the index lock is held, then records the commit', async () => {
+      const { base } = await completedBaseWithDependent((worker) => {
+        writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
+        const lock = resolve(worker.path, git(worker.path, ['rev-parse', '--git-path', 'index.lock']));
+        writeFileSync(lock, '');
+        setTimeout(() => rmSync(lock, { force: true }), 100);
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('neither commits nor records completion metadata while OMC_TEAM_STACK_BASE is off', async () => {
+      delete process.env.OMC_TEAM_STACK_BASE;
+      writeTeamConfig(repo, 'named');
+      enableAutoMerge(repo);
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const before = git(base.path, ['rev-parse', 'HEAD']);
+      writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      expect(git(base.path, ['rev-parse', 'HEAD'])).toBe(before);
+      const task = await teamReadTask(teamName, '1', repo);
+      expect(Object.keys(task?.metadata ?? {}).filter((key) => key.startsWith('worktree_completion'))).toEqual([]);
     });
   });
 

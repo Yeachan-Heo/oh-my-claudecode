@@ -448,38 +448,77 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
   }
 }
 
+/** Leaves the .omc/state hook bookkeeping of a worker worktree out of its status and its auto-commits. */
+const OMC_STATE_EXCLUDE = ':(exclude).omc/state';
+
+/** Git's stderr for a failed git command, or the error message when git wrote none. */
+function gitFailureText(error: unknown): string {
+  const stderr = (error as { stderr?: unknown }).stderr;
+  const text = stderr ? String(stderr).trim() : '';
+  return text || (error instanceof Error ? error.message : String(error));
+}
+
+/** Changes a worker worktree holds outside its overlay. `error` is git's failure when the status could not be read. */
+export interface WorkerWorktreeChangeCheck {
+  changed: boolean;
+  error?: string;
+}
+
 /**
- * Whether a worker worktree has a change whose git status path `isOverlay` does not name. A git failure counts as a change,
- * so an unreadable worktree never passes as clean.
+ * Whether a worker worktree has a status entry that `isOverlay` does not name. `isOverlay` gets the entry path and its two-letter
+ * status code (`??` for untracked). A git failure counts as a change, so an unreadable worktree never passes as clean, and git's
+ * message is returned as the cause.
  */
-export function workerWorktreeHasChangesOutside(wtPath: string, isOverlay: (statusPath: string) => boolean): boolean {
+export function workerWorktreeChangesOutside(
+  wtPath: string,
+  isOverlay: (statusPath: string, status: string) => boolean,
+): WorkerWorktreeChangeCheck {
   try {
-    const entries = execFileSync('git', ['status', '--porcelain'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+    const entries = execFileSync('git', ['status', '--porcelain', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
       .split('\n')
       .filter(line => line.trim().length > 0);
-    return entries.some(line => !isOverlay(statusEntryPath(line)));
-  } catch {
-    return true;
+    return { changed: entries.some(line => !isOverlay(statusEntryPath(line), line.slice(0, 2))) };
+  } catch (error) {
+    return { changed: true, error: gitFailureText(error) };
   }
 }
 
 /**
- * Commits the pending work of a worker worktree, leaving out the git pathspecs in `excludes`. Best effort: when a step fails
- * the work stays uncommitted, and the caller's status check then refuses the worktree as a base.
+ * Commits the pending work of a worker worktree, leaving out the git pathspecs in `excludes` and the .omc/state bookkeeping.
+ * Returns git's failure message when a step fails, undefined when the work is committed or nothing was pending.
  */
-export function autoCommitWorkerWorktree(wtPath: string, excludes: readonly string[], message: string): void {
+export function autoCommitWorkerWorktree(wtPath: string, excludes: readonly string[], message: string): string | undefined {
   const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
   try {
-    execFileSync('git', ['add', '-A', '--', '.', ...excludes], options);
-    try {
-      execFileSync('git', ['diff', '--cached', '--quiet'], options);
-      return;
-    } catch {
-      // Exit status 1: changes are staged, so they are committed below.
-    }
-    execFileSync('git', ['commit', '-m', message], options);
+    execFileSync('git', ['add', '-A', '--', '.', ...excludes, OMC_STATE_EXCLUDE], options);
+  } catch (error) {
+    return gitFailureText(error);
+  }
+  try {
+    execFileSync('git', ['diff', '--cached', '--quiet'], options);
+    return undefined;
   } catch {
-    // Left uncommitted; the caller's status check reports it.
+    // Exit status 1: changes are staged, so they are committed below.
+  }
+  try {
+    execFileSync('git', ['commit', '-m', message], options);
+    return undefined;
+  } catch (error) {
+    return gitFailureText(error);
+  }
+}
+
+/**
+ * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False without a readable
+ * install record, so an edit that cannot be verified counts as work.
+ */
+export function isInstalledRootAgentsOverlay(repoRoot: string, teamName: string, workerName: string, wtPath: string): boolean {
+  try {
+    const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
+    const agentsPath = join(wtPath, 'AGENTS.md');
+    return backup !== null && existsSync(agentsPath) && readFileSync(agentsPath, 'utf-8') === backup.installedContent;
+  } catch {
+    return false;
   }
 }
 

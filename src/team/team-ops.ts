@@ -20,11 +20,13 @@ import {
   assertWorkerWorktreeHasBase,
   autoCommitWorkerWorktree,
   getWorktreePath,
+  isInstalledRootAgentsOverlay,
   isStackBaseEnabled,
-  workerWorktreeHasChangesOutside,
+  workerWorktreeChangesOutside,
   workerWorktreeHead,
 } from './git-worktree.js';
 import { HARNESS_MERGE_PATHS } from './merge-coordinator.js';
+import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
@@ -844,38 +846,76 @@ export async function teamClaimTask(
   });
 }
 
-/** Overlay status paths of a worker worktree: HARNESS_MERGE_PATHS, where `.claude/**` also names the `.claude` directory. */
-function isHarnessOverlayPath(statusPath: string): boolean {
+/**
+ * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
+ * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
+ */
+function isHarnessOverlayEntry(statusPath: string, status: string, agentsIsOverlay: boolean): boolean {
   const path = statusPath.replace(/\/$/, '');
-  return HARNESS_MERGE_PATHS.some((pattern) => (pattern.endsWith('/**')
-    ? path === pattern.slice(0, -3) || path.startsWith(pattern.slice(0, -2))
-    : path === pattern));
+  if (path === 'AGENTS.md') return agentsIsOverlay;
+  return (path === '.claude' || path.startsWith('.claude/')) && status === '??';
+}
+
+/** Completion retries its commit and status check while another git process holds the index lock. */
+const COMPLETION_ATTEMPTS = 5;
+const COMPLETION_RETRY_MS = 200;
+const COMPLETION_COMMIT_MESSAGE = 'Auto-commit worker work at task completion';
+const INDEX_LOCK_FAILURE = /index\.lock/;
+
+/**
+ * The reason a completed worker's worktree cannot serve as a base, undefined when it can. A worktree in an unfinished rebase or merge,
+ * or paused by the leader, is refused before anything is committed. With auto-merge enabled the pending work is committed first.
+ */
+async function completionRefusalFor(
+  teamName: string,
+  cwd: string,
+  ownerName: string,
+  wtPath: string,
+  autoMerge: boolean,
+): Promise<string | undefined> {
+  for (let attempt = 1; ; attempt += 1) {
+    const blocked = workerWorktreeCommitBlock(wtPath);
+    if (blocked) return `worker ${ownerName} has ${blocked} at completion`;
+    const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
+    const commitError = autoMerge
+      ? autoCommitWorkerWorktree(wtPath, HARNESS_MERGE_PATHS.map((path) => `:(exclude)${path}`), COMPLETION_COMMIT_MESSAGE)
+      : undefined;
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
+    const failure = commitError ?? check.error;
+    if (failure !== undefined && INDEX_LOCK_FAILURE.test(failure) && attempt < COMPLETION_ATTEMPTS) {
+      await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
+      continue;
+    }
+    if (commitError !== undefined) return `worker ${ownerName} could not commit its work at completion: ${commitError}`;
+    if (check.error !== undefined) return `worker ${ownerName} could not read its worktree at completion: ${check.error}`;
+    return check.changed ? `worker ${ownerName} had uncommitted changes at completion` : undefined;
+  }
 }
 
 /**
  * Metadata a completed task records for the stacked tasks that start from its worker: the worker's HEAD as the completion
  * commit. With auto-merge enabled the pending work is committed first. Work outside the overlay is never recorded as a base:
  * only its reason is, and a dependent claim is refused with it. Completion itself still goes through. Shared by the transition
- * and the CLI verdict write, so both record the same commit.
+ * and the CLI verdict write, so both record the same commit. Without OMC_TEAM_STACK_BASE nothing is checked, committed or recorded,
+ * as on dev.
  */
 export async function completionMetadataFor(
   teamName: string,
   cwd: string,
   ownerName: string,
 ): Promise<Record<string, unknown> | undefined> {
+  if (!isStackBaseEnabled()) return undefined;
   const wtPath = getWorktreePath(cwd, teamName, ownerName);
   if (!existsSync(wtPath)) return undefined;
   const config = await teamReadConfig(teamName, cwd);
-  if (config?.service_descriptor?.auto_merge_enabled === true) {
-    autoCommitWorkerWorktree(
-      wtPath,
-      HARNESS_MERGE_PATHS.map((path) => `:(exclude)${path}`),
-      'Auto-commit worker work at task completion',
-    );
-  }
-  if (workerWorktreeHasChangesOutside(wtPath, isHarnessOverlayPath)) {
-    return { worktree_completion_refusal: `worker ${ownerName} had uncommitted changes at completion` };
-  }
+  const refusal = await completionRefusalFor(
+    teamName,
+    cwd,
+    ownerName,
+    wtPath,
+    config?.service_descriptor?.auto_merge_enabled === true,
+  );
+  if (refusal !== undefined) return { worktree_completion_refusal: refusal };
   const head = workerWorktreeHead(wtPath);
   return head ? { worktree_completion_commit: head } : undefined;
 }

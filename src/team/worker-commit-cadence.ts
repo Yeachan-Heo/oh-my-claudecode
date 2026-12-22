@@ -14,7 +14,7 @@
 import { existsSync, watch as fsWatch } from 'fs';
 import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
-import { exec } from 'child_process';
+import { exec, execFileSync } from 'child_process';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -277,6 +277,33 @@ export async function resumeHookViaSentinel(worktreePath: string): Promise<void>
  */
 export function isHookPaused(worktreePath: string): boolean {
   return existsSync(join(worktreePath, SENTINEL_FILENAME));
+}
+
+/**
+ * Why a worker worktree must not be committed right now, undefined when it may be. It applies the preamble of the auto-commit hook:
+ * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree.
+ */
+export function workerWorktreeCommitBlock(worktreePath: string): string | undefined {
+  if (isHookPaused(worktreePath)) return 'a paused auto-commit (.hook-paused)';
+  const gitDirEntries: Array<[string, string]> = [
+    ['rebase-merge', 'a rebase in progress (rebase-merge)'],
+    ['rebase-apply', 'a rebase in progress (rebase-apply)'],
+    ['MERGE_HEAD', 'a merge in progress (MERGE_HEAD)'],
+  ];
+  for (const [name, reason] of gitDirEntries) {
+    if (existsSync(gitDirEntryPath(worktreePath, name))) return reason;
+  }
+  return undefined;
+}
+
+/** Path of a git-dir entry of a worktree as `git rev-parse --git-path` resolves it; the hook's fallback when git cannot say. */
+function gitDirEntryPath(worktreePath: string, name: string): string {
+  try {
+    const resolved = execFileSync('git', ['rev-parse', '--git-path', name], { cwd: worktreePath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
+    return resolve(worktreePath, resolved);
+  } catch {
+    return join(worktreePath, '.git', name);
+  }
 }
 
 // ---------------------------------------------------------------------------
