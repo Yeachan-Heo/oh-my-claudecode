@@ -43,6 +43,7 @@ import {
   sendText as sendFeishuText,
 } from "./feishu.js";
 import {
+  drainAfterSuccess,
   isAcceptedWebhookUrl,
   outboxEnabled,
   postDelivery,
@@ -988,6 +989,7 @@ export async function sendWebhook(
       };
     }
 
+    if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
     if (outbox) queueWebhook(requestId, config, body);

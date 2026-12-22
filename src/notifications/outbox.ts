@@ -4,15 +4,18 @@
  * A webhook delivery that fails with a network error, 401, 403 or 5xx is
  * written to <notify-outbox>/<id>.json and sent again by drainOutbox(). The id
  * is the X-Request-ID of every attempt, so a receiver can drop a repeat. Custom
- * headers are not queued because they may carry credentials.
+ * headers are not queued because they may carry credentials. A drain claims each
+ * file by moving it into sending/ before it sends, so two drains never send the
+ * same delivery at the same time.
  *
  * Idea only, from clawhip (signed HTTP delivery with a stable request id) and
  * claude-mem (file queue with corrupt/ and expired/ folders). No code is copied.
  */
 import { createHmac, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
 import { secretsEnvironment } from "./secrets-helper.js";
@@ -23,6 +26,10 @@ export const SIGNATURE_HEADER = "X-Hub-Signature-256";
 const REQUEST_TIMEOUT_MS = 10_000;
 const DRAIN_CONCURRENCY = 16;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const CLAIM_TIMEOUT_MS = 10 * 60 * 1000;
+const DRAIN_INTERVAL_MS = 60 * 1000;
+const SENDING_DIR = "sending";
+const DRAIN_STAMP = "drain.stamp";
 const CORRUPT_STATUSES: ReadonlySet<number> = new Set([400, 413, 422]);
 const LOOPBACK_LITERAL = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\])$/;
 
@@ -48,6 +55,8 @@ export interface DrainReport {
   expired: number;
   pending: number;
 }
+
+type DeliveryOutcome = keyof Omit<DrainReport, "expired">;
 
 export function outboxEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_NOTIFY_OUTBOX === "1";
@@ -83,13 +92,13 @@ export function outboxRoot(): string {
   return getGlobalOmcStatePath("notify-outbox");
 }
 
-/** Counts of queued, corrupt and expired deliveries. Contains no delivery content. */
+/** Counts of queued (including deliveries a running drain has claimed), corrupt and expired deliveries. Contains no delivery content. */
 export function outboxStatus(): { queued: number; corrupt: number; expired: number } {
   const count = (dir: string): number =>
     existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")).length : 0;
   const root = outboxRoot();
   return {
-    queued: count(root),
+    queued: count(root) + count(join(root, SENDING_DIR)),
     corrupt: count(join(root, "corrupt")),
     expired: count(join(root, "expired")),
   };
@@ -118,6 +127,35 @@ export function queueDelivery(id: string, input: OutboxInput): boolean {
 }
 
 /**
+ * Starts a drain after a successful delivery while deliveries are still queued, so
+ * a receiver that is back after an outage gets its backlog on the next success.
+ * At most one drain a minute. Never throws.
+ */
+export function drainAfterSuccess(now: number = Date.now()): void {
+  try {
+    if (outboxStatus().queued === 0) return;
+    const root = outboxRoot();
+    const stamp = join(root, DRAIN_STAMP);
+    const last = readDrainStamp(stamp);
+    if (last !== null && now - last < DRAIN_INTERVAL_MS) return;
+    mkdirSync(root, { recursive: true });
+    atomicWriteFileSync(stamp, `${now}\n`);
+    spawnOutboxFlush();
+  } catch {
+    // The next queued delivery or the next success starts a drain too.
+  }
+}
+
+function readDrainStamp(file: string): number | null {
+  try {
+    const value = Number(readFileSync(file, "utf8"));
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Queues one captured observation for the relay (OMC_OBS_REMOTE=1). OMC_OBS_REMOTE_URL
  * names the relay and OMC_OBS_REMOTE_SECRET_ENV names the variable with its secret. The
  * event is already masked by the capture. Returns false when any of these is missing or
@@ -138,10 +176,23 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
   });
 }
 
+/**
+ * Arguments of the flush child for the module at moduleUrl. In the CLI bundle
+ * (bridge/cli.cjs) the child runs `relay flush` on that file: importing the bundle
+ * would run the whole CLI, and without a subcommand its default action launches
+ * Claude Code. Elsewhere (the dist build) the child imports the module and drains it.
+ */
+export function flushChildArgs(moduleUrl: string): string[] {
+  const file = fileURLToPath(moduleUrl);
+  if (basename(file) === "cli.cjs" && basename(dirname(file)) === "bridge") {
+    return [file, "relay", "flush"];
+  }
+  return ["-e", `import(${JSON.stringify(moduleUrl)}).then((m) => m.drainOutbox()).catch(() => {});`];
+}
+
 function spawnOutboxFlush(): void {
   try {
-    const script = `import(${JSON.stringify(import.meta.url)}).then((m) => m.drainOutbox()).catch(() => {});`;
-    const child = spawn(process.execPath, ["-e", script], {
+    const child = spawn(process.execPath, flushChildArgs(import.meta.url), {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -193,6 +244,52 @@ function quarantine(file: string, bucket: "corrupt" | "expired"): void {
   }
 }
 
+/**
+ * Takes a queue file for this drain by moving it into sending/. Returns the claimed
+ * path, or null when the file is gone because another drain took it first. The
+ * mtime of the claim is its claim time, which releaseStaleClaims measures.
+ */
+function claim(file: string): string | null {
+  const dir = join(outboxRoot(), SENDING_DIR);
+  const target = join(dir, basename(file));
+  try {
+    mkdirSync(dir, { recursive: true });
+    renameSync(file, target);
+  } catch {
+    return null;
+  }
+  try {
+    const now = new Date();
+    utimesSync(target, now, now);
+  } catch {
+    // The claim stays; without a fresh mtime it is released by the next drain that sees it as stale.
+  }
+  return target;
+}
+
+/** Returns a claimed file to the queue. A file that is gone is left alone. */
+function release(file: string): void {
+  try {
+    renameSync(file, join(outboxRoot(), basename(file)));
+  } catch {
+    // Another drain moved or removed the file.
+  }
+}
+
+/** Returns claims that a drain took and never finished (for example a killed process) to the queue. */
+function releaseStaleClaims(nowMs: number): void {
+  const dir = join(outboxRoot(), SENDING_DIR);
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const file = join(dir, name);
+    try {
+      if (nowMs - statSync(file).mtimeMs >= CLAIM_TIMEOUT_MS) release(file);
+    } catch {
+      // Gone already.
+    }
+  }
+}
+
 /** The HMAC secret named by an environment variable, or undefined when it is not set. */
 export function resolveSecret(name: string): string | undefined {
   const value = secretsEnvironment()[name];
@@ -232,7 +329,7 @@ export async function postDelivery(input: {
   });
 }
 
-async function deliver(file: string, entry: OutboxEntry, fetchImpl: typeof fetch): Promise<keyof Omit<DrainReport, "expired">> {
+async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<DeliveryOutcome> {
   let secret: string | undefined;
   if (entry.secretEnv !== null) {
     secret = resolveSecret(entry.secretEnv);
@@ -254,21 +351,34 @@ async function deliver(file: string, entry: OutboxEntry, fetchImpl: typeof fetch
     return "pending";
   }
   await response.arrayBuffer().catch(() => undefined);
-  if (response.ok) {
-    unlinkSync(file);
-    return "sent";
-  }
-  if (CORRUPT_STATUSES.has(response.status)) {
-    quarantine(file, "corrupt");
-    return "corrupt";
-  }
+  if (response.ok) return "sent";
+  if (CORRUPT_STATUSES.has(response.status)) return "corrupt";
   return "pending";
 }
 
+/** The claimed file follows its outcome: sent is removed, corrupt is quarantined, pending goes back to the queue. */
+function settle(file: string, outcome: DeliveryOutcome): void {
+  if (outcome === "corrupt") {
+    quarantine(file, "corrupt");
+    return;
+  }
+  if (outcome === "pending") {
+    release(file);
+    return;
+  }
+  try {
+    unlinkSync(file);
+  } catch {
+    // Another drain released and removed it already.
+  }
+}
+
 /**
- * Sends the queued deliveries, oldest first, 16 at a time. 2xx removes the file;
+ * Sends the queued deliveries, oldest first, 16 at a time. Each file is claimed
+ * first, so concurrent drains send each delivery once. 2xx removes the file;
  * 400, 413 and 422 move it to corrupt/; a delivery older than seven days moves to
- * expired/ without a request; anything else stays queued for the next drain.
+ * expired/ without a request; anything else returns to the queue for the next drain.
+ * A claim that a drain left unfinished for ten minutes returns to the queue too.
  */
 export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: number } = {}): Promise<DrainReport> {
   const report: DrainReport = { sent: 0, corrupt: 0, expired: 0, pending: 0 };
@@ -276,11 +386,13 @@ export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: num
   if (!existsSync(root)) return report;
   const now = options.now ?? Date.now();
   const fetchImpl = options.fetchImpl ?? fetch;
+  releaseStaleClaims(Date.now());
 
   const due: Array<{ file: string; entry: OutboxEntry }> = [];
   for (const name of readdirSync(root)) {
     if (!name.endsWith(".json")) continue;
-    const file = join(root, name);
+    const file = claim(join(root, name));
+    if (file === null) continue;
     const entry = readEntry(file);
     if (!entry) {
       quarantine(file, "corrupt");
@@ -297,8 +409,13 @@ export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: num
   due.sort((a, b) => Date.parse(a.entry.queuedAt) - Date.parse(b.entry.queuedAt));
 
   for (let start = 0; start < due.length; start += DRAIN_CONCURRENCY) {
+    const batch = due.slice(start, start + DRAIN_CONCURRENCY);
     const outcomes = await Promise.all(
-      due.slice(start, start + DRAIN_CONCURRENCY).map(({ file, entry }) => deliver(file, entry, fetchImpl)),
+      batch.map(async ({ file, entry }) => {
+        const outcome = await deliver(entry, fetchImpl);
+        settle(file, outcome);
+        return outcome;
+      }),
     );
     for (const outcome of outcomes) report[outcome] += 1;
   }

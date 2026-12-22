@@ -7,10 +7,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { drainOutbox, outboxRoot } from "../outbox.js";
+import { pathToFileURL } from "node:url";
+import {
+  drainAfterSuccess,
+  drainOutbox,
+  enqueueDelivery,
+  flushChildArgs,
+  outboxRoot,
+  type OutboxInput,
+} from "../outbox.js";
 import { sendWebhook } from "../dispatcher.js";
 import { notify } from "../index.js";
 import type { NotificationPayload } from "../types.js";
@@ -32,6 +40,23 @@ vi.mock("../tmux.js", () => ({
   getCurrentTmuxSession: () => null,
   getCurrentTmuxPaneId: () => null,
 }));
+
+// The flush child is recorded, not started: the tests run the drain in this process.
+const spawned = vi.hoisted(() => ({ args: [] as string[][] }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: (_command: string, args: string[]) => {
+      spawned.args.push(args);
+      return { on: () => undefined, unref: () => undefined };
+    },
+  };
+});
+
+function queuedInput(url: string): OutboxInput {
+  return { kind: "notify", url, method: "POST", secretEnv: null, body: { event: "session-idle" } };
+}
 
 interface Receiver {
   url: string;
@@ -172,5 +197,73 @@ describe("notification outbox", () => {
     expect(result).toEqual({ platform: "webhook", success: false, error: "down" });
     expect(fetchMock.mock.calls[0][1].headers).toEqual({ "Content-Type": "application/json" });
     expect(existsSync(outboxRoot())).toBe(false);
+  });
+
+  it("sends each queued delivery once when two drains run at the same time", async () => {
+    receiver.status = 200;
+    enqueueDelivery("par-1", queuedInput(receiver.url));
+    enqueueDelivery("par-2", queuedInput(receiver.url));
+
+    const [first, second] = await Promise.all([drainOutbox(), drainOutbox()]);
+
+    expect(first.sent + second.sent).toBe(2);
+    expect(receiver.received.map((item) => item.requestId).sort()).toEqual(["par-1", "par-2"]);
+  });
+
+  it("returns a claim left by a stopped drain to the queue only after ten minutes", async () => {
+    enqueueDelivery("claimed-1", queuedInput(receiver.url));
+    const sending = join(outboxRoot(), "sending");
+    mkdirSync(sending, { recursive: true });
+    renameSync(join(outboxRoot(), "claimed-1.json"), join(sending, "claimed-1.json"));
+    receiver.status = 200;
+
+    expect(await drainOutbox()).toMatchObject({ sent: 0 });
+    expect(receiver.received).toHaveLength(0);
+
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(join(sending, "claimed-1.json"), elevenMinutesAgo, elevenMinutesAgo);
+    expect(await drainOutbox()).toMatchObject({ sent: 1 });
+    expect(receiver.received.map((item) => item.requestId)).toEqual(["claimed-1"]);
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("sends a backlog queued during an outage with the next successful webhook", async () => {
+    await notify("session-idle", { sessionId: "s1" });
+    const [backlog] = queuedFiles();
+    expect(backlog).toBeDefined();
+    spawned.args.length = 0;
+
+    receiver.status = 200;
+    await notify("session-idle", { sessionId: "s2" });
+    expect(spawned.args).toEqual([flushChildArgs(new URL("../outbox.ts", import.meta.url).href)]);
+
+    // The spawned child runs this drain; it runs here in the test process.
+    expect(await drainOutbox()).toMatchObject({ sent: 1 });
+    expect(receiver.received.map((item) => item.requestId)).toContain(backlog.replace(/\.json$/, ""));
+  });
+
+  it("starts at most one drain a minute after a success, and none while the queue is empty", () => {
+    const at = Date.parse("2026-12-22T10:00:00Z");
+    drainAfterSuccess(at);
+    expect(spawned.args).toHaveLength(0);
+
+    enqueueDelivery("minute-1", queuedInput("https://example.com/hook"));
+    drainAfterSuccess(at);
+    drainAfterSuccess(at + 30_000);
+    expect(spawned.args).toHaveLength(1);
+    drainAfterSuccess(at + 61_000);
+    expect(spawned.args).toHaveLength(2);
+  });
+
+  it("runs the CLI relay flush from the bundle and imports the dist module elsewhere", () => {
+    const bundle = join(home, "bridge", "cli.cjs");
+    expect(flushChildArgs(pathToFileURL(bundle).href)).toEqual([bundle, "relay", "flush"]);
+
+    const dist = join(home, "dist", "notifications", "outbox.js");
+    const [flag, script] = flushChildArgs(pathToFileURL(dist).href);
+    expect(flag).toBe("-e");
+    expect(script).toContain(JSON.stringify(pathToFileURL(dist).href));
+    expect(script).toContain("drainOutbox");
+    expect(script).not.toContain("cli.cjs");
   });
 });
