@@ -5,6 +5,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { closeAllExtServers, configureExtManager } from '../ext-manager.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
+import { ServerClient } from '../../__tests__/helpers/standalone-client.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'echo-mcp-server.mjs');
 const EXT_ENV = { OMC_EXT_MANAGER: '1' };
@@ -149,20 +150,35 @@ describe('extension manager', () => {
     expect(textOf(result)).not.toContain('- gitnexus');
   });
 
-  it('ext_search shows the arguments with their secrets hidden, and does not match a hidden value', async () => {
+  it('ext_search shows the command file name and the URL host only, and neither a secret argument nor a query can find one', async () => {
     writeRegistry({
       pg: {
         command: 'npx',
-        args: ['-y', 'server-postgres', 'postgresql://admin:HASLO@db/prod', '--password', 'PASSVAL'],
+        args: ['-y', 'server-postgres', 'postgresql://admin:P@ssHASLO@db/prod', '--password', 'PASSVAL'],
         dormant: true,
       },
+      hdr: {
+        command: '/opt/bin/mcp-remote',
+        args: ['https://host/sse', '--header', 'Authorization: Basic dXNlcjpwYXNz', '--header', 'Cookie: session=COOKIEVAL'],
+        dormant: true,
+      },
+      cli: { command: 'tool', args: ['--api-key=APIKEYVAL', 'sk-SKVAL'], dormant: true },
+      remote: { url: 'https://user:URLPASS@mcp.example.com:8443/sse?key=QKEYVAL', dormant: true },
+      junk: { url: 'not a url JUNKVAL', dormant: true },
     });
-    const shown = textOf(await toolNamed('ext_search').handler({ query: 'pg' }));
-    expect(shown).toContain('postgresql://db/...');
-    expect(shown).not.toContain('HASLO');
-    expect(shown).not.toContain('PASSVAL');
-    const probe = textOf(await toolNamed('ext_search').handler({ query: 'HASLO' }));
-    expect(probe).toContain('No dormant servers match');
+    const lines: string[] = [];
+    for (const query of ['pg', 'hdr', 'cli', 'remote', 'junk']) {
+      lines.push(textOf(await toolNamed('ext_search').handler({ query })));
+    }
+    const shown = lines.join('\n');
+    expect(shown).toContain('- pg: npx (dormant)');
+    expect(shown).toContain('- hdr: mcp-remote (dormant)');
+    expect(shown).toContain('- remote: mcp.example.com:8443 (dormant)');
+    for (const secret of ['HASLO', 'PASSVAL', 'dXNlcjpwYXNz', 'COOKIEVAL', 'APIKEYVAL', 'SKVAL', 'URLPASS', 'QKEYVAL', 'JUNKVAL']) {
+      expect(shown).not.toContain(secret);
+      const probe = textOf(await toolNamed('ext_search').handler({ query: secret }));
+      expect(probe).toContain('No dormant servers match');
+    }
   });
 
   it('ext_enable adds the server tool to the list and tells the host once', async () => {
@@ -264,6 +280,14 @@ describe('extension manager', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it('caps a registry timeout above 600 s, so a millisecond value copied from .mcp.json still starts the server', async () => {
+    // 3600000 read as seconds would give setTimeout a delay past its 2^31 - 1 ms limit, which fires at once.
+    registerRawServer({ startDelayMs: 500 }, { timeout: 3600000 });
+    const result = await toolNamed('ext_enable').handler({ name: 'raw' });
+    expect(result.isError).toBeFalsy();
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
   it('closeAllExtServers ends an enabled server without telling the host', async () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
@@ -305,4 +329,41 @@ describe('extension manager', () => {
     expect((await toolNamed('ext_disable').handler({ name: 'echo' })).isError).toBe(true);
     expect(onChange).not.toHaveBeenCalled();
   });
+});
+
+/** A reply of the standalone server to tools/call. */
+interface CallReply {
+  id?: number;
+  result?: { content?: Array<{ type: string; text?: string }>; isError?: boolean };
+}
+
+describe('extension manager in the standalone server', () => {
+  it('enables a dormant server, announces the change, lists its tool and calls it through the server', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ext-standalone-'));
+    const registryPath = join(dir, 'mcp-registry.json');
+    writeFileSync(registryPath, JSON.stringify({ echo: { command: process.execPath, args: [FIXTURE], dormant: true } }));
+    const server = new ServerClient({ OMC_EXT_MANAGER: '1', OMC_MCP_REGISTRY_PATH: registryPath }, dir);
+    const replyText = (reply: CallReply): string => (reply.result?.content ?? []).map((part) => part.text ?? '').join('\n');
+    try {
+      await server.initialize();
+      const before = (await server.listTools(2)).map((tool) => tool.name);
+      expect(before).toContain('ext_enable');
+      expect(before).not.toContain('ext__echo__say');
+
+      server.send({ id: 3, method: 'tools/call', params: { name: 'ext_enable', arguments: { name: 'echo' } } });
+      const enabled = (await server.waitFor((message) => message.id === 3)) as unknown as CallReply;
+      expect(enabled.result?.isError).toBeFalsy();
+      expect(replyText(enabled)).toContain('Enabled echo: say');
+
+      await server.waitFor((message) => message.method === 'notifications/tools/list_changed');
+      expect((await server.listTools(4)).map((tool) => tool.name)).toContain('ext__echo__say');
+
+      server.send({ id: 5, method: 'tools/call', params: { name: 'ext__echo__say', arguments: { text: 'hello from echo' } } });
+      const called = (await server.waitFor((message) => message.id === 5)) as unknown as CallReply;
+      expect(replyText(called)).toBe('hello from echo');
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
 });
