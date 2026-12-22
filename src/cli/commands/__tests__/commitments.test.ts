@@ -18,15 +18,15 @@ import {
 // sendToChatRef sends through the notification dispatcher, so the transports are replaced per platform.
 vi.mock("../../../notifications/dispatcher.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../notifications/dispatcher.js")>()),
-  sendTelegram: vi.fn(async () => ({ success: true })),
-  sendDiscordBot: vi.fn(async () => ({ success: true })),
-  sendSlackBot: vi.fn(async () => ({ success: true })),
-  sendFeishu: vi.fn(async () => ({ success: true })),
+  sendTelegram: vi.fn(async () => ({ platform: "telegram", success: true })),
+  sendDiscordBot: vi.fn(async () => ({ platform: "discord-bot", success: true })),
+  sendSlackBot: vi.fn(async () => ({ platform: "slack-bot", success: true })),
+  sendFeishu: vi.fn(async () => ({ platform: "feishu", success: true })),
 }));
 
 vi.mock("../../../notifications/config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../notifications/config.js")>()),
-  getNotificationConfig: () => ({}),
+  getNotificationConfig: () => ({ enabled: true }),
   getReplyListenerPlatformConfig: () => ({
     telegramBotToken: "123:token",
     discordBotToken: "discord-token",
@@ -68,7 +68,7 @@ describe("sendToChatRef", () => {
   });
 
   it("returns false when the platform refuses the message or the channel is unknown", async () => {
-    vi.mocked(sendTelegram).mockResolvedValueOnce({ success: false });
+    vi.mocked(sendTelegram).mockResolvedValueOnce({ platform: "telegram", success: false });
     expect(await sendToChatRef("tg:123", "x")).toBe(false);
     expect(await sendToChatRef("zz:1", "x")).toBe(false);
     expect(sendDiscordBot).not.toHaveBeenCalled();

@@ -8,17 +8,19 @@ import {
   pollFeishu,
   pollLoop,
   pollTelegram,
+  RateLimiter,
   unreadFollowThroughSources,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
+import type { SlackMessageEvent } from "../slack-socket.js";
 
 // The follow-through capture of the reply listener: a message is stored only from a configured source chat, and on
 // every platform only from the chat or senders the listener is authorized for.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
 const followThrough = vi.hoisted(() => ({ invalid: false }));
 const slack = vi.hoisted(() => ({
-  onEvent: undefined as undefined | ((event: Record<string, unknown>) => Promise<void>),
+  onEvent: undefined as undefined | ((event: SlackMessageEvent) => void | Promise<void>),
 }));
 const sandbox = await vi.hoisted(async () => {
   const { homedir } = await import("os");
@@ -79,7 +81,7 @@ vi.mock("../config.js", async (importOriginal) => ({
     authorizedSlackUserIds: ["U42"],
     routes: [],
   }),
-  getNotificationConfig: () => ({}),
+  getNotificationConfig: () => ({ enabled: true }),
   getReplyListenerPlatformConfig: () => ({
     slackAppToken: "xapp-token",
     slackBotToken: "xoxb-token",
@@ -89,7 +91,7 @@ vi.mock("../config.js", async (importOriginal) => ({
 
 vi.mock("../slack-socket.js", () => ({
   SlackSocketClient: class {
-    constructor(_options: unknown, onEvent: (event: Record<string, unknown>) => Promise<void>) {
+    constructor(_config: unknown, onEvent: (event: SlackMessageEvent) => void | Promise<void>) {
       slack.onEvent = onEvent;
     }
     async start(): Promise<void> {}
@@ -98,7 +100,7 @@ vi.mock("../slack-socket.js", () => ({
   addSlackReaction: vi.fn(async () => {}),
 }));
 
-const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
+const rateLimiter = new RateLimiter(1_000);
 
 function daemonConfig(overrides: Partial<ReplyListenerDaemonConfig> = {}): ReplyListenerDaemonConfig {
   return {

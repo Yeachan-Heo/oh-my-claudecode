@@ -67,7 +67,7 @@ async function toolFrom(env: Record<string, string>, name: string): Promise<Tool
   const { buildAllTools } = await load(env);
   const tool = buildAllTools(env).find((t) => t.name === name);
   if (!tool) throw new Error(`${name} is not registered`);
-  return tool as unknown as Tool;
+  return tool;
 }
 
 const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
