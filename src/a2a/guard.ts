@@ -29,8 +29,10 @@ const SECRET_NAME_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS/
  * name and the value, so the JSON form `"name": "value"` matches too.
  */
 const ASSIGNMENT = /\b([A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS))["'`]?\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
-/** A bare PASS, PWD or key is a word of prose when it is followed by a colon: "All tests pass", "PWD: /root/projekt", "primary key: x". */
+/** A bare PASS, PWD or key with a colon is a word of prose when its value is harmless: "All tests pass: 1234/1234", "PWD: /root/projekt". */
 const BARE_PROSE_NAME = /^(?:PASS|PWD|KEY)$/i;
+/** What stands before a name that makes it a compound: a dash or an underscore, or one of these words and a space ("x-api-key", "api key"). */
+const COMPOUND_PREFIX = /[-_]$|(?:^|[^A-Za-z0-9_])(?:api|secret|access|private|auth|db)\s+$/i;
 /** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or a path does not use. */
 const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 /** The length a path segment needs to be taken for key material. */
@@ -74,18 +76,30 @@ function shannonBits(text: string): number {
 
 /**
  * Whether a secret-named assignment carries a value. With `=` a value of 8 characters or more counts. With `:` a value of letters
- * only is a word of prose ("password: required"), and a URL is a link; both pass. After a bare PASS, PWD or key the value counts only
- * when it is mixed case with a digit, the shape of a random token: a count, a path or an identifier passes.
+ * only is a word of prose ("password: required"), and a URL is a link; both pass. A bare PASS, PWD or key with a colon passes only
+ * when its value is harmless (see isHarmlessBareValue) and the name is not part of a compound such as `x-api-key` or `api key`.
  */
 function hasAssignedSecret(text: string): boolean {
-  for (const [, name = '', separator = '', value = ''] of text.matchAll(ASSIGNMENT)) {
+  for (const match of text.matchAll(ASSIGNMENT)) {
+    const [, name = '', separator = '', value = ''] = match;
     if (separator === ':') {
       if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
-      if (BARE_PROSE_NAME.test(name) && !hasMixedCase(value)) continue;
+      const bare = BARE_PROSE_NAME.test(name) && !COMPOUND_PREFIX.test(text.slice(0, match.index ?? 0));
+      if (bare && isHarmlessBareValue(name, value)) continue;
     }
     return true;
   }
   return false;
+}
+
+/**
+ * The values a bare PASS, PWD or key may carry with a colon: a count or a ratio ("1234/1234"), an absolute path for PWD only, or an
+ * identifier of words joined by `_` or `-`, each word letters only or at most 3 characters ("user_id_v2"). A random token fails all three.
+ */
+function isHarmlessBareValue(name: string, value: string): boolean {
+  if (/^[0-9/]+$/.test(value)) return true;
+  if (/^PWD$/i.test(name) && /^~?\//.test(value)) return true;
+  return value.split(/[_-]/).every((word) => /^[A-Za-z]+$/.test(word) || /^[A-Za-z0-9]{1,3}$/.test(word));
 }
 
 function hasMixedCase(text: string): boolean {

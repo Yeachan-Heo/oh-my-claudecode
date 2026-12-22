@@ -123,6 +123,18 @@ describe('secret scan: the examples of the review', () => {
   });
 
   it.each([
+    'x-api-key: 9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c',
+    'X-API-Key: 7d3a9c1e5b2f4a8d',
+    'api key: k3j9x2m8q4w7e1r5',
+    'db-pass: hunter2024!',
+    'PASS: s3cr3t-passw0rd',
+    'pwd: P@SSW0RD1234',
+    '{"key": "9f8e7d6c5b4a3f2e"}',
+  ])('flags the compound or bare name with a value that is not a count, path or identifier: %s', (sample) => {
+    expect(scanSecrets(sample)).toContain('assigned-secret');
+  });
+
+  it.each([
     'src/components/UserAccountSettingsPanel/index',
     'packages/web/src/hooks/useKeyboardNavigationHandler',
     'packages/web-ui/src/components/Sidebar2/useKeyboardNav',
