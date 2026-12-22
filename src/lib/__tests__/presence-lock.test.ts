@@ -115,7 +115,7 @@ describe("screen lock probe", () => {
   });
 
   // The default sensor reads the platform's own probe, so this runs only where the linux probe is the one in use.
-  it.runIf(process.platform === "linux")("the handoff gate reads the lock time from loginctl through the default sensor", () => {
+  it.runIf(process.platform === "linux")("handoff gate reads the lock time from loginctl", () => {
     const lockedAt = clock - 30_000;
     spawnSync.mockReturnValue(ok(`LockedHint=yes\nIdleSinceHint=${lockedAt * 1000}\n`));
     const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
