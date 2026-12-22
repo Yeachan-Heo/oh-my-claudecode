@@ -91,7 +91,8 @@ if (read.error) fail(3, read.error);
       proxyPort: endpoint.viaProxy ? new URL(endpoint.baseUrl).port : undefined,
     });
   } catch (e) { fail(2, `cannot prepare the provider settings (${e.message}); start aborted`); }
-  // Optional Jev switch of the profile (off by default): in print mode compaction cannot run, so OMC_JEV=off.
+  // Optional Jev switch of the profile (off by default): in print mode OMC_JEV=off is the master switch that turns off every
+  // Jev point of the headless session (mode recognition, model routing, memory, stop checks; see docs/PROVIDER-WORKERS.md).
   // The value reaches the session twice: in the child process environment (explicit) and in the env block of the copy.
   const printOff = printMode && profile.launch.disableJevInPrintMode;
   if (printOff) settings.env.OMC_JEV = 'off';
