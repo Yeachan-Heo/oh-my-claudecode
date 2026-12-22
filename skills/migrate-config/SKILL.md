@@ -33,7 +33,7 @@ Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does
    omc migrate --rollback <id>
    ```
 
-   A rollback refuses any item changed since apply and names it. User scope is all or nothing: if one of its four targets (`~/.claude.json`, the Codex `config.toml`, the registry, or the managed-server state) changed since apply, the rollback writes nothing and refuses the whole user scope, naming the changed server or target. The copy from before apply is `user-before.json` in the migration's state directory. Undo your own change, then run the rollback again. Report refused items as they are; do not force them.
+   A rollback refuses any item changed since apply and names it. User scope is all or nothing: if one of its four targets (`~/.claude.json`, the Codex `config.toml`, the registry, or the managed-server state) changed since apply, the rollback writes nothing to those four targets and refuses the whole user scope, naming the changed server or target. Files from the same apply (rules, commands, skills) are rolled back separately and are not part of that refusal. The copy from before apply is `user-before.json` in the migration's state directory. Undo your own change, then run the rollback again. Report refused items as they are; do not force them.
 
 ## Rules
 

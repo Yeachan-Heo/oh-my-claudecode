@@ -73,7 +73,8 @@ function formatRollbackResult(result: RollbackResult): string {
     lines.push(`  refused: ${refusal.name ?? refusal.target} (${refusal.reason}); left in place`);
   }
   if (result.userBeforeFile) {
-    lines.push(`  user scope: nothing was written; the copy from before apply is ${result.userBeforeFile}`);
+    lines.push('  user scope: nothing was written to the four MCP targets (~/.claude.json, config.toml, the registry, the managed-server state)');
+    lines.push(`  files from this apply are rolled back separately; the copy from before apply is ${result.userBeforeFile}`);
     lines.push(`  after you undo your own change, run omc migrate --rollback ${result.id} again`);
   }
   return lines.join('\n');
