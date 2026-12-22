@@ -1101,7 +1101,8 @@ Registered under `StopFailure` in `hooks/hooks.json`. It records the error row o
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
 - `OMC_CHANNEL_TYPING_INTERVAL_S`: seconds between two typing actions, `4` by default; a value that is not a positive number keeps the default. The action stops after 20 seconds without a row of the turn and starts again with the next tool row.
-- Off-record sessions (`OMC_OFF_RECORD=1`, see the off-record section) write no stream rows and send nothing; a draft already sent is deleted.
+- Off-record sessions (`OMC_OFF_RECORD=1`, see the off-record section) write no stream rows and send nothing; a draft already sent is deleted. The daemon decides by the session's marker file alone, so a daemon started without the switch also keeps a marked session silent.
+- Text sent to the chat (the end text of a draft and the text blocks) is masked by its token shape: known key prefixes, JWTs, Bearer and Bot values of token shape, and `NAME=value` assignments whose name contains `KEY`, `TOKEN`, `SECRET`, `PASS` and similar. The assignment rule masks the value of a plain word such as `passed: 42` as well; `redact.ts` has no option that tells a secret value from a plain one.
 - Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
 
 ## Magic Keywords
