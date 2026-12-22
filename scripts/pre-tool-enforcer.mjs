@@ -2862,22 +2862,55 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when a
-// Read rule of a settings file covers the read (a deny rule; an ask rule names the same Read, so it counts too), when the file is a private path of
-// OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
-function imageDownscaleOf(toolName, toolInput, directory, stateDir) {
-  if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string') return null;
-  const original = resolve(directory || process.cwd(), toolInput.file_path);
+// The real path of `path`; for a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
+function realpathOfNearest(path) {
+  const rest = [];
+  let current = resolve(path);
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...rest);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      rest.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+// True when the real path `path` is `root` or lies below it.
+function isWithin(path, root) {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
+// file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
+// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file the host reads
+// for this project, the user or the managed level (any such rule switches the function off for every read), when the file or its real path is a private
+// path of OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
+function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
+  if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
+  if (permissionMode === 'auto') return null;
+  const cwd = directory || process.cwd();
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || cwd;
+  const original = resolve(cwd, toolInput.file_path);
+  const realOriginal = realpathOfNearest(original);
+  const realProject = realpathOfNearest(projectDir);
+  if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
   const hidePaths = privatePathMask(process.env);
-  if (hidePaths && hidePaths(original) !== original) return null;
+  if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
   try {
     const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
-    const files = [join(directory, '.claude', 'settings.json'), join(directory, '.claude', 'settings.local.json'), join(getClaudeConfigDir(), 'settings.json'), ...settings.managedSettingsFiles()];
+    const files = [join(getClaudeConfigDir(), 'settings.json'), ...settings.managedSettingsFiles()];
+    for (const source of new Set([projectDir, cwd])) {
+      for (const entry of settings.projectSettingSources(source)) files.push(entry.file);
+    }
     if (files.some((file) => settings.settingsReadRules(file, 'settings').length > 0)) return null;
   } catch {
     return null;
   }
-  const downscaled = downscaledReadInput({ toolName, toolInput, cwd: directory, stateDir });
+  const downscaled = downscaledReadInput({ toolName, toolInput, cwd, stateDir });
   if (!downscaled) return null;
   const { original: source, from, to } = downscaled;
   return {
@@ -4217,7 +4250,7 @@ async function main() {
     }
 
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
-    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir);
+    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;

@@ -21,8 +21,10 @@ const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_PX = 768;
 const MIN_MAX_PX = 64;
 const MAX_MAX_PX = 8000;
-// Copies are named by their hash. When a new copy is written, copies older than COPY_MAX_AGE_MS are removed.
+// Copies are named by their hash; a copy being written has a temporary name of its own (see writeCopy). When a new copy is written, copies and
+// temporary files of this module older than COPY_MAX_AGE_MS are removed.
 const COPY_NAME = /^[0-9a-f]{12}\.png$/;
+const COPY_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.tmp$/;
 const COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const CRC_TABLE = new Uint32Array(256);
@@ -170,7 +172,8 @@ export function encodePng({ width, height, data }) {
 
 /**
  * The image shrunk so that its longer side is `maxSide` (the shorter one scales with it, at least 1 pixel). Each output pixel is the average of the
- * source pixels it covers. An image already within the bound is returned as it is.
+ * source pixels it covers, the colour weighted by alpha (a transparent pixel adds no colour; a block of transparent pixels is black). An image
+ * already within the bound is returned as it is.
  */
 export function resizeRgba(image, maxSide) {
   const { width: w, height: h, data } = image;
@@ -193,12 +196,16 @@ export function resizeRgba(image, maxSide) {
       for (let sy = y0; sy < y1; sy++) {
         for (let sx = x0; sx < x1; sx++) {
           const i = (sy * w + sx) * 4;
-          r += data[i]; g += data[i + 1]; b += data[i + 2]; a += data[i + 3];
+          const alpha = data[i + 3];
+          r += data[i] * alpha; g += data[i + 1] * alpha; b += data[i + 2] * alpha; a += alpha;
           n++;
         }
       }
       const o = (y * nw + x) * 4;
-      out[o] = Math.round(r / n); out[o + 1] = Math.round(g / n); out[o + 2] = Math.round(b / n); out[o + 3] = Math.round(a / n);
+      out[o + 3] = Math.round(a / n);
+      if (a > 0) {
+        out[o] = Math.round(r / a); out[o + 1] = Math.round(g / a); out[o + 2] = Math.round(b / a);
+      }
     }
   }
   return { width: nw, height: nh, data: out };
@@ -232,8 +239,17 @@ function isRegularFile(path) {
   }
 }
 
+// The copies directory is a real directory or does not exist yet: a link at its place would send the copies, and the reads of them, elsewhere.
+function isPlainDirectoryOrAbsent(path) {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch (error) {
+    return error.code === 'ENOENT';
+  }
+}
+
 // The copy goes to a temporary file of its own and is renamed over the target, so a reader never sees half a copy and a link at the target
-// is replaced, not followed. Copies of the directory older than COPY_MAX_AGE_MS go with it.
+// is replaced, not followed. Copies and temporary files of this module in the directory older than COPY_MAX_AGE_MS go with it.
 function writeCopy(dir, target, png) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temp = `${target}.${randomBytes(6).toString('hex')}.tmp`;
@@ -241,7 +257,7 @@ function writeCopy(dir, target, png) {
   renameSync(temp, target);
   const now = Date.now();
   for (const name of readdirSync(dir)) {
-    if (!COPY_NAME.test(name)) continue;
+    if (!COPY_NAME.test(name) && !COPY_TEMP_NAME.test(name)) continue;
     const path = join(dir, name);
     try {
       const stats = lstatSync(path);
@@ -258,7 +274,7 @@ function writeCopy(dir, target, png) {
  * { toolInput, original, from, to }: toolInput is the Read input with `file_path` pointing at the copy, original the resolved source path, from and to
  * the { width, height } before and after. Null for everything else: the switch (OMC_IMAGE_DOWNSCALE=1) is off, the tool is not Read, the read is
  * targeted (offset or limit), the file is not a regular file of at most MAX_SOURCE_BYTES, it is not a PNG this module reads, it is within the bound,
- * or it cannot be read or written. Other formats are never changed.
+ * the copies directory is a link or another non-directory, or it cannot be read or written. Other formats are never changed.
  */
 export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = process.env }) {
   if (env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || !stateDir) return null;
@@ -278,6 +294,7 @@ export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = 
     const copy = resizeRgba(image, maxPx);
     const sha12 = createHash('sha256').update(`${maxPx}\n`).update(bytes).digest('hex').slice(0, 12);
     const dir = join(stateDir, 'images');
+    if (!isPlainDirectoryOrAbsent(dir)) return null;
     const target = join(dir, `${sha12}.png`);
     if (!isRegularFile(target)) writeCopy(dir, target, encodePng(copy));
     return {
