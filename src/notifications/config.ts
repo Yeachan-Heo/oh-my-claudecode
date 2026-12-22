@@ -296,7 +296,7 @@ export function buildConfigFromEnv(): NotificationConfig | null {
  */
 function mergeEnvIntoFileConfig(
   fileConfig: NotificationConfig,
-  envConfig: NotificationConfig,
+  envConfig: Partial<NotificationConfig>,
 ): NotificationConfig {
   const merged = { ...fileConfig };
 
@@ -417,7 +417,18 @@ function applyHookAndEnvMerge(config: NotificationConfig): NotificationConfig {
 function applyEnvMerge(config: NotificationConfig): NotificationConfig {
   // Deep-merge: env platforms fill missing blocks in file config
   const envConfig = buildConfigFromEnv();
-  let merged = envConfig ? mergeEnvIntoFileConfig(config, envConfig) : config;
+  let merged = config;
+  if (envConfig) {
+    merged = mergeEnvIntoFileConfig(config, envConfig);
+  } else {
+    // Without env platforms, file Discord mentions are still validated; Slack mentions keep their previous handling.
+    if (merged["discord-bot"]) {
+      merged = { ...merged, "discord-bot": { ...merged["discord-bot"], mention: validateMention(merged["discord-bot"].mention) } };
+    }
+    if (merged.discord) {
+      merged = { ...merged, discord: { ...merged.discord, mention: validateMention(merged.discord.mention) } };
+    }
+  }
 
   // Apply env mention to any Discord config that still lacks one.
   // This must run after mergeEnvIntoFileConfig so that file-only discord
@@ -661,42 +672,9 @@ export function isEventEnabled(
   // If event is explicitly disabled
   if (eventConfig && eventConfig.enabled === false) return false;
 
-  // If event has no specific config, check if any top-level platform is enabled
-  if (!eventConfig) {
-    return !!(
-      (isPlatformActivated("discord") && config.discord?.enabled) ||
-      (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-      (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-      (isPlatformActivated("slack") && config.slack?.enabled) ||
-      (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-      (isPlatformActivated("feishu") && config.feishu?.enabled) ||
-      (isPlatformActivated("webhook") && config.webhook?.enabled)
-    );
-  }
-
-  // Check event-specific platform overrides
-  if (
-    (isPlatformActivated("discord") && eventConfig.discord?.enabled) ||
-    (isPlatformActivated("discord-bot") && eventConfig["discord-bot"]?.enabled) ||
-    (isPlatformActivated("telegram") && eventConfig.telegram?.enabled) ||
-    (isPlatformActivated("slack") && eventConfig.slack?.enabled) ||
-    (isPlatformActivated("slack-bot") && eventConfig["slack-bot"]?.enabled) ||
-    (isPlatformActivated("feishu") && eventConfig.feishu?.enabled) ||
-    (isPlatformActivated("webhook") && eventConfig.webhook?.enabled)
-  ) {
-    return true;
-  }
-
-  // Fall back to top-level platforms
-  return !!(
-    (isPlatformActivated("discord") && config.discord?.enabled) ||
-    (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-    (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-    (isPlatformActivated("slack") && config.slack?.enabled) ||
-    (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-    (isPlatformActivated("feishu") && config.feishu?.enabled) ||
-    (isPlatformActivated("webhook") && config.webhook?.enabled)
-  );
+  // Same platform resolution as getEnabledPlatforms, so an event-level
+  // `enabled: false` on a platform overrides the top-level default.
+  return getEnabledPlatforms(config, event).length > 0;
 }
 
 /**
@@ -857,20 +835,32 @@ export function getReplyListenerPlatformConfig(
     feishuChatId: feishuConfig?.chatId,
     feishuDomain: feishuConfig?.domain,
     authorizedFeishuOpenIds: feishuConfig?.authorizedOpenIds,
-    telegramBotToken: telegramConfig?.botToken || config.telegram?.botToken,
-    telegramChatId: telegramConfig?.chatId || config.telegram?.chatId,
-    discordBotToken:
-      discordBotConfig?.botToken || config["discord-bot"]?.botToken,
-    discordChannelId:
-      discordBotConfig?.channelId || config["discord-bot"]?.channelId,
-    discordMention:
-      discordBotConfig?.mention || config["discord-bot"]?.mention,
-    slackAppToken:
-      slackBotConfig?.appToken || config["slack-bot"]?.appToken,
-    slackBotToken:
-      slackBotConfig?.botToken || config["slack-bot"]?.botToken,
-    slackChannelId:
-      slackBotConfig?.channelId || config["slack-bot"]?.channelId,
+    // Top-level fallbacks apply only when a platform resolved to an enabled config;
+    // a disabled platform must not hand out its credentials.
+    telegramBotToken: telegramConfig
+      ? telegramConfig.botToken || config.telegram?.botToken
+      : undefined,
+    telegramChatId: telegramConfig
+      ? telegramConfig.chatId || config.telegram?.chatId
+      : undefined,
+    discordBotToken: discordBotConfig
+      ? discordBotConfig.botToken || config["discord-bot"]?.botToken
+      : undefined,
+    discordChannelId: discordBotConfig
+      ? discordBotConfig.channelId || config["discord-bot"]?.channelId
+      : undefined,
+    discordMention: discordBotConfig
+      ? discordBotConfig.mention || config["discord-bot"]?.mention
+      : undefined,
+    slackAppToken: slackBotConfig
+      ? slackBotConfig.appToken || config["slack-bot"]?.appToken
+      : undefined,
+    slackBotToken: slackBotConfig
+      ? slackBotConfig.botToken || config["slack-bot"]?.botToken
+      : undefined,
+    slackChannelId: slackBotConfig
+      ? slackBotConfig.channelId || config["slack-bot"]?.channelId
+      : undefined,
   };
 }
 
@@ -997,7 +987,11 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const raw = readRawConfig();
   const replyRaw = (raw?.notifications as any)?.reply;
 
-  const enabled = process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
+  // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
+  const enabled =
+    process.env.OMC_REPLY_ENABLED === "false"
+      ? false
+      : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
   if (!enabled) return null;
 
   const authorizedDiscordUserIds = parseDiscordUserIds(
@@ -1034,7 +1028,12 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
       parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
       parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
       10,
-    includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
+    includePrefix:
+      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
+        ? true
+        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
+          ? false
+          : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
     mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),

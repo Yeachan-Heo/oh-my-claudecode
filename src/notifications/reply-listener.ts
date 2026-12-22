@@ -185,6 +185,7 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
   "NODE_EXTRA_CA_CERTS",
@@ -1082,7 +1083,9 @@ export function sendReplyInjectionSteps(
   try {
     for (const step of steps) {
       if (step.kind === "literal") {
-        tmuxExec(["send-keys", "-t", paneId, "-l", step.value], {
+        // `--` is added only for a reply that begins with a hyphen, which tmux would read as an option.
+        const endOfOptions = step.value.startsWith("-") ? ["--"] : [];
+        tmuxExec(["send-keys", "-t", paneId, "-l", ...endOfOptions, step.value], {
           stripTmux: true,
           timeout: 2000,
         });
@@ -2562,6 +2565,35 @@ export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListen
 }
 
 /**
+ * Record this daemon's own start identity in its state and PID record. The parent
+ * records it asynchronously and may exit first, and the poll loop rewrites the state
+ * from its own copy on every tick, which would drop an identity written later.
+ * @internal Exported for testing only.
+ */
+export async function recordDaemonStartIdentity(
+  state: ReplyListenerState,
+): Promise<void> {
+  const record = readPidRecord();
+  // Bounded, so a slow process lookup cannot hold up the poll loop; a null identity records nothing.
+  const identity = await getProcessStartIdentity(process.pid, Date.now() + 2000);
+  if (
+    !identity ||
+    record?.pid !== process.pid ||
+    !record.generation ||
+    (state.generation && record.generation !== state.generation)
+  )
+    return;
+  state.generation = record.generation;
+  state.processStartIdentity = identity;
+  writePidFile({
+    pid: process.pid,
+    generation: record.generation,
+    processStartIdentity: identity,
+  });
+  writeDaemonState(state);
+}
+
+/**
  * Main daemon polling loop
  */
 async function pollLoop(): Promise<void> {
@@ -2576,6 +2608,7 @@ async function pollLoop(): Promise<void> {
   if (config.x) startXPolling(config.x);
 
   const state = resumeDaemonState(readDaemonState());
+  await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
@@ -2949,13 +2982,19 @@ export function startReplyListener(
       const generation = randomUUID();
       writePidFile({ pid, generation });
 
+      // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
+      // replays the backlog of an older state, so the default keeps the reset.
+      const carried =
+        process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
       const state: ReplyListenerState = {
         isRunning: true,
         pid,
         startedAt: new Date().toISOString(),
         lastPollAt: null,
-        telegramLastUpdateId: null,
-        discordLastMessageId: null,
+        telegramLastUpdateId: carried?.telegramLastUpdateId ?? null,
+        discordLastMessageId: carried?.discordLastMessageId ?? null,
+        feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
+        feishuLastMessageIds: carried?.feishuLastMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
@@ -3187,22 +3226,14 @@ export async function processSlackSocketMessage(
     };
   }
 
-  // 3. Rate limiting
-  if (!rateLimiter.canProceed()) {
-    log("WARN: Rate limit exceeded, dropping Slack message");
-    state.errors++;
-    return {
-      injected: false,
-      validation: { valid: false, reason: "Rate limit exceeded" },
-    };
-  }
-
-  // 4. Extract text from the validated message
+  // 3. Extract text and sender from the validated message
   let text: string;
+  let sender: string | undefined;
   try {
     const parsed = JSON.parse(rawMessage);
     const payload = parsed.payload;
     text = payload?.event?.text || payload?.text || "";
+    sender = payload?.event?.user;
   } catch {
     log(
       "REJECTED Slack message: failed to extract text from validated message",
@@ -3211,6 +3242,39 @@ export async function processSlackSocketMessage(
     return {
       injected: false,
       validation: { valid: false, reason: "Failed to extract message text" },
+    };
+  }
+
+  // Authorization: fail-closed, the same rule as the Slack callback in pollLoop
+  if (
+    !config.authorizedSlackUserIds ||
+    config.authorizedSlackUserIds.length === 0
+  ) {
+    log(
+      "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
+    );
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "No authorized Slack user IDs" },
+    };
+  }
+  if (!sender || !config.authorizedSlackUserIds.includes(sender)) {
+    log(`REJECTED Slack message from unauthorized user ${sender ?? "unknown"}`);
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Unauthorized Slack user" },
+    };
+  }
+
+  // 4. Rate limiting, after authorization so a rejected sender does not use up a token
+  if (!rateLimiter.canProceed()) {
+    log("WARN: Rate limit exceeded, dropping Slack message");
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Rate limit exceeded" },
     };
   }
 
