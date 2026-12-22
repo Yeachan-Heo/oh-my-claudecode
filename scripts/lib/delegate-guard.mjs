@@ -14,7 +14,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, readDelegateConfig } from './delegate-config.mjs';
+import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfigPath, readDelegateConfig } from './delegate-config.mjs';
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
@@ -27,16 +27,22 @@ const DELEGATE_FILE_SUFFIX = (sep + DELEGATE_CONFIG_RELATIVE_PATH).toLowerCase()
 const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only. A shell command that names it is refused too, even to read it: read the file with the Read tool.';
 
 // A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell) whose command names it, in any case: the file
-// is changed outside the session only. A write target is compared where the kernel reaches it (links followed, and the file need not
-// exist yet); when the walk fails, the path as written is compared. The shell match is by name only: a command that reaches the file
-// another way is not caught, and the permission rules are the boundary there.
+// is changed outside the session only. A write target is refused when the path as written ends in .omc/delegate.jsonc, when the
+// kernel reaches a path that does (links followed, and the file need not exist yet), or when it reaches the same file as the delegate
+// file that governs the session (findDelegateConfigPath, expanded the same way). When the walk fails, the path as written is compared.
+// The shell match is by name only: a command that reaches the file another way is not caught, and the permission rules are
+// the boundary there.
 function namesDelegateFile(toolName, data, cwd) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
   if (WRITE_TOOLS.has(toolName)) {
     const target = input.file_path ?? input.notebook_path;
     if (typeof target !== 'string') return false;
     const path = resolve(cwd, target);
-    return (walkKernelPath(path, cwd) ?? path).toLowerCase().endsWith(DELEGATE_FILE_SUFFIX);
+    const reached = (walkKernelPath(path, cwd) ?? path).toLowerCase();
+    if (path.toLowerCase().endsWith(DELEGATE_FILE_SUFFIX) || reached.endsWith(DELEGATE_FILE_SUFFIX)) return true;
+    const governing = findDelegateConfigPath(cwd);
+    if (governing === null) return false;
+    return reached === (walkKernelPath(governing, cwd) ?? governing).toLowerCase();
   }
   if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
   return false;

@@ -284,4 +284,49 @@ describe('delegate file lookup and self-protection', () => {
     const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
     expect(delegateGuardDenial('Edit', { tool_input: { file_path: join(project.cwd, 'src', 'a.ts') } }, options(project))).toBeNull();
   });
+
+  // A project whose .omc is a link to a directory with another name; the delegate file is the file inside that directory.
+  function dirLinkProject() {
+    const project = makeProject(undefined);
+    const elsewhere = join(project.root, 'stan', 'projekt');
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, 'delegate.jsonc'), JSON.stringify({ level: 1, tools: TOOLS }));
+    rmSync(join(project.cwd, '.omc'), { recursive: true, force: true });
+    symlinkSync(elsewhere, join(project.cwd, '.omc'), 'dir');
+    return { ...project, elsewhere };
+  }
+
+  // A project whose delegate file is a link to a file with another name.
+  function fileLinkProject() {
+    const project = makeProject(undefined);
+    const real = join(project.root, 'dotfiles', 'delegate-praca.jsonc');
+    mkdirSync(join(project.root, 'dotfiles'));
+    writeFileSync(real, JSON.stringify({ level: 1, tools: TOOLS }));
+    symlinkSync(real, join(project.cwd, '.omc', 'delegate.jsonc'), 'file');
+    return { ...project, real };
+  }
+
+  it('refuses a write to .omc/delegate.jsonc when .omc is a link to a directory with another name', () => {
+    const project = dirLinkProject();
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(project.cwd, '.omc', 'delegate.jsonc') } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('refuses a write to .omc/delegate.jsonc when it is a link to a file with another name', () => {
+    const project = fileLinkProject();
+    expect(delegateGuardDenial('Edit', { tool_input: { file_path: join(project.cwd, '.omc', 'delegate.jsonc') } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('refuses a direct write to the file that a delegate link reaches', () => {
+    const linkedFile = fileLinkProject();
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: linkedFile.real } }, options(linkedFile))).toContain('changed outside the session only');
+    const linkedDir = dirLinkProject();
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(linkedDir.elsewhere, 'delegate.jsonc') } }, options(linkedDir))).toContain('changed outside the session only');
+  });
+
+  it('lets a write beside a delegate link through', () => {
+    const linkedDir = dirLinkProject();
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(linkedDir.cwd, '.omc', 'notes.md') } }, options(linkedDir))).toBeNull();
+    const linkedFile = fileLinkProject();
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(linkedFile.cwd, '.omc', 'other.jsonc') } }, options(linkedFile))).toBeNull();
+  });
 });
