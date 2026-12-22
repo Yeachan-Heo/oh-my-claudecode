@@ -82,18 +82,24 @@ function startedAtOf(check: PrCheck): number {
   return Number.isNaN(time) ? 0 : time;
 }
 
+/** The key a check is compared by: its type, workflow and name (the context of a legacy status). */
+function checkKey(check: PrCheck): string {
+  return JSON.stringify([check.__typename ?? '', check.workflowName ?? '', check.name ?? check.context ?? '']);
+}
+
 /**
- * The latest entry of each check, by workflow and name: a rerun or a cancel-in-progress leaves the older run in the
- * rollup next to the newer one, and only the newer one counts. A tie keeps the later entry.
+ * Drops an older cancelled run when a newer run of the same check exists: a cancel-in-progress or a rerun leaves the
+ * cancelled run in the rollup next to the one that replaced it. Every other older run still counts, so an older failure
+ * is not hidden by a later success. A tie keeps the later entry.
  */
 function latestChecks(rollup: PrCheck[]): PrCheck[] {
-  const latest = new Map<string, PrCheck>();
+  const newest = new Map<string, PrCheck>();
   for (const check of rollup) {
-    const key = JSON.stringify([check.__typename ?? '', check.workflowName ?? '', check.name ?? check.context ?? '']);
-    const previous = latest.get(key);
-    if (previous === undefined || startedAtOf(check) >= startedAtOf(previous)) latest.set(key, check);
+    const key = checkKey(check);
+    const previous = newest.get(key);
+    if (previous === undefined || startedAtOf(check) >= startedAtOf(previous)) newest.set(key, check);
   }
-  return [...latest.values()];
+  return rollup.filter((check) => newest.get(checkKey(check)) === check || check.conclusion !== 'CANCELLED');
 }
 
 function blockersOf(child: PrView): string[] {
