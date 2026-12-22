@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { commandExists } from '../../tools/lsp/servers.js';
 import { readKeychainCredentials } from '../../hud/usage-api.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { isTruthyProviderFlag } from '../../config/models.js';
 import { ACP_PROTOCOL_VERSION, isAcpAgentEnabled } from './config.js';
 
 export interface AcpAgentStatus {
@@ -59,8 +60,8 @@ export async function acpAgentChecks(env: NodeJS.ProcessEnv = process.env): Prom
   const hasKeychainLogin = readKeychainCredentials().status === 'found';
   // A token in the environment, or a cloud provider the SDK is set to use, is a login as well.
   const hasEnvLogin = [env.CLAUDE_CODE_OAUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN].some((value) => typeof value === 'string' && value !== '')
-    || env.CLAUDE_CODE_USE_BEDROCK === '1'
-    || env.CLAUDE_CODE_USE_VERTEX === '1';
+    || isTruthyProviderFlag(env.CLAUDE_CODE_USE_BEDROCK)
+    || isTruthyProviderFlag(env.CLAUDE_CODE_USE_VERTEX);
   const loggedIn = hasKey || hasEnvLogin || hasCredentials || hasKeychainLogin;
   checks.push({
     name: 'login',

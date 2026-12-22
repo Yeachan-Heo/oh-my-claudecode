@@ -46,6 +46,8 @@ describe('acp --check (login)', () => {
     ['an Anthropic auth token', { ANTHROPIC_AUTH_TOKEN: 'auth-test' }],
     ['Bedrock', { CLAUDE_CODE_USE_BEDROCK: '1' }],
     ['Vertex', { CLAUDE_CODE_USE_VERTEX: '1' }],
+    ['Bedrock with the value true', { CLAUDE_CODE_USE_BEDROCK: 'true' }],
+    ['Vertex with the value true', { CLAUDE_CODE_USE_VERTEX: 'true' }],
   ])('counts %s in the given environment as a login', async (_source, env) => {
     expect(loginCheck(await acpAgentChecks(env))).toBe(true);
   });
