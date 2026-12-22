@@ -148,6 +148,58 @@ describe('graphCommand run subcommand', () => {
     expect(sealedArg.descriptor_hash).toBe(sealed.descriptor_hash);
   });
 
+  it('resumes a stored run whose descriptor uses when after OMC_GRAPH_WHEN is unset', async () => {
+    // Arrange: the run was started with the switch on
+    const input = {
+      ...descriptorInput('run-cli-when-resume', 'resume with when'),
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
+    };
+    process.env.OMC_GRAPH_WHEN = '1';
+    let sealed: SealedGraphDescriptor;
+    try {
+      sealed = sealGraphDescriptor(input);
+    } finally {
+      delete process.env.OMC_GRAPH_WHEN;
+    }
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, input.run_id), { recursive: true });
+    writeFileSync(join(runsRoot, input.run_id, 'descriptor.json'), JSON.stringify(sealed));
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(input));
+
+    // Act: a new shell, the switch is unset
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    // Assert
+    expect(process.exitCode).toBe(EXIT_CODES.OK);
+    expect(mocks.runGraph).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a new run that uses when while OMC_GRAPH_WHEN is unset', async () => {
+    const input = {
+      ...descriptorInput('run-cli-when-new', 'new when run'),
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
+    };
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(input));
+    delete process.env.OMC_GRAPH_WHEN;
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy.mock.calls.map((args) => args.join(' ')).join('\n')).toMatch(/OMC_GRAPH_WHEN=1/);
+    expect(mocks.runGraph).not.toHaveBeenCalled();
+  });
+
   it('fails with exit code 21 when stored revision differs from the user file', async () => {
     // Arrange
     const input = descriptorInput('run-cli-mismatch', 'first revision');

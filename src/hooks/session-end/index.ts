@@ -19,6 +19,7 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
@@ -453,6 +454,11 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
           try {
             const stat = fs.statSync(sessionDir);
             if (!stat.isDirectory()) continue;
+
+            // report_metric charts (see scripts/lib/report-metric.mjs): the ending session's go with it, and files not written
+            // for 14 days go in every session.
+            if (isEndingSession(sid)) removeSessionReportMetrics(sessionDir);
+            pruneReportMetricFiles(sessionDir, Date.now());
 
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
