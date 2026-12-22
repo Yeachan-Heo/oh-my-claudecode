@@ -25,10 +25,12 @@ import { memoryTools } from '../tools/memory-tools.js';
 import { traceTools } from '../tools/trace-tools.js';
 import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
-import { wikiTools } from '../tools/wiki-tools.js';
+import { wikiToolsFor } from '../tools/wiki-tools.js';
+import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
+import { reportMetricTool } from '../tools/report-metric-tools.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
@@ -84,7 +86,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
       : []),
     { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-    ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
+    // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
+    ...tagCategory(
+      [
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1'),
+        ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
+      ] as unknown as ToolDef[],
+      TOOL_CATEGORIES.WIKI,
+    ),
     ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
     // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
     ...(env.OMC_TASK_LIST === '1'
@@ -93,6 +102,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
     ...(env.OMC_AGENT_RESULT === '1'
       ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
+      : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
       : []),
     // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
     ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
