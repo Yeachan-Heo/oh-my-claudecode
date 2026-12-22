@@ -532,6 +532,16 @@ Tag behavior:
 - Discord: supports `@here`, `@everyone`, numeric user IDs (`<@id>`), and role tags (`role:<id>` -> `<@&id>`)
 - `file` callbacks ignore tag options
 
+### Chat routes (`OMC_REPLY_ROUTES=1`)
+
+With `OMC_REPLY_ROUTES=1` the reply-listener daemon also reads chat messages that are not replies to a notification. `notifications.reply.routes` in `.omc-config.json` names, per chat, the pane or session that receives them. Each route needs `platform` (`telegram`, `discord-bot` or `slack-bot`), `chat`, `target` (exactly one of `pane` or `session`) and `allowFrom` (a non-empty list of sender ids). Optional: `thread`, `scope` (`chat` by default, `thread` or `sender`), `activation` (`mention` by default, or `always`), `mentionPatterns` (regular expressions), `historyLimit` (default `50`) and `maxInjectChars` (default `4000`).
+
+- In `mention` mode a message is injected when it is a reply to a message from a bot account (Telegram, Discord) or matches a `mentionPatterns` entry. Other messages are kept as context for the next mention; the context is cleared after each injection. Slack has no reply-to-bot signal here, so a Slack route in `mention` mode needs `mentionPatterns`. A plain `@bot` mention on Telegram also needs a `mentionPatterns` entry.
+- The first `allowFrom` id, the owner, changes the mode with `/activation always` or `/activation mention`. The change lasts until the daemon restarts.
+- The length budget counts the text as it is typed into the pane, prefix included. The oldest context is dropped first and the current message is kept whole.
+- After a daemon start with an empty cursor, messages sent before the start are not routed. The record that prevents a second injection lives in memory only.
+- A route that fails validation turns the routes off and logs a warning; the rest of the reply listener keeps running. A reply to a notification is never routed.
+
 ---
 
 ## Runtime storage and goal artifacts
@@ -900,7 +910,7 @@ With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one
 With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty tracked files in a commit `chore(omc): save uncommitted changes`. At Stop (`scripts/auto-commit.mjs`) the files the turn changed are committed as `chore(omc): <prompt>` with `OMC-Session:` and `OMC-Turn:` trailers. Git hooks run on these commits. A refused commit leaves the files dirty and shows one notice per session.
 
 - `OMC_AUTO_COMMIT_DIRTY=off`: the user's dirty files are not saved apart; they stay out of the turn commit unless the turn changes them.
-- `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, and a commit whose files have uncommitted changes. Without `--yes` it only shows the commit.
+- `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, a working tree with any uncommitted change to a tracked file, and a reset that would overwrite an untracked file. Without `--yes` it only shows the commit.
 
 ### `omc finalize`
 
@@ -1882,10 +1892,10 @@ A CI job can fix the session id before it starts Claude (`claude -p --session-id
 SESSION=$(uuidgen)
 claude -p --session-id "$SESSION" "fix the failing test"
 # run the project's own checks, then:
-omc session grade "$SESSION" --grade pass --source ci --ref "$BUILD_URL"
+omc session grade "$SESSION" --grade pass --source ci --ref "$BUILD_URL" --active-window 0
 ```
 
-A session whose transcript changed in the last 120 seconds is skipped (`skipped_active`), so grade after the session has ended (`--active-window <seconds>` changes the window). The same verdict again changes nothing (`unchanged`); another verdict replaces the stored one.
+A session whose transcript changed in the last 120 seconds is skipped (`skipped_active`), so a session that has just ended is still skipped until the window has passed; the example passes `--active-window 0` for that reason. `--active-window <seconds>` changes the window, which counts from the last change to the transcript. The same verdict again changes nothing (`unchanged`); another verdict replaces the stored one.
 
 Exit codes: with `--graders`, 0 when every grader passed and a session was graded or unchanged, 1 when a grader failed, 2 when nothing was graded or a transcript could not be read. With `--grade`, 0 when the verdict is stored or already stored, 2 when the session was skipped as active.
 
