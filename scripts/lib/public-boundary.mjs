@@ -42,8 +42,8 @@ const GH_GIST_TEXT_FLAGS = new Set(['--desc', '-d']);
 const GH_GIST_NAME_FLAGS = new Set(['--filename', '-f', '--remove']);
 // The flags of `gh gist` whose value is a file to read: the file that `gh gist edit` adds.
 const GH_GIST_FILE_FLAGS = new Set(['--add', '-a']);
-// Short flags that are switches in the write commands of gh (where no value flag of the command has the letter): a short
-// cluster goes past them. Any other letter that is no value flag ends the cluster.
+// Short flags that are switches in the write commands of gh: a short cluster goes past them, and any other letter that is
+// no value flag ends it. A letter that is a value flag of the command is read as one first (see ghValueFlags).
 const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-p', '-w']);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
