@@ -205,7 +205,10 @@ function runLocator({ host, plugin, omc, npmCopy }: { host: boolean; plugin?: st
   if (omc !== undefined) env.OMC_PLUGIN_ROOT = omc;
   if (npmCopy) {
     const globalRoot = spawnSync('npm root -g', { encoding: 'utf8', cwd: dir, env, shell: true, timeout: 30_000 }).stdout.trim();
-    cpSync(SKILL_DIR, join(globalRoot, 'oh-my-claude-sisyphus', 'skills', 'doc-delivery'), { recursive: true });
+    const pkgRoot = join(globalRoot, 'oh-my-claude-sisyphus');
+    cpSync(SKILL_DIR, join(pkgRoot, 'skills', 'doc-delivery'), { recursive: true });
+    // The script imports ../../../scripts/lib/state-root.mjs: the package keeps scripts/lib at the same place relative to its root.
+    cpSync(join(PLUGIN_ROOT, 'scripts', 'lib'), join(pkgRoot, 'scripts', 'lib'), { recursive: true });
   }
   const text = locatorBlock()
     .split('<format>').join('pdf')
