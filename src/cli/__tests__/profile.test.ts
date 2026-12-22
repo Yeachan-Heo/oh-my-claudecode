@@ -308,6 +308,21 @@ describe('omc profile create --clone', () => {
     expect(existsSync(join(profileDir('kopia'), '.omc-config.json'))).toBe(false);
   });
 
+  it('never clones atomic-write temp files of credentials and settings, even with --clone-all', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, '..credentials.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{}');
+    writeFileSync(join(source, '.settings.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{}');
+    writeFileSync(join(source, '.notes.tmp.keep'), 'kept');
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(join(profileDir('kopia'), '..credentials.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'))).toBe(false);
+    expect(existsSync(join(profileDir('kopia'), '.settings.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'))).toBe(false);
+    expect(readFileSync(join(profileDir('kopia'), '.notes.tmp.keep'), 'utf8')).toBe('kept');
+  });
+
   it('refuses to overwrite an existing profile', async () => {
     await runProfile(['create', 'praca']);
 
@@ -403,6 +418,8 @@ describe('omc profile export / import', () => {
     writeFileSync(join(source, 'settings.json.bak'), '{"env":{"ANTHROPIC_AUTH_TOKEN":"BACKUP-TOKEN"}}');
     writeFileSync(join(source, 'settings.local.json.tmp.1'), '{"env":{"ANTHROPIC_API_KEY":"LOCAL-TMP-KEY"}}');
     writeFileSync(join(source, '.credentials.json.tmp.1'), '{"claudeAiOauth":{"accessToken":"TMP-OAUTH"}}');
+    writeFileSync(join(source, '..credentials.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{"claudeAiOauth":{"accessToken":"ATOMIC-OAUTH"}}');
+    writeFileSync(join(source, '.settings.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{"env":{"ANTHROPIC_API_KEY":"ATOMIC-KEY"}}');
     const archive = join(tempRoot, 'copies.tgz');
 
     expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
@@ -412,6 +429,8 @@ describe('omc profile export / import', () => {
     expect(entries).not.toContain('settings.json.bak');
     expect(entries).not.toContain('settings.local.json.tmp.1');
     expect(entries).not.toContain('.credentials.json.tmp.1');
+    expect(entries).not.toContain('..credentials.json.tmp.');
+    expect(entries).not.toContain('.settings.json.tmp.');
   });
 
   it('removes TOKEN, SECRET and PASSWORD name parts and env URLs with a password, but keeps MAX_OUTPUT_TOKENS', async () => {
@@ -436,6 +455,43 @@ describe('omc profile export / import', () => {
     expect(settings).toEqual({
       env: { HTTP_PROXY: 'http://proxy:8080', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000' },
     });
+  });
+
+  it('removes proxy env values with credentials, including ones URL cannot parse', async () => {
+    await runProfile(['create', 'praca']);
+    writeFileSync(
+      join(profileDir('praca'), 'settings.json'),
+      JSON.stringify({
+        env: {
+          HTTPS_PROXY: 'user:haslo@proxy:8080',
+          ALL_PROXY: 'http://user:pa#ss@proxy:8080',
+          HTTP_PROXY: 'http://proxy:8080',
+        },
+      }),
+    );
+    const archive = join(tempRoot, 'proxy.tgz');
+
+    expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
+    expect((await runProfile(['import', archive, '--name', 'druga'])).code).toBe(0);
+
+    const settings = JSON.parse(readFileSync(join(profileDir('druga'), 'settings.json'), 'utf8'));
+    expect(settings).toEqual({ env: { HTTP_PROXY: 'http://proxy:8080' } });
+  });
+
+  it('import leaves out atomic-write temp files of credentials and settings', async () => {
+    const staging = join(tempRoot, 'atomic-staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    writeFileSync(join(staging, 'praca', '..credentials.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{}');
+    writeFileSync(join(staging, 'praca', '.settings.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'), '{}');
+    const archive = join(tempRoot, 'atomic.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    expect((await runProfile(['import', archive, '--name', 'druga'])).code).toBe(0);
+
+    expect(existsSync(join(profileDir('druga'), 'settings.json'))).toBe(true);
+    expect(existsSync(join(profileDir('druga'), '..credentials.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'))).toBe(false);
+    expect(existsSync(join(profileDir('druga'), '.settings.json.tmp.1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21'))).toBe(false);
   });
 
   it('exports a profile with OMC symlinks without following them and without their targets', async () => {

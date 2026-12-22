@@ -73,6 +73,11 @@ const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 // these words, or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
 const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
 
+// Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
+// `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
+// prefixes checked in isNeverCopied do not match them because of the leading dot.
+const ATOMIC_TEMP_PATTERN = /^\..+\.tmp\.[0-9a-f-]{36}$/i;
+
 export interface ProfileCommandDeps {
   /** Runs `omc setup` with CLAUDE_CONFIG_DIR set to the new profile; returns the exit code. */
   runSetup?: (profileDir: string) => number;
@@ -95,6 +100,7 @@ export function isProfileName(name: string): boolean {
 function isNeverCopied(name: string): boolean {
   return (
     NEVER_COPIED.has(name) ||
+    ATOMIC_TEMP_PATTERN.test(name) ||
     name.startsWith('.claude.json') ||
     name.startsWith('.omc-launch') ||
     name.startsWith('.credentials.json') ||
@@ -155,7 +161,7 @@ export function resolveLaunchProfileDir(explicitName: string | undefined): strin
   const dir = isProfileName(active) ? join(root, active) : undefined;
   if (dir === undefined || !existsSync(dir)) {
     throw new ProfileError(
-      `Sticky profile "${active}" (${file}) does not exist. Choose one with: omc profile use <name>`,
+      `Sticky profile "${active}" (${file}) does not exist. Choose one with: omc profile use <name>, or remove ${file} to use the default Claude config directory.`,
       1,
     );
   }
@@ -332,15 +338,19 @@ function redactSettings(file: string): void {
   const env = settings.env;
   if (isJsonObject(env)) {
     for (const key of Object.keys(env)) {
-      if (SECRET_KEY_PATTERN.test(key) || hasUrlPassword(env[key])) delete env[key];
+      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) delete env[key];
     }
   }
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
 }
 
-/** True for a URL whose userinfo carries a password, such as a proxy URL with credentials. */
-function hasUrlPassword(value: unknown): boolean {
+/**
+ * True for an env value that carries credentials: a URL with a password, or a value of a *_PROXY key that contains `@`.
+ * `user:pass@proxy:8080` has no scheme for URL to parse, and `http://user:pa#ss@proxy:8080` makes URL throw.
+ */
+function hasCredentials(key: string, value: unknown): boolean {
   if (typeof value !== 'string') return false;
+  if (/_PROXY$/i.test(key) && value.includes('@')) return true;
   try {
     return new URL(value).password !== '';
   } catch {
