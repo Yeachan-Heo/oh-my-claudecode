@@ -354,6 +354,129 @@ async function captureScript(id: string, point: string, state: unknown, question
   keep(id, body);
 }
 
+// --- the pairs ---
+
+const HINTS = { OMC_JEV_MODEL_ROUTING_HINTS: '1' };
+const DATA_NOTE = { OMC_JEV_MODEL_ROUTING_DATA_NOTE: '1' };
+const FABLE = { OMC_JEV_MODEL_ROUTING_FABLE: '1' };
+const routingState = { tool_name: 'Task', subagent_type: 'executor', task: PROMPT };
+const sessionState = { tool_name: 'SessionLauncher', subagent_type: 'session-worker', task: PROMPT, description: 'nightly maintenance' };
+
+describe('golden request bodies: TypeScript paths', () => {
+  beforeEach(() => {
+    resetJevResolverState();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('captures every TypeScript sending path', async () => {
+    await captureTs('ts/skill-trigger', 'skill-trigger');
+    await captureTs('ts/task-size', 'task-size');
+    await captureTs('ts/model-routing', 'model-routing');
+    await captureTs('ts/context-pruning', 'context-pruning');
+    await captureTs('ts/ralph-verdict', 'ralph-verdict');
+    await captureTs('ts/learner-extraction', 'learner-extraction');
+    await captureTs('ts/slop-warning', 'slop-warning');
+    await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
+    await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
+    await captureTs('ts/loop-continuation#score', 'loop-continuation', { questionSet: 1 });
+  });
+});
+
+describe('golden request bodies: script paths (static questions)', () => {
+  it('captures every script path with static question literals', async () => {
+    await captureScript('script/skill-trigger', 'skill-trigger', states['script/skill-trigger'], keywordDetector.SKILL_TRIGGER_QUESTIONS as QuestionSet);
+    await captureScript('script/task-size', 'task-size', states['script/task-size'], keywordDetector.TASK_SIZE_QUESTIONS as QuestionSet);
+    await captureScript(
+      'script/loop-continuation',
+      'loop-continuation',
+      states['script/loop-continuation'],
+      persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS as QuestionSet,
+    );
+    await captureScript(
+      'script/learner-extraction',
+      'learner-extraction',
+      states['script/learner-extraction'],
+      persistentMode.LEARNER_EXTRACTION_QUESTIONS as QuestionSet,
+    );
+    await captureScript(
+      'script/context-pruning',
+      'context-pruning',
+      states['script/context-pruning'],
+      postToolVerifier.CONTEXT_PRUNING_QUESTIONS as QuestionSet,
+    );
+    await captureScript('script/slop-warning', 'slop-warning', states['script/slop-warning'], preToolEnforcer.SLOP_WARNING_QUESTIONS as QuestionSet);
+    await captureScript(
+      'script/simplifier-trigger',
+      'simplifier-trigger',
+      states['script/simplifier-trigger'],
+      codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS as QuestionSet,
+    );
+    await captureScript('script/delegation', 'delegation', states['script/delegation'], jevDelegation.DELEGATION_QUESTIONS as QuestionSet);
+  });
+});
+
+describe('golden request bodies: script model-routing and session-routing combinations', () => {
+  it('captures the eight full-set combinations of the Agent hook', async () => {
+    const combos = [
+      ['hints=0,data-note=0,fable=0', {}],
+      ['hints=1,data-note=0,fable=0', HINTS],
+      ['hints=0,data-note=1,fable=0', DATA_NOTE],
+      ['hints=0,data-note=0,fable=1', FABLE],
+      ['hints=1,data-note=1,fable=0', { ...HINTS, ...DATA_NOTE }],
+      ['hints=1,data-note=0,fable=1', { ...HINTS, ...FABLE }],
+      ['hints=0,data-note=1,fable=1', { ...DATA_NOTE, ...FABLE }],
+      ['hints=1,data-note=1,fable=1', { ...HINTS, ...DATA_NOTE, ...FABLE }],
+    ] as const;
+    for (const [label, env] of combos) {
+      await captureScript(
+        `script/model-routing#full#${label}`,
+        'model-routing',
+        routingState,
+        hookGetModelRoutingQuestions(env) as QuestionSet,
+      );
+    }
+  });
+
+  it('captures the effort-only combinations of the Agent hook (a use <model> marker pins the model)', async () => {
+    const combos = [['hints=0,data-note=0', {}], ['hints=1,data-note=0', HINTS], ['hints=0,data-note=1', DATA_NOTE], ['hints=1,data-note=1', { ...HINTS, ...DATA_NOTE }]] as const;
+    for (const [label, env] of combos) {
+      const questions = hookGetModelRoutingQuestions(env);
+      await captureScript(`script/model-routing#effort-only#${label}`, 'model-routing', routingState, { effort: questions.effort });
+    }
+  });
+
+  it('captures the model-tier-only combinations of the Agent hook (a use <effort> marker pins the effort)', async () => {
+    const combos = [['hints=0,fable=0', {}], ['hints=1,fable=0', HINTS], ['hints=0,fable=1', FABLE], ['hints=1,fable=1', { ...HINTS, ...FABLE }]] as const;
+    for (const [label, env] of combos) {
+      const questions = hookGetModelRoutingQuestions(env);
+      await captureScript(`script/model-routing#model-tier-only#${label}`, 'model-routing', routingState, { 'model-tier': questions['model-tier'] });
+    }
+  });
+
+  it('captures the four full-set combinations of the session launcher', async () => {
+    const combos = [['hints=0,data-note=0', {}], ['hints=1,data-note=0', HINTS], ['hints=0,data-note=1', DATA_NOTE], ['hints=1,data-note=1', { ...HINTS, ...DATA_NOTE }]] as const;
+    for (const [label, env] of combos) {
+      await captureScript(
+        `script/session-routing#full#${label}`,
+        'session-routing',
+        sessionState,
+        libGetModelRoutingQuestions(env) as QuestionSet,
+      );
+    }
+  });
+
+  it('captures the effort-only combinations of the session launcher (a use <model> marker pins the model)', async () => {
+    const combos = [['hints=0,data-note=0', {}], ['hints=1,data-note=0', HINTS], ['hints=0,data-note=1', DATA_NOTE], ['hints=1,data-note=1', { ...HINTS, ...DATA_NOTE }]] as const;
+    for (const [label, env] of combos) {
+      const questions = libGetModelRoutingQuestions(env);
+      await captureScript(`script/session-routing#effort-only#${label}`, 'session-routing', sessionState, { effort: questions.effort });
+    }
+  });
+});
+
 beforeAll(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), 'omc-jev-golden-'));
   logDir = join(tmpDir, 'logs');
@@ -388,7 +511,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(45);
+    expect(Object.keys(fixture.pairs)).toHaveLength(42);
     expect(fixture.pairs).not.toHaveProperty('ts/intent');
     expect(fixture.pairs).not.toHaveProperty('script/intent');
   }
