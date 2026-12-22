@@ -40,12 +40,6 @@ function serveQuota(reply) {
 const limitsBody = (...limits) => ({ body: { success: true, data: { limits } } });
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
-// A copy of the provider scripts for a case that changes the files next to the wrapper; the shared libraries they load from ../lib go along.
-const copyProvider = (dir) => {
-  cpSync(PROVIDER_DIR, dir, { recursive: true });
-  cpSync(LIB_DIR, join(dir, '..', 'lib'), { recursive: true });
-};
-
 describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   let tmp;
   let realClaude;
