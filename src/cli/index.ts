@@ -1483,8 +1483,8 @@ memoryCmd
 memoryCmd
   .command('history <slug>')
   .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
-  .option('--as-of <time>', 'World time (ISO): the version that holds at this instant')
-  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant')
+  .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
   .action(async (slug: string, options) => {
     const exitCode = await memoryHistoryCommand(
       resolveProjectMemoryRoot(process.cwd()),
