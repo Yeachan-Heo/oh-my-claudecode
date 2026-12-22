@@ -297,8 +297,10 @@ export async function runCouncil(request) {
     ? [...candidates.filter((seat) => seat.persona === 'advisor'), ...candidates.filter((seat) => seat.persona !== 'advisor')]
     : candidates;
   // Standard runs critique without revision, so its critiques reach the chair here; deep folds them into the revisions.
+  // A blind seat's critique is left out with its answer, so the chair reads only the critiques of candidate seats.
+  const candidateSeats = new Set(candidates.map((seat) => seat.seat));
   const chairCritiques = revisionRuns ? [] : [...critique]
-    .filter(([, text]) => text !== null)
+    .filter(([writer, text]) => text !== null && candidateSeats.has(writer))
     .map(([writer, text]) => `Critique by seat ${writer}:\n${text}`);
   const chairAnswers = [
     candidates.map((seat) => `Seat ${seat.seat}:\n${finalText.get(seat.seat)}`).join('\n\n'),

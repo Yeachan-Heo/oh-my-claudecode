@@ -471,6 +471,11 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: true }]);
     const seatA = (summary?.seats as Array<Record<string, any>>).find((seat) => seat.seat === 'A');
     expect(seatA).toMatchObject({ status: 'blind', blind: true, persona: 'verifier' });
+    // The blind seat's critique is still written in the critique phase, but the chair must not read it.
+    const chair = chairPrompts();
+    expect(chair).toHaveLength(1);
+    expect(chair[0]).toContain('Critique by seat C:\nCritique marker');
+    expect(chair[0]).not.toContain('Critique by seat A');
   });
 
   it('records a veto-role seat that gave no advice as none, with its persona on the seat record', async () => {
