@@ -974,6 +974,15 @@ export function getWorktreeRoot(cwd?: string): string | null {
 }
 
 /**
+ * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
+ * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
+ * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
+ */
+export function resolveSessionStateAnchor(directory: string, env: NodeJS.ProcessEnv = process.env): string {
+  return (env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
+}
+
+/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences

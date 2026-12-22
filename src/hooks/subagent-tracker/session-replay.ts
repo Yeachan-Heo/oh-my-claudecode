@@ -9,7 +9,7 @@
 
 import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 
 // ============================================================================
 // Types
@@ -148,7 +148,7 @@ const sessionStartTimes = new Map<string, number>();
  * Get the replay file path for a session
  */
 export function getReplayFilePath(directory: string, sessionId: string): string {
-  const stateDir = join(getOmcRoot(directory), 'state');
+  const stateDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state');
   if (!existsSync(stateDir)) {
     mkdirSync(stateDir, { recursive: true });
   }

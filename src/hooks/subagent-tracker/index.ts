@@ -24,7 +24,7 @@ import {
   readdirSync,
 } from "fs";
 import { dirname, join } from "path";
-import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { recordAgentStart, recordAgentStop, recordIntervention, type AgentStopReplayMetadata } from './session-replay.js';
@@ -265,7 +265,7 @@ function syncSleep(ms: number): void {
  * optional session ID. This is the canonical path used for all I/O.
  */
 function resolveWritePath(directory: string, sessionId?: string): string {
-  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
+  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
   return paths.effectiveWrite as string;
 }
 
@@ -274,7 +274,7 @@ function resolveWritePath(directory: string, sessionId?: string): string {
  * optional session ID (probes session-scoped first, then legacy fallback).
  */
 function resolveReadPath(directory: string, sessionId?: string): string {
-  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
+  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
   return paths.effectiveRead as string;
 }
 
@@ -401,7 +401,7 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
     // Legacy fallback would leak agents/counters from the pre-session file into a
     // fresh session on its first read — see executeFlush which calls this before
     // merging a delta into disk state.
-    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, directory);
+    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(directory));
     return readFile(paths.sessionScoped) ?? empty();
   }
 
@@ -412,7 +412,7 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
   // Legacy file absent — scan session-scoped files and merge them all.
   // This handles the backward-compat case where a hook wrote to session-scoped paths
   // but the caller reads without a session ID (e.g. after flushPendingWrites).
-  const sessionsDir = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsDir)) return empty();
 
   let merged = empty();
@@ -654,7 +654,7 @@ export function flushPendingWrites(): void {
  * Detect the current parent mode from state files
  */
 function detectParentMode(directory: string): string {
-  const stateDir = join(getOmcRoot(directory), "state");
+  const stateDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state");
 
   if (!existsSync(stateDir)) {
     return "none";
@@ -817,7 +817,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       let overlayContext = "";
       if (isModelOverlayEnabled() && sessionId) {
         try {
-          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, input.cwd).sessionScoped);
+          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, resolveSessionStateAnchor(input.cwd)).sessionScoped);
           const overlay = subagentOverlay({ sessionDir, agentType: input.agent_type, now: Date.now() });
           if (overlay) overlayContext = `\n\n${overlay.full}`;
         } catch { /* advisory: the start context stays as it is */ }
@@ -1080,13 +1080,13 @@ export function processSubagentStop(
   // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
   // lock, where a stop that misses the lock would drop the question with its tracking update.
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
-    ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
+    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text)
     : null;
   // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
   let needRecorded = false;
   if (need && sessionId && input.agent_id) {
     try {
-      const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, input.cwd);
+      const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, resolveSessionStateAnchor(input.cwd));
       needRecorded = recordSubagentNeed(dirname(effectiveWrite), input.agent_id, need);
     } catch {
       needRecorded = false;
@@ -1125,7 +1125,7 @@ export function processSubagentStop(
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
       if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !needRecorded) {
         const gated = state.agents[agentIndex];
-        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const report = resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input);
         const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? confirmedOwnedJobs(options.ownedTasks ?? [], input.background_tasks) : [];
         const attempts = gated.stop_gate_attempts ?? 0;
         const verdict = evaluateStopGate({
@@ -1275,7 +1275,7 @@ export function processSubagentStop(
       const reviewRole = verdictRoleOf(reviewType);
       if (input.agent_id && stopBinding !== undefined && reviewType && reviewRole !== undefined) {
         try {
-          const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+          const report = resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input);
           const startDirtyHash = stoppedAgent?.startBinding?.dirtyHash ?? null;
           const dirtyHash = stopBinding.dirtyHash;
           const valid = startDirtyHash !== null && dirtyHash !== null && startDirtyHash === dirtyHash;
