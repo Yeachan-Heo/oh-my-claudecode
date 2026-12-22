@@ -41,6 +41,7 @@ import {
 } from "../lib/mode-state-io.js";
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
+import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
@@ -402,7 +403,7 @@ function cleanupMissionStateForSession(directory: string, sessionId: string): vo
           const missionId = typeof (mission as Record<string, unknown>).id === "string"
             ? (mission as Record<string, unknown>).id as string
             : "";
-          return missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || (!missionId.includes(":") && missionId.endsWith(`-${sessionId}`));
+          return missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`);
         });
       },
       (current) => ({
@@ -415,7 +416,7 @@ function cleanupMissionStateForSession(directory: string, sessionId: string): vo
           const missionId = typeof (mission as Record<string, unknown>).id === "string"
             ? (mission as Record<string, unknown>).id as string
             : "";
-          return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || (!missionId.includes(":") && missionId.endsWith(`-${sessionId}`)));
+          return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`));
         }),
       }),
     );
@@ -1103,92 +1104,130 @@ function teamWorkerIdentityFromEnv(
   return omx;
 }
 
+// Stands for a word whose value the shell parser cannot decode (an ANSI-C escape it does not read). Such a word may spell tmux, so
+// a command that starts with it is refused.
+const UNREADABLE_WORD = "\u0000";
+// Stands for a word with a command substitution or process substitution: its value is only known when the command runs.
+const SUBSTITUTED_WORD = "\u0001";
+
+function isOpaqueWord(word: string): boolean {
+  return word === SUBSTITUTED_WORD || word.includes(UNREADABLE_WORD);
+}
+
 /**
- * Splits a Bash command into simple commands at unquoted separators and returns
- * each one's words with quotes and backslash escapes removed, so `"tmux"`,
- * `t''mux` and `\tmux` name the same command as `tmux`.
+ * Splits a Bash command into simple commands with the shared shell parser and returns each one's words with quotes,
+ * escapes and line continuations removed, so `"tmux"`, `t''mux`, `$'tmux'`, `t\<newline>mux` and `\tmux` name the same
+ * command as `tmux`. A word with a command substitution is `SUBSTITUTED_WORD`: its value is only known when the command runs.
  */
 function bashSimpleCommands(command: string): string[][] {
   const commands: string[][] = [];
-  let words: string[] = [];
-  let word = "";
-  let inWord = false;
-  let quote: "'" | '"' | null = null;
-  const endWord = (): void => {
-    if (inWord) words.push(word);
-    word = "";
-    inWord = false;
-  };
-  const endCommand = (): void => {
-    endWord();
-    if (words.length > 0) commands.push(words);
-    words = [];
-  };
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else word += ch;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < command.length) {
-      word += command[++i];
-      inWord = true;
-      continue;
-    }
-    if (ch === "'" && quote === null) {
-      quote = "'";
-      inWord = true;
-      continue;
-    }
-    if (ch === '"') {
-      quote = quote === '"' ? null : '"';
-      inWord = true;
-      continue;
-    }
-    if (ch === "$" && command[i + 1] === "(") {
-      endCommand();
-      i++;
-      continue;
-    }
-    // Backticks and ")" start or end a command substitution even inside double quotes.
-    if (ch === "`" || ch === ")" || (quote === null && ";&|(\n".includes(ch))) {
-      endCommand();
-      continue;
-    }
-    if (quote === null && /\s/.test(ch)) {
-      endWord();
-      continue;
-    }
-    word += ch;
-    inWord = true;
-  }
-  endCommand();
+  collectSimpleCommands(tokenizeBash(command).tokens, command, commands);
   return commands;
 }
 
-const WORKER_BASH_WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "builtin"]);
-
-/** Drops leading assignments, option words and wrapper commands to reach the command name. */
-function bashCommandWords(words: string[]): string[] {
-  let index = 0;
-  while (index < words.length) {
-    const word = words[index];
-    const name = word.split("/").pop()?.toLowerCase() ?? "";
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || word.startsWith("-") || WORKER_BASH_WRAPPERS.has(name)) {
-      index++;
-    } else {
-      break;
+/** Adds the simple commands of a token list, and those of the substitutions in its words, to `commands`. */
+function collectSimpleCommands(tokens: Token[], src: string, commands: string[][]): void {
+  let words: string[] = [];
+  const endCommand = (): void => {
+    if (words.length > 0) commands.push(words);
+    words = [];
+  };
+  for (const token of tokens) {
+    if (token.type === "op") {
+      endCommand();
+    } else if (token.type === "redir") {
+      if (token.target) collectSubstitutions(token.target.parts, src, commands);
+    } else if (token.type === "word") {
+      words.push(
+        collectSubstitutions(token.parts, src, commands) ? SUBSTITUTED_WORD : (decodedWordValue(token, src) ?? UNREADABLE_WORD),
+      );
     }
   }
-  return words.slice(index);
+  endCommand();
+}
+
+/**
+ * Adds the simple commands of the `$(...)` and `<(...)` substitutions in `parts` to `commands`. Returns true when `parts`
+ * hold a substitution (command, process or backtick). Parts inside a substitution are read by the substitution, not here.
+ */
+function collectSubstitutions(parts: Part[], src: string, commands: string[][]): boolean {
+  let substitutes = false;
+  walkParts(parts, (part, ancestors) => {
+    if (ancestors.some((ancestor) => ancestor.kind === "cmdsub" || ancestor.kind === "procsub" || ancestor.kind === "backtick")) return;
+    if (part.kind === "cmdsub" || part.kind === "procsub") collectSimpleCommands(part.tokens, src, commands);
+    if (part.kind === "cmdsub" || part.kind === "procsub" || part.kind === "backtick") substitutes = true;
+  });
+  return substitutes;
+}
+
+/**
+ * Wrapper commands that run the command after them, with the options that take a separate argument and the number of
+ * operands the wrapper takes before the command (`timeout DURATION`). Other options are one word each.
+ */
+const WORKER_BASH_WRAPPERS = new Map<string, { valueOptions: Set<string>; operands: number }>([
+  ["env", { valueOptions: new Set(["-u", "--unset", "-C", "--chdir"]), operands: 0 }],
+  ["command", { valueOptions: new Set(), operands: 0 }],
+  ["builtin", { valueOptions: new Set(), operands: 0 }],
+  ["exec", { valueOptions: new Set(["-a"]), operands: 0 }],
+  ["nohup", { valueOptions: new Set(), operands: 0 }],
+  ["setsid", { valueOptions: new Set(), operands: 0 }],
+  ["time", { valueOptions: new Set(["-f", "--format", "-o", "--output"]), operands: 0 }],
+  [
+    "sudo",
+    {
+      valueOptions: new Set([
+        "-C", "-D", "-g", "-h", "-p", "-R", "-r", "-t", "-T", "-U", "-u",
+        "--chdir", "--group", "--host", "--prompt", "--role", "--type", "--command-timeout", "--other-user", "--user",
+      ]),
+      operands: 0,
+    },
+  ],
+  ["timeout", { valueOptions: new Set(["-k", "--kill-after", "-s", "--signal"]), operands: 1 }],
+  ["nice", { valueOptions: new Set(["-n", "--adjustment"]), operands: 0 }],
+  ["stdbuf", { valueOptions: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]), operands: 0 }],
+  ["ionice", { valueOptions: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"]), operands: 0 }],
+  ["xvfb-run", { valueOptions: new Set(["-e", "--error-file", "-f", "--auth-file", "-n", "--server-num", "-s", "--server-args"]), operands: 0 }],
+]);
+
+/**
+ * Drops leading assignments, wrapper commands and their options and operands to reach the command name. Returns the
+ * words from the command name on, or `[UNREADABLE_WORD]` when the name is not known: a substitution or unreadable word
+ * in its place, or `env -S`, which splits a string into a command this guard does not read.
+ */
+function bashCommandWords(words: string[]): string[] {
+  let wrapper: { valueOptions: Set<string>; operands: number } | null = null;
+  let operands = 0;
+  let valueOption = false;
+  let index = 0;
+  for (; index < words.length; index++) {
+    const word = words[index];
+    if (valueOption) {
+      valueOption = false;
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      continue;
+    } else if (wrapper !== null && word.startsWith("-")) {
+      if (wrapper === WORKER_BASH_WRAPPERS.get("env") && /^(-[^-]*S|--split-string)/.test(word)) return [UNREADABLE_WORD];
+      valueOption = wrapper.valueOptions.has(word);
+    } else if (wrapper !== null && operands > 0) {
+      operands--;
+    } else {
+      if (isOpaqueWord(word)) return [UNREADABLE_WORD];
+      const next = WORKER_BASH_WRAPPERS.get(word.split("/").pop()?.toLowerCase() ?? "");
+      if (next === undefined) return words.slice(index);
+      wrapper = next;
+      operands = next.operands;
+    }
+  }
+  return [];
 }
 
 function isWorkerBlockedTeamSpawn(words: string[]): boolean {
   const name = (words[0] ?? "").split("/").pop()?.toLowerCase();
+  // A substitution among the arguments may expand to nothing, so the arguments are read without it.
+  const args = words.filter((word) => word !== SUBSTITUTED_WORD);
   return (name === "omc" || name === "omx")
-    && words[1]?.toLowerCase() === "team"
-    && words[2]?.toLowerCase() !== "api";
+    && args[1]?.toLowerCase() === "team"
+    && args[2]?.toLowerCase() !== "api";
 }
 
 const WORKER_BASH_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
@@ -1199,20 +1238,31 @@ const WORKER_BASH_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
  */
 function bashNestedCommands(words: string[]): string[] {
   const name = (words[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
-  if (name === "eval") return [words.slice(1).join(" ")];
+  // Text that a substitution or an unreadable word stands for is unknown: it is refused as an unreadable command.
+  if (name === "eval") return [words.slice(1).some(isOpaqueWord) ? UNREADABLE_WORD : words.slice(1).join(" ")];
   if (WORKER_BASH_SHELLS.has(name)) {
     const flag = words.findIndex((word, index) => index > 0 && /^-[a-z]*c[a-z]*$/i.test(word));
-    if (flag !== -1 && flag + 1 < words.length) return [words[flag + 1]];
+    if (flag !== -1 && flag + 1 < words.length) return [isOpaqueWord(words[flag + 1]) ? UNREADABLE_WORD : words[flag + 1]];
   }
   return [];
 }
 
-/** Bodies of `$(...)` substitutions, which the splitter does not separate inside double quotes. */
+/** Bodies of `$(...)` and backtick substitutions: the shell parser keeps their text inside a word, so they are checked as text. */
 function bashSubstitutionBodies(command: string): string[] {
   const bodies: string[] = [];
   const starts: number[] = [];
+  let backtick = -1;
   for (let i = 0; i < command.length; i++) {
-    if (command[i] === "$" && command[i + 1] === "(") {
+    if (command[i] === "\\") {
+      i++;
+    } else if (command[i] === "`") {
+      if (backtick === -1) {
+        backtick = i + 1;
+      } else {
+        bodies.push(command.slice(backtick, i));
+        backtick = -1;
+      }
+    } else if (command[i] === "$" && command[i + 1] === "(") {
       starts.push(i + 2);
       i++;
     } else if (command[i] === ")" && starts.length > 0) {
@@ -1228,6 +1278,9 @@ function workerBashBlockReason(command: string): string | null {
   const simpleCommands = bashSimpleCommands(command)
     .map(bashCommandWords)
     .filter((words) => words.length > 0);
+  if (simpleCommands.some((words) => words[0].includes(UNREADABLE_WORD))) {
+    return "Team worker cannot run a command whose name this guard cannot read (quoting, escapes, substitution or env -S).";
+  }
   const hasBareTmux = simpleCommands.some(
     (words) => (words[0].split("/").pop() ?? "").toLowerCase() === "tmux",
   );
