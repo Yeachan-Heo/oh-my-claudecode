@@ -366,10 +366,10 @@ echo "=== library and entry script bind no zsh-special names ==="
 zsh_bound_hits="$(cd "${SCRIPT_DIR}/.." && grep -rnE '(local|declare|typeset)[[:space:]]+([^;#]*[[:space:]])?(path|status|cdpath|fpath|manpath)([[:space:]=]|$)' psm.sh lib || true)"
 assert_equals "psm.sh and lib declare no path, status, cdpath, fpath or manpath" "" "$zsh_bound_hits"
 
-# Writes a PR repo whose head holds .psm-session.json as a directory, and a clone of it.
-# Prints the clone path.
+# Writes a PR repo and a clone of it. Prints the clone path. With the argument "refuse", the PR
+# head holds .psm-session.json as a directory, so writing the session metadata is refused.
 make_context_fixture() {
-    local case_dir="$1"
+    local case_dir="$1" mode="${2:-}"
     local origin="${case_dir}/origin.git"
     local seed="${case_dir}/seed"
     local repo="${case_dir}/local"
@@ -381,9 +381,13 @@ make_context_fixture() {
     git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m base
     git -C "$seed" push -q "$origin" main
     git -C "$seed" checkout -q -b pr
-    mkdir -p "${seed}/.psm-session.json"
-    echo keep > "${seed}/.psm-session.json/keep"
-    git -C "$seed" add .psm-session.json
+    echo pr > "${seed}/pr.txt"
+    git -C "$seed" add pr.txt
+    if [[ "$mode" == "refuse" ]]; then
+        mkdir -p "${seed}/.psm-session.json"
+        echo keep > "${seed}/.psm-session.json/keep"
+        git -C "$seed" add .psm-session.json
+    fi
     git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m pr
     git -C "$seed" push -q "$origin" HEAD:refs/pull/1/head
 
@@ -391,30 +395,38 @@ make_context_fixture() {
     echo "$repo"
 }
 
-# Runs the review block of SKILL.md (marked <!-- psm-review-context -->) for project demo and
-# PR 1 with the given HOME. Sets BLOCK_RC to its exit status and BLOCK_OUT to its output.
-run_context_block() {
-    local case_dir="$1" home="$2" repo="$3"
+# Runs the bash block of SKILL.md that follows <!-- MARKER --> for project demo, PR 1 and the
+# feature name in $BLOCK_FEATURE_NAME, with the given HOME. The gh in PATH prints pr.json, or fails
+# when CTX_GH_FAIL is set. Sets BLOCK_RC to its exit status and BLOCK_OUT to its output.
+run_skill_block() {
+    local marker="$1" case_dir="$2" home="$3" repo="$4"
     local skill_md="${SCRIPT_DIR}/../SKILL.md"
-    local script="${case_dir}/review-block.sh"
-    jq -n --arg title "${CTX_TITLE:-Fixture}" --arg author "${CTX_AUTHOR:-fixture}" --arg head "${CTX_HEAD:-pr}" \
+    local script="${case_dir}/skill-block.sh"
+    local gh_bin="${case_dir}/gh-bin"
+    jq -n --arg title "${CTX_TITLE-Fixture}" --arg author "${CTX_AUTHOR-fixture}" --arg head "${CTX_HEAD-pr}" \
         '{number: 1, title: $title, author: {login: $author}, headRefName: $head, baseRefName: "main", url: "https://github.com/example/demo/pull/1"}' \
         > "${case_dir}/pr.json"
+    mkdir -p "$gh_bin"
+    {
+        echo '#!/usr/bin/env bash'
+        if [[ -n "${CTX_GH_FAIL:-}" ]]; then
+            echo 'echo "stub: gh refused" >&2'
+            echo 'exit 1'
+        else
+            echo "cat \"${case_dir}/pr.json\""
+        fi
+    } > "${gh_bin}/gh"
+    chmod +x "${gh_bin}/gh"
     {
         echo "project_alias=demo"
+        echo "project=demo"
         echo "pr_number=1"
+        echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
-        # The same jq reads as step 2 of SKILL.md: PR fields come from the saved gh JSON.
-        echo "pr_json=\"${case_dir}/pr.json\""
-        echo 'pr_title=$(jq -r ".title" "$pr_json")'
-        echo 'pr_author=$(jq -r ".author.login" "$pr_json")'
-        echo 'pr_url=$(jq -r ".url" "$pr_json")'
-        echo 'head_branch=$(jq -r ".headRefName" "$pr_json")'
-        echo 'base_branch=$(jq -r ".baseRefName" "$pr_json")'
-        awk '
-            /^ *<!-- psm-review-context -->$/ { armed = 1; next }
+        awk -v marker="$marker" '
+            $0 ~ ("^ *<!-- " marker " -->$") { armed = 1; next }
             armed && /^ *```bash$/ { inside = 1; armed = 0; next }
             inside && /^ *```$/ { exit }
             inside { sub(/^   /, ""); print }
@@ -422,7 +434,12 @@ run_context_block() {
         echo 'exit "$rc"'
     } > "$script"
     BLOCK_RC=0
-    BLOCK_OUT="$(HOME="$home" PATH="${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
+    BLOCK_OUT="$(HOME="$home" PATH="${gh_bin}:${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
+}
+
+# The review block of SKILL.md for project demo and PR 1.
+run_context_block() {
+    run_skill_block psm-review-context "$@"
 }
 
 echo ""
@@ -459,7 +476,7 @@ echo "=== review block: refused new worktree is discarded, other worktrees keep 
 
 case_dir="$(new_case "context-discard")"
 home="${case_dir}/home"
-repo="$(make_context_fixture "$case_dir")"
+repo="$(make_context_fixture "$case_dir" refuse)"
 mkdir -p "$home"
 other="${home}/.psm/worktrees/demo/other"
 git -C "$repo" worktree add -q "$other" -b other-work
@@ -497,7 +514,7 @@ echo "=== review block: a refused worktree is deleted by hand when git worktree 
 case_dir="$(new_case "context-discard-remove-fails")"
 home="${case_dir}/home"
 home_link="${case_dir}/home-link"
-repo="$(make_context_fixture "$case_dir")"
+repo="$(make_context_fixture "$case_dir" refuse)"
 mkdir -p "$home"
 ln -s "$home" "$home_link"
 other="${home}/.psm/worktrees/demo/other"
@@ -525,6 +542,47 @@ assert_equals "remove refused: worktree directory is deleted" "missing" "$(kind_
 assert_contains "remove refused: discard reports removal" "removed|" "$BLOCK_OUT"
 assert_equals "remove refused: own registration is forgotten" "0" "$(git -C "$repo" worktree list --porcelain | grep -c 'worktrees/demo/pr-1$' || true)"
 assert_contains "remove refused: missing other worktree keeps its registration" "$other" "$(git -C "$repo" worktree list --porcelain)"
+
+echo ""
+echo "=== review block: a gh failure and an empty PR field stop before any worktree ==="
+
+case_dir="$(new_case "context-gh-fails")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+CTX_GH_FAIL=1 run_context_block "$case_dir" "$home" "$repo"
+assert_equals "gh fails: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "gh fails: block names the failure" "gh pr view failed" "$BLOCK_OUT"
+assert_equals "gh fails: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-1")"
+
+case_dir="$(new_case "context-empty-title")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+CTX_TITLE="" run_context_block "$case_dir" "$home" "$repo"
+assert_equals "empty title: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "empty title: block names the empty field" "empty PR field" "$BLOCK_OUT"
+assert_equals "empty title: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-1")"
+
+echo ""
+echo "=== feature block: a slash is kept, a dot-dot is refused ==="
+
+case_dir="$(new_case "feature-slash")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+BLOCK_FEATURE_NAME="auth/oauth" run_skill_block psm-feature-branch "$case_dir" "$home" "$repo"
+assert_equals "feature with slash: block succeeds" "0" "$BLOCK_RC"
+assert_contains "feature with slash: branch is created" "feature/auth/oauth" "$(git -C "$repo" branch --list 'feature/auth/oauth')"
+
+case_dir="$(new_case "feature-dotdot")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+BLOCK_FEATURE_NAME="auth/../x" run_skill_block psm-feature-branch "$case_dir" "$home" "$repo"
+assert_equals "feature with dot-dot: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "feature with dot-dot: block names the name" "invalid feature name" "$BLOCK_OUT"
+assert_equals "feature with dot-dot: no feature branch is created" "0" "$(git -C "$repo" branch --list 'feature/*' | wc -l | tr -d ' ')"
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
