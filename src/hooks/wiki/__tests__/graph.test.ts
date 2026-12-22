@@ -997,7 +997,7 @@ describe('wiki_graph queries (sub-step e)', () => {
   });
 });
 
-describe('wiki_graph after a withdraw or a correct (OMC_WIKI_HISTORY=1)', () => {
+describe('wiki_graph after a withdraw, a correct or a merge (OMC_WIKI_HISTORY=1)', () => {
   const SCHEMA_TEXT = [
     '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| CONTRIBUTED_TO | person | service | |', '',
   ].join('\n');
@@ -1046,6 +1046,42 @@ describe('wiki_graph after a withdraw or a correct (OMC_WIKI_HISTORY=1)', () => 
     else process.env.OMC_WIKI_GRAPH = previousGraph;
     if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
     else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  it('keeps the relations of a merge in wiki_graph, with quotes that are in the content, and lint finds none dead', () => {
+    writePage(tempDir, {
+      filename: 'billing-old.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Billing Old',
+        tags: ['service'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'alice.md', source: 'raw/old.md', evidence: 'Alice runs the old stack' }],
+      },
+      content: '\n# Billing Old\n\nAlice runs the old stack.\n',
+    });
+    writePage(tempDir, {
+      filename: 'ana.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Ana',
+        tags: ['person'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing-old.md', source: 'raw/ana.md', evidence: 'Ana runs [[Billing Old]] nightly' }],
+      },
+      content: '\n# Ana\n\nAna runs [[Billing Old]] nightly.\n',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'billing.md',
+      other: 'billing-old.md',
+      requestId: 'req-merge-graph-edges',
+      reason: 'same service',
+    });
+
+    const neighbors = runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' });
+    expect(neighbors).toContain('out  billing.md -[CONTRIBUTED_TO]-> alice.md | source: raw/old.md | evidence: "Alice runs the old stack"');
+    expect(neighbors).toContain('in   ana.md -[CONTRIBUTED_TO]-> billing.md | source: raw/ana.md | evidence: "Ana runs [[Billing]] nightly"');
+    expect(lintWiki(tempDir).issues.filter(issue => issue.type === 'relation-dead')).toEqual([]);
   });
 
   it('serves no relation of a withdrawn page in wiki_graph or in the audit relations', () => {

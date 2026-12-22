@@ -295,19 +295,24 @@ function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: 
   const supersededByOther = page.frontmatter.superseded_by === other.filename;
   if (names.size === 0 && !linksToOther && !relationsToOther && !supersededByOther) return null;
 
-  const content = page.content.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
+  const renameLinks = (text: string): string => text.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
     names.has(inner.trim()) ? `[[${survivor.frontmatter.title}]]` : match);
+  const content = renameLinks(page.content);
   const links = unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
     .filter(link => link !== page.filename);
-  const relations = (page.frontmatter.relations ?? []).map(relation =>
-    (relation.to === other.filename ? { ...relation, to: survivor.filename } : relation));
+  // A relation's evidence is a quote of the content, so the links it names are renamed the same way.
+  const relations = (page.frontmatter.relations ?? []).map(relation => ({
+    ...relation,
+    evidence: renameLinks(relation.evidence),
+    ...(relation.to === other.filename ? { to: survivor.filename } : {}),
+  }));
   return {
     ...page,
     content,
     frontmatter: {
       ...page.frontmatter,
       links,
-      ...(relationsToOther ? { relations } : {}),
+      ...(page.frontmatter.relations !== undefined ? { relations } : {}),
       ...(supersededByOther ? { superseded_by: survivor.filename } : {}),
     },
   };
@@ -335,6 +340,27 @@ function absorb(survivor: WikiPage, other: WikiPage): Pick<WikiPage['frontmatter
     return true;
   });
   return { aliases, relations };
+}
+
+/**
+ * The survivor after a merge: the aliases, relations and merged_from of the merged page. A moved relation is checked
+ * against the content of the page it sits on, and that content goes with the merged page, so each quote that the
+ * survivor's content lacks is added to it.
+ */
+function absorbInto(survivor: WikiPage, other: WikiPage): WikiPage {
+  const quotes = unique((other.frontmatter.relations ?? [])
+    .filter(relation => relation.to !== survivor.filename)
+    .map(relation => relation.evidence))
+    .filter(evidence => !survivor.content.includes(evidence));
+  return {
+    ...survivor,
+    content: quotes.length === 0 ? survivor.content : `${survivor.content.trimEnd()}\n\n${quotes.join('\n\n')}\n`,
+    frontmatter: {
+      ...survivor.frontmatter,
+      ...absorb(survivor, other),
+      merged_from: unique([...(survivor.frontmatter.merged_from ?? []), other.filename]),
+    },
+  };
 }
 
 function merge(
@@ -365,16 +391,7 @@ function merge(
     const redirected = redirectLinks(root, page, other, survivor);
     if (!redirected && !isSurvivor) continue;
     const base = redirected ?? page;
-    const updated: WikiPage = isSurvivor
-      ? {
-        ...base,
-        frontmatter: {
-          ...base.frontmatter,
-          ...absorb(survivor, other),
-          merged_from: unique([...(base.frontmatter.merged_from ?? []), other.filename]),
-        },
-      }
-      : base;
+    const updated: WikiPage = isSurvivor ? absorbInto(base, other) : base;
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
