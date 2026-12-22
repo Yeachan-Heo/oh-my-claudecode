@@ -27,6 +27,21 @@ export interface JqTaskResult {
   exitCode: number;
 }
 
+/**
+ * jq-wasm trims both ends of stdout. For `-r` that drops the spaces and blank lines at the ends of a string, and an empty
+ * string prints nothing. Raw output is therefore framed by two marker characters that trim does not remove: the filter is
+ * wrapped in a comma of three outputs, and the markers are cut off again here. JSON output has no whitespace at its ends,
+ * so it only gets its final newline back.
+ */
+const RAW_FRAME = '\u0001';
+
+function unframeRaw(stdout: string): string {
+  const body = stdout.startsWith(`${RAW_FRAME}\n`) ? stdout.slice(RAW_FRAME.length + 1) : stdout;
+  if (body.endsWith(RAW_FRAME)) return body.slice(0, -RAW_FRAME.length);
+  // No closing marker: the run stopped early (a runtime error or halt), and its trimmed end gets one newline back.
+  return body === '' ? '' : `${body}\n`;
+}
+
 export async function runJqTask(payload: JqTaskPayload): Promise<JqTaskResult> {
   const flags: string[] = [];
   if (payload.raw) flags.push('-r');
@@ -35,6 +50,10 @@ export async function runJqTask(payload: JqTaskPayload): Promise<JqTaskResult> {
   if (payload.nullInput) flags.push('-n');
   for (const [name, value] of Object.entries(payload.args)) flags.push('--arg', name, value);
   for (const [name, json] of Object.entries(payload.argjson)) flags.push('--argjson', name, json);
-  const { stdout, stderr, exitCode } = await raw(payload.input, payload.filter, flags);
-  return { stdout, stderr, exitCode };
+  if (!payload.raw) {
+    const { stdout, stderr, exitCode } = await raw(payload.input, payload.filter, flags);
+    return { stdout: stdout === '' ? '' : `${stdout}\n`, stderr, exitCode };
+  }
+  const framed = await raw(payload.input, `("\\u0001"), (${payload.filter}\n), ("\\u0001")`, flags);
+  return { stdout: unframeRaw(framed.stdout), stderr: framed.stderr, exitCode: framed.exitCode };
 }

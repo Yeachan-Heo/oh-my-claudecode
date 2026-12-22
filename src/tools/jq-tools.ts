@@ -123,7 +123,7 @@ const jqQueryTool: ToolDef = {
     if (result.exitCode !== 0) {
       return fail(jqToolText(result.stderr || `jq exited with code ${result.exitCode}.`, fromFile));
     }
-    return { content: [{ type: 'text' as const, text: jqToolText(result.stdout, fromFile) }] };
+    return { content: [{ type: 'text' as const, text: jqToolText(result.stdout.replace(/\n$/, ''), fromFile) }] };
   },
 };
 

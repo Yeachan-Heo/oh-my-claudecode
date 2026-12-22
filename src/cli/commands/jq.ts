@@ -151,7 +151,7 @@ export async function jqCommand(argv: string[], options: JqCommandOptions = {}):
     );
     return {
       code: result.exitCode,
-      stdout: result.stdout === '' ? '' : `${result.stdout}\n`,
+      stdout: result.stdout,
       stderr: result.stderr === '' ? '' : `${result.stderr}\n`,
     };
   } catch (error) {
