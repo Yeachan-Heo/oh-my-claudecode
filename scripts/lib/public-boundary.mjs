@@ -49,7 +49,7 @@ const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-p', '-w']);
 // and `pr merge -sdb` is squash, then delete-branch and the body.
 const GH_COMMAND_SWITCH_FLAGS = new Map([
   ['pr review', new Set(['-a', '-r'])],
-  ['pr merge', new Set(['-a', '-m', '-r', '-s'])],
+  ['pr merge', new Set(['-m', '-r', '-s'])],
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
@@ -69,6 +69,9 @@ const EXPANSION_PARTS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtic
 // Git subcommands that make or move commits: a push after one of them in the same command sends commits that the hook
 // cannot know yet.
 const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am', 'reset', 'checkout', 'switch', 'pull', 'revert']);
+// Git subcommands that change the branch HEAD names: a bare push after one of them has no known upstream. A rebase changes
+// the branch only with a named argument (`rebase main`), so it is read in shellSends.
+const BRANCH_MAKERS = new Set(['checkout', 'switch']);
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
@@ -503,7 +506,7 @@ function ghWriteTexts(argv, cwd, powershell) {
       if (found.value === undefined) continue;
       if (found.kind === 'text') texts.push(textEntry('gh argument', found.value));
       else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell));
-    } else if (flagNameUnknown(rest[i])) {
+    } else if (flagNameUnknown(rest[i], switches)) {
       // A flag whose name a shell expansion may change: the argument after it may be its value, which is not known.
       texts.push({ where: 'gh argument', unreadable: true });
     } else if (group === 'gist' && (rest[i] === '-' || !rest[i].startsWith('-'))) {
@@ -517,11 +520,14 @@ function ghWriteTexts(argv, cwd, powershell) {
 // Whether a flag's name holds a part that a shell expansion may change, before any `=`. A short flag names one letter, so a
 // marker after that letter is its value (`-R"$REPO"`); a marker in a name counts when it comes at once after the dash or in a
 // long name (`-$F`, `--$NAME`).
-function flagNameUnknown(arg) {
+function flagNameUnknown(arg, switches) {
   const marker = arg.indexOf(UNKNOWN_WORD);
   const equals = arg.indexOf('=');
   if (!arg.startsWith('-') || marker < 0 || (equals >= 0 && equals < marker)) return false;
-  return marker <= 1 || arg.startsWith('--');
+  if (marker <= 1 || arg.startsWith('--')) return true;
+  // After a switch letter the marker is the next letter of the cluster (`-a"$B"` may be `-ab`), not the value of a flag.
+  const letter = `-${arg[marker - 1]}`;
+  return GH_SWITCH_FLAGS.has(letter) || switches.has(letter);
 }
 
 // The bodies of the here-documents that start at or after `from` and before `to`. Null for a body that does not end, or an
@@ -584,13 +590,14 @@ function remoteMatches(url, patterns) {
 // are `HEAD` without the remote-tracking refs of the remote the push names. A push to a remote that publicRemotes does
 // not name, or a push without an upstream, has no text here. When the range cannot be read, the result is one
 // `unreadable` entry, and the push is refused.
-function pushTexts(argv, cwd, settings, afterChange) {
+function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   const { index, dir } = gitInvocation(argv, cwd);
   if (dir === null) return [{ unreadable: true }];
   const named = argv.slice(index + 1).find((word) => !word.startsWith('-'));
-  // A bare push after a commit or a branch change in the same command has no known target: the upstream it would name is
-  // the one of the branch before that change, so the remote is not known whatever that upstream is.
-  if (afterChange && named === undefined) return [{ refused: COMMIT_BEFORE_PUSH_DENIAL }];
+  // A bare push after a branch change in the same command has no known target: the upstream it would name is the one of the
+  // branch before that change, so the remote is not known whatever that upstream is. After a commit or a merge the branch and
+  // its upstream stay, so the upstream decides as for any push.
+  if (afterBranch && named === undefined) return [{ refused: BRANCH_BEFORE_PUSH_DENIAL }];
   const remote = pushRemote(named, dir);
   if (remote === null) return [];
   if (remote.includes(UNKNOWN_WORD)) return [{ unreadable: true }];
@@ -616,6 +623,7 @@ function shellSends(command, cwd, powershell, heredocs) {
   const sends = [];
   let dir = cwd;
   let changed = false;
+  let branched = false;
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
     const argv = unwrapped(commands[index].words);
@@ -624,8 +632,16 @@ function shellSends(command, cwd, powershell, heredocs) {
       dir = cdTarget(argv, dir);
       continue;
     }
-    if (sendsText(argv, dir)) sends.push({ argv, dir, afterChange: changed, stdin: stdinHeredocs(commands, index, heredocs, command) });
-    if (commandName(argv[0]) === 'git' && COMMIT_MAKERS.has(gitInvocation(argv, dir).subcommand)) changed = true;
+    if (sendsText(argv, dir)) {
+      sends.push({ argv, dir, afterChange: changed, afterBranch: branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+    }
+    if (commandName(argv[0]) === 'git') {
+      const { subcommand, index: at } = gitInvocation(argv, dir);
+      if (COMMIT_MAKERS.has(subcommand)) changed = true;
+      if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && argv.slice(at + 1).some((word) => !word.startsWith('-')))) {
+        branched = true;
+      }
+    }
   }
   return sends;
 }
@@ -639,6 +655,9 @@ const UNREADABLE_DENIAL =
 
 const COMMIT_BEFORE_PUSH_DENIAL =
   '[PUBLIC BOUNDARY] a commit or a branch change comes before this push in the same command, so the commits it sends are not known yet. Run the push in its own command.';
+
+const BRANCH_BEFORE_PUSH_DENIAL =
+  '[PUBLIC BOUNDARY] a branch change comes before this bare push in the same command, so the upstream it would name is not known yet. Run the push in its own command, and name the remote.';
 
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
@@ -673,9 +692,9 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
     }
     return null;
   }
-  for (const { argv, dir, afterChange, stdin } of sends) {
+  for (const { argv, dir, afterChange, afterBranch, stdin } of sends) {
     if (dir === null) return UNREADABLE_DENIAL;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange);
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;

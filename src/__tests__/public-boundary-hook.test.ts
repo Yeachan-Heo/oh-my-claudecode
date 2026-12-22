@@ -343,6 +343,10 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash(`gh gist create -f ${named} -p`))).toBeNull();
   });
 
+  it('refuses a short flag cluster whose next letter a shell expansion sets, when the letter before is a switch', () => {
+    expect(reasonOf(bash('gh pr review 12 -a"$B" "log in /home/ala/proj"'))).toContain('cannot be read');
+  });
+
   it('refuses a write whose text a shell expansion may change', () => {
     expect(reasonOf(bash('gh issue create --title t --body "$(cat /tmp/notes.md)"'))).toContain('cannot be read');
     expect(reasonOf(bash('gh issue create --title t --body "$BODY"'))).toContain('cannot be read');
@@ -533,5 +537,21 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
   it('refuses a bare push after a branch change when the upstream of the branch before it is private', () => {
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
     expect(reasonOf(bash('git switch -q -c other && git push'))).toContain('in the same command');
+  });
+
+  it('allows a bare push after a commit when the upstream is private', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git commit -q -m x && git push'))).toBeNull();
+  });
+
+  it('refuses a bare push after a commit when the upstream is public', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('in the same command');
+  });
+
+  it('refuses a bare push after a switch or a rebase onto a named branch, whatever the upstream is', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git switch -q main && git push'))).toContain('in the same command');
+    expect(reasonOf(bash('git rebase main && git push'))).toContain('in the same command');
   });
 });
