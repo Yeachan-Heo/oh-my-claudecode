@@ -16,13 +16,14 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
+  API_EXEC_MAX_BUFFER_BYTES,
   CUSTOM_CALL_LIMIT_MS,
   CUSTOM_LOAD_LIMIT_MS,
-  CUSTOM_RESULT_LIMIT_BYTES,
   DESCRIPTION_LIMIT,
   NAME_PATTERN,
   errorResult,
   frameCustomResult,
+  framedErrorResult,
   withCallLimit,
   withLimit,
 } from './shared.js';
@@ -40,16 +41,21 @@ export interface CustomToolsSource {
   version: number;
 }
 
+/** The directories named in OMC_CUSTOM_TOOLS_PATHS, separated like PATH, resolved from cwd. */
+export function configuredToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
+  return (env.OMC_CUSTOM_TOOLS_PATHS ?? '')
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '')
+    .map((entry) => resolve(cwd, entry));
+}
+
 /**
- * The directories read for custom tools: the global OMC tools directory, the directories named in
- * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the tools directory of the project's OMC root (getOmcRoot) only when
- * OMC_TRUST_PROJECT_TOOLS=1.
+ * The directories read for custom tools: the global OMC tools directory, the directories of OMC_CUSTOM_TOOLS_PATHS, and
+ * the tools directory of the project's OMC root (getOmcRoot) only when OMC_TRUST_PROJECT_TOOLS=1.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
-  const dirs = [getGlobalOmcConfigPath('tools')];
-  for (const entry of (env.OMC_CUSTOM_TOOLS_PATHS ?? '').split(delimiter)) {
-    if (entry.trim()) dirs.push(resolve(cwd, entry.trim()));
-  }
+  const dirs = [getGlobalOmcConfigPath('tools'), ...configuredToolDirs(env, cwd)];
   if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(cwd, env), 'tools'));
   return dirs;
 }
@@ -64,7 +70,7 @@ function execProgram(
     execFile(
       file,
       [...args],
-      { cwd, timeout: CUSTOM_CALL_LIMIT_MS, maxBuffer: CUSTOM_RESULT_LIMIT_BYTES, windowsHide: true },
+      { cwd, timeout: CUSTOM_CALL_LIMIT_MS, maxBuffer: API_EXEC_MAX_BUFFER_BYTES, windowsHide: true },
       (error, stdout, stderr) => {
         if (error && typeof error.code !== 'number') {
           reject(error);
@@ -135,7 +141,7 @@ function moduleTool(spec: ModuleSpec): ToolDef {
         const text = await withCallLimit(spec.name, async () => String(await spec.handler(parsed.data)));
         return { content: [{ type: 'text', text: frameCustomResult(text, spec.name) }] };
       } catch (error) {
-        return errorResult(`Error: ${error instanceof Error ? error.message : String(error)}`);
+        return framedErrorResult(`Error: ${error instanceof Error ? error.message : String(error)}`, spec.name);
       }
     },
   };
@@ -197,8 +203,13 @@ function loadCommandFile(file: string, source: CustomToolsSource, taken: Set<str
 export async function loadCustomTools(source: CustomToolsSource): Promise<ToolDef[]> {
   const taken = new Set<string>();
   const tools: ToolDef[] = [];
+  const configured = new Set(configuredToolDirs(source.env, source.cwd));
   for (const dir of customToolDirs(source.env, source.cwd)) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync(dir)) {
+      // A default directory may be absent; a configured one that is absent is a mistake the user should see.
+      if (configured.has(dir)) source.log(`${dir}: configured in OMC_CUSTOM_TOOLS_PATHS, but the directory does not exist`);
+      continue;
+    }
     let entries: string[];
     try {
       entries = readdirSync(dir).sort();

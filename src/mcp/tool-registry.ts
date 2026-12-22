@@ -122,28 +122,33 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = buildAllTools();
 
-/**
- * The environment switches that add a built-in tool when set to 1 at server start. builtinToolNames turns every one of
- * them on, so a new switch is reserved as soon as it is listed here (custom-tools.test.ts fails for a switch missing here).
- */
-export const TOOL_SWITCHES = [
-  'OMC_WIKI_GRAPH',
-  'OMC_TASK_LIST',
-  'OMC_AGENT_RESULT',
-  'OMC_REPORT_METRIC',
-  'OMC_DESKTOP',
-  'OMC_REPO_MAP',
-  'OMC_AGENT_YIELD',
-  'OMC_ACP',
-] as const;
+/** The group selectors: the registry reads them, but they are not switches, so the probe below never sets them. */
+const GROUP_SELECTORS = new Set(['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS']);
 
 /**
  * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
  * A custom tool may not take one of these names.
+ *
+ * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
+ * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
+ * soon as it exists.
  */
 export function builtinToolNames(): Set<string> {
   const env: Record<string, string> = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(',') };
-  for (const name of TOOL_SWITCHES) env[name] = '1';
+  for (;;) {
+    const read = new Set<string>();
+    buildAllTools(
+      new Proxy(env, {
+        get: (target, key) => {
+          if (typeof key === 'string' && key.startsWith('OMC_')) read.add(key);
+          return Reflect.get(target, key);
+        },
+      }),
+    );
+    const unset = [...read].filter((key) => !(key in env) && !GROUP_SELECTORS.has(key));
+    if (unset.length === 0) break;
+    for (const key of unset) env[key] = '1';
+  }
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   return new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
 }

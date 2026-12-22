@@ -19,10 +19,26 @@ import {
   NAME_PATTERN,
   errorResult,
   frameCustomResult,
+  framedErrorResult,
 } from './shared.js';
 
 const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const PARAM_TYPES = ['string', 'number', 'boolean'] as const;
+
+/**
+ * Variables that the shell or a program reads to change how it runs. A parameter is set as a variable of the command, so
+ * it may not take one of these names: PATH picks the programs, IFS splits the words, LD_* and NODE_OPTIONS load code.
+ */
+const RESERVED_VARIABLES = new Set([
+  'PATH', 'HOME', 'SHELL', 'IFS', 'BASH_ENV', 'SHELLOPTS', 'BASHOPTS', 'CDPATH', 'GLOBIGNORE', 'TMPDIR', 'NODE_OPTIONS',
+  'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP', 'PERL5OPT', 'RUBYOPT',
+]);
+const RESERVED_VARIABLE_PREFIXES = ['LD_', 'DYLD_', 'BASH_FUNC_'];
+
+/** Whether a parameter may not take this name, because the shell or a program reads the variable. */
+function isReservedVariable(name: string): boolean {
+  return RESERVED_VARIABLES.has(name) || RESERVED_VARIABLE_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
 
 type ParamSpec = { type: (typeof PARAM_TYPES)[number]; description?: string; optional?: boolean };
 
@@ -71,6 +87,7 @@ export function commandTool(
   const shape: z.ZodRawShape = {};
   for (const [param, spec] of Object.entries(params)) {
     if (!ENV_NAME_PATTERN.test(param)) return { ok: false, reason: `param ${param} must be an uppercase variable name` };
+    if (isReservedVariable(param)) return { ok: false, reason: `param ${param} is a reserved variable name` };
     if (!spec || !(PARAM_TYPES as readonly string[]).includes(spec.type)) {
       return { ok: false, reason: `param ${param} must have a type of string, number or boolean` };
     }
@@ -102,12 +119,9 @@ export function commandTool(
         const result = await runCommand(command, declared, parsed.data, timeoutMs as number);
         if (result.timedOut) return errorResult(`Error: timeout after ${timeoutMs} ms`);
         if (result.code !== 0) {
-          const stderr = result.stderr.trim();
-          return errorResult(
-            `Error: exit code ${result.code}${stderr ? `\n${frameCustomResult(stderr, name)}` : ''}`,
-          );
+          return framedErrorResult(failureText(result), name, result.dropped.stdout + result.dropped.stderr);
         }
-        return { content: [{ type: 'text', text: frameCustomResult(result.stdout.trim(), name) }] };
+        return { content: [{ type: 'text', text: frameCustomResult(result.stdout.trim(), name, result.dropped.stdout) }] };
       },
     },
   };
@@ -122,7 +136,27 @@ export function killActiveCustomCommands(): void {
   activeCommands.clear();
 }
 
-type RunResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean };
+type RunResult = {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** Bytes read past the limit and not kept, per stream. */
+  dropped: { stdout: number; stderr: number };
+  timedOut: boolean;
+};
+
+/**
+ * The text of a command that exits non-zero: the exit code, then stderr, then stdout, all in one frame. stderr comes first
+ * because it usually holds the reason; when the frame is full, the cut falls on the end of stdout.
+ */
+function failureText(result: RunResult): string {
+  const sections = [`exit code ${result.code}`];
+  const stderr = result.stderr.trim();
+  const stdout = result.stdout.trim();
+  if (stderr) sections.push(`stderr:\n${stderr}`);
+  if (stdout) sections.push(`stdout:\n${stdout}`);
+  return sections.join('\n');
+}
 
 /**
  * Runs the command with a POSIX shell in its own process group. The parameters are environment variables, the input
@@ -152,6 +186,7 @@ function runCommand(
     if (pid !== undefined) activeCommands.add(pid);
     const chunks: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] };
     const kept = { stdout: 0, stderr: 0 };
+    const dropped = { stdout: 0, stderr: 0 };
     let settled = false;
     const finish = (result: RunResult): void => {
       if (settled) return;
@@ -161,15 +196,14 @@ function runCommand(
       resolve(result);
     };
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
-      const room = CUSTOM_RESULT_LIMIT_BYTES - kept[stream];
-      if (room <= 0) return;
-      const part = chunk.subarray(0, room);
+      const part = chunk.subarray(0, Math.max(0, CUSTOM_RESULT_LIMIT_BYTES - kept[stream]));
       chunks[stream].push(part);
       kept[stream] += part.length;
+      dropped[stream] += chunk.length - part.length;
     };
     const timer = setTimeout(() => {
       void killProcessTree(child.pid ?? 0, 'SIGKILL');
-      finish({ code: null, stdout: '', stderr: '', timedOut: true });
+      finish({ code: null, stdout: '', stderr: '', dropped: { stdout: 0, stderr: 0 }, timedOut: true });
     }, timeoutMs);
     child.stdout.on('data', (chunk: Buffer) => collect('stdout', chunk));
     child.stderr.on('data', (chunk: Buffer) => collect('stderr', chunk));
@@ -187,6 +221,7 @@ function runCommand(
         code,
         stdout: Buffer.concat(chunks.stdout).toString('utf8'),
         stderr: Buffer.concat(chunks.stderr).toString('utf8'),
+        dropped,
         timedOut: false,
       });
     });
