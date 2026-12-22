@@ -405,6 +405,15 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
     });
 
+    it('a model bench of the account does not stop the whole-account bench of a rate limit', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', model: 'sonnet', reason: 'retry_after', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toContainEqual(expect.objectContaining({ model: null, reason: 'rate_limit' }));
+    });
+
     it('writes no notice for an error other than rate_limit', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
