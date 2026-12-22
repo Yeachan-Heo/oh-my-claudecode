@@ -2,14 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { ultragoalDecisionsPath } from '../../../ultragoal/artifacts.js';
 import {
   addReplanHint,
   buildReplanHintsBlock,
   editReplanHint,
   listReplanHints,
-  replanDecisionsPath,
   replanThresholdsFrom,
   retireReplanHint,
 } from '../../../../scripts/lib/replan-hints.mjs';
@@ -47,7 +47,8 @@ describe('replan hints store', () => {
   });
 
   function writeDecisions(rows: object[], planId?: string): void {
-    const path = replanDecisionsPath(omcRoot, planId);
+    // The rows go to the file the reward apply writes (ultragoalDecisionsPath), not to the path under test.
+    const path = ultragoalDecisionsPath(cwd, planId);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
   }
@@ -91,10 +92,33 @@ describe('replan hints store', () => {
   });
 
   it('reads the decisions of the named plan only', () => {
-    writeDecisions([humanReward('plan1', 4)], 'plan-a');
+    writeDecisions([humanReward('plan-a-1', 4)], 'plan-a');
+    writeDecisions([humanReward('plan-b-1', 1)], 'plan-b');
 
-    expect(listReplanHints(omcRoot, { now: T0, thresholds, planId: 'plan-a' }).map((hint) => hint.id)).toEqual(['decision:plan1']);
+    expect(listReplanHints(omcRoot, { now: T0, thresholds, planId: 'plan-a' }).map((hint) => hint.id)).toEqual(['decision:plan-a-1']);
+    expect(listReplanHints(omcRoot, { now: T0, thresholds, planId: 'plan-b' }).map((hint) => hint.id)).toEqual(['decision:plan-b-1']);
+    // Two plans and no legacy goals.json: no plan is picked, so no derived hint.
     expect(listReplanHints(omcRoot, { now: T0, thresholds })).toEqual([]);
+  });
+
+  it('reads the only plan of the repo when no plan id is given, as the hook does', () => {
+    writeDecisions([humanReward('solo1', 4)], 'plan-a');
+
+    expect(listReplanHints(omcRoot, { now: T0, thresholds }).map((hint) => hint.id)).toEqual(['decision:solo1']);
+  });
+
+  it('reads the rows the reward path writes when OMC_STATE_DIR moves the state root', () => {
+    const stateDir = mkdtempSync(join(homedir(), 'replan-hints-state-'));
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    try {
+      writeDecisions([humanReward('central1', 4)], 'plan-a');
+      const central = getOmcRoot(cwd);
+      expect(central.startsWith(stateDir)).toBe(true);
+      expect(listReplanHints(central, { now: T0, thresholds, planId: 'plan-a' }).map((hint) => hint.id)).toEqual(['decision:central1']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   it('derives an avoid hint at or below the avoid threshold and none between the thresholds', () => {
