@@ -271,9 +271,16 @@ function configuredHosts(hosts: string): string[] | undefined {
   return names;
 }
 
+/** GH_HOST as a host: surrounding white space is not part of it, and a value that is blank after trimming is unset. */
+function envGhHost(): string | undefined {
+  const host = process.env.GH_HOST?.trim();
+  return host ? normalizeGhHost(host) : undefined;
+}
+
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
 function defaultGhHost(hosts: string[]): string {
-  if (process.env.GH_HOST) return normalizeGhHost(process.env.GH_HOST);
+  const fromEnv = envGhHost();
+  if (fromEnv !== undefined) return fromEnv;
   return hosts.length === 1 ? hosts[0] : 'github.com';
 }
 
@@ -283,7 +290,8 @@ function defaultGhHost(hosts: string[]): string {
  * instead of counting as absent.
  */
 export function resolveDefaultGhHost(cwd = process.cwd(), strictRead = false): string | undefined {
-  if (process.env.GH_HOST) return defaultGhHost([]);
+  const fromEnv = envGhHost();
+  if (fromEnv !== undefined) return fromEnv;
   const hostsFile = readHostsFile(cwd, strictRead);
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   return configured === undefined ? undefined : defaultGhHost(configured);

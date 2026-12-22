@@ -1632,6 +1632,26 @@ describe('PR fleet registry integrity and effects lock', () => {
     }
   });
 
+  it('trims GH_HOST and treats a blank GH_HOST as unset', () => {
+    const oldHost = process.env.GH_HOST;
+    const oldConfigDir = process.env.GH_CONFIG_DIR;
+    const cfgDir = join(root, 'gh-config-empty');
+    mkdirSync(cfgDir, { recursive: true });
+    process.env.GH_CONFIG_DIR = cfgDir;
+    try {
+      process.env.GH_HOST = ' git.corp.example\n';
+      recordFleetRound(ctxWith(fakeGh().runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+      process.env.GH_HOST = '   ';
+      recordFleetRound(ctxWith(fakeGh().runner), { repo: 'o/r', pr: 13, round: 1, verdict: 'progress' });
+      expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['git.corp.example/o/r#12', 'github.com/o/r#13']);
+    } finally {
+      if (oldHost === undefined) delete process.env.GH_HOST;
+      else process.env.GH_HOST = oldHost;
+      if (oldConfigDir === undefined) delete process.env.GH_CONFIG_DIR;
+      else process.env.GH_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
   it('keeps the same owner/repo and number on two hosts as two registry entries', () => {
     const fake = fakeGh();
     recordFleetRound(ctxWith(fake.runner), { repo: 'github.com/o/r', pr: 12, round: 1, verdict: 'progress' });
