@@ -1,0 +1,123 @@
+import { execFileSync } from 'child_process';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildAllTools } from '../tool-registry.js';
+
+const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_snapshot'];
+
+function sandboxToolNames(env: Record<string, string | undefined>): string[] {
+  return buildAllTools(env)
+    .filter((tool) => tool.category === 'sandbox')
+    .map((tool) => tool.name)
+    .sort();
+}
+
+describe('sandbox tool group', () => {
+  it('is not registered unless OMC_ENABLE_TOOLS names it', () => {
+    expect(sandboxToolNames({})).toEqual([]);
+    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sqlite' })).toEqual([]);
+  });
+
+  it('registers its five tools when OMC_ENABLE_TOOLS names sandbox', () => {
+    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox' })).toEqual(SANDBOX_TOOL_NAMES);
+  });
+
+  it('is off when OMC_DISABLE_TOOLS names it too', () => {
+    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox', OMC_DISABLE_TOOLS: 'sandbox' })).toEqual([]);
+  });
+});
+
+describe('sandbox tool handlers', () => {
+  let repo: string;
+  let previousCwd: string;
+
+  beforeEach(() => {
+    previousCwd = process.cwd();
+    repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-mcp-')));
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'owner@example.invalid'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'owner'], { cwd: repo });
+    writeFileSync(join(repo, 'a.txt'), 'original\n');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+    process.chdir(repo);
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  it('snapshots, forks, lists, destroys and releases through the tools, and names the code of a failure', async () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
+    const call = (name: string, args: unknown = {}) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool.handler(args);
+    };
+
+    const snapshot = await call('sandbox_snapshot');
+    const snapshotId = /Snapshot ([0-9a-f]{12}) created/.exec(snapshot.content[0].text)?.[1];
+    expect(snapshotId).toBeDefined();
+
+    const fork = await call('sandbox_fork', { snapshot_id: snapshotId });
+    const branchId = /Branch ([0-9a-f]{12}) at/.exec(fork.content[0].text)?.[1];
+    expect(branchId).toBeDefined();
+
+    const listing = await call('sandbox_list');
+    expect(listing.content[0].text).toContain(branchId as string);
+
+    const destroyed = await call('sandbox_destroy', { branch_id: branchId });
+    expect(destroyed.isError).toBeUndefined();
+
+    const released = await call('sandbox_release', { snapshot_id: snapshotId });
+    expect(released.isError).toBeUndefined();
+    expect((await call('sandbox_list')).content[0].text).toBe('No sandbox snapshots or branches.');
+
+    const failure = await call('sandbox_fork', { snapshot_id: 'ffffffffffff' });
+    expect(failure.isError).toBe(true);
+    expect(failure.content[0].text).toContain('snapshot_not_found');
+  });
+
+  it('rejects malformed arguments in the handler, so the standalone server cannot pass them through', async () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
+    const call = (name: string, args: unknown = {}) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool.handler(args);
+    };
+
+    const missingBranch = await call('sandbox_destroy', {});
+    expect(missingBranch.isError).toBe(true);
+    expect(missingBranch.content[0].text).toContain('branch_id');
+
+    const prototypeBranch = await call('sandbox_destroy', { branch_id: '__proto__' });
+    expect(prototypeBranch.isError).toBe(true);
+
+    const missingSnapshot = await call('sandbox_release');
+    expect(missingSnapshot.isError).toBe(true);
+    expect(missingSnapshot.content[0].text).toContain('snapshot_id');
+
+    const malformedFork = await call('sandbox_fork', { snapshot_id: 'zz' });
+    expect(malformedFork.isError).toBe(true);
+  });
+
+  it('says when a destroy or release removed nothing, and does not claim it did', async () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
+    const call = (name: string, args: unknown) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool.handler(args);
+    };
+
+    const destroyed = await call('sandbox_destroy', { branch_id: '000000000000' });
+    expect(destroyed.isError).toBeUndefined();
+    expect(destroyed.content[0].text).toBe('Branch 000000000000 not found: nothing destroyed.');
+
+    const released = await call('sandbox_release', { snapshot_id: 'ffffffffffff' });
+    expect(released.isError).toBeUndefined();
+    expect(released.content[0].text).toBe('Snapshot ffffffffffff not found or not held by the parent: nothing released.');
+  });
+});
