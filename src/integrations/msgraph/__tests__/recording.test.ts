@@ -7,6 +7,13 @@ import { createMsgraphSource } from '../../../mcp/sources/msgraph.js';
 import { createGraphClient } from '../client.js';
 import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } from '../recording.js';
 
+// The size limit is lowered to 16 bytes for this file, so the stream check can run on a small body. recording.ts reads the
+// limit through this import; client.ts keeps its own 1 GiB check for the Content-Length header, which its test covers.
+vi.mock('../client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../client.js')>()),
+  MAX_RECORDING_BYTES: 16,
+}));
+
 // Captured before the test stubs `fetch`: the receiver is reached over the real loopback connection.
 const realFetch = globalThis.fetch;
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -26,6 +33,8 @@ let requests: string[];
 let transcriptCorrelationIds: string[];
 let transcriptListStatus: number;
 let contentFailures: number;
+let declaredLength: number | undefined;
+let contentBody: string;
 let emitFails: boolean;
 let emitted: Emitted[];
 const closers: (() => void)[] = [];
@@ -43,6 +52,8 @@ beforeEach(() => {
   transcriptCorrelationIds = [];
   transcriptListStatus = 200;
   contentFailures = 0;
+  declaredLength = undefined;
+  contentBody = 'MP4 bytes';
   emitFails = false;
   emitted = [];
   vi.stubGlobal('fetch', graphFake);
@@ -72,7 +83,7 @@ async function graphFake(input: string | URL | Request, init?: RequestInit): Pro
       contentFailures -= 1;
       return Response.json({ error: { code: 'ServiceNotAvailable' } }, { status: 503 });
     }
-    return new Response('MP4 bytes');
+    return new Response(contentBody, { headers: declaredLength === undefined ? {} : { 'content-length': String(declaredLength) } });
   }
   if (url === `${BASE}/transcripts`) {
     if (transcriptListStatus !== 200) {
@@ -128,13 +139,16 @@ function jobState(id: string): string | undefined {
   return (JSON.parse(readFileSync(path, 'utf8')) as Record<string, { state: string }>)[id]?.state;
 }
 
-const RECORDING_DIR = join(omcRoot, 'msgraph', 'recordings', 'MEET-1', 'REC-2');
+/** The folder of the recording. A function: omcRoot is set in beforeEach, after this module has loaded. */
+function recordingDir(): string {
+  return join(omcRoot, 'msgraph', 'recordings', 'MEET-1', 'REC-2');
+}
 
 /** Leaves what a killed process leaves: a pending job in jobs.json and the media of its download. */
 function leaveInterruptedJob(id: string): void {
-  mkdirSync(RECORDING_DIR, { recursive: true });
-  writeFileSync(join(RECORDING_DIR, 'recording.mp4'), 'MP4 bytes');
-  writeFileSync(join(RECORDING_DIR, 'recording.wav'), 'RIFF');
+  mkdirSync(recordingDir(), { recursive: true });
+  writeFileSync(join(recordingDir(), 'recording.mp4'), 'MP4 bytes');
+  writeFileSync(join(recordingDir(), 'recording.wav'), 'RIFF');
   mkdirSync(join(omcRoot, 'msgraph'), { recursive: true });
   writeFileSync(
     join(omcRoot, 'msgraph', 'jobs.json'),
@@ -175,9 +189,9 @@ describe('recording notifications', () => {
       `${BASE}/recordings/REC-2`,
       `${BASE}/recordings/REC-2/content`,
     ]);
-    expect(existsSync(join(RECORDING_DIR, 'recording.mp4'))).toBe(false);
-    expect(existsSync(join(RECORDING_DIR, 'recording.wav'))).toBe(false);
-    expect(readFileSync(join(RECORDING_DIR, 'transcript.txt'), 'utf8')).toBe('hello meeting\n');
+    expect(existsSync(join(recordingDir(), 'recording.mp4'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.wav'))).toBe(false);
+    expect(readFileSync(join(recordingDir(), 'transcript.txt'), 'utf8')).toBe('hello meeting\n');
   });
 
   it('does not transcribe a recording again when the meeting has a transcript with the same contentCorrelationId', async () => {
@@ -194,7 +208,7 @@ describe('recording notifications', () => {
     await notify(port, RESOURCE);
     await vi.waitFor(() => expect(emitted.map((event) => event.eventId)).toEqual(['N-1:failed']));
     expect(emitted[0].content).toContain('stt-fail failed');
-    expect(existsSync(RECORDING_DIR)).toBe(false);
+    expect(existsSync(recordingDir())).toBe(false);
     expect(jobState('N-1')).toBe('failed');
   });
 
@@ -220,7 +234,7 @@ describe('recording notifications', () => {
     const port = await startSource({ OMC_MSGRAPH_STT_CMD: `${bin}/stt {wav}` });
     await notify(port, RESOURCE);
     await vi.waitFor(() => expect(jobState('N-1')).toBe('failed'));
-    expect(readFileSync(join(RECORDING_DIR, 'transcript.txt'), 'utf8')).toBe('hello meeting\n');
+    expect(readFileSync(join(recordingDir(), 'transcript.txt'), 'utf8')).toBe('hello meeting\n');
   });
 
   it('retries a download that Graph refused with 503, then transcribes and delivers once', async () => {
@@ -265,8 +279,8 @@ describe('recording notifications', () => {
     leaveInterruptedJob('N-OLD');
     await startSource({ OMC_MSGRAPH_STT_CMD: `${bin}/stt {wav}` });
     await vi.waitFor(() => expect(jobState('N-OLD')).toBe('skipped'));
-    expect(existsSync(join(RECORDING_DIR, 'recording.mp4'))).toBe(false);
-    expect(existsSync(join(RECORDING_DIR, 'recording.wav'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.mp4'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.wav'))).toBe(false);
   });
 
   it('ends an interrupted job as failed when OMC_MSGRAPH_STT_CMD is no longer set, and removes the media it left', async () => {
@@ -275,8 +289,42 @@ describe('recording notifications', () => {
     await vi.waitFor(() => expect(emitted.map((event) => event.eventId)).toEqual(['N-OLD:failed']));
     expect(emitted[0].content).toContain('OMC_MSGRAPH_STT_CMD is not set');
     expect(jobState('N-OLD')).toBe('failed');
-    expect(existsSync(join(RECORDING_DIR, 'recording.mp4'))).toBe(false);
-    expect(existsSync(join(RECORDING_DIR, 'recording.wav'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.mp4'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.wav'))).toBe(false);
+  });
+
+  it('refuses a recording whose Content-Length is over 1 GiB, and saves no media', async () => {
+    declaredLength = 1024 ** 3 + 1;
+    const port = await startSource({ OMC_MSGRAPH_STT_CMD: `${bin}/stt {wav}` });
+    await notify(port, RESOURCE);
+    await vi.waitFor(() => expect(emitted.map((event) => event.eventId)).toEqual(['N-1:failed']));
+    expect(emitted[0].content).toContain('recording is larger than 1 GiB');
+    expect(existsSync(join(recordingDir(), 'recording.mp4'))).toBe(false);
+    expect(jobState('N-1')).toBe('failed');
+  });
+
+  it('cuts off a chunked download that grows past the limit and keeps no partial file', async () => {
+    // 17 bytes are over the 16-byte limit (see vi.mock above) and no Content-Length is sent.
+    contentBody = 'x'.repeat(17);
+    const port = await startSource({ OMC_MSGRAPH_STT_CMD: `${bin}/stt {wav}` });
+    await notify(port, RESOURCE);
+    await vi.waitFor(() => expect(emitted.map((event) => event.eventId)).toEqual(['N-1:failed']));
+    expect(emitted[0].content).toContain('recording is larger than 1 GiB');
+    expect(existsSync(join(recordingDir(), 'recording.mp4'))).toBe(false);
+    expect(existsSync(join(recordingDir(), 'recording.wav'))).toBe(false);
+    expect(jobState('N-1')).toBe('failed');
+  });
+
+  it('fails the job with ffmpeg not found before it downloads the recording', async () => {
+    const nobin = join(omcRoot, 'nobin');
+    mkdirSync(nobin);
+    // PATH holds no ffmpeg. The speech-to-text command has a full path, so only the ffmpeg check can fail the job.
+    const port = await startSource({ OMC_MSGRAPH_STT_CMD: `${bin}/stt {wav}`, PATH: nobin });
+    await notify(port, RESOURCE);
+    await vi.waitFor(() => expect(emitted.map((event) => event.eventId)).toEqual(['N-1:failed']));
+    expect(emitted[0].content).toContain('ffmpeg not found');
+    expect(requests.some((url) => url.endsWith('/content'))).toBe(false);
+    expect(jobState('N-1')).toBe('failed');
   });
 
   it('accepts only recording resources with a usable id, and a command that names {wav}', () => {

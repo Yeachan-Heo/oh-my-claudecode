@@ -109,6 +109,24 @@ describe('read tools', () => {
     expect(text).not.toContain('abcdef123456');
   });
 
+  it('masks the state of an entity whose object id names a secret, in the list and in ha_get_state', async () => {
+    stub.states = [
+      { entity_id: 'input_text.wifi_password', state: 'hunter2', attributes: {} },
+      { entity_id: 'input_text.api_key_value', state: 'plainvalue42', attributes: {} },
+      { entity_id: 'binary_sensor.front_door_keypad', state: 'off', attributes: {} },
+    ];
+    const text = (await call('ha_list_entities', {})).content[0].text;
+    expect(text).toContain('input_text.wifi_password -> ****');
+    expect(text).toContain('input_text.api_key_value -> ****');
+    expect(text).toContain('binary_sensor.front_door_keypad -> off');
+    expect(text).not.toContain('hunter2');
+    expect(text).not.toContain('plainvalue42');
+    const state = (await call('ha_get_state', { entity_id: 'input_text.wifi_password' })).content[0].text;
+    expect(state).toContain('input_text.wifi_password');
+    expect(state).toContain('****');
+    expect(state).not.toContain('hunter2');
+  });
+
   it('lists services of one domain', async () => {
     const result = await call('ha_list_services', { domain: 'light' });
     expect(result.content[0].text).toContain('turn_on');

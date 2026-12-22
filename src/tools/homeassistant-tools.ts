@@ -40,6 +40,16 @@ interface HaService {
   services: Record<string, unknown>;
 }
 
+/** Whole words of an object id that make the state a secret. The object id is split at `_`, so keypad and compass stay readable. */
+const SECRET_WORDS = ['password', 'passwd', 'pwd', 'secret', 'token', 'credential', 'api_key'];
+const HIDDEN_STATE = '****';
+
+/** The state to show: masked when the object id (the part after the dot) names a secret. */
+function shownState(entityId: string, state: string): string {
+  const object = `_${entityId.split('.')[1] ?? ''}_`;
+  return SECRET_WORDS.some((word) => object.includes(`_${word}_`)) ? HIDDEN_STATE : state;
+}
+
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 function reply(source: string, text: string, isError: boolean): Reply {
@@ -107,7 +117,7 @@ async function handleListEntities(args: unknown): Promise<Reply> {
       })
       // "entity -> state", not "entity: state": redactTokens reads "name: value" as an assignment, so an entity id that
       // holds KEY or PASS (binary_sensor.front_door_keypad) would mask the state after it.
-      .map((state) => `${state.entity_id} -> ${state.state}`);
+      .map((state) => `${state.entity_id} -> ${shownState(state.entity_id, state.state)}`);
     return lines.length > 0 ? lines.join('\n') : 'No entities match.';
   });
 }
@@ -117,8 +127,8 @@ async function handleGetState(args: unknown): Promise<Reply> {
   if (!parsed.success) return invalid('ha_get_state', 'entity_id is required');
   if (!ENTITY_ID.test(parsed.data.entity_id)) return invalid('ha_get_state', 'entity_id must look like light.kitchen');
   return withConnection('ha_get_state', async (conn) => {
-    const state = await haRest(defaultChannelHttp, conn, 'GET', `/api/states/${parsed.data.entity_id}`);
-    return JSON.stringify(state);
+    const state = (await haRest(defaultChannelHttp, conn, 'GET', `/api/states/${parsed.data.entity_id}`)) as HaState;
+    return JSON.stringify({ ...state, state: shownState(parsed.data.entity_id, state.state) });
   });
 }
 
