@@ -276,7 +276,8 @@ describe('team governance enforcement', () => {
     });
     await withTeamInstanceLifecycleLock(cwd, teamName, () => activateTeamInstanceUnderLock(binding));
 
-    await expect(shutdownTeamV2(teamName, cwd, { instanceId: binding.instance_id })).resolves.toEqual({ outcome: 'cleaned' });
+    // force skips the workers that never recorded a pane; timeoutMs 0 skips the wait for acks. Without force, both workers stay unverified and the shutdown is preserved.
+    await expect(shutdownTeamV2(teamName, cwd, { instanceId: binding.instance_id, force: true, timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
     // Without the removeWorkerContainer call in shutdown the log is missing and this assertion fails.
     const dockerCalls = (await readFile(dockerLog, 'utf-8').catch(() => '')).trim().split('\n').filter(Boolean);
     expect(dockerCalls).toEqual([`rm -f ${containerName}`]);
