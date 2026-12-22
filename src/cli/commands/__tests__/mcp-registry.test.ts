@@ -99,7 +99,7 @@ describe('omc mcp search', () => {
 
     await runMcpSearch('demo', {});
 
-    const text = logSpy.mock.calls.map((call) => call.join(' ')).join('\n');
+    const text = logSpy.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n');
     expect(text).toContain('acme/ [2Jdemo');
     expect(text).toContain('input: tok [2Jen (required)');
     expect(text).not.toContain('\u001b[2J');
