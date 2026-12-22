@@ -12,4 +12,14 @@ describe('CREDITS: adapted skill sources', () => {
   it('credits the perf-diagnosis heap-leak reference to qwen-code', () => {
     expect(credits).toMatch(/\| `skills\/perf-diagnosis\/references\/heap-leak\.md` \|.*qwen-code/);
   });
+
+  it('puts the moonshot credits in the skill metadata', () => {
+    const skill = readFileSync(fileURLToPath(new URL('../../skills/moonshot/SKILL.md', import.meta.url)), 'utf8');
+    expect(skill).toContain('metadata:\n  credits:\n    idea: gjc-superkit\n    speed-lens: loopx\n');
+  });
+
+  it('puts the perf-diagnosis heap-leak credit in the skill metadata', () => {
+    const skill = readFileSync(fileURLToPath(new URL('../../skills/perf-diagnosis/SKILL.md', import.meta.url)), 'utf8');
+    expect(skill).toContain('metadata:\n  credits:\n    heap-leak: qwen-code\n');
+  });
 });

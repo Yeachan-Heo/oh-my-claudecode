@@ -318,8 +318,66 @@ describe('perf-profile heap: refusals', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).not.toContain('\u001b');
     expect(result.stdout).not.toContain('abcdefghijklmnop');
-    expect(result.stdout).toContain('sk-***');
+    expect(result.stdout).toContain('sk-[REDACTED]');
     expect(result.stdout).toContain('\\u001b[2J\\u000a(GC roots)');
+  });
+
+  it('masks tokens that a control or zero-width character stands in front of or inside', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: '\nsk-abcdefghijklmnopqrstuvwx' },
+        { name: 'sk-abcd\u200befghijklmnopqrst' },
+        { name: '\u200bsk-abcdefghijklmnopqrstuvwx' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).not.toContain('efghijklmnop');
+    expect(result.stdout.match(/sk-\[REDACTED\]/g)).toHaveLength(3);
+  });
+
+  it('masks AWS, Google and bearer credentials in names', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: 'AKIAIOSFODNN7EXAMPLE' },
+        { name: 'AIzaSyD-abcdefghijklmnopqrstuvwxyz12345' },
+        { name: 'Bearer abcdefghijklmnop1234' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('IOSFODNN7EXAMPLE');
+    expect(result.stdout).not.toContain('abcdefghijklmnopqrstuvwxyz12345');
+    expect(result.stdout).not.toContain('abcdefghijklmnop1234');
+    expect(result.stdout).toContain('AKIA[REDACTED]');
+    expect(result.stdout).toContain('AIza[REDACTED]');
+    expect(result.stdout).toContain('Bearer [REDACTED]');
+  });
+
+  it('escapes U+2028 and U+2029 in text output', () => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name: 'x\u2028(GC roots) [end: root]\u2029y' }]));
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('\u2028');
+    expect(result.stdout).not.toContain('\u2029');
+    expect(result.stdout).toContain('x\\u2028(GC roots) [end: root]\\u2029y');
+  });
+
+  it('masks credential-shaped names and edges in --json output', () => {
+    const file = writeSnapshot(
+      snapshotJson([{ ...ROOT_NODE, edges: [{ type: 'internal', name: 'sk-abcdefghijklmnopqrstuvwx', to: 1 }] }, { name: 'Cache' }]),
+    );
+    const result = runCli(['heap', file, '--retainers', 'Cache', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).toContain('sk-[REDACTED]');
   });
 
   it('caps long names in text output', () => {
