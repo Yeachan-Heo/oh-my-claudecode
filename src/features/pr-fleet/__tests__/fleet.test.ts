@@ -116,6 +116,23 @@ function fakeGh(clock: () => number = Date.now): {
 
 const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
 
+/** A shell's gh host, gh config or fleet settings would change every repo key and limit: each test starts without them. */
+let savedEnv: NodeJS.ProcessEnv = {};
+
+beforeEach(() => {
+  savedEnv = { ...process.env };
+  for (const name of Object.keys(process.env)) {
+    if (name === 'GH_HOST' || name === 'GH_CONFIG_DIR' || name.startsWith('OMC_FLEET')) delete process.env[name];
+  }
+});
+
+afterEach(() => {
+  for (const name of Object.keys(process.env)) {
+    if (!(name in savedEnv)) delete process.env[name];
+  }
+  Object.assign(process.env, savedEnv);
+});
+
 /** Mirrors the per-PR effects lock path of the fleet module, so tests can hold or inspect the same lock. */
 function effectsLockPath(stateDir: string, key: string): string {
   const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
@@ -2124,6 +2141,27 @@ describe('PR fleet recovery of interrupted effects', () => {
     const reason = outcomes[0]?.reason ?? '';
     expect(reason).toContain('HTTP 403: Resource not accessible by integration');
     expect(reason).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
+  it('reads every label, timeline and listing of a sweep from the repository host', () => {
+    const fake = fakeGh(() => T0);
+    const hostRepo = 'git.corp.example/o/r';
+    for (let round = 1; round <= 3; round++) {
+      recordFleetRound(ctxAt(fake.runner, T0), { repo: hostRepo, pr: 12, round, verdict: 'failed' });
+    }
+    const seen: string[][] = [];
+    const recording: GhRunner = (rawArgs) => {
+      seen.push(rawArgs);
+      return withListing(fake)(rawArgs);
+    };
+
+    sweepFleetPrs(ctxAt(recording, T0 + 4 * DAY), hostRepo);
+
+    const apiCalls = seen.filter((args) => args[0] === 'api');
+    expect(apiCalls.length).toBeGreaterThan(0);
+    for (const args of apiCalls) {
+      expect(args[args.indexOf('--hostname') + 1]).toBe('git.corp.example');
+    }
   });
 
   it('fails the sweep without touching labels when a later listing page errors', () => {

@@ -18,7 +18,7 @@ import {
   listFleetPrs,
   readFleetSettings,
   rearmFleetPr,
-  recordFleetRound,
+  recordFleetRoundOutcome,
   resolveFleetRepo,
   sweepFleetPrs,
   type FleetContext,
@@ -79,9 +79,12 @@ export function fleetCommand(): Command {
         const pr = positiveInteger(options.pr, '--pr');
         const round = positiveInteger(options.round, '--round');
         const verdict = parseVerdict(options.verdict);
-        const entry = recordFleetRound(ctx, { repo: options.repo, pr, round, verdict });
+        const { entry, recorded } = recordFleetRoundOutcome(ctx, { repo: options.repo, pr, round, verdict });
         const stop = entry.needsHumanAt ? '; escalated to a human (omc:needs-human), stop the loop' : '';
-        return `recorded round ${round} for ${options.repo}#${pr}: ${entry.rounds} rounds, ${entry.consecutiveFailures} failed in a row${stop}`;
+        const counts = `${entry.rounds} rounds, ${entry.consecutiveFailures} failed in a row${stop}`;
+        // A stop another state root escalated is adopted without counting this round: the output must say so.
+        if (!recorded) return `round not recorded for ${options.repo}#${pr}: the stop was adopted from another state root; ${counts}`;
+        return `recorded round ${round} for ${options.repo}#${pr}: ${counts}`;
       });
     });
 

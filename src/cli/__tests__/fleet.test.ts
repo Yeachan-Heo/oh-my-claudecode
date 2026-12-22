@@ -14,6 +14,23 @@ vi.mock('../../factory/map-ingest.js', async (importOriginal) => ({
 
 const SWITCH_HINT = 'omc fleet is off. Set OMC_FLEET=1 to enable it (default off).';
 
+/** A shell's gh host, gh config or fleet settings would change every repo key and limit: each test starts without them. */
+let savedEnv: NodeJS.ProcessEnv = {};
+
+beforeEach(() => {
+  savedEnv = { ...process.env };
+  for (const name of Object.keys(process.env)) {
+    if (name === 'GH_HOST' || name === 'GH_CONFIG_DIR' || name.startsWith('OMC_FLEET')) delete process.env[name];
+  }
+});
+
+afterEach(() => {
+  for (const name of Object.keys(process.env)) {
+    if (!(name in savedEnv)) delete process.env[name];
+  }
+  Object.assign(process.env, savedEnv);
+});
+
 describe('omc fleet', () => {
   let repo: string;
   let previousCwd: string;

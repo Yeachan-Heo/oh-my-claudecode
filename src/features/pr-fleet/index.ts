@@ -445,7 +445,17 @@ const RoundInputSchema: z.ZodType<RoundInput> = z.object({
  * The round is persisted before escalation, and the escalation before its GitHub
  * calls, so a failed call leaves a stop that the next record still reports.
  */
+/** The entry after a record, and whether the round was counted: a stop another state root escalated is adopted instead. */
+export interface RoundOutcome {
+  entry: FleetEntry;
+  recorded: boolean;
+}
+
 export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): FleetEntry {
+  return recordFleetRoundOutcome(ctx, rawInput).entry;
+}
+
+export function recordFleetRoundOutcome(ctx: FleetContext, rawInput: RoundInput): RoundOutcome {
   assertFleetEnabled(ctx);
   const parsed = RoundInputSchema.safeParse(rawInput);
   if (!parsed.success) {
@@ -456,19 +466,21 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
   return withPrLock(ctx, input.repo, input.pr, () => recordLockedRound(ctx, input));
 }
 
-function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
+function recordLockedRound(ctx: FleetContext, input: RoundInput): RoundOutcome {
   const key = prKey(input.repo, input.pr);
   const stored = readFleetState(ctx.stateDir).prs[key];
   if (stored?.rearmPending) {
     const adopted = finishRearmIntent(ctx, key, stored);
-    if (adopted) return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
+    if (adopted) {
+      return { entry: adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true), recorded: false };
+    }
   } else {
     // GitHub carries the shared truth across state roots: the remote label and comment outrank this root's counters.
     const labels = readPrLabels(ctx, input.repo, input.pr);
     if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && (!stored || stored.needsHumanAt === null)) {
       const adopted = adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
       // The other root may have added the label but lost its comment: finish that escalation here.
-      return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
+      return { entry: adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true), recorded: false };
     }
     if (stored) followRemoteRearm(ctx, key, stored, labels);
     if (!stored) {
@@ -515,13 +527,13 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     // The escalation is persisted before its gh calls: if the label edit or the comment fails, the registry still
     // says a person is needed, so a later progress round cannot reset the streak and leave the PR escalated on GitHub
     // but unrecorded here.
-    return applyEscalation(ctx, key, entry);
+    return { entry: applyEscalation(ctx, key, entry), recorded: true };
   }
   if (entry.needsHumanAt !== null && entry.escalationApplied === false) {
     // An earlier escalation could not finish its GitHub calls; its timestamp is not proof that they ran.
-    return applyEscalation(ctx, key, entry, true);
+    return { entry: applyEscalation(ctx, key, entry, true), recorded: true };
   }
-  return entry;
+  return { entry, recorded: true };
 }
 
 /** Runs the escalation's GitHub calls, then records that they completed; a throw leaves the flag for the retry. */
@@ -990,17 +1002,17 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
  */
 function followRemoteRearm(ctx: FleetContext, key: string, stored: FleetEntry, labels: ReadonlySet<string>): boolean {
   if (stored.needsHumanAt === null || labels.has(FLEET_NEEDS_HUMAN_LABEL)) return false;
-  const evidence = latestEscalationCommentAt(ctx, stored.repo, stored.pr);
-  // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
-  // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
-  const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
-  const since = stopMark - COMMENT_CLOCK_TOLERANCE_MS;
   // A label this root applied and that is now gone was removed by a rearm, notification or not.
-  let rearmed = stored.labelApplied === true || (evidence !== null && evidence >= since);
-  if (!rearmed) {
-    // The registry write acknowledging the label add can fail after the label landed. GitHub's timeline then
-    // still records the add followed by the rearm's removal, which proves the stop was handled elsewhere.
-    rearmed = labelWasRemovedSince(ctx, stored.repo, stored.pr, since);
+  let rearmed = stored.labelApplied === true;
+  // Otherwise GitHub's own clock orders the stop: its label event, then the comment or the removal after it. The local
+  // clock is never compared with GitHub's, so a skewed clock cannot move the stop on the timeline.
+  const labeledAt = rearmed ? null : latestStopLabeledAt(ctx, stored.repo, stored.pr);
+  if (labeledAt !== null) {
+    // A comment dated before this stop's label belongs to an earlier stop and is not evidence. The registry write
+    // acknowledging the label add can fail after the label landed; GitHub's timeline then still records the add
+    // followed by the rearm's removal, which proves the stop was handled elsewhere.
+    rearmed = latestEscalationCommentAt(ctx, stored.repo, stored.pr, labeledAt) !== null
+      || labelWasRemovedSince(ctx, stored.repo, stored.pr, labeledAt);
   }
   if (!rearmed) return false;
   // A rearm that only removed omc:needs-human leaves the PR without omc:takeover: list and sweep need it back.
