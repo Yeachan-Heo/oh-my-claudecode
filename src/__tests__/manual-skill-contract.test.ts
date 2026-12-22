@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { compactPluginSkillPayload } from '../installer/index.js';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 
@@ -15,6 +17,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'plan-attest', maxBytes: 1280 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'repo-health', maxBytes: 6000 },
   { name: 'screenpipe', maxBytes: 4096 },
@@ -60,6 +63,27 @@ describe('manual skill contract', () => {
 
   it('compress-file is routed from the skill map', () => {
     expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
+});
+
+describe('plan-attest argument handoff', () => {
+  it('the compacted plugin shim points at the archived body, which hands the arguments over without a shell $ARGUMENTS', () => {
+    const plugin = mkdtempSync(join(tmpdir(), 'omc-plan-attest-compact-'));
+    try {
+      mkdirSync(join(plugin, 'skills'), { recursive: true });
+      cpSync(join(ROOT, 'skills', 'plan-attest'), join(plugin, 'skills', 'plan-attest'), { recursive: true });
+
+      expect(compactPluginSkillPayload(plugin)).toMatchObject({ compacted: 1, errors: [] });
+
+      const shim = readFileSync(join(plugin, 'skills', 'plan-attest', 'SKILL.md'), 'utf8');
+      expect(shim).toContain('skill-bodies/plan-attest/SKILL.md');
+      const body = readFileSync(join(plugin, 'skill-bodies', 'plan-attest', 'SKILL.md'), 'utf8');
+      expect(body).not.toContain('$ARGUMENTS');
+      expect(body).toContain('`ARGUMENTS:`');
+      expect(body).toContain('with none, run it bare');
+    } finally {
+      rmSync(plugin, { recursive: true, force: true });
+    }
   });
 });
 
