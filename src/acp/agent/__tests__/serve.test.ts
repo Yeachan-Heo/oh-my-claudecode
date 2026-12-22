@@ -82,8 +82,8 @@ async function readEvents(runId: string, until: (text: string) => boolean): Prom
   return text;
 }
 
-async function startRun(prompt: string): Promise<string> {
-  const response = await post('/v1/runs', { prompt });
+async function startRun(prompt: string, session?: string): Promise<string> {
+  const response = await post('/v1/runs', { prompt, session });
   expect(response.status).toBe(202);
   const body = (await response.json()) as Message;
   return body.run_id as string;
@@ -239,6 +239,80 @@ describe('omc serve (06.6)', () => {
     expect(new TextDecoder().decode(first.value)).toContain('working');
     controller.abort();
     await waitFor(() => (queryControls[queryControls.length - 1].interruptCalls === 1 ? true : undefined), 'interrupt after disconnect');
+  });
+
+  it('POST /steer on a running run answers 200, and the steered text reaches the SDK after the turn', async () => {
+    const seen: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (text: string) {
+        seen.push(text);
+        if (text === 'first') {
+          yield assistantText('s', 'working');
+          await gate;
+        }
+        yield assistantText('s', `answer to ${text}`);
+        yield resultMessage('s');
+      })) as typeof query);
+    const runId = await startRun('first');
+    await readEvents(runId, (text) => text.includes('working'));
+
+    const steered = await post(`/v1/runs/${runId}/steer`, { text: 'more' });
+    expect(steered.status).toBe(200);
+    expect(await steered.json()).toMatchObject({ status: 'accepted' });
+
+    release();
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(seen).toEqual(['first', 'more']);
+    expect(events).toContain('"text":"answer to more"');
+  });
+
+  it('closing the server interrupts a turn that is still running', async () => {
+    const local = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
+    const response = await fetch(`http://127.0.0.1:${local.port}/v1/runs`, { method: 'POST', headers: AUTH, body: JSON.stringify({ prompt: 'slow' }) });
+    expect(response.status).toBe(202);
+    await waitFor(() => (queryControls.length === 1 ? true : undefined), 'the run query');
+
+    await local.close();
+    expect(queryControls[0].interruptCalls).toBe(1);
+  });
+
+  it('a named session keeps its conversation while a run is open, and a second run gets 409 session_busy', async () => {
+    const slow = await startRun('slow', 'ci');
+    await readEvents(slow, (text) => text.includes('working'));
+
+    const busy = await post('/v1/runs', { prompt: 'Hello', session: 'ci' });
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toMatchObject({ error: { code: 'session_busy' } });
+
+    await post(`/v1/runs/${slow}/stop`, {});
+    await readEvents(slow, (text) => text.includes('event: run.cancelled'));
+    const next = await startRun('Hello', 'ci');
+    await readEvents(next, (text) => text.includes('event: run.completed'));
+    expect(queryControls).toHaveLength(1);
+    expect(received).toEqual(['slow', 'Hello']);
+  });
+
+  it('drops a finished run and closes an idle named session after the retention time', async () => {
+    const shared = base;
+    const local = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')), retentionMs: 50 });
+    base = `http://127.0.0.1:${local.port}`;
+    try {
+      const first = await startRun('Hello', 'ci');
+      await readEvents(first, (text) => text.includes('event: run.completed'));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect((await fetch(`${base}/v1/runs/${first}/events`, { headers: AUTH })).status).toBe(404);
+
+      const second = await startRun('Hello', 'ci');
+      await readEvents(second, (text) => text.includes('event: run.completed'));
+      expect(queryControls).toHaveLength(2);
+    } finally {
+      base = shared;
+      await local.close();
+    }
   });
 
   it('a named session that ended is replaced by a new one on the next run', async () => {
