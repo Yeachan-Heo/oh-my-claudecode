@@ -18,6 +18,9 @@ const { dirname } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
 const { verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const CALL_TIMEOUT_MS = 120000;
 const MAX_TOKENS = { summarize: 1024, digest: 1024, generate: 8192 };

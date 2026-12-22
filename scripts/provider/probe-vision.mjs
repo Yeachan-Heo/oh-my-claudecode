@@ -11,6 +11,9 @@
 // file: the image path the probe asks the session to Read)
 
 import http from 'node:http';
+import { hardenWindowsExeSearch } from '../lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const port = Number(process.argv[2] ?? 0);
 const file = process.argv[3] ?? null;
