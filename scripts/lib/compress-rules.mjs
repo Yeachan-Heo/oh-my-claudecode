@@ -210,10 +210,10 @@ export const METHODS = [
     name: 'truncate_lines_at',
     takesArgument: true,
     prepare: countOf('truncate_lines_at', 1),
-    // Keeps the first N characters of each line.
+    // Keeps the first N-1 characters of a longer line and ends it with an ellipsis, so the line stays within N characters.
     run: (lines, max) => lines.map((line) => {
       const chars = [...line];
-      return chars.length > max ? chars.slice(0, max).join('') : line;
+      return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : line;
     }),
   },
   {
@@ -420,15 +420,17 @@ function trustedHashes(file) {
 
 /**
  * The rules in force: the user rules, then the project rules when the project file is trusted. `notices` are lines for the
- * model (once per session, see claimCompressNotice): an untrusted or invalid file is skipped and named, the rest still applies.
+ * model (once per session, see claimCompressNotice): an untrusted or invalid file is skipped and named, the rest still applies. `failures` names the files that do not check (an untrusted project file is not a failure).
  */
 export function loadCompressRules(paths) {
   const rules = [];
   const notices = [];
+  const failures = [];
   const collect = (label, load) => {
     try {
       rules.push(...load());
     } catch (error) {
+      failures.push(label);
       notices.push(`[omc-compress] ${label} rules not applied: ${error.message}`);
     }
   };
@@ -443,7 +445,7 @@ export function loadCompressRules(paths) {
       return parseRulesText(text, { source: 'project', file: paths.project });
     });
   }
-  return { rules, notices };
+  return { rules, notices, failures };
 }
 
 /** The first rule that matches a tool and a command, or null. The command is null for a tool that has none. */

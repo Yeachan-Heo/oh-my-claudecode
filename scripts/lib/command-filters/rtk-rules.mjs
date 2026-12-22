@@ -7,12 +7,17 @@
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { compileChain } from '../compress-rules.mjs';
 
-const RULES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'rules');
+// The rules sit next to this module in the source tree. In the CLI bundle (bridge/cli.cjs, scripts/build-cli.mjs) import.meta.url
+// names the bundle, so there the rules are read from the package's scripts/lib/command-filters, as exportScriptPathFor does for its
+// helper.
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const FILTERS_DIR = basename(MODULE_DIR) === 'bridge' ? join(MODULE_DIR, '..', 'scripts', 'lib', 'command-filters') : MODULE_DIR;
+const RULES_DIR = join(FILTERS_DIR, 'rules');
 const ID_PATTERN = /^[a-z0-9-]+$/;
 
 /** Loads and checks the rule files of a directory, sorted by file name. Throws on the first invalid file. */

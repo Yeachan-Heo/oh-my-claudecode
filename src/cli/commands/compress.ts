@@ -11,7 +11,7 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -35,7 +35,7 @@ import {
 } from '../../../scripts/lib/tool-output-compress.mjs';
 import { rtkRules } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
 import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
-import { claudeProjectDir, groupUncutCalls, listBashCalls } from '../../../scripts/lib/bash-history.mjs';
+import { claudeProjectDir, groupUncutCalls, listBashCalls, transcriptFilesOf } from '../../../scripts/lib/bash-history.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The savings log keeps 30 days of rows, so a window cannot reach further back. */
@@ -316,15 +316,22 @@ export interface CompressRulesTestOptions extends CompressCommandOptions {
 /**
  * `omc compress rules test [--rule <id>]`: runs the tests of the built-in rules (ported from rtk), the user rules and the
  * trusted project rules. Each failing test prints its rule id, its name and both texts. Returns 1 when a test fails or the
- * named rule does not exist; 0 otherwise.
+ * named rule does not exist, or a rules file does not load; 0 otherwise.
  */
 export function compressRulesTestCommand(options: CompressRulesTestOptions = {}): number {
-  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = rtkRules().map((rule) => ({
+  let builtIn: ReturnType<typeof rtkRules>;
+  try {
+    builtIn = rtkRules();
+  } catch (error) {
+    console.error(`[omc compress] built-in rules not loaded: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = builtIn.map((rule) => ({
     id: rule.id,
     tests: rule.tests,
     run: (input: string) => applyChain(rule.chain, input),
   }));
-  const { rules, notices } = loadCompressRules(pathsFor(options));
+  const { rules, notices, failures } = loadCompressRules(pathsFor(options));
   for (const notice of notices) console.log(notice);
   for (const rule of rules) {
     suites.push({
@@ -351,7 +358,7 @@ export function compressRulesTestCommand(options: CompressRulesTestOptions = {})
       console.error(`[omc compress] ${suite.id}: test "${test.name}" failed: expected ${JSON.stringify(test.expected)}, got ${JSON.stringify(actual)}`);
     }
   }
-  if (failed > 0) return 1;
+  if (failed > 0 || failures.length > 0) return 1;
   console.log(`${passed} rule test(s) passed`);
   return 0;
 }
@@ -367,7 +374,7 @@ export interface CompressDiscoverOptions {
 export interface CompressDiscoverPlace {
   /** The project directory; the working directory when omitted. */
   cwd?: string;
-  /** The home directory that holds the transcripts; the user home when omitted. */
+  /** The home directory of the user rules file and the trust file; the user home when omitted. The transcripts are read from CLAUDE_CONFIG_DIR. */
   home?: string;
 }
 
@@ -382,7 +389,7 @@ interface DiscoverGroup {
  * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). A call without a result in its
  * transcript is left out and counted on stderr. When no call has a result, the calls are counted from the savings log instead:
  * the rows of the last 30 days with rule null, one group with no command names. Returns 1 when the options name a stats flag
- * (--since, --by or --csv), or when the transcripts or the savings log cannot be read.
+ * (--since, --by or --csv), or when no transcript exists or the transcripts or the savings log cannot be read.
  */
 export async function compressDiscoverCommand(
   options: CompressDiscoverOptions = {},
@@ -394,10 +401,12 @@ export async function compressDiscoverCommand(
   }
   const cwd = place.cwd ?? process.cwd();
   const home = place.home ?? homedir();
-  const dir = claudeProjectDir(cwd, home);
-  const transcripts = existsSync(dir)
-    ? readdirSync(dir).filter((name) => name.endsWith('.jsonl')).sort().map((name) => join(dir, name))
-    : [];
+  const dir = claudeProjectDir(cwd);
+  const transcripts = transcriptFilesOf(dir);
+  if (transcripts.length === 0) {
+    console.error(`omc compress stats: no session transcripts in ${dir} (no transcript directory for this project under CLAUDE_CONFIG_DIR)`);
+    return 1;
+  }
   let groups: DiscoverGroup[];
   let header: string;
   try {

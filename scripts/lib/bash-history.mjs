@@ -8,16 +8,39 @@
  */
 
 import { Buffer } from 'node:buffer';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { homedir } from 'node:os';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
+import { getClaudeConfigDir } from './config-dir.mjs';
+import { encodeProjectPath } from './encode-project-path.mjs';
 import { forEachTranscriptEntry } from './transcript-reader.mjs';
 
-/** The directory where Claude Code keeps the transcripts of a project: the path with every non-alphanumeric character as `-`. */
-export function claudeProjectDir(cwd, home = homedir()) {
-  return join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+/** The directory where Claude Code keeps the transcripts of a project: `<config dir>/projects/<encoded project path>`. */
+export function claudeProjectDir(cwd, configDir = getClaudeConfigDir()) {
+  return join(configDir, 'projects', encodeProjectPath(cwd));
+}
+
+/**
+ * The transcript files of a project directory, sorted: `<session>.jsonl` and the subagent transcripts
+ * `<session>/subagents/agent-*.jsonl`. A missing directory has none.
+ */
+export function transcriptFilesOf(dir) {
+  if (!existsSync(dir)) return [];
+  const files = [];
+  for (const name of readdirSync(dir)) {
+    if (name.endsWith('.jsonl')) {
+      files.push(join(dir, name));
+      continue;
+    }
+    const subagents = join(dir, name, 'subagents');
+    if (!existsSync(subagents)) continue;
+    for (const agent of readdirSync(subagents)) {
+      if (agent.startsWith('agent-') && agent.endsWith('.jsonl')) files.push(join(subagents, agent));
+    }
+  }
+  return files.sort();
 }
 
 /**

@@ -181,6 +181,18 @@ describe('compress rules: methods', () => {
     expect(() => parseRulesText(text, { source: 'user', file: 'user.json' })).toThrow('nested quantifier');
   });
 
+  it('replace substitutes every match of a line, with the groups of the pattern', () => {
+    const rules = parseRulesText(JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ replace: [{ pattern: '(\\d+)ms', replacement: '$1s' }, { pattern: 'o', replacement: '0' }] }] }] }), { source: 'user', file: 'user.json' });
+    const out = applyCompressRules(rules, { tool: 'Bash', command: 'x', text: 'ran 250ms, then 40ms\nfoo boo' });
+    expect(out?.text).toBe('ran 250s, then 40s\nf00 b00');
+  });
+
+  it('keep_lines_matching keeps the lines that match any pattern, in their order', () => {
+    const rules = parseRulesText(JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ keep_lines_matching: ['^a', '^c'] }] }] }), { source: 'user', file: 'user.json' });
+    const out = applyCompressRules(rules, { tool: 'Bash', command: 'x', text: 'a1\nb\na2\nc' });
+    expect(out?.text).toBe('a1\na2\nc');
+  });
+
   it('grep-group writes a repeated path once and keeps every line number', () => {
     writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
     const { rules } = load();

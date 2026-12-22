@@ -281,10 +281,16 @@ describe('rtk rules: lazy loading and a bad rule file', () => {
         throw new Error('bad rule file');
       },
     }));
-    const mod = await import('../../scripts/lib/command-filters/index.mjs');
-    expect(() => mod.filterFor('gcc -Wall -o main main.c')).not.toThrow();
-    expect(mod.filterFor('npx vitest run')).not.toBeNull();
-    expect(mod.filterFor('gcc -Wall -o main main.c')).toBeNull();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const mod = await import('../../scripts/lib/command-filters/index.mjs');
+      expect(() => mod.filterFor('gcc -Wall -o main main.c')).not.toThrow();
+      expect(mod.filterFor('npx vitest run')).not.toBeNull();
+      expect(mod.filterFor('gcc -Wall -o main main.c')).toBeNull();
+      expect(error.mock.calls.map((call) => String(call[0])).join('\n')).toContain('bad rule file');
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 

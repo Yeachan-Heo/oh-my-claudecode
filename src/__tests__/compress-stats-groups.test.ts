@@ -1,12 +1,13 @@
 /**
  * `omc compress stats` with the day, week and month groups, the CSV output and `--discover`, which lists the Bash calls of
- * the session transcripts that no rule or filter cuts. The transcripts are written to temporary home directories.
+ * the session transcripts that no rule or filter cuts. The transcripts are written under the home directory, and every test
+ * reads them from its own config directory (CLAUDE_CONFIG_DIR).
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -15,23 +16,30 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { compressDiscoverCommand, compressStatsCommand } from '../cli/commands/compress.js';
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { claudeProjectDir, listBashCalls } from '../../scripts/lib/bash-history.mjs';
+import { encodeProjectPath } from '../../scripts/lib/encode-project-path.mjs';
 
 const NOW = Date.parse('2026-12-18T12:00:00Z');
+const RTK_RULES = fileURLToPath(new URL('../../scripts/lib/command-filters/rtk-rules.mjs', import.meta.url));
+const RULES_SOURCE = fileURLToPath(new URL('../../scripts/lib/command-filters/rules/', import.meta.url));
 let project = '';
 let root = '';
 let savedState: string | undefined;
+let savedConfig: string | undefined;
 
 beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-stats-'));
+  root = mkdtempSync(join(homedir(), 'omc-stats-'));
   project = join(root, 'project');
   mkdirSync(project, { recursive: true });
   savedState = process.env.OMC_STATE_DIR;
+  savedConfig = process.env.CLAUDE_CONFIG_DIR;
   process.env.OMC_STATE_DIR = join(root, 'state');
 });
 
 afterAll(() => {
   if (savedState === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = savedState;
+  if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedConfig;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -107,16 +115,18 @@ describe('omc compress stats --discover', () => {
     type: 'user', timestamp, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x'.repeat(bytes) }] },
   });
 
-  // Each test gets its own home directory, so no test reads the transcripts of another.
+  // Each test gets its own home directory and its own config directory, so no test reads the transcripts of another.
   let homes = 0;
   const freshHome = () => {
     homes += 1;
     const home = join(root, `home-${homes}`);
     mkdirSync(home, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude-config');
     return home;
   };
-  const writeTranscript = (home: string, name: string, lines: string[]) => {
-    const dir = claudeProjectDir(project, home);
+  // The transcripts of the project directory under CLAUDE_CONFIG_DIR, as Claude Code names it.
+  const writeTranscript = (name: string, lines: string[]) => {
+    const dir = claudeProjectDir(project);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, name), lines.join('\n') + '\n');
   };
@@ -125,7 +135,7 @@ describe('omc compress stats --discover', () => {
 
   it('lists the paired Bash calls without a rule or filter, largest first', async () => {
     const home = freshHome();
-    writeTranscript(home, 'session-a.jsonl', [
+    writeTranscript('session-a.jsonl', [
       bashCall('t1', 'uv sync', '2026-12-17T10:00:00Z'),
       bashResult('t1', 4000, '2026-12-17T10:00:01Z'),
       bashCall('t2', 'zz-unfiltered-tool run', '2026-12-17T10:01:00Z'),
@@ -147,13 +157,86 @@ describe('omc compress stats --discover', () => {
     }
   });
 
-  it('counts the bytes of a large result without keeping its text', async () => {
+  it('reads the transcripts under CLAUDE_CONFIG_DIR, not under the .claude directory of the home', async () => {
     const home = freshHome();
-    writeTranscript(home, 'session-big.jsonl', [
+    const decoy = join(home, '.claude', 'projects', encodeProjectPath(project));
+    mkdirSync(decoy, { recursive: true });
+    writeFileSync(join(decoy, 'decoy.jsonl'), [
+      bashCall('d1', 'zz-decoy-tool run', '2026-12-17T10:00:00Z'),
+      bashResult('d1', 5000, '2026-12-17T10:00:01Z'),
+    ].join('\n') + '\n');
+    writeTranscript('session-cfg.jsonl', [
+      bashCall('c1', 'zz-config-tool run', '2026-12-17T10:10:00Z'),
+      bashResult('c1', 4000, '2026-12-17T10:10:01Z'),
+    ]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: 'zz-config-tool run', calls: 1, bytes: 4000 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('reads the project directory of a path longer than 200 characters under the Claude Code name', async () => {
+    const home = freshHome();
+    const longProject = join(root, `long-${'a'.repeat(200)}`);
+    mkdirSync(longProject, { recursive: true });
+    // Claude Code keeps the first 200 characters of the name and appends the hash of the whole path.
+    expect(encodeProjectPath(longProject)).toMatch(/^[A-Za-z0-9-]{200}-[0-9a-z]+$/);
+    const dir = claudeProjectDir(longProject);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session-long.jsonl'), [
+      bashCall('l1', 'zz-long-tool run', '2026-12-17T14:00:00Z'),
+      bashResult('l1', 2500, '2026-12-17T14:00:01Z'),
+    ].join('\n') + '\n');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: longProject, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: 'zz-long-tool run', calls: 1, bytes: 2500 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('lists the Bash calls of the subagent transcripts of a session', async () => {
+    const home = freshHome();
+    const subagents = join(claudeProjectDir(project), 'session-e', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(join(subagents, 'agent-1.jsonl'), [
+      bashCall('s1', 'zz-sub-tool run', '2026-12-17T15:00:00Z'),
+      bashResult('s1', 3000, '2026-12-17T15:00:01Z'),
+    ].join('\n') + '\n');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: 'zz-sub-tool run', calls: 1, bytes: 3000 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('says which directory it read when no transcript exists, and exits 1 with no list', async () => {
+    const home = freshHome();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(1);
+      expect(log).not.toHaveBeenCalled();
+      expect(printed(error)).toContain(`no session transcripts in ${claudeProjectDir(project)}`);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it('counts the bytes of a large result without keeping its text', async () => {
+    freshHome();
+    writeTranscript('session-big.jsonl', [
       bashCall('big', 'zz-big-tool run', '2026-12-17T12:00:00Z'),
       bashResult('big', 300_000, '2026-12-17T12:00:01Z'),
     ]);
-    const file = join(claudeProjectDir(project, home), 'session-big.jsonl');
+    const file = join(claudeProjectDir(project), 'session-big.jsonl');
     expect(await listBashCalls([file])).toEqual([
       { ts: '2026-12-17T12:00:00Z', session: 'session-big', command: 'zz-big-tool run', resultBytes: 300_000 },
     ]);
@@ -161,7 +244,7 @@ describe('omc compress stats --discover', () => {
 
   it('drops the calls without a result from the list and counts them on stderr', async () => {
     const home = freshHome();
-    writeTranscript(home, 'session-c.jsonl', [
+    writeTranscript('session-c.jsonl', [
       bashCall('t5', 'zz-unfiltered-tool run', '2026-12-17T13:00:00Z'),
       bashResult('t5', 4000, '2026-12-17T13:00:01Z'),
       bashCall('t6', 'make build', '2026-12-17T13:01:00Z'),
@@ -180,7 +263,7 @@ describe('omc compress stats --discover', () => {
 
   it('falls back to the savings log rows with rule null when no call has a result', async () => {
     const home = freshHome();
-    writeTranscript(home, 'session-b.jsonl', [bashCall('t9', 'make build', '2026-12-17T11:00:00Z')]);
+    writeTranscript('session-b.jsonl', [bashCall('t9', 'make build', '2026-12-17T11:00:00Z')]);
     writeRows([row(recent(), 3000, 3000), row(recent(), 2000, 500, 'uv-sync')]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
@@ -225,7 +308,7 @@ describe('the bash-history probe', () => {
     const bundle = join(realpathSync(root), 'cli.cjs');
     await esbuild.build({
       stdin: {
-        contents: `import { claudeProjectDir } from ${JSON.stringify(MODULE)};\nconsole.log(claudeProjectDir('/a/b', '/h'));\n`,
+        contents: `import { claudeProjectDir } from ${JSON.stringify(MODULE)};\nconsole.log(claudeProjectDir('/a/b'));\n`,
         resolveDir: dirname(MODULE),
       },
       bundle: true,
@@ -237,7 +320,41 @@ describe('the bash-history probe', () => {
       define: { 'import.meta.url': 'importMetaUrl' },
       logLevel: 'silent',
     });
-    const output = execFileSync(process.execPath, [bundle, '--version'], { encoding: 'utf8', timeout: 20_000 });
-    expect(output.trim()).toBe(join('/h', '.claude', 'projects', '-a-b'));
+    const output = execFileSync(process.execPath, [bundle, '--version'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: '/cfg' },
+    });
+    expect(output.trim()).toBe(join('/cfg', 'projects', '-a-b'));
+  });
+});
+
+describe('the rtk rules in the CLI bundle', () => {
+  // The package layout that scripts/build-cli.mjs produces: the bundle sits in bridge/, next to scripts/ with the rules.
+  it('reads the rtk rules from scripts/lib/command-filters/rules next to bridge/cli.cjs', async () => {
+    const pkg = mkdtempSync(join(homedir(), 'omc-rules-bundle-'));
+    try {
+      mkdirSync(join(pkg, 'bridge'));
+      cpSync(RULES_SOURCE, join(pkg, 'scripts', 'lib', 'command-filters', 'rules'), { recursive: true });
+      const bundle = join(pkg, 'bridge', 'cli.cjs');
+      await esbuild.build({
+        stdin: {
+          contents: `import { rtkRules } from ${JSON.stringify(RTK_RULES)};\nconsole.log(rtkRules().length);\n`,
+          resolveDir: dirname(RTK_RULES),
+        },
+        bundle: true,
+        platform: 'node',
+        target: 'node18',
+        format: 'cjs',
+        outfile: bundle,
+        banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename);' },
+        define: { 'import.meta.url': 'importMetaUrl' },
+        logLevel: 'silent',
+      });
+      const output = execFileSync(process.execPath, [bundle], { encoding: 'utf8', timeout: 20_000 });
+      expect(Number(output.trim())).toBe(readdirSync(RULES_SOURCE).filter((name) => name.endsWith('.json')).length);
+    } finally {
+      rmSync(pkg, { recursive: true, force: true });
+    }
   });
 });

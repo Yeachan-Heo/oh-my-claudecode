@@ -93,7 +93,8 @@ for (const filter of [
 
 // The rules ported from rtk run after the built-in filters, and a rule takes a command only when no built-in filter does. They are
 // registered on the first lookup, not at import, so a hook process that cuts no result reads no rule file. A rule file that fails
-// to load leaves out these rules only; the built-in filters still work.
+// to load leaves out these rules only; the built-in filters still work. The failure is written to stderr once per process, and
+// `rules test` and `stats --discover` report it as their own error, so it is never silent.
 let rtkRegistered = false;
 
 function registerRtkRules() {
@@ -102,7 +103,8 @@ function registerRtkRules() {
   let rules;
   try {
     rules = rtkRules();
-  } catch {
+  } catch (error) {
+    console.error(`[omc] command filter rules not loaded, built-in filters only: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
   for (const rule of rules) {
