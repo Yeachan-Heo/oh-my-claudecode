@@ -1139,24 +1139,33 @@ describe('PR fleet sweep', () => {
   });
 
   it('serializes interrupted release restoration with the PR lock', () => {
-    writeStopped({ 81: 4 });
+    writeStopped({ 81: 4, 83: 4 });
     const state = readFleetState(stateDir);
-    state.prs['o/r#81'] = { ...state.prs['o/r#81'], labelApplied: true, restoreTakeover: true };
+    for (const pr of [81, 83]) {
+      state.prs[`o/r#${pr}`] = { ...state.prs[`o/r#${pr}`], labelApplied: true, restoreTakeover: true };
+    }
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
-    const live = new Map([[81, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
-    const log: string[][] = [];
+    const live = new Map([
+      [81, new Set([FLEET_NEEDS_HUMAN_LABEL])],
+      [83, new Set([FLEET_NEEDS_HUMAN_LABEL])],
+    ]);
     const held = acquireFileLockSync(lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#81')}.json`)));
     expect(held).not.toBeNull();
     try {
-      const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map(), live, log), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 20 };
-      expect(() => sweepFleetPrs(ctx, 'o/r')).toThrow(/another omc fleet process is changing o\/r#81/);
+      const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 20 };
+      // The busy entry is skipped and reported; the sweep goes on and restores the other pending entry.
+      expect(sweepFleetPrs(ctx, 'o/r')).toEqual([
+        { pr: 81, action: 'skipped', reason: 'another omc fleet process is changing o/r#81; retry' },
+      ]);
     } finally {
       releaseFileLockSync(held!);
     }
     expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#81'].restoreTakeover).toBe(true);
-    expect(log.some((args) => args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label'))).toBe(false);
+    expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#83'].restoreTakeover).toBe(false);
 
+    // With the lock free, the next sweep finishes the skipped entry.
     const outcomes = sweepFleetPrs({ stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
     expect(outcomes).toEqual([]);
     expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);

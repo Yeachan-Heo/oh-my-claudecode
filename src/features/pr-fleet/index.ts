@@ -41,6 +41,9 @@ const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['bloc
 
 export class FleetError extends Error {}
 
+/** Another process holds the PR lock; the caller may skip that PR and go on with the others. */
+class FleetLockBusyError extends FleetError {}
+
 /** The feature is off unless OMC_FLEET is exactly "1". */
 export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_FLEET === '1';
@@ -197,7 +200,7 @@ function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () =
   mkdirSync(ctx.stateDir, { recursive: true });
   const lockPath = lockPathFor(join(ctx.stateDir, `pr-fleet-${encodeURIComponent(prKey(repo, pr))}.json`));
   const handle = acquireFileLockSync(lockPath, { timeoutMs: ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS });
-  if (!handle) throw new FleetError(`another omc fleet process is changing ${prKey(repo, pr)}; retry`);
+  if (!handle) throw new FleetLockBusyError(`another omc fleet process is changing ${prKey(repo, pr)}; retry`);
   try {
     return action();
   } finally {
@@ -574,8 +577,9 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
+  const outcomes: SweepOutcome[] = [];
   // A release that was interrupted left its restoration intent on disk; finish those first, they are not listed.
-  const restored = finishInterruptedReleases(ctx, repo);
+  const { restored, busy } = finishInterruptedReleases(ctx, repo, outcomes);
   const state = readFleetState(ctx.stateDir);
   const listed = listTakeoverPrs(ctx, repo);
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
@@ -588,10 +592,11 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   }
   candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
 
-  const outcomes: SweepOutcome[] = [];
   let released = 0;
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
+    // Already reported with the interrupted releases; its restoration intent stays on disk for the next sweep.
+    if (busy.has(candidate.pr)) continue;
     if (restored.has(candidate.pr)) {
       outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'an interrupted release was restored; the next sweep releases it' });
       continue;
@@ -733,23 +738,36 @@ function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
 /**
  * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
  * sweep's own list cannot find it, and the registry is the only record that it still needs one.
+ * An entry whose PR lock is held by another process is skipped and reported like a failed candidate; its intent stays
+ * on disk and the other entries still run. Any other error stops the sweep.
  */
-function finishInterruptedReleases(ctx: FleetContext, repo: string): Set<number> {
+function finishInterruptedReleases(
+  ctx: FleetContext,
+  repo: string,
+  outcomes: SweepOutcome[],
+): { restored: Set<number>; busy: Set<number> } {
   const requested = repo.toLowerCase();
   const pending = Object.values(readFleetState(ctx.stateDir).prs)
     .filter((entry) => entry.restoreTakeover === true && entry.repo.toLowerCase() === requested);
   const restored = new Set<number>();
+  const busy = new Set<number>();
   for (const entry of pending) {
-    withPrLock(ctx, entry.repo, entry.pr, () => {
-      // Re-read under the PR lock: a concurrent sweep may have finished the release or restored the label meanwhile.
-      const current = readFleetState(ctx.stateDir).prs[prKey(entry.repo, entry.pr)];
-      if (!current || current.restoreTakeover !== true) return;
-      editLabel(ctx, current.repo, current.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-      clearRestoreIntent(ctx, current.repo, current.pr);
-      restored.add(current.pr);
-    });
+    try {
+      withPrLock(ctx, entry.repo, entry.pr, () => {
+        // Re-read under the PR lock: a concurrent sweep may have finished the release or restored the label meanwhile.
+        const current = readFleetState(ctx.stateDir).prs[prKey(entry.repo, entry.pr)];
+        if (!current || current.restoreTakeover !== true) return;
+        editLabel(ctx, current.repo, current.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+        clearRestoreIntent(ctx, current.repo, current.pr);
+        restored.add(current.pr);
+      });
+    } catch (error) {
+      if (!(error instanceof FleetLockBusyError)) throw error;
+      busy.add(entry.pr);
+      outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+    }
   }
-  return restored;
+  return { restored, busy };
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
