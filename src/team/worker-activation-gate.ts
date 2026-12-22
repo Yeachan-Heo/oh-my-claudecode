@@ -125,10 +125,7 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
         launchAttempt,
         gate.providerArgv,
         gate.cwd,
-        {
-          providerEnv,
-          ...(gate.binaryAttestation ? { binaryAttestation: gate.binaryAttestation } : {}),
-        },
+        { providerEnv },
       ),
     });
     // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
