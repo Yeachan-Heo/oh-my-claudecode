@@ -21,15 +21,17 @@ export function roundTag(round) {
   return `r${String(round).padStart(3, '0')}`;
 }
 
-// The prompt that asks a seat with a low quality score to elaborate on its previous answer.
-export function elaboratePrompt(prompt, answer) {
+// The prompt that asks a seat with a low quality score to elaborate on its previous answer. Round 1 has no other seat's
+// answer to refer to, so only later rounds ask for a reference to another seat.
+export function elaboratePrompt(prompt, answer, round) {
+  const peerClause = round === 1 ? '' : ', and refer to another seat by its label';
   return [
     prompt,
     '',
     'Your answer to this prompt was too short or unsupported:',
     answer,
     '',
-    'Elaborate: write at least 50 words, cite a source in [brackets] or with a link, and refer to another seat by its label.',
+    `Elaborate: write at least 50 words, cite a source in [brackets] or with a link${peerClause}.`,
   ].join('\n');
 }
 
@@ -44,8 +46,16 @@ export function debatePrompt({ label, round, rounds, task, evidence, style, word
   ];
   if (evidence) lines.push('', evidence);
   lines.push('', `Style: ${STYLES[style]}`, `Length: about ${words} words.`);
+  // Round 1 has no other answers, so the peer check is scored from round 2 on.
+  const checks = [
+    'a length of 50 to 1000 words',
+    'a citation in [brackets] or a link',
+    'a code block',
+    ...(round === 1 ? [] : ['a reference to another seat by its label']),
+  ];
+  lines.push(`Quality check, 25 points each: ${checks.join(', ')}. 50 points pass.`);
   if (round === 1) {
-    lines.push('', 'Give your independent argument.');
+    lines.push('', 'Give your independent argument. Cite at least one source in [brackets] or with a link.');
   } else {
     lines.push('', 'Your earlier answer:', ownEarlier ?? '(none)', '', 'Other seats in the previous round:', others, '', 'Reply to them.');
   }
