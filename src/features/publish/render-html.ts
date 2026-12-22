@@ -59,6 +59,33 @@ function escapedLine(text: string): string {
   return `${escapeHtml(text.trimEnd())}&#8203;`;
 }
 
+/** A password, passwd or passphrase with a value of no quotes: the rest of its line is masked, spaces included. */
+const PASSWORD_LINE = /(password|passwd|passphrase)(["']?[ \t]*[:=][ \t]*)(?!["'])[^\r\n]+/gi;
+/** A secret label before a quoted value: the value is masked up to its closing quote, which may be on a later line. */
+const SECRET_LABEL_QUOTE = /(key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=][ \t]*(["'])/gi;
+/** The most characters of a quoted value that are masked. A value that does not close within the limit is masked up to it. */
+const QUOTED_SECRET_LIMIT = 2000;
+
+/**
+ * Masks what the key-shape rules leave open: the rest of a line after a password label with an unquoted value, and a quoted
+ * value after a secret label up to its closing quote. Ordinary code can be masked too; the page is never refused for it.
+ */
+function maskAssignedSecrets(text: string): string {
+  const unquoted = text.replace(PASSWORD_LINE, (_match, label: string, separator: string) => `${label}${separator}****`);
+  let out = '';
+  let copied = 0;
+  for (const match of unquoted.matchAll(SECRET_LABEL_QUOTE)) {
+    const start = (match.index ?? 0) + match[0].length;
+    if (start < copied) continue; // inside a value that is already masked
+    const quote = match[2] ?? '"';
+    const stop = Math.min(unquoted.length, start + QUOTED_SECRET_LIMIT);
+    let end = start;
+    while (end < stop && unquoted[end] !== quote) end += unquoted[end] === '\\' ? 2 : 1;
+    out += `${unquoted.slice(copied, start)}****`;
+    copied = Math.min(end, stop);
+  }
+  return out + unquoted.slice(copied);
+}
 
 /**
  * Masks every text the page prints (title, roles, messages) on the raw text, with the strict key-shape rules, before
@@ -71,7 +98,7 @@ export function redactSession(session: PublishSession): { session: PublishSessio
   const mask = (text: string): string => {
     // The Jev masks run first, so a secret of any shape is hidden before the key-shape pass. The `***` they leave may be
     // read as a key-shape value and turned into `****`; either way the final check of the artifact core finds no change.
-    const masked = redactTokens(maskSecrets(text, { keepGitHashes: true }), { keyShapes: true });
+    const masked = maskAssignedSecrets(redactTokens(maskSecrets(text, { keepGitHashes: true }), { keyShapes: true }));
     if (masked !== text) masks++;
     return masked;
   };

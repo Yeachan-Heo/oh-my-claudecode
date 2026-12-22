@@ -101,7 +101,6 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
         lines: [
           `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
           `Destination: ${destination}.`,
-          'Not masked: the words after the first one of a value with spaces (`password: correct horse battery` keeps `horse battery`), and the lines after the first one of a quoted value that spans lines.',
           'Anyone with the link can open the page. Re-run with --yes to publish.',
         ],
       };
