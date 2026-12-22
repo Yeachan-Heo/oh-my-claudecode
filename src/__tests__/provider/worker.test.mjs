@@ -218,8 +218,9 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(r.status, r.stderr).toBe(0);
       expect(r.called).toBe(true);
       expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
-      expect(r.stderr).toContain('the worker starts without it');
+      expect(r.stderr).toContain('the running gateway may still use the copy of "zapas" it read at its start');
       expect(r.stderr).toContain('then stop and start the gateway');
+      expect(r.stderr).not.toContain('starts without it');
       expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
     } finally {
       await stub.stop();

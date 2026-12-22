@@ -659,7 +659,9 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
     expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the running gateway may still use the copy of "zapas" it read at its start');
     expect(r.stderr).toContain('then stop and start the gateway');
+    expect(r.stderr).not.toContain('starts without it');
   });
 
   it('a --bg start whose starter exits non-zero leaves no key copy: the session did not start', async () => {

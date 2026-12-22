@@ -254,16 +254,19 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // without a running gateway the start ends before any key is read.
     const gateway = subscriptionNeedsGateway(profile);
     // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback). Only the main
-    // profile decides whether the start needs the gateway. A broken fallback is reported on stderr with its role and the fix that clears it, and the
-    // worker starts without it, with or without a running gateway. A translated fallback is reported the same way.
+    // profile decides whether the start needs the gateway. A broken fallback is reported on stderr with its role and the fix that clears it. Without a
+    // running gateway the worker starts without it; with one, the gateway may still use the copy it read at its start, and the warning says so. A translated fallback is reported the same way.
     let fallback = null;
     if (profile.accountPool?.fallbackProfile) {
       const fallbackName = profile.accountPool.fallbackProfile;
       try { fallback = loadProfile(env, { name: fallbackName, file: profile.file }).profile; } catch (e) {
         if (!(e instanceof ProfileError)) throw e;
         const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
-        const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile${endpoint.viaProxy ? ', then stop and start the gateway' : ''}`;
-        console.error(`provider-worker: ${mask(`${text}; the worker starts without it; ${fix}.`)}`);
+        const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile`;
+        const note = endpoint.viaProxy
+          ? `the worker goes on, but the running gateway may still use the copy of "${fallbackName}" it read at its start; ${fix}, then stop and start the gateway`
+          : `the worker starts without it; ${fix}`;
+        console.error(`provider-worker: ${mask(`${text}; ${note}.`)}`);
       }
     }
     if (fallback && !endpoint.viaProxy && translatesModels(fallback)) console.error(`provider-worker: fallback profile "${fallback.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the worker starts without it`);
