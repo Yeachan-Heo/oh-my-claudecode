@@ -651,6 +651,23 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages()).toEqual(['back on record']);
   });
 
+  it('writes no pointer for an off-record session whose hook runs without the switch, even before a tick', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    expect(setOffRecord({ sessionId: 'dm2', offRecord: true }, process.env)).toBe(true);
+    delete process.env.OMC_OFF_RECORD;
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    expect(recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm2', cwd: proj }, proj)).toBe(false);
+    expect(recordChannelStreamRow('Stop', { session_id: 'dm2', cwd: proj, last_assistant_message: 'private answer' }, proj)).toBe(false);
+    expect(existsSync(pointerPath('dm2'))).toBe(false);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([]);
+    expect(existsSync(pointerPath('dm2'))).toBe(false);
+  });
+
   it('masks passwords and key headers in a tool command before the row is written', () => {
     const pw = `hunt${'er'}2x`;
     const key = `key-${'Q'.repeat(12)}`;

@@ -324,9 +324,11 @@ export class ChannelStream {
     // The marker alone decides: a daemon started without the switch must still keep an off-record session silent.
     if (offRecordMarkerExists(turn.sessionId, process.env)) {
       // An off-record session sends nothing: its draft is deleted, and its rows and pointer are dropped unread.
+      // The pointer goes whichever turn wrote it: no hook writes one for this session any more, so the one on disk
+      // is an older turn's, and removePointer would keep it because the turn's start time no longer matches.
       await this.closeDrafts(turn);
       this.turns.delete(turn.sessionId);
-      this.removePointer(turn);
+      this.dropPointer(turn.pointerPath);
       return;
     }
     const rows = readNewRows(turn);
@@ -573,8 +575,13 @@ export class ChannelStream {
   private removePointer(turn: Turn): void {
     const current = readPointer(turn.pointerPath);
     if (current?.turnStartedAt !== turn.pointer.turnStartedAt) return;
+    this.dropPointer(turn.pointerPath);
+  }
+
+  /** Deletes a pointer file; a pointer that is already gone is not an error. */
+  private dropPointer(pointerPath: string): void {
     try {
-      unlinkSync(turn.pointerPath);
+      unlinkSync(pointerPath);
     } catch {
       // Already gone.
     }

@@ -13,7 +13,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isOffRecordEgress } from './off-record-gate.mjs';
+import { isOffRecordEgress, offRecordMarkerExists } from './off-record-gate.mjs';
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
 const { getOmcRoot } = await import(pathToFileURL(join(DIST, 'lib', 'worktree-paths.js')).href);
@@ -149,8 +149,9 @@ export function recordChannelStreamRow(event, data, directory, env = process.env
   if (!kind || channelStreamFlags(env).size === 0) return false;
   const sessionId = data?.session_id ?? data?.sessionId;
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
-  // An off-record session writes no row and no pointer: the same gate as every notification.
-  if (isOffRecordEgress({ sessionId, prompt: data?.prompt }, env)) return false;
+  // An off-record session writes no row and no pointer. The marker decides whatever the switch says, as the reply daemon
+  // reads it: a hook run without OMC_OFF_RECORD must not leave a pointer for such a session.
+  if (offRecordMarkerExists(sessionId, env) || isOffRecordEgress({ sessionId, prompt: data?.prompt }, env)) return false;
 
   const progressPath = join(getOmcRoot(directory), 'state', 'sessions', sessionId, 'progress.jsonl');
   const row = buildRow(kind, data);
