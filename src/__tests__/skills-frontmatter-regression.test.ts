@@ -110,8 +110,8 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
-  it('keeps aside, effort and issue-create manual-only, so their entries stay out of the always-on listing', () => {
-    for (const skillName of ['aside', 'effort', 'issue-create']) {
+  it('keeps aside, effort-estimate and issue-create manual-only, so their entries stay out of the always-on listing', () => {
+    for (const skillName of ['aside', 'effort-estimate', 'issue-create']) {
       expect(parseShippedSkillFrontmatter(skillName)['disable-model-invocation'], skillName).toBe(true);
     }
   });

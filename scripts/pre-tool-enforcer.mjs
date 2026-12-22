@@ -465,7 +465,6 @@ const CC_NATIVE_SKILL_COMMANDS = new Set([
   'clear',
   'compact',
   'memory',
-  'effort',
 ]);
 
 function toSafeSkillName(name) {

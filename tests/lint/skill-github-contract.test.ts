@@ -77,8 +77,8 @@ describe('issue-create skill contract', () => {
   });
 });
 
-describe('effort skill contract', () => {
-  const text = read('skills/effort/SKILL.md');
+describe('effort-estimate skill contract', () => {
+  const text = read('skills/effort-estimate/SKILL.md');
   // The body after the closing '---' of the frontmatter, where the rules are (the description repeats one).
   const body = text.slice(text.indexOf('\n---', 3) + 4);
 
@@ -98,7 +98,7 @@ describe('effort skill contract', () => {
     expect(body).toContain('references/effort-levels.md');
     expect(body).toContain('docs/ARCHITECTURE.md');
     expect(body).toContain('If there is no exploration result, run `explore`');
-    expect(existsSync(join(REPO_ROOT, 'skills/effort/references/effort-levels.md'))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, 'skills/effort-estimate/references/effort-levels.md'))).toBe(true);
     expect(existsSync(join(REPO_ROOT, 'docs/ARCHITECTURE.md'))).toBe(true);
   });
 });

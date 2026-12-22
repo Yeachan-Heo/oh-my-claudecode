@@ -69,7 +69,6 @@ const CC_NATIVE_COMMANDS = new Set([
   'clear',
   'compact',
   'memory',
-  'effort',
 ]);
 
 const SKININTHEGAMEBROS_ONLY_SKILLS = new Set<string>(
