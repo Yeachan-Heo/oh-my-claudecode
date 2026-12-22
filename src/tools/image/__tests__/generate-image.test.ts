@@ -142,6 +142,15 @@ describe('generate_image: configuration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('refuses a base URL with a user name or password, without echoing it, before any request', async () => {
+    process.env.OMC_IMAGE_BASE_URL = 'https://user:s3cretPass@gw.example.com/v1';
+    const result = await tool().handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OMC_IMAGE_BASE_URL');
+    expect(textOf(result)).not.toContain('s3cretPass');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses before any request when disableExternalLLM is set, and names the setting', async () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
     const result = await tool().handler({ subject: 'a fox' });
