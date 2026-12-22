@@ -23,8 +23,14 @@ export interface FinalizeReceipt {
   head: string | null;
   exitCode: number | null;
   timedOut: boolean;
+  changed: "head" | "tree" | null;
   at: string;
 }
+
+const CHANGED_REASON = {
+  head: "the command moved HEAD",
+  tree: "the command changed the working tree outside the state directory",
+} as const;
 
 export interface FinalizeInitOptions {
   cwd: string;
@@ -163,7 +169,8 @@ export interface FinalizeRunOptions {
 
 /**
  * Runs every configured finalize command and writes its receipt. Exit code 0 only when every command passed. The run needs
- * a commit and a clean working tree: a receipt names the commit, so the commands must have seen exactly that commit.
+ * a commit and a clean working tree: a receipt names the commit, so the commands must have seen exactly that commit. A command
+ * that moves HEAD or dirties the working tree fails the run at once; the commands after it do not run.
  */
 export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions): Promise<number> {
   let commands;
@@ -196,7 +203,17 @@ export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions
   }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
-    const receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;
+    let receipt: FinalizeReceipt;
+    try {
+      receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;
+    } catch (error) {
+      out(`omc finalize run: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+    if (receipt.changed) {
+      out(`${command.name}: failed (${CHANGED_REASON[receipt.changed]}); the run stops here.`);
+      return 1;
+    }
     const result = receipt.timedOut ? "timeout" : receipt.exitCode === 0 ? "passed" : `failed (exit ${receipt.exitCode})`;
     if (receipt.exitCode !== 0) failed += 1;
     out(`${command.name}: ${result}`);

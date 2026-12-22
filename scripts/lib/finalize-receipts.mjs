@@ -18,6 +18,8 @@ const AUTOMATIC_REVIEW_SOURCES = new Set(['advisor', 'ultragoal-checkpoint']);
 const REPOSITORY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'];
 // A finalize command name is also the receipt file name, so it must be a plain identifier.
 const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// The receipt file name is the command name plus '.json', which stays far below the name limit of common file systems.
+const COMMAND_NAME_MAX = 64;
 
 /** The environment of a child process of the finalize gate: the process environment without the repository variables. */
 export function childEnv(extra = {}) {
@@ -56,9 +58,17 @@ export function gitBranch(cwd) {
   return git(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() || null;
 }
 
+/**
+ * A path relative to the repository top-level, as a git pathspec. git reads forward slashes on every platform, while
+ * path.relative returns backslashes on Windows; a backslash is never a separator in a pathspec.
+ */
+export function pathspecOf(relativePath) {
+  return relativePath.replace(/\\/g, '/');
+}
+
 function treeClean(top, omcRoot) {
   const rel = relative(top, omcRoot);
-  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${rel}`] : [];
+  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${pathspecOf(rel)}`] : [];
   const status = git(top, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...exclude]);
   return status !== null && status.trim() === '';
 }
@@ -153,6 +163,7 @@ function entryProblem(command, index) {
   if (typeof command.name !== 'string' || !COMMAND_NAME_RE.test(command.name)) {
     return `${label} has a name that is not a plain identifier (letters, digits, dot, underscore, dash; starting with a letter or digit)`;
   }
+  if (command.name.length > COMMAND_NAME_MAX) return `finalize command ${command.name} has a name longer than ${COMMAND_NAME_MAX} characters`;
   if (typeof command.run !== 'string' || command.run.trim() === '') return `finalize command ${command.name} needs a non-empty run`;
   if (command.lane != null && typeof command.lane !== 'string') return `finalize command ${command.name} has a lane that is not a string`;
   if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0)) {
@@ -185,7 +196,7 @@ export function commandProblems(commands) {
  * `state` is read once per evaluation, so the checks of several commands share the same git calls.
  */
 export function isReceiptValid(receipt, state) {
-  if (!receipt || receipt.timedOut || receipt.exitCode !== 0) return false;
+  if (!receipt || receipt.changed || receipt.timedOut || receipt.exitCode !== 0) return false;
   return state.head !== null && receipt.head === state.head && state.clean;
 }
 
@@ -200,29 +211,48 @@ function killGroup(child) {
 
 /**
  * Runs one finalize command with `bash -lc` in its own process group (on Windows, the shell alone). On the time limit the
- * group is killed and the receipt records `timedOut`. The receipt is written in both cases and returned.
+ * group is killed and the receipt records `timedOut`. A command that moved HEAD or made the clean working tree dirty records
+ * `changed` ('head' or 'tree'): its receipt is never valid, because it names a commit the command did not leave behind.
+ * The receipt is written in both cases and returned.
  */
 export function runCheck(command, { cwd, omcRoot }) {
   const problem = entryProblem(command, 0);
   if (problem) return Promise.reject(new Error(problem));
   const state = repoState(cwd, omcRoot);
   const timeoutMs = Math.round((command.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
-  return new Promise((done) => {
+  return new Promise((done, reject) => {
     let timedOut = false;
     let settled = false;
+    const fail = (error) => reject(new Error(`could not write the receipt of ${command.name}: ${error instanceof Error ? error.message : String(error)}`));
+    // The receipt of an earlier run is removed before the command starts, so that a run whose receipt cannot be written
+    // leaves no earlier pass behind. A failure here stops the run before the command is spawned.
+    try {
+      rmSync(join(state.dir, 'receipts', `${command.name}.json`), { force: true });
+    } catch (error) {
+      fail(error);
+      return;
+    }
     const finish = (exitCode) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const after = repoState(cwd, omcRoot);
+      const changed = after.head !== state.head ? 'head' : state.clean && !after.clean ? 'tree' : null;
       const receipt = {
         name: command.name,
         lane: command.lane ?? null,
         head: state.head,
         exitCode,
         timedOut,
+        changed,
         at: new Date().toISOString(),
       };
-      writeReceipt(state.dir, receipt);
+      try {
+        writeReceipt(state.dir, receipt);
+      } catch (error) {
+        fail(error);
+        return;
+      }
       done(receipt);
     };
     const child = spawn('bash', ['-lc', command.run], {
