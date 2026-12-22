@@ -13,10 +13,6 @@ const ENV_KEYS = [
   'OMC_JEV_MAX_REQUESTS',
   'OMC_JEV_EXCERPT_CHARS',
   'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING',
-  'OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION',
-  'OMC_JEV_EXCERPT_CHARS_TASK_SIZE',
-  'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER',
-  'OMC_JEV_EXCERPT_CHARS_INTENT',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
   // The opt-in shared breaker and limit read the machine's real state when these are set in the shell that runs the tests.
@@ -45,8 +41,8 @@ beforeEach(async () => {
     delete process.env[key];
   }
   // Strict opt-in (owner review of #4058): a key alone enables nothing;
-  // tests that need a point opt in explicitly. Default here = the four enabled points.
-  process.env.OMC_JEV = 'skill-trigger,loop-continuation,model-routing,context-pruning';
+  // tests that need a point opt in explicitly. Default here = the one TypeScript point (model-routing).
+  process.env.OMC_JEV = 'model-routing';
   process.env.OMC_JEV_LOG_DIR = logDir;
 });
 
@@ -218,14 +214,12 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=<points> opt-in enables only listed points', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'skill-trigger';
+    process.env.OMC_JEV = 'model-routing';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    const enabled = await call({ point: 'skill-trigger', fetchFn });
+    const enabled = await call({ point: 'model-routing', fetchFn });
     expect(enabled.mode).toBe('shadow');
-    // Retired (#5039): an OMC_JEV entry naming intent does not enable it.
-    const retired = await call({ point: 'intent', fetchFn });
-    expect(retired.mode).toBe('off');
-    const disabled = await call({ point: 'loop-continuation', fetchFn });
+    // A named-only point is off unless the entry names it.
+    const disabled = await call({ point: 'session-routing', fetchFn });
     expect(disabled.mode).toBe('off');
     expect(calls).toHaveLength(1);
   });
@@ -335,12 +329,13 @@ describe('resolveJudgment', () => {
     expect(calls).toHaveLength(4);
   });
 
-  it('bounds state excerpts to OMC_JEV_EXCERPT_CHARS before sending and logging', async () => {
+  it('bounds state excerpts to OMC_JEV_EXCERPT_CHARS before sending and logging (a point with no own default)', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV = 'session-routing';
     process.env.OMC_JEV_EXCERPT_CHARS = '50';
     const long = 'a'.repeat(500);
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    await call({ point: 'context-pruning', state: { prompt: long, nested: { deep: long }, list: [long] }, fetchFn });
+    await call({ point: 'session-routing', state: { prompt: long, nested: { deep: long }, list: [long] }, fetchFn });
     const body = JSON.parse(calls[0].init?.body as string);
     expect(body.state.prompt).toHaveLength(50);
     expect(body.state.nested.deep).toHaveLength(50);
@@ -350,47 +345,29 @@ describe('resolveJudgment', () => {
     expect(line.state.nested.deep).toHaveLength(50);
   });
 
-  it('bounds loop-continuation state to 2000 characters by default, whatever OMC_JEV_EXCERPT_CHARS is', async () => {
+  it('bounds model-routing state to its 12000-character default, whatever OMC_JEV_EXCERPT_CHARS is, and OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING changes it', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV_EXCERPT_CHARS = '50';
-    const state = { last_assistant_message: 'a'.repeat(2500), continuation_excerpt: 'b'.repeat(2500) };
+    const state = { prompt: 'a'.repeat(12500) };
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    await call({ point: 'loop-continuation', state, fetchFn });
-    process.env.OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION = '200';
-    await call({ point: 'loop-continuation', state, fetchFn });
+    await call({ point: 'model-routing', state, fetchFn });
+    process.env.OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING = '300';
+    await call({ point: 'model-routing', state, fetchFn });
     const [byDefault, lowered] = calls.map((entry) => JSON.parse(entry.init?.body as string));
-    expect(byDefault.state.last_assistant_message).toHaveLength(2000);
-    expect(byDefault.state.continuation_excerpt).toHaveLength(2000);
-    expect(lowered.state.last_assistant_message).toHaveLength(200);
-    expect(lowered.state.continuation_excerpt).toHaveLength(200);
-  });
-
-  it.each([
-    ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
-    ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-  ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = point;
-    process.env.OMC_JEV_EXCERPT_CHARS = '50';
-    const state = { prompt: 'a'.repeat(limit + 500) };
-    const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    await call({ point, state, fetchFn });
-    process.env[variable] = '300';
-    await call({ point, state, fetchFn });
-    const [byDefault, lowered] = calls.map((entry) => JSON.parse(entry.init?.body as string));
-    expect(byDefault.state.prompt).toHaveLength(limit);
+    expect(byDefault.state.prompt).toHaveLength(12000);
     expect(lowered.state.prompt).toHaveLength(300);
   });
 
   it('sends question definitions whole, whatever OMC_JEV_EXCERPT_CHARS is', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV = 'session-routing';
     process.env.OMC_JEV_EXCERPT_CHARS = '50';
     const questions = {
       route: { type: 'choice' as const, instructions: 'i'.repeat(300), criteria: { haiku: 'h'.repeat(300), opus: 'o'.repeat(300) } },
     };
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'haiku' }));
     await resolveJudgment({
-      point: 'context-pruning',
+      point: 'session-routing',
       state: { prompt: 'a'.repeat(500) },
       questions,
       twin: () => 'haiku',
@@ -434,15 +411,15 @@ describe('resolveJudgment', () => {
     expect(line.jev).toEqual({ type: 'choice', choice: 'opus' });
   });
 
-  it('OMC_JEV=all opts every point into shadow', async () => {
+  it('OMC_JEV=all opts every point but the named-only ones into shadow', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'all';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
     const a = await call({ point: 'model-routing', fetchFn });
-    const b = await call({ point: 'task-size', fetchFn });
+    const b = await call({ point: 'delegation', fetchFn });
     expect(a.mode).toBe('shadow');
-    expect(b.mode).toBe('shadow');
-    expect(calls).toHaveLength(2);
+    expect(b.mode).toBe('off');
+    expect(calls).toHaveLength(1);
   });
 
   it('OMC_JEV=all:active makes Jev decide at every point (source jev, log mode active)', async () => {
@@ -462,10 +439,10 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=point:active activates that point only; other opted-in point stays shadow', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'model-routing:active,skill-trigger';
+    process.env.OMC_JEV = 'model-routing:active,session-routing';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
     const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: a.choice ?? '' }) });
-    const shadow = await call({ point: 'skill-trigger', fetchFn });
+    const shadow = await call({ point: 'session-routing', fetchFn });
     expect(active).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(shadow.mode).toBe('shadow');
   });
