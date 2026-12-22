@@ -11,7 +11,12 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { verifySignature } from "../factory/listener.js";
-import { appendEvent as appendLedgerEvent, hasLedgerRecord, type LedgerInput } from "../notifications/ledger.js";
+import {
+  appendEvent as appendLedgerEvent,
+  compactLedger,
+  hasLedgerRecord,
+  type LedgerInput,
+} from "../notifications/ledger.js";
 import {
   appendEvent as appendObservationRow,
   closeEvents,
@@ -95,6 +100,7 @@ async function handleRequest(
     if (body.kind === undefined || body.kind === "notify") {
       const outcome = await appendLedgerEvent(RECEIVED_EVENT, ledgerData);
       acknowledge(res, requestId, outcome === "duplicate");
+      if (outcome === "appended") compactAfterAccept(now);
       return;
     }
     if (body.kind === "observation") {
@@ -110,6 +116,7 @@ async function handleRequest(
       storeObservation(event);
       await appendLedgerEvent(RECEIVED_EVENT, ledgerData);
       acknowledge(res, requestId, false);
+      compactAfterAccept(now);
       return;
     }
     send(res, 400, { error: "unknown kind" });
@@ -121,6 +128,15 @@ async function handleRequest(
 
 function acknowledge(res: ServerResponse, requestId: string, duplicate: boolean): void {
   send(res, 200, duplicate ? { ack: requestId, duplicate: true } : { ack: requestId });
+}
+
+/** Compacts the ledger once a record is accepted; compactLedger itself runs at most once an hour. Best effort: the sender already has its answer. */
+function compactAfterAccept(now: () => number): void {
+  try {
+    compactLedger(now());
+  } catch {
+    // Compaction failure changes nothing for the sender.
+  }
 }
 
 function send(res: ServerResponse, status: number, payload: Record<string, unknown>): void {

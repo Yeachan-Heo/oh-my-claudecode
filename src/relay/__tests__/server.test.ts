@@ -7,15 +7,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHmac } from "node:crypto";
 import { request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRelayServer } from "../server.js";
-import { queryLedger } from "../../notifications/ledger.js";
+import { appendEvent as appendLedgerEvent, queryLedger } from "../../notifications/ledger.js";
 import { relayServeCommand } from "../../cli/commands/relay.js";
 
 const SECRET = "s3";
 const MINUTE_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 function sign(raw: string, secret: string = SECRET): string {
   return `sha256=${createHmac("sha256", secret).update(raw, "utf8").digest("hex")}`;
@@ -112,6 +113,32 @@ describe("relay receiver", () => {
 
     expect(response.status).toBe(401);
     expect(receivedRows()).toBe(0);
+  });
+
+  it("compacts ledger segments older than seven days after an accepted delivery, at most once an hour", async () => {
+    const ledger = join(home, "state", "event-ledger");
+    const oldDay = new Date(now - 10 * DAY_MS).toISOString().slice(0, 10);
+    const oldRaw = join(ledger, "raw", `events-${oldDay}.jsonl`);
+    const oldSummary = join(ledger, "summaries", `events-${oldDay}.jsonl`);
+    const seedOld = (eventId: string) =>
+      appendLedgerEvent("session-idle", { sessionId: "old", eventId, timestamp: new Date(now - 10 * DAY_MS).toISOString() });
+    const deliver = (requestId: string) => {
+      const raw = JSON.stringify({ session_id: "s1", sent_at: new Date(now).toISOString() });
+      return post(port, raw, { "X-Hub-Signature-256": sign(raw), "X-Request-ID": requestId });
+    };
+
+    await seedOld("old-1");
+    expect((await deliver("req-compact-1")).status).toBe(200);
+    expect(existsSync(oldRaw)).toBe(false);
+    expect(existsSync(oldSummary)).toBe(true);
+
+    await seedOld("old-2");
+    expect((await deliver("req-compact-2")).status).toBe(200);
+    expect(existsSync(oldRaw)).toBe(true);
+
+    now += 61 * MINUTE_MS;
+    expect((await deliver("req-compact-3")).status).toBe(200);
+    expect(existsSync(oldRaw)).toBe(false);
   });
 
   it("refuses to start without a secret, and with a host that needs one", async () => {
