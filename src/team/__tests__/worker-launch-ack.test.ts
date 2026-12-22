@@ -247,11 +247,17 @@ describe('worker launch acknowledgement', () => {
     vi.stubEnv('OMC_WORKER_BINARY_ATTEST', switchOn ? '1' : '');
     try {
       const launchAttempt = await attempt();
+      // A binary the test owns, not process.execPath: attestBinary refuses a Node under a directory other users can write
+      // (a hosted CI tool cache), so the check would depend on the machine.
+      const binary = join(cwd, 'attested-provider');
+      writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+      chmodSync(binary, 0o755);
+      chmodSync(cwd, 0o755);
       const spec = buildWorkerLaunchBootstrapSpec(
         launchAttempt,
         ['codex'],
         cwd,
-        { platform: 'win32', ...(switchOn ? { binaryAttestation: attestBinary(process.execPath) } : {}) },
+        { platform: 'win32', ...(switchOn ? { binaryAttestation: attestBinary(binary) } : {}) },
       );
       expect(spec.binary_attestation_required === true).toBe(switchOn);
       const invocation = buildWindowsSupervisorInvocation(spec, { SystemRoot: 'C:\\Windows' });
