@@ -58,6 +58,15 @@ export class AgentHarness {
     await this.done;
   }
 
+  /** Sends the handler's result, or a JSON-RPC error when the handler throws, as a client that refuses the request. */
+  private reply(id: number, handler: (params: any) => unknown, params: unknown): void {
+    try {
+      this.send({ id, result: handler(params) });
+    } catch (error) {
+      this.send({ id, error: { code: -32000, message: String(error) } });
+    }
+  }
+
   private onChunk(chunk: Buffer): void {
     this.buffer += chunk.toString('utf8');
     for (let newline = this.buffer.indexOf('\n'); newline !== -1; newline = this.buffer.indexOf('\n')) {
@@ -68,7 +77,7 @@ export class AgentHarness {
       this.messages.push(message);
       if (typeof message.method === 'string' && message.id !== undefined) {
         const handler = this.handlers.get(message.method);
-        if (handler) this.send({ id: message.id, result: handler(message.params) });
+        if (handler) this.reply(message.id, handler, message.params);
       }
     }
   }
@@ -185,8 +194,16 @@ export function assistantText(sessionId: string, text: string): Message {
   return { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } };
 }
 
-export function resultMessage(sessionId: string, subtype: 'success' | 'error_during_execution' | 'error_max_turns' = 'success'): Message {
-  return { type: 'result', subtype, session_id: sessionId, is_error: subtype !== 'success', result: '' };
+/**
+ * A result as the SDK sends it. is_error is true only for an API error, which keeps subtype "success" and carries the
+ * error text in result; other failures (error_during_execution, error_max_turns) have is_error false.
+ */
+export function resultMessage(
+  sessionId: string,
+  subtype: 'success' | 'error_during_execution' | 'error_max_turns' = 'success',
+  overrides: Message = {},
+): Message {
+  return { type: 'result', subtype, session_id: sessionId, is_error: false, result: '', ...overrides };
 }
 
 export function expectNoError(response: Message): void {

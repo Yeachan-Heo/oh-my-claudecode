@@ -14,6 +14,7 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { createOmcSession } from '../../index.js';
+import { createOmcToolsServer } from '../../mcp/omc-tools-server.js';
 import { AcpError } from '../jsonrpc.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
@@ -44,15 +45,15 @@ export interface AgentSessionOptions {
   onSessionId?: (sessionId: string) => void;
 }
 
-/** Built-in tools that only read. The SDK runs a tool in allowedTools without asking the client. */
-const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']);
-
 /**
- * Keeps the reads and the external MCP servers pre-approved. Bash, Edit, Write, Task and every OMC tool (several write
- * files or run code) are left out, so they reach canUseTool and the client decides.
+ * Built-in tools that only read. The SDK runs a tool listed in allowedTools without asking the client, so this set is the
+ * whole pre-approval. WebSearch, WebFetch, TodoWrite, external MCP tools, Bash, Edit, Write, Task and every OMC tool go
+ * through canUseTool and the client decides.
  */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep']);
+
 function preApprovedTools(allowedTools: string[] = []): string[] {
-  return allowedTools.filter(tool => READ_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__t__')));
+  return allowedTools.filter(tool => READ_TOOLS.has(tool));
 }
 
 interface Turn {
@@ -79,6 +80,9 @@ export class AgentSession {
   constructor(options: AgentSessionOptions) {
     this.onSessionId = options.onSessionId;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. The server
+    // cached per directory would send one session's tool results over another session's channel, so each session owns one.
+    const tools = { t: createOmcToolsServer({ workingDirectory: options.cwd }) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -86,7 +90,7 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...tools, ...options.mcpServers },
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });
@@ -210,7 +214,7 @@ export class AgentSession {
       case 'result':
         // One result comes per user message sent to the SDK. The turn ends at a result with no steer left to send.
         this.pendingResults = Math.max(0, this.pendingResults - 1);
-        if (this.cancelling || message.is_error === true || message.subtype === 'error_max_turns' || this.steers.length === 0) {
+        if (this.cancelling || message.is_error === true || message.subtype !== 'success' || this.steers.length === 0) {
           this.finishTurn(message);
         } else {
           this.sendSteer();
@@ -229,8 +233,11 @@ export class AgentSession {
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
     else if (message.subtype === 'error_max_turns') turn.resolve('max_turn_requests');
-    else if (message.is_error === true) turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${String(message.subtype)}`));
-    else turn.resolve('end_turn');
+    else if (message.is_error === true || message.subtype !== 'success') {
+      // An API error reports subtype "success" with the error text in result. Other failures report is_error false.
+      const text = typeof message.result === 'string' ? message.result : '';
+      turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${text !== '' ? text : String(message.subtype)}`));
+    } else turn.resolve('end_turn');
   }
 
   private fail(error: Error): void {
