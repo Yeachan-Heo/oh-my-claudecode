@@ -942,6 +942,16 @@ describe('permission-handler', () => {
       });
     });
 
+    describe('PermissionRequest matcher', () => {
+      it('routes Bash, the edit tools and WebFetch to the handler', () => {
+        const hooks = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'hooks', 'hooks.json'), 'utf8')) as {
+          hooks: { PermissionRequest: { matcher: string }[] };
+        };
+        const tools = hooks.hooks.PermissionRequest.flatMap((group) => group.matcher.split('|'));
+        expect(tools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'WebFetch']));
+      });
+    });
+
     describe('non-Bash tools', () => {
       it('should pass through non-Bash tool requests', () => {
         const input = createInput('git status');
