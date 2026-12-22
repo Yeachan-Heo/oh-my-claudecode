@@ -19,7 +19,13 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
 import { redactTokens } from '../notifications/redact.js';
-import { AuthorizationRequired, LocalError, closeOAuthSessions, oauthSessionFor } from './skill-mcp-oauth.js';
+import {
+  AuthorizationRequired,
+  LocalError,
+  closeOAuthSessions,
+  fetchSharingRefresh,
+  oauthSessionFor,
+} from './skill-mcp-oauth.js';
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -166,7 +172,11 @@ function createTransport(config: SkillMcpServerConfig, authProvider: OAuthClient
   }
   const requestInit = config.headers ? { headers: config.headers } : undefined;
   if (config.type === 'sse') return new SSEClientTransport(new URL(config.url), { requestInit });
-  return new StreamableHTTPClientTransport(new URL(config.url), { requestInit, authProvider });
+  return new StreamableHTTPClientTransport(new URL(config.url), {
+    requestInit,
+    authProvider,
+    fetch: fetchSharingRefresh,
+  });
 }
 
 /**

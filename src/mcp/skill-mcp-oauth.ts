@@ -13,6 +13,7 @@ import { dirname } from 'path';
 import type { AddressInfo } from 'net';
 import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type {
   OAuthClientInformationFull,
   OAuthClientMetadata,
@@ -157,9 +158,11 @@ export class FileOAuthProvider implements OAuthClientProvider {
     // does not name, so this session cannot authorize while the stored registration names another listener.
     const stored = this.read().clientInformation;
     if (!this.pending && stored && !this.bindsHere(stored)) {
+      const port = registeredPort(this.file);
+      const where = port === undefined ? 'another port' : `port ${port}`;
       throw new LocalError(
-        `the OAuth registration of this MCP server redirects to ${stored.redirect_uris.join(', ')}; ` +
-          'this session can authorize once that port is free',
+        `the OAuth registration of this MCP server redirects to ${where}; ` +
+          'free that port and restart the OMC MCP server to authorize',
       );
     }
     this.pendingUrl = url.toString();
@@ -214,6 +217,36 @@ function tokenFile(key: string, serverUrl: string): string {
   const digest = createHash('sha256').update(`${key}\n${serverUrl}`).digest('hex');
   return getGlobalOmcConfigPath('mcp-oauth', `${digest}.json`);
 }
+
+/** The status, headers and body of a refresh answer, read once for every caller that sent the same request. */
+interface RefreshAnswer {
+  status: number;
+  headers: Headers;
+  body: string;
+}
+
+const refreshesInFlight = new Map<string, Promise<RefreshAnswer>>();
+
+/**
+ * The fetch of a streamable HTTP skill server. Refresh requests in flight together with the same refresh token share one
+ * answer: a server that rotates the refresh token refuses the second request, and that refusal would drop the tokens that
+ * the first one saved. Every other request goes to fetch unchanged.
+ */
+export const fetchSharingRefresh: FetchLike = async (url, init) => {
+  // The SDK sends its token requests as form bodies; the JSON-RPC messages are strings and always go to fetch.
+  const body = init?.body;
+  if (!(body instanceof URLSearchParams) || body.get('grant_type') !== 'refresh_token') return fetch(url, init);
+  const key = `${String(url)}\n${new Headers(init?.headers).get('authorization') ?? ''}\n${body.toString()}`;
+  let pending = refreshesInFlight.get(key);
+  if (!pending) {
+    pending = fetch(url, init)
+      .then(async (response) => ({ status: response.status, headers: response.headers, body: await response.text() }))
+      .finally(() => refreshesInFlight.delete(key));
+    refreshesInFlight.set(key, pending);
+  }
+  const answer = await pending;
+  return new Response(answer.body, { status: answer.status, headers: answer.headers });
+};
 
 /** Answers the browser's redirect: the code goes to the SDK, which exchanges it for tokens. The text is never echoed. */
 async function answerRedirect(

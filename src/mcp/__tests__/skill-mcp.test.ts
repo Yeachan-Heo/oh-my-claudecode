@@ -539,12 +539,21 @@ interface OAuthWebServer {
   close: () => Promise<void>;
   expireAccessToken: () => void;
   refuseRefresh: () => void;
+  refreshes: () => number;
 }
 
-/** The refresh token is bound to the registration that exchanged the code, as a real server binds it. */
-async function startOAuthWebServer(): Promise<OAuthWebServer> {
+/** How long a rotating server takes to answer a refresh, so that two refreshes can be in flight at once. */
+const REFRESH_PAUSE_MS = 500;
+
+/**
+ * The refresh token is bound to the registration that exchanged the code, as a real server binds it. A rotating server gives a
+ * new refresh token with each refresh and refuses the one it has rotated away from.
+ */
+async function startOAuthWebServer(options: { rotating?: boolean } = {}): Promise<OAuthWebServer> {
   let accessToken = 'tok-1';
   let refreshClient: string | undefined;
+  let refreshToken = 'refresh-1';
+  let refreshes = 0;
   const http: HttpServer = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname;
     const base = `http://${request.headers.host}`;
@@ -573,11 +582,21 @@ async function startOAuthWebServer(): Promise<OAuthWebServer> {
         if (refreshClient === undefined || form.get('client_id') !== refreshClient) {
           return sendJson(response, 400, { error: 'invalid_grant' });
         }
-        accessToken = 'tok-2';
-        return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh-1' });
+        if (!options.rotating) {
+          accessToken = 'tok-2';
+          return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh-1' });
+        }
+        if (form.get('refresh_token') !== refreshToken) return sendJson(response, 400, { error: 'invalid_grant' });
+        refreshes += 1;
+        refreshToken = `refresh-${refreshes + 1}`;
+        accessToken = `tok-${refreshes + 1}`;
+        await new Promise((resolve) => setTimeout(resolve, REFRESH_PAUSE_MS));
+        return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: refreshToken });
       }
       refreshClient = form.get('client_id') ?? undefined;
       accessToken = 'tok-1';
+      refreshToken = 'refresh-1';
+      refreshes = 0;
       return sendJson(response, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh-1' });
     }
     if (path !== '/mcp') {
@@ -621,6 +640,7 @@ async function startOAuthWebServer(): Promise<OAuthWebServer> {
     refuseRefresh: () => {
       refreshClient = undefined;
     },
+    refreshes: () => refreshes,
   };
 }
 
@@ -751,6 +771,37 @@ describe('skill MCP server with OAuth', () => {
     }
   }, 30_000);
 
+  it('shares one refresh when two calls meet an expired token and the server rotates the refresh token', async () => {
+    const web = await startOAuthWebServer({ rotating: true });
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+      const back = await fetch(`${redirect.href}?code=test-code&state=${authorize.searchParams.get('state') ?? ''}`);
+      expect(back.status).toBe(200);
+      expect((await call.handler(args)).isError).toBeFalsy();
+
+      // Both calls get 401 with the expired token and ask for a refresh with the same refresh token.
+      web.expireAccessToken();
+      const [one, two] = await Promise.all([call.handler(args), call.handler(args)]);
+      expect(one.isError).toBeFalsy();
+      expect(textOf(one)).toContain('secure:hi');
+      expect(two.isError).toBeFalsy();
+      expect(textOf(two)).toContain('secure:hi');
+
+      expect(web.refreshes()).toBe(1);
+      const tokenDir = join(root, 'omc', 'mcp-oauth');
+      const [file] = readdirSync(tokenDir);
+      expect(JSON.parse(readFileSync(join(tokenDir, file), 'utf-8')).tokens.refresh_token).toBe('refresh-2');
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
+
   it('does not give the token of one skill server or URL to another', async () => {
     const serverUrl = 'https://good.example/mcp';
     const session = await oauthSessionFor('a_:b', serverUrl);
@@ -817,7 +868,7 @@ describe('skill MCP server with OAuth', () => {
     expect(later.clientInformation()?.client_id).toBe('client-g');
     expect(() => later.redirectToAuthorization(new URL('https://auth.example/authorize?state=s'))).toThrow(LocalError);
     expect(() => later.redirectToAuthorization(new URL('https://auth.example/authorize?state=s'))).toThrow(
-      'redirects to http://127.0.0.1:41001/callback',
+      'redirects to port 41001; free that port and restart the OMC MCP server to authorize',
     );
     expect(later.pendingUrl).toBeUndefined();
   });
