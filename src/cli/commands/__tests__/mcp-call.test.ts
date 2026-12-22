@@ -9,6 +9,7 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { addMcpCallCommands } from '../mcp-call.js';
 import { mcpCommand } from '../mcp-registry.js';
 import { buildToolArguments } from '../mcp-call.js';
 
@@ -28,6 +29,7 @@ async function loadStub(): Promise<StubModule> {
 async function run(args: string[]): Promise<number> {
   process.exitCode = undefined;
   const command = mcpCommand();
+  addMcpCallCommands(command);
   command.exitOverride();
   await command.parseAsync(args, { from: 'user' });
   return Number(process.exitCode ?? 0);
