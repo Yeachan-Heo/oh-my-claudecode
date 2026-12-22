@@ -465,7 +465,7 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackModels = loadFallbackProfile(profile, env).models;
   return opts;
 }
 
@@ -1427,7 +1427,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
@@ -1962,8 +1962,8 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-function checkFallbackStateDir(profile, env) {
+// Loads the fallback profile. Refuses one whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+function loadFallbackProfile(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
   try {
@@ -1975,6 +1975,7 @@ function checkFallbackStateDir(profile, env) {
   if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
+  return fallback;
 }
 
 function serve(opts, env) {
@@ -2169,10 +2170,11 @@ const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPe
 // started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
 // predates this field (its health document has no `translation`).
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+// The translation of the profile and of its fallback profile, as the running server must have it to be reused.
 const translationOf = (opts) => {
-  const models = opts.profile ? opts.profile.models : null;
-  if (!wire.usesTranslation(models)) return '';
-  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+  const models = [opts.profile ? opts.profile.models : null, opts.fallbackModels ?? null];
+  if (!models.some((list) => wire.usesTranslation(list))) return '';
+  return JSON.stringify(models.map((list) => TIER_ORDER.map((tier) => [list?.[tier]?.id ?? null, list?.[tier]?.wireApi ?? 'anthropic'])));
 };
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts

@@ -815,6 +815,41 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 30000);
 
+  it('count_tokens is 404 when the fallback profile of a pool is translated, though the profile itself is not', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {}));
+    const c = newCase('count-fallback', { pool: true, models: PLAIN, fallback: { baseUrl: fake.url, models: CHAT_BACKUP } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages/count_tokens', chatUser);
+      expect(reply.status).toBe(404);
+      expect(fake.requests.length).toBe(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a start that changes only the translation of the fallback profile replaces the running server', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('fallback-translation', { pool: true, models: PLAIN, fallback: { baseUrl: fake.url, models: CHAT_BACKUP } });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const translatedPid = pid();
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.backup.models = PLAIN;
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      const plainBackup = await run(args, c.env);
+      expect(plainBackup.code, plainBackup.err).toBe(0);
+      expect(plainBackup.out).not.toContain('already running');
+      expect(pid()).not.toBe(translatedPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
   it('a gzip-encoded stream of a translated request is refused with 502 instead of being read as text', async () => {
     const fake = await fakeProvider((rec, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
