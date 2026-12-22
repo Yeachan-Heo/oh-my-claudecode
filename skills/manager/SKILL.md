@@ -32,7 +32,7 @@ Portfolio of the given repositories for the default window: the previous local m
 node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" status --root <dir> [--root <dir>]...
 ```
 
-Repeat `--root` for each repository. Pass the owner's repositories only; a root without `.omc` is listed as a coverage gap, not as idle.
+Repeat `--root` for each repository. Pass the owner's repositories only. A root that is missing, is not a directory, or sits outside git and workspaces has no state of its own: it is listed as a coverage gap (`no_omc_dir`), not as idle. A repository subdirectory reads its repository's state. Roots that resolve to one state root are read once; each further one is listed as `shares_state_root`.
 
 ### report
 

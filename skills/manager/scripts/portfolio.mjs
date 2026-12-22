@@ -12,7 +12,8 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { wallToInstant } from './window.mjs';
@@ -97,16 +98,45 @@ export async function loadPlanCounts(root) {
   }
 }
 
+/** Whether a stat error means the path is absent, as opposed to unreadable. */
+function isAbsent(error) {
+  return error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+}
+
 /**
- * The state root of a repository as the inventory resolves it (OMC_STATE_DIR, workspace marker or git root), and whether it exists.
+ * The OMC state roots that belong to no single repository: the home fallback and the non-git directory of OMC_STATE_DIR.
+ * A root outside git and workspaces resolves to one of them, so it has no state of its own.
+ */
+function sharedStateRoots() {
+  const roots = [join(homedir(), '.omc')];
+  if (process.env.OMC_STATE_DIR) roots.push(join(process.env.OMC_STATE_DIR, 'non-git'));
+  return roots;
+}
+
+/**
+ * The OMC state root of a repository root as the inventory resolves it (OMC_STATE_DIR, workspace marker or git root).
+ * `state` is `missing` when the root is not an existing directory, when it has no state of its own (only the home
+ * directory may use the shared home state) or when its state root does not exist; `unreadable` when a stat fails otherwise.
+ * `inventoryRoot` is the directory to give the inventory, so that it reads the same state root.
  */
 async function stateRootOf(fs, root) {
-  const omcRoot = await resolveOmcStateRoot(root);
+  const absolute = resolve(root);
   try {
-    return { omcRoot, state: (await fs.stat(omcRoot)).isDirectory() ? 'present' : 'missing' };
+    if (!(await fs.stat(absolute)).isDirectory()) return { state: 'missing' };
   } catch (error) {
-    return { omcRoot, state: error?.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    return { state: isAbsent(error) ? 'missing' : 'unreadable' };
   }
+  const omcRoot = await resolveOmcStateRoot(absolute);
+  if (absolute !== resolve(homedir()) && sharedStateRoots().includes(omcRoot)) return { state: 'missing' };
+  try {
+    if (!(await fs.stat(omcRoot)).isDirectory()) return { state: 'missing' };
+  } catch (error) {
+    return { state: isAbsent(error) ? 'missing' : 'unreadable' };
+  }
+  // The inventory resolves its state root from the directory it is given. A repository subdirectory must be given the
+  // directory that owns omcRoot, so that its plans and its ledgers come from the same place.
+  const inventoryRoot = basename(omcRoot) === '.omc' ? dirname(omcRoot) : absolute;
+  return { omcRoot, inventoryRoot, state: 'present' };
 }
 
 /** An ultragoal plan with a started goal in its ledger. The inventory counts only completed goals, so this is the only sign of a goal in progress, failed or blocked. */
@@ -152,7 +182,8 @@ async function readLedgerEvents(fs, root, omcRoot, startMs, endMs, gaps) {
     try {
       text = await fs.readFile(ledger.path);
     } catch (error) {
-      if (error?.code !== 'ENOENT') gaps.push({ root, reason: 'ledger_unreadable', plan: ledger.plan });
+      // ENOTDIR: a plain file in plans/ or plans-archive/ (for example .DS_Store) has no ledger, the same as a missing one.
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') gaps.push({ root, reason: 'ledger_unreadable', plan: ledger.plan });
       continue;
     }
     let unparsed = 0;
@@ -203,8 +234,11 @@ export async function readPortfolio({ roots, window, fs = defaultFs, inventory =
     roots: [],
     coverageGaps: [],
   };
+  // Roots that resolve to one state root (a repeated root, two members of one workspace, a repository subdirectory) share
+  // its plans and ledgers. The first root reads them; the others are gaps that name it, so nothing is counted twice.
+  const readBy = new Map();
   for (const root of roots) {
-    const { omcRoot, state } = await stateRootOf(fs, root);
+    const { omcRoot, inventoryRoot, state } = await stateRootOf(fs, root);
     if (state === 'missing') {
       portfolio.coverageGaps.push({ root, reason: 'no_omc_dir' });
       continue;
@@ -213,14 +247,19 @@ export async function readPortfolio({ roots, window, fs = defaultFs, inventory =
       portfolio.coverageGaps.push({ root, reason: 'omc_unreadable' });
       continue;
     }
+    if (readBy.has(omcRoot)) {
+      portfolio.coverageGaps.push({ root, reason: 'shares_state_root', sharedWith: readBy.get(omcRoot) });
+      continue;
+    }
     let counts;
     try {
-      counts = await inventory(root);
+      counts = await inventory(inventoryRoot);
     } catch (error) {
       if (error?.code === 'inventory_unavailable') throw error;
       portfolio.coverageGaps.push({ root, reason: 'inventory_error' });
       continue;
     }
+    readBy.set(omcRoot, root);
     const { total, complete, inProgress, pending, unreadable = 0 } = counts;
     if (unreadable > 0) portfolio.coverageGaps.push({ root, reason: 'plans_unreadable', count: unreadable });
     const events = await readLedgerEvents(fs, root, omcRoot, startMs, endMs, portfolio.coverageGaps);

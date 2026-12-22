@@ -40,7 +40,8 @@ Claims in a session's own records (self-reported status, checkpoint reasons) are
 
 List, in one place:
 
-- roots without `.omc` (`no_omc_dir`) and roots that could not be read,
+- roots with no state of their own (`no_omc_dir`: missing, not a directory, or outside git and workspaces),
+  roots whose state root another root already reads (`shares_state_root`), and roots that could not be read,
 - plans whose files could not be read (`plans_unreadable`),
 - ledgers that could not be read or parsed (`ledger_unreadable`, `ledger_unparsed`),
 - missed cadence windows (`missed_cadence`), with their count,
