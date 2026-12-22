@@ -4,7 +4,7 @@
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OmcStateSource } from '../../../policy/omc-state.js';
@@ -41,7 +41,7 @@ const READERS_POLICY = JSON.stringify({
 });
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'policy-scopes-cli-'));
+  root = mkdtempSync(join(homedir(), 'policy-scopes-cli-'));
   logged = [];
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logged.push(args.map(String).join(' '));
@@ -73,27 +73,15 @@ describe('omc policy check --role', () => {
 
   });
 
-  it('reports the scope worker profile rule in a plain check only under OMC_POLICY_ALL_ROLES=1', () => {
+  it('reports the scope worker profile rule in a plain check, with no environment switch', () => {
     writePolicy(READERS_POLICY);
     writeFileAt(join('.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(.env)'] } }));
-    const omc = omcWithProfile('guarded');
-    const saved = process.env.OMC_POLICY_ALL_ROLES;
-    try {
-      delete process.env.OMC_POLICY_ALL_ROLES;
-      expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(0);
-      expect(JSON.parse(logged.join('\n')).findings).toEqual([]);
-
-      logged = [];
-      process.env.OMC_POLICY_ALL_ROLES = '1';
-      expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(1);
-      const plain = JSON.parse(logged.join('\n'));
-      expect(plain.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
-        'policy/team-worker-profile-disallowed',
-      ]);
-    } finally {
-      if (saved === undefined) delete process.env.OMC_POLICY_ALL_ROLES;
-      else process.env.OMC_POLICY_ALL_ROLES = saved;
-    }
+    expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc: omcWithProfile('guarded') })).toBe(1);
+    const plain = JSON.parse(logged.join('\n'));
+    expect(plain.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
+      'policy/team-worker-profile-disallowed',
+    ]);
+    expect(plain.findings[0].message).toContain('the critic worker runs');
   });
 
   it('exits 2 for a role that CANONICAL_TEAM_ROLES does not name', () => {
@@ -115,6 +103,21 @@ describe('omc policy check --severity-min', () => {
     expect(JSON.parse(logged.join('\n'))).toEqual({ ok: true, findings: [] });
   });
 
+  it('keeps an unobservable rule at --severity-min error, so the gate fails on it', () => {
+    writePolicy(JSON.stringify({ team: { roleRouting: { denyProviders: ['codex'] } } }));
+    const omc: OmcStateSource = {
+      roleRouting: () => {
+        throw new Error('the configuration cannot be read');
+      },
+      workerProfile: () => 'bypass',
+      reply: () => null,
+    };
+    expect(policyCheckCommand({ cwd: root, json: true, severityMin: 'error', evidence: evidence(), omc })).toBe(1);
+    expect(JSON.parse(logged.join('\n')).findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
+      'policy/omc-state-unobservable',
+    ]);
+  });
+
   it('exits 2 from the command line for a level that is neither error nor warn', async () => {
     const command = buildPolicyCommand();
     await command.parseAsync(['check', '--severity-min', 'fatal'], { from: 'user' });
@@ -132,6 +135,13 @@ describe('omc policy compare with scopes', () => {
     writeFileAt('base.jsonc', JSON.stringify({ scopes: { readers: { roles: ['critic'], permissions: { requireDeny: ['Write(*)'] } } } }));
     writePolicy(JSON.stringify({ permissions: { requireDeny: ['Write(*)'] } }));
     expect(compare('base.jsonc')).toBe(0);
+  });
+
+  it('reports a channel scope of the base that the file does not repeat', () => {
+    writeFileAt('base.jsonc', JSON.stringify({ scopes: { slack: { channels: ['slack-bot'], ingress: { reply: { requireAuthorizedUsers: true } } } } }));
+    writePolicy('{}');
+    expect(compare('base.jsonc')).toBe(1);
+    expect(logged.join('\n')).toContain('policy/policy-conformance-missing');
   });
 
   it('reports a file without the rule of the base scope as policy-conformance-missing', () => {

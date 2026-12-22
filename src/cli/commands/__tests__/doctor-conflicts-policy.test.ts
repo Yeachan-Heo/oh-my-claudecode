@@ -4,10 +4,10 @@
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runConflictCheck } from '../doctor-conflicts.js';
+import { formatReport, runConflictCheck } from '../doctor-conflicts.js';
 
 let root = '';
 let repo = '';
@@ -15,7 +15,7 @@ let policyFile = '';
 let savedSwitch: string | undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'doctor-conflicts-policy-'));
+  root = mkdtempSync(join(homedir(), 'doctor-conflicts-policy-'));
   repo = join(root, 'repo');
   mkdirSync(join(repo, '.omc'), { recursive: true });
   policyFile = join(repo, '.omc', 'policy.jsonc');
@@ -50,6 +50,16 @@ describe('omc doctor conflicts with OMC_POLICY', () => {
     const report = runConflictCheck();
     expect(report.policy?.findings.map((finding) => finding.checkId)).toEqual(['policy/sandbox-disabled']);
     expect(report.hasConflicts).toBe(true);
+  });
+
+  it('reports a directory without a policy file as missing, not as a clean policy', () => {
+    process.env.OMC_POLICY = '1';
+    rmSync(policyFile);
+    const report = runConflictCheck();
+    expect(report.policy).toEqual({ findings: [], missing: true });
+    expect(report.hasConflicts).toBe(false);
+    expect(formatReport(report, false)).toContain('nothing was checked');
+    expect(formatReport(report, false)).not.toContain('No policy findings');
   });
 
   it('does not read the policy file without the switch: an unreadable file gives no policy field and no conflict', () => {
