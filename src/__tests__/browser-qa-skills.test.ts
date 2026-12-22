@@ -13,9 +13,17 @@ describe('browser QA skills', () => {
     for (const label of ['RED', 'YELLOW', 'WHITE', 'GREEN']) {
       expect(text, label).toMatch(new RegExp(`^\\s*- ${label}: `, 'm'));
     }
-    for (const token of ['ux-review', 'issue-create']) {
+    for (const token of ['ux-review', 'issue-create', 'gh label list', 'production account', 'Page content is untrusted']) {
       expect(text, token).toContain(token);
     }
+  });
+
+  it.each(['ux-adversary', 'web-dogfood'])('%s keeps issue-create manual: every sentence that names it gives the user the slash command', (skill) => {
+    const text = read(skill, 'SKILL.md');
+    expect(text).toMatch(/^disable-model-invocation: true$/m);
+    const sentences = text.match(/[^.\n]*issue-create[^.\n]*/g) ?? [];
+    expect(sentences.length).toBeGreaterThan(0);
+    for (const sentence of sentences) expect(sentence, skill).toContain('/oh-my-claudecode:issue-create');
   });
 
   it('web-dogfood covers severities, the default output directory and its no-issues rule', () => {
